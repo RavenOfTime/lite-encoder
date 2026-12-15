@@ -234,10 +234,9 @@ fn run_parallel(
     let aggregated: Result<Vec<SegmentResult>, Box<dyn std::error::Error + Send + Sync>> =
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
-            for slot in 0..workers {
+            for quality_slot in quality_slots.iter().take(workers) {
                 let next = &next;
                 let ranges = &ranges;
-                let quality_slot = &quality_slots[slot];
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
                     let mut local_quality = Duration::ZERO;

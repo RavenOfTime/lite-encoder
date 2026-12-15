@@ -84,6 +84,38 @@ pub fn sps_dimensions(stream: &[u8]) -> Option<(u32, u32)> {
     })
 }
 
+/// The frame rate declared by the stream's first SPS VUI timing info, rounded
+/// to the nearest whole frame per second.
+///
+/// Elementary streams carry no timestamps, so this is the only rate signal in
+/// the bitstream itself. Spec 7.4.2.1.1: a progressive frame period is
+/// `2 * num_units_in_tick / time_scale` seconds, hence the factor of two.
+/// Returns `None` when the SPS has no timing info, or when it is nonsensical
+/// (a zero tick counter, or a rate that rounds to zero).
+pub fn sps_frame_rate(stream: &[u8]) -> Option<u32> {
+    nal_units(stream).find_map(|nal| {
+        if nal.first()? & 0x1f != 7 {
+            return None;
+        }
+        let rn = h264_reader::nal::RefNal::new(nal, &[], true);
+        let sps =
+            h264_reader::nal::sps::SeqParameterSet::from_bits(rn.rbsp_bits()).ok()?;
+        let timing = sps.vui_parameters.as_ref()?.timing_info.as_ref()?;
+        if timing.num_units_in_tick == 0 || timing.time_scale == 0 {
+            return None;
+        }
+        let fps = f64::from(timing.time_scale) / (2.0 * f64::from(timing.num_units_in_tick));
+        if !fps.is_finite() {
+            return None;
+        }
+        let rounded = fps.round();
+        if rounded < 1.0 || rounded > f64::from(u32::MAX) {
+            return None;
+        }
+        Some(rounded as u32)
+    })
+}
+
 /// The stream's first SPS and PPS, start codes included, as `extra_data`.
 pub fn parameter_sets(stream: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();

@@ -1,11 +1,12 @@
 //! Matroska (`.mkv`) and WebM demux.
 //!
-//! Reads what our own muxers write: `SimpleBlock`s (any number of tracks)
-//! inside known-size `Cluster`s, under an unknown-size `Segment` (our muxers
-//! never know the final size up front, so the reader has to accept that
-//! shape too). `BlockGroup`/`Block` (used for lacing or per-block durations)
-//! and non-default `TimestampScale` are out of scope until a fixture needs
-//! them — the whole file is parsed into memory rather than streamed, which
+//! Reads `SimpleBlock`s (any number of tracks) and `BlockGroup`/`Block`
+//! elements inside known-size `Cluster`s, under an unknown-size `Segment`
+//! (our muxers never know the final size up front, so the reader has to
+//! accept that shape too). ffmpeg writes a picture into a `BlockGroup` when
+//! it needs a `BlockDuration` or `ReferenceBlock`, so ignoring those loses
+//! real packets. Laced blocks and non-default `TimestampScale` are out of
+//! scope — the whole file is parsed into memory rather than streamed, which
 //! matches the "cheap remux" scope this reader exists for.
 
 use crate::media::time::{from_webm_ticks, WEBM_TIMESTAMP_SCALE_NS};
@@ -245,8 +246,11 @@ fn read_cluster(cluster: &[u8], scale_ns: u64, packets: &mut Vec<Packet>) -> Res
                     .ok_or_else(|| Error::Demux("SimpleBlock before Cluster Timestamp".into()))?;
                 packets.push(read_simple_block(body, base)?);
             }
-            // BlockGroup (lacing, block-level durations) is not produced by
-            // our muxers and is rejected rather than silently dropped.
+            id::BLOCK_GROUP => {
+                let base = base_ticks
+                    .ok_or_else(|| Error::Demux("BlockGroup before Cluster Timestamp".into()))?;
+                packets.push(read_block_group(body, base)?);
+            }
             _ => {}
         }
         pos = body_end;
@@ -255,26 +259,73 @@ fn read_cluster(cluster: &[u8], scale_ns: u64, packets: &mut Vec<Packet>) -> Res
 }
 
 fn read_simple_block(block: &[u8], base_ticks: u64) -> Result<Packet, Error> {
-    let (track, n) = read_vint_size(block, 0)
-        .ok_or_else(|| Error::Demux("SimpleBlock: truncated track number".into()))?;
-    let rest = &block[n..];
-    if rest.len() < 3 {
-        return Err(Error::Demux("SimpleBlock shorter than its header".into()));
-    }
-    let rel_ts = i16::from_be_bytes([rest[0], rest[1]]);
-    let flags = rest[2];
-    if flags & 0x06 != 0 {
-        return Err(Error::Demux("laced SimpleBlock is not supported".into()));
-    }
-    let data = rest[3..].to_vec();
-    let ticks = (base_ticks as i64 + rel_ts as i64).max(0) as u64;
-
+    let (track, ticks, flags, data) = parse_block_header(block, base_ticks, "SimpleBlock")?;
     Ok(Packet {
-        track: TrackId(track as u32),
+        track: TrackId(track),
         pts: from_webm_ticks(ticks),
         keyframe: flags & 0x80 != 0,
         data: bytes::Bytes::from(data),
     })
+}
+
+/// A `BlockGroup`: exactly one `Block`, whose keyframe flag comes from the
+/// absence of a `ReferenceBlock` rather than from the block header.
+fn read_block_group(group: &[u8], base_ticks: u64) -> Result<Packet, Error> {
+    let mut block: Option<&[u8]> = None;
+    let mut has_reference = false;
+    let mut pos = 0;
+    while pos < group.len() {
+        let (eid, size, body_start) = read_element(group, pos)?;
+        let size =
+            size.ok_or_else(|| Error::Demux("BlockGroup child has unknown size".into()))?;
+        let body_end = body_start + size;
+        if body_end > group.len() {
+            return Err(Error::Demux("BlockGroup child overruns parent".into()));
+        }
+        match eid {
+            id::BLOCK => {
+                if block.is_some() {
+                    return Err(Error::Demux("BlockGroup has more than one Block".into()));
+                }
+                block = Some(&group[body_start..body_end]);
+            }
+            id::REFERENCE_BLOCK => has_reference = true,
+            // BlockDuration, ReferencePriority and codec state do not affect
+            // packet bytes or timestamps here; PTS suffices for remux.
+            _ => {}
+        }
+        pos = body_end;
+    }
+    let block = block.ok_or_else(|| Error::Demux("BlockGroup has no Block".into()))?;
+    let (track, ticks, _flags, data) = parse_block_header(block, base_ticks, "Block")?;
+    Ok(Packet {
+        track: TrackId(track),
+        pts: from_webm_ticks(ticks),
+        keyframe: !has_reference,
+        data: bytes::Bytes::from(data),
+    })
+}
+
+/// Parses the common `Block`/`SimpleBlock` header:
+/// `(track number, absolute ticks, flags, payload)`.
+fn parse_block_header(
+    block: &[u8],
+    base_ticks: u64,
+    what: &str,
+) -> Result<(u32, u64, u8, Vec<u8>), Error> {
+    let (track, n) = read_vint_size(block, 0)
+        .ok_or_else(|| Error::Demux(format!("{what}: truncated track number")))?;
+    let rest = &block[n..];
+    if rest.len() < 3 {
+        return Err(Error::Demux(format!("{what} shorter than its header")));
+    }
+    let rel_ts = i16::from_be_bytes([rest[0], rest[1]]);
+    let flags = rest[2];
+    if flags & 0x06 != 0 {
+        return Err(Error::Demux(format!("laced {what} is not supported")));
+    }
+    let ticks = (base_ticks as i64 + rel_ts as i64).max(0) as u64;
+    Ok((track as u32, ticks, flags, rest[3..].to_vec()))
 }
 
 fn codec_from_matroska_id(codec_id: &str) -> Result<Codec, Error> {
@@ -404,6 +455,119 @@ mod tests {
         assert_eq!(&p1.data[..], &[4, 5]);
 
         assert!(demux.read_packet().unwrap().is_none());
+    }
+
+    /// A minimal Matroska file whose cluster contains the given children,
+    /// built with the EBML writer primitives rather than `MkvMuxer` so the
+    /// tests can produce shapes our own muxer never emits.
+    fn mkv_with_cluster_children(cluster_children: &[u8]) -> Vec<u8> {
+        use crate::mux::ebml;
+        let mut out = Vec::new();
+        let mut header = Vec::new();
+        ebml::write_string(&mut header, id::DOC_TYPE, "matroska");
+        ebml::write_master(&mut out, id::EBML, &header);
+
+        let mut info = Vec::new();
+        ebml::write_uint(&mut info, id::TIMESTAMP_SCALE, 1_000_000);
+
+        let mut entry = Vec::new();
+        ebml::write_uint(&mut entry, id::TRACK_NUMBER, 1);
+        ebml::write_uint(&mut entry, id::TRACK_TYPE, 1);
+        ebml::write_string(&mut entry, id::CODEC_ID, "V_MPEG4/ISO/AVC");
+        let mut video = Vec::new();
+        ebml::write_uint(&mut video, id::PIXEL_WIDTH, 16);
+        ebml::write_uint(&mut video, id::PIXEL_HEIGHT, 16);
+        ebml::write_master(&mut entry, id::VIDEO, &video);
+        let mut tracks = Vec::new();
+        ebml::write_master(&mut tracks, id::TRACK_ENTRY, &entry);
+
+        let mut cluster = Vec::new();
+        cluster.extend_from_slice(cluster_children);
+
+        let mut segment = Vec::new();
+        ebml::write_master(&mut segment, id::INFO, &info);
+        ebml::write_master(&mut segment, id::TRACKS, &tracks);
+        ebml::write_master(&mut segment, id::CLUSTER, &cluster);
+        ebml::write_master(&mut out, id::SEGMENT, &segment);
+        out
+    }
+
+    fn block_body(rel_ts: i16, flags: u8, data: &[u8]) -> Vec<u8> {
+        use crate::mux::ebml;
+        let mut body = Vec::new();
+        ebml::write_size(&mut body, 1);
+        body.extend_from_slice(&rel_ts.to_be_bytes());
+        body.push(flags);
+        body.extend_from_slice(data);
+        body
+    }
+
+    #[test]
+    fn reads_block_groups_without_dropping_packets() {
+        use crate::mux::ebml;
+        let mut cluster = Vec::new();
+        ebml::write_uint(&mut cluster, id::TIMESTAMP, 100);
+        let simple = block_body(0, 0x80, &[1, 2, 3]);
+        ebml::write_bytes(&mut cluster, id::SIMPLE_BLOCK, &simple);
+        // ffmpeg wraps a non-key picture in a BlockGroup carrying a
+        // BlockDuration and a ReferenceBlock.
+        let grouped = block_body(40, 0x00, &[4, 5]);
+        let mut group = Vec::new();
+        ebml::write_bytes(&mut group, id::BLOCK, &grouped);
+        ebml::write_uint(&mut group, id::BLOCK_DURATION, 40);
+        ebml::write_uint(&mut group, id::REFERENCE_BLOCK, 0);
+        ebml::write_master(&mut cluster, id::BLOCK_GROUP, &group);
+        // A trailing plain block makes sure the group does not disturb the
+        // cluster walk either.
+        let tail = block_body(80, 0x00, &[6]);
+        ebml::write_bytes(&mut cluster, id::SIMPLE_BLOCK, &tail);
+
+        let bytes = mkv_with_cluster_children(&cluster);
+        let mut demux = MkvDemuxer::new(&bytes).unwrap();
+        let p0 = demux.read_packet().unwrap().unwrap();
+        assert_eq!(p0.pts, Duration::from_millis(100));
+        assert!(p0.keyframe);
+        assert_eq!(&p0.data[..], &[1, 2, 3]);
+
+        let p1 = demux.read_packet().unwrap().unwrap();
+        assert_eq!(p1.pts, Duration::from_millis(140));
+        assert!(!p1.keyframe, "a ReferenceBlock makes the picture non-key");
+        assert_eq!(&p1.data[..], &[4, 5]);
+
+        let p2 = demux.read_packet().unwrap().unwrap();
+        assert_eq!(p2.pts, Duration::from_millis(180));
+        assert_eq!(&p2.data[..], &[6]);
+        assert!(demux.read_packet().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_block_group_without_references_is_a_keyframe() {
+        use crate::mux::ebml;
+        let mut cluster = Vec::new();
+        ebml::write_uint(&mut cluster, id::TIMESTAMP, 0);
+        let grouped = block_body(0, 0x00, &[9, 8, 7]);
+        let mut group = Vec::new();
+        ebml::write_bytes(&mut group, id::BLOCK, &grouped);
+        ebml::write_master(&mut cluster, id::BLOCK_GROUP, &group);
+
+        let bytes = mkv_with_cluster_children(&cluster);
+        let mut demux = MkvDemuxer::new(&bytes).unwrap();
+        let pkt = demux.read_packet().unwrap().unwrap();
+        assert!(pkt.keyframe);
+        assert_eq!(pkt.pts, Duration::from_millis(0));
+        assert_eq!(&pkt.data[..], &[9, 8, 7]);
+    }
+
+    #[test]
+    fn a_block_group_without_a_block_is_rejected() {
+        use crate::mux::ebml;
+        let mut cluster = Vec::new();
+        ebml::write_uint(&mut cluster, id::TIMESTAMP, 0);
+        let mut group = Vec::new();
+        ebml::write_uint(&mut group, id::BLOCK_DURATION, 40);
+        ebml::write_master(&mut cluster, id::BLOCK_GROUP, &group);
+        let bytes = mkv_with_cluster_children(&cluster);
+        assert!(MkvDemuxer::new(&bytes).is_err());
     }
 
     #[test]

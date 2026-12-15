@@ -94,6 +94,13 @@ fn filter_macroblock(
             EdgeKind::Horizontal => above,
         };
         for e in 0..4usize {
+            // With an 8x8 transform the odd edges do not exist for luma,
+            // and chroma never filters odd edges (chroma has only edges 0
+            // and 2 at this granularity), so there is nothing to do for
+            // them — skip before deriving boundary strength.
+            if cur.transform_8x8 && e % 2 != 0 {
+                continue;
+            }
             // Only the outermost edge crosses into another macroblock, and
             // when that neighbour is unavailable the edge is not filtered at
             // all rather than filtered against this macroblock's own samples.
@@ -119,19 +126,23 @@ fn filter_macroblock(
                     control.alpha_offset,
                     control.beta_offset,
                 );
-                let (x, y) = edge_origin(kind, mb_x * 16, mb_y * 16, e * 4);
-                filter_luma_edge(
-                    &mut picture.planes[0],
-                    picture.strides[0],
-                    &Edge {
-                        kind,
-                        x,
-                        y,
-                        length: 16,
-                        bs: &bs,
-                    },
-                    &t,
-                );
+                // alpha or beta zero rejects every line; skip the edge
+                // walk entirely rather than walking and rejecting per line.
+                if t.alpha > 0 && t.beta > 0 {
+                    let (x, y) = edge_origin(kind, mb_x * 16, mb_y * 16, e * 4);
+                    filter_luma_edge(
+                        &mut picture.planes[0],
+                        picture.strides[0],
+                        &Edge {
+                            kind,
+                            x,
+                            y,
+                            length: 16,
+                            bs: &bs,
+                        },
+                        &t,
+                    );
+                }
             }
             if e % 2 != 0 {
                 continue;
@@ -146,19 +157,21 @@ fn filter_macroblock(
                     control.alpha_offset,
                     control.beta_offset,
                 );
-                let (x, y) = edge_origin(kind, mb_x * 8, mb_y * 8, e * 2);
-                filter_chroma_edge(
-                    &mut picture.planes[1 + comp],
-                    picture.strides[1 + comp],
-                    &Edge {
-                        kind,
-                        x,
-                        y,
-                        length: 8,
-                        bs: &bs,
-                    },
-                    &t,
-                );
+                if t.alpha > 0 && t.beta > 0 {
+                    let (x, y) = edge_origin(kind, mb_x * 8, mb_y * 8, e * 2);
+                    filter_chroma_edge(
+                        &mut picture.planes[1 + comp],
+                        picture.strides[1 + comp],
+                        &Edge {
+                            kind,
+                            x,
+                            y,
+                            length: 8,
+                            bs: &bs,
+                        },
+                        &t,
+                    );
+                }
             }
         }
     }

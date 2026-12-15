@@ -306,7 +306,7 @@ impl PictureState {
             self.at(block)
         };
         if info.is_intra() {
-            return super::inter::Neighbour::UNAVAILABLE;
+            return super::inter::Neighbour::INTRA;
         }
         super::inter::Neighbour {
             mv: (
@@ -487,9 +487,11 @@ mod tests {
         // neighbours belong to it, so what it holds does not matter.
         let decoding = MbInfo::skipped();
         let intra_block = BlockRef { mb: 0, blk: 5 };
+        // An intra neighbour is present but carries no motion: distinct from
+        // an unavailable one, which matters to the predictor's fallback rule.
         assert_eq!(
             state.motion(Some(intra_block), 2, &decoding),
-            super::super::inter::Neighbour::UNAVAILABLE
+            super::super::inter::Neighbour::INTRA
         );
         assert_eq!(
             state.motion(None, 2, &decoding),

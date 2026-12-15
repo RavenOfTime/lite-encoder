@@ -111,68 +111,30 @@ fn clip1(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// One line of samples crossing an edge, as the spec's `p`/`q` naming.
-///
-/// `p[0]` and `q[0]` sit either side of the boundary, with indices increasing
-/// away from it. Abstracting this is what lets one implementation filter both
-/// vertical and horizontal edges: the caller supplies the stride between
-/// samples, so a vertical edge walks by 1 and a horizontal edge by the plane
-/// stride.
-struct Line<'a> {
-    data: &'a mut [u8],
-    /// Index of `q[0]`.
-    q0: usize,
-    /// Distance between consecutive samples across the edge.
-    step: usize,
-}
-
-impl Line<'_> {
-    #[inline]
-    fn p(&self, i: usize) -> i32 {
-        self.data[self.q0 - (i + 1) * self.step] as i32
-    }
-    #[inline]
-    fn q(&self, i: usize) -> i32 {
-        self.data[self.q0 + i * self.step] as i32
-    }
-    #[inline]
-    fn set_p(&mut self, i: usize, v: i32) {
-        let idx = self.q0 - (i + 1) * self.step;
-        self.data[idx] = clip1(v);
-    }
-    #[inline]
-    fn set_q(&mut self, i: usize, v: i32) {
-        let idx = self.q0 + i * self.step;
-        self.data[idx] = clip1(v);
-    }
-}
-
-/// Whether an edge line is smooth enough to be a coding artefact rather than
-/// real detail. Spec 8-468.
-///
-/// This is the filter's whole trick: a genuine edge in the source has a large
-/// jump at the boundary, so `alpha` rejects it and the filter leaves it alone.
-/// Only shallow steps — which real images rarely contain but block coding
-/// produces constantly — get smoothed.
 #[inline]
-fn should_filter(line: &Line, t: &Thresholds) -> bool {
-    (line.p(0) - line.q(0)).abs() < t.alpha
-        && (line.p(1) - line.p(0)).abs() < t.beta
-        && (line.q(1) - line.q(0)).abs() < t.beta
+fn should_filter_values(p0: i32, p1: i32, q0: i32, q1: i32, t: &Thresholds) -> bool {
+    (p0 - q0).abs() < t.alpha && (p1 - p0).abs() < t.beta && (q1 - q0).abs() < t.beta
 }
 
-/// Filter one line of a luma edge.
-fn filter_luma_line(line: &mut Line, bs: u8, t: &Thresholds) {
-    if bs == 0 || !should_filter(line, t) {
+/// Filter one luma line given as the eight samples `p3 p2 p1 p0 q0 q1 q2 q3`.
+///
+/// A vertical edge gathers these eight contiguous bytes directly; a
+/// horizontal edge gathers the same eight samples from consecutive rows.
+/// Both axes share this arithmetic, and fixed-size window indexing removes
+/// the per-sample bounds checks the generic line accessors needed.
+#[inline]
+fn filter_luma_window(w: &mut [u8; 8], bs: u8, t: &Thresholds) {
+    if bs == 0 {
+        return;
+    }
+    let (p0, p1, p2) = (i32::from(w[3]), i32::from(w[2]), i32::from(w[1]));
+    let (q0, q1, q2) = (i32::from(w[4]), i32::from(w[5]), i32::from(w[6]));
+    if !should_filter_values(p0, p1, q0, q1, t) {
         return;
     }
 
-    let (p0, p1, p2) = (line.p(0), line.p(1), line.p(2));
-    let (q0, q1, q2) = (line.q(0), line.q(1), line.q(2));
-
     let ap = (p2 - p0).abs();
     let aq = (q2 - q0).abs();
-
     if bs < 4 {
         // Normal filter, spec 8.7.2.3. `tC` widens by one for each side that
         // is flat enough to also adjust its second sample.
@@ -184,67 +146,64 @@ fn filter_luma_line(line: &mut Line, bs: u8, t: &Thresholds) {
         if aq < t.beta {
             tc += 1;
         }
-
         let delta = (((q0 - p0) * 4 + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-        line.set_p(0, p0 + delta);
-        line.set_q(0, q0 - delta);
-
+        w[3] = clip1(p0 + delta);
+        w[4] = clip1(q0 - delta);
         if ap < t.beta {
             let d = ((p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1).clamp(-tc0, tc0);
-            line.set_p(1, p1 + d);
+            w[2] = clip1(p1 + d);
         }
         if aq < t.beta {
             let d = ((q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1).clamp(-tc0, tc0);
-            line.set_q(1, q1 + d);
+            w[5] = clip1(q1 + d);
         }
     } else {
         // Strong filter, spec 8.7.2.4. Reserved for intra macroblock edges,
         // where blocking is worst and there is no shared reference to
         // preserve.
+        let p3 = i32::from(w[0]);
+        let q3 = i32::from(w[7]);
         let strong_p = ap < t.beta && (p0 - q0).abs() < ((t.alpha >> 2) + 2);
         let strong_q = aq < t.beta && (p0 - q0).abs() < ((t.alpha >> 2) + 2);
-
         if strong_p {
-            let p3 = line.p(3);
-            line.set_p(0, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
-            line.set_p(1, (p2 + p1 + p0 + q0 + 2) >> 2);
-            line.set_p(2, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
+            w[3] = clip1((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+            w[2] = clip1((p2 + p1 + p0 + q0 + 2) >> 2);
+            w[1] = clip1((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
         } else {
-            line.set_p(0, (2 * p1 + p0 + q1 + 2) >> 2);
+            w[3] = clip1((2 * p1 + p0 + q1 + 2) >> 2);
         }
-
         if strong_q {
-            let q3 = line.q(3);
-            line.set_q(0, (q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3);
-            line.set_q(1, (q2 + q1 + q0 + p0 + 2) >> 2);
-            line.set_q(2, (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
+            w[4] = clip1((q2 + 2 * q1 + 2 * q0 + 2 * p0 + p1 + 4) >> 3);
+            w[5] = clip1((q2 + q1 + q0 + p0 + 2) >> 2);
+            w[6] = clip1((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
         } else {
-            line.set_q(0, (2 * q1 + q0 + p1 + 2) >> 2);
+            w[4] = clip1((2 * q1 + q0 + p1 + 2) >> 2);
         }
     }
 }
 
-/// Filter one line of a chroma edge.
-///
-/// Chroma never adjusts more than one sample either side, because chroma
-/// blocks are smaller and the extra smoothing is not worth the detail loss.
-fn filter_chroma_line(line: &mut Line, bs: u8, t: &Thresholds) {
-    if bs == 0 || !should_filter(line, t) {
+/// Filter one chroma line. Chroma never adjusts more than one sample either
+/// side, because chroma blocks are smaller and the extra smoothing is not
+/// worth the detail loss.
+#[inline]
+fn filter_chroma_window(w: &mut [u8; 8], bs: u8, t: &Thresholds) {
+    if bs == 0 {
         return;
     }
-
-    let (p0, p1) = (line.p(0), line.p(1));
-    let (q0, q1) = (line.q(0), line.q(1));
-
+    let (p0, p1) = (i32::from(w[3]), i32::from(w[2]));
+    let (q0, q1) = (i32::from(w[4]), i32::from(w[5]));
+    if !should_filter_values(p0, p1, q0, q1, t) {
+        return;
+    }
     if bs < 4 {
         // Chroma always gets the +1 that luma earns conditionally.
         let tc = t.tc0(bs) + 1;
         let delta = (((q0 - p0) * 4 + (p1 - q1) + 4) >> 3).clamp(-tc, tc);
-        line.set_p(0, p0 + delta);
-        line.set_q(0, q0 - delta);
+        w[3] = clip1(p0 + delta);
+        w[4] = clip1(q0 - delta);
     } else {
-        line.set_p(0, (2 * p1 + p0 + q1 + 2) >> 2);
-        line.set_q(0, (2 * q1 + q0 + p1 + 2) >> 2);
+        w[3] = clip1((2 * p1 + p0 + q1 + 2) >> 2);
+        w[4] = clip1((2 * q1 + q0 + p1 + 2) >> 2);
     }
 }
 
@@ -276,45 +235,98 @@ pub struct Edge<'a> {
     pub bs: &'a [u8],
 }
 
-/// Walk an edge, applying `filter` to each line whose strength is non-zero.
-///
-/// Luma and chroma differ only in the per-line filter, so the traversal — and
-/// with it the stride arithmetic that is easy to get wrong — is written once.
-fn filter_edge(
+/// Walk a vertical edge, one contiguous eight-sample window per line.
+#[inline]
+fn filter_vertical_edge<F: Fn(&mut [u8; 8], u8, &Thresholds)>(
     plane: &mut [u8],
     stride: usize,
     edge: &Edge<'_>,
     t: &Thresholds,
-    filter: fn(&mut Line, u8, &Thresholds),
+    filter: F,
 ) {
-    let (step, line_step) = match edge.kind {
-        EdgeKind::Vertical => (1, stride),
-        EdgeKind::Horizontal => (stride, 1),
-    };
     let origin = edge.y * stride + edge.x;
-
-    for i in 0..edge.length {
-        let strength = edge.bs[(i * edge.bs.len()) / edge.length];
+    let group = edge.length / edge.bs.len();
+    for (g, &strength) in edge.bs.iter().enumerate() {
         if strength == 0 {
             continue;
         }
-        let mut line = Line {
-            data: plane,
-            q0: origin + i * line_step,
-            step,
-        };
-        filter(&mut line, strength, t);
+        for j in 0..group {
+            let i = g * group + j;
+            let q0 = origin + i * stride;
+            let window: &mut [u8; 8] = (&mut plane[q0 - 4..q0 + 4])
+                .try_into()
+                .expect("vertical edge line is eight samples");
+            filter(window, strength, t);
+        }
+    }
+}
+
+/// Walk a horizontal edge, gathering each line's eight strided samples.
+#[inline]
+fn filter_horizontal_edge<F: Fn(&mut [u8; 8], u8, &Thresholds)>(
+    plane: &mut [u8],
+    stride: usize,
+    edge: &Edge<'_>,
+    t: &Thresholds,
+    filter: F,
+) {
+    let origin = edge.y * stride + edge.x;
+    let group = edge.length / edge.bs.len();
+    for (g, &strength) in edge.bs.iter().enumerate() {
+        if strength == 0 {
+            continue;
+        }
+        for j in 0..group {
+            let i = g * group + j;
+            let q0 = origin + i;
+            let mut w = [
+                plane[q0 - 4 * stride],
+                plane[q0 - 3 * stride],
+                plane[q0 - 2 * stride],
+                plane[q0 - stride],
+                plane[q0],
+                plane[q0 + stride],
+                plane[q0 + 2 * stride],
+                plane[q0 + 3 * stride],
+            ];
+            let before = w;
+            filter(&mut w, strength, t);
+            if w != before {
+                plane[q0 - 4 * stride] = w[0];
+                plane[q0 - 3 * stride] = w[1];
+                plane[q0 - 2 * stride] = w[2];
+                plane[q0 - stride] = w[3];
+                plane[q0] = w[4];
+                plane[q0 + stride] = w[5];
+                plane[q0 + 2 * stride] = w[6];
+                plane[q0 + 3 * stride] = w[7];
+            }
+        }
     }
 }
 
 /// Filter a luma edge. Spec 8.7.2.3 and 8.7.2.4.
 pub fn filter_luma_edge(plane: &mut [u8], stride: usize, edge: &Edge<'_>, t: &Thresholds) {
-    filter_edge(plane, stride, edge, t, filter_luma_line);
+    match edge.kind {
+        EdgeKind::Vertical => {
+            filter_vertical_edge(plane, stride, edge, t, filter_luma_window)
+        }
+        EdgeKind::Horizontal => {
+            filter_horizontal_edge(plane, stride, edge, t, filter_luma_window)
+        }
+    }
 }
 
 /// Filter a chroma edge. Spec 8.7.2.3 and 8.7.2.4.
 pub fn filter_chroma_edge(plane: &mut [u8], stride: usize, edge: &Edge<'_>, t: &Thresholds) {
-    filter_edge(plane, stride, edge, t, filter_chroma_line);
+    match edge.kind {
+        EdgeKind::Vertical => {
+            filter_vertical_edge(plane, stride, edge, t, filter_chroma_window)
+        }
+        EdgeKind::Horizontal => {
+            filter_horizontal_edge(plane, stride, edge, t, filter_chroma_window)
+        }
+    }
 }
 
 #[cfg(test)]

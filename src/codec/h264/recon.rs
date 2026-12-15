@@ -394,15 +394,27 @@ fn add_intra_16x16_residual(
     // The DC stage runs once for the whole macroblock; its outputs become
     // position 0 of each 4x4 block.
     let mut dc = [0i32; 16];
-    for (scan, &level) in residual.luma_dc.iter().enumerate() {
-        dc[ZIGZAG_4X4[scan]] = level;
+    if info.cbf_luma_dc {
+        for (scan, &level) in residual.luma_dc.iter().enumerate() {
+            dc[ZIGZAG_4X4[scan]] = level;
+        }
     }
     transform::dequant_luma_dc(&mut dc, info.qp, weights);
 
     for blk in 0..16u8 {
         let (bx, by) = luma_4x4_origin(blk);
-        let mut block = dezigzag_4x4(&residual.luma[blk as usize]);
-        transform::dequant_4x4(&mut block, info.qp, weights, true);
+        // The residual buffer is reused across macroblocks, so an uncoded AC
+        // block must be treated as zero rather than as whatever the previous
+        // macroblock left there.
+        let coded = info.luma_cbf(blk);
+        let mut block = if coded {
+            dezigzag_4x4(&residual.luma[blk as usize])
+        } else {
+            [0i32; 16]
+        };
+        if coded {
+            transform::dequant_4x4(&mut block, info.qp, weights, true);
+        }
         // The DC values are indexed by 4x4 block in the quadrant-major scan,
         // laid out as a 4x4 grid of blocks.
         block[0] = dc[dc_index(blk)];
@@ -423,6 +435,13 @@ fn dc_index(blk: u8) -> usize {
 
 // -- Inter ----------------------------------------------------------------
 
+/// One 4x4 block's reference choice and vector, in raster block order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockMotion {
+    ref_idx: i8,
+    mv: (i16, i16),
+}
+
 fn predict_inter(
     picture: &mut Picture,
     refs: &[&Picture],
@@ -432,33 +451,76 @@ fn predict_inter(
 ) -> Result<(), Error> {
     let (mb_x, mb_y) = state.neighbours.origin(addr);
 
-    // Prediction is per 4x4 block rather than per partition. The result is
-    // identical — every block of a partition shares its vector — and it means
-    // this does not need to know how the macroblock was partitioned.
-    for blk in 0..16u8 {
-        let (bx, by) = luma_4x4_origin(blk);
-        let ref_idx = info.ref_idx_of_block(blk);
-        let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
-            Error::Decode(format!(
-                "macroblock {addr} references picture {ref_idx}, which is not in the buffer"
-            ))
-        })?;
-        let mv = (
-            i32::from(info.mv[blk as usize][0]),
-            i32::from(info.mv[blk as usize][1]),
-        );
+    // Motion compensation is defined per 4x4 block, but a partition — and in
+    // practice whole macroblocks and rectangular stretches across them —
+    // shares one vector and reference. Predicting a larger rectangle with
+    // the same vector produces identical samples because every output
+    // sample's taps depend only on its position and the vector, never on the
+    // block's size. Merging equal neighbours into rectangles cuts a 16x16
+    // inter macroblock from sixteen interpolation setups and gathers to one.
+    let mut grid = [BlockMotion {
+        ref_idx: 0,
+        mv: (0, 0),
+    }; 16];
+    for ry in 0..4 {
+        for rx in 0..4 {
+            let blk = luma_4x4_index(rx * 4, ry * 4);
+            grid[ry * 4 + rx] = BlockMotion {
+                ref_idx: info.ref_idx_of_block(blk),
+                mv: (info.mv[blk as usize][0], info.mv[blk as usize][1]),
+            };
+        }
+    }
 
-        let mut pred = [0u8; 16];
-        super::inter::predict_luma(
-            &reference.luma(),
-            (mb_x + bx) as i32,
-            (mb_y + by) as i32,
-            mv,
-            4,
-            4,
-            &mut pred,
-        );
-        blit(picture, 0, mb_x + bx, mb_y + by, 4, 4, &pred);
+    let mut covered = [false; 16];
+    for ry in 0..4 {
+        for rx in 0..4 {
+            let cell = ry * 4 + rx;
+            if covered[cell] {
+                continue;
+            }
+            let motion = grid[cell];
+            // Extend right over cells with the same vector and reference.
+            let mut rx_end = rx + 1;
+            while rx_end < 4 && grid[ry * 4 + rx_end] == motion && !covered[ry * 4 + rx_end] {
+                rx_end += 1;
+            }
+            // Extend down while the whole width still matches.
+            let mut ry_end = ry + 1;
+            'rows: while ry_end < 4 {
+                for x in rx..rx_end {
+                    let index = ry_end * 4 + x;
+                    if covered[index] || grid[index] != motion {
+                        break 'rows;
+                    }
+                }
+                ry_end += 1;
+            }
+            for y in ry..ry_end {
+                for x in rx..rx_end {
+                    covered[y * 4 + x] = true;
+                }
+            }
+
+            let ref_idx = motion.ref_idx;
+            let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
+                Error::Decode(format!(
+                    "macroblock {addr} references picture {ref_idx}, which is not in the buffer"
+                ))
+            })?;
+            let (bw, bh) = ((rx_end - rx) * 4, (ry_end - ry) * 4);
+            let mut pred = [0u8; 256];
+            super::inter::predict_luma(
+                &reference.luma(),
+                (mb_x + rx * 4) as i32,
+                (mb_y + ry * 4) as i32,
+                (i32::from(motion.mv.0), i32::from(motion.mv.1)),
+                bw,
+                bh,
+                &mut pred[..bw * bh],
+            );
+            blit(picture, 0, mb_x + rx * 4, mb_y + ry * 4, bw, bh, &pred);
+        }
     }
     Ok(())
 }
@@ -551,30 +613,64 @@ fn reconstruct_chroma(
             }
             blit(picture, plane, cx0, cy0, 8, 8, &pred);
         } else {
-            for blk in 0..4u8 {
-                let (bx, by) = ((blk as usize % 2) * 4, (blk as usize / 2) * 4);
-                // Chroma uses the luma block's vector; the co-located 4x4
-                // luma block of this 4x4 chroma block is its 8x8 quadrant.
-                let luma_blk = luma_4x4_index(bx * 2, by * 2);
-                let ref_idx = info.ref_idx_of_block(luma_blk);
-                let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
-                    Error::Decode(format!("macroblock {addr} references picture {ref_idx}"))
-                })?;
-                let mv = (
-                    i32::from(info.mv[luma_blk as usize][0]),
-                    i32::from(info.mv[luma_blk as usize][1]),
-                );
-                let mut pred = [0u8; 16];
-                super::inter::predict_chroma(
-                    &reference.chroma(comp),
-                    (cx0 + bx) as i32,
-                    (cy0 + by) as i32,
-                    mv,
-                    4,
-                    4,
-                    &mut pred,
-                );
-                blit(picture, plane, cx0 + bx, cy0 + by, 4, 4, &pred);
+            // As in predict_inter: the four chroma 4x4 blocks are often one
+            // 8x8 partition (or an 8x8 quadrant group) sharing a vector, so
+            // merge equal cells into rectangles before filtering.
+            let mut grid = [(0i8, (0i16, 0i16)); 4];
+            for cy in 0..2 {
+                for cx in 0..2 {
+                    let luma_blk = luma_4x4_index(cx * 8, cy * 8);
+                    grid[cy * 2 + cx] = (
+                        info.ref_idx_of_block(luma_blk),
+                        (info.mv[luma_blk as usize][0], info.mv[luma_blk as usize][1]),
+                    );
+                }
+            }
+            let mut covered = [false; 4];
+            for cy in 0..2 {
+                for cx in 0..2 {
+                    let cell = cy * 2 + cx;
+                    if covered[cell] {
+                        continue;
+                    }
+                    let (ref_idx, mv) = grid[cell];
+                    let mut cx_end = cx + 1;
+                    if cx_end < 2 && grid[cy * 2 + cx_end] == (ref_idx, mv) && !covered[cy * 2 + cx_end] {
+                        cx_end += 1;
+                    }
+                    let mut cy_end = cy + 1;
+                    if cy_end < 2 && !covered[cy_end * 2 + cx] && grid[cy_end * 2 + cx] == (ref_idx, mv) {
+                        let mut row_matches = true;
+                        for x in cx..cx_end {
+                            if covered[cy_end * 2 + x] || grid[cy_end * 2 + x] != (ref_idx, mv) {
+                                row_matches = false;
+                            }
+                        }
+                        if row_matches {
+                            cy_end += 1;
+                        }
+                    }
+                    for y in cy..cy_end {
+                        for x in cx..cx_end {
+                            covered[y * 2 + x] = true;
+                        }
+                    }
+                    let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
+                        Error::Decode(format!("macroblock {addr} references picture {ref_idx}"))
+                    })?;
+                    let (bw, bh) = ((cx_end - cx) * 4, (cy_end - cy) * 4);
+                    let mut pred = [0u8; 64];
+                    super::inter::predict_chroma(
+                        &reference.chroma(comp),
+                        (cx0 + cx * 4) as i32,
+                        (cy0 + cy * 4) as i32,
+                        (i32::from(mv.0), i32::from(mv.1)),
+                        bw,
+                        bh,
+                        &mut pred[..bw * bh],
+                    );
+                    blit(picture, plane, cx0 + cx * 4, cy0 + cy * 4, bw, bh, &pred);
+                }
             }
         }
 
@@ -585,17 +681,29 @@ fn reconstruct_chroma(
         let qp = mb::chroma_qp(info.qp, params.chroma_qp_offset[comp]);
         let weights = params.scaling.list_4x4(info.is_intra(), comp + 1);
 
-        let mut dc = residual.chroma_dc[comp];
+        // The residual buffer is reused across macroblocks; an uncoded chroma
+        // DC block contributes zero rather than the previous macroblock's
+        // coefficients.
+        let mut dc = if info.cbf_chroma_dc[comp] {
+            residual.chroma_dc[comp]
+        } else {
+            [0; 4]
+        };
         transform::dequant_chroma_dc(&mut dc, qp, weights);
 
         for (blk, &dc_level) in dc.iter().enumerate() {
-            // Chroma DC is always coded; AC only when the pattern says 2.
-            let mut block = if info.cbp_chroma == 2 {
+            // Chroma DC is always coded; AC only when the pattern says 2
+            // and the coded-block flag says this block has coefficients.
+            let coded_ac =
+                info.cbp_chroma == 2 && info.chroma_cbf(comp, blk as u8);
+            let mut block = if coded_ac {
                 dezigzag_4x4(&residual.chroma[comp][blk])
             } else {
                 [0; 16]
             };
-            transform::dequant_4x4(&mut block, qp, weights, true);
+            if coded_ac {
+                transform::dequant_4x4(&mut block, qp, weights, true);
+            }
             block[0] = dc_level;
             transform::inverse_4x4(&mut block);
             let (bx, by) = ((blk % 2) * 4, (blk / 2) * 4);
@@ -631,42 +739,92 @@ fn gather_luma_neighbours<'buf>(
     top: &'buf mut [u8; 32],
     left: &'buf mut [u8; 16],
 ) -> Neighbours<'buf> {
-    let sample = |x: i32, y: i32| intra_sample(picture, state, addr, x, y, blk, params);
+    let n = &state.neighbours;
+    let stride = picture.strides[0];
+    let plane = &picture.planes[0];
+    let constrained = params.constrained_intra;
+    let (mb_x, mb_y) = n.origin(addr);
 
-    // The top row, plus the top-right group when it exists. Supplying only
-    // `size` samples tells the predictor to replicate the last one, which is
-    // the substitution the spec makes for an absent top-right.
-    let has_top = sample(bx as i32, by as i32 - 1).is_some();
+    // Top row and the top-right group. Reading each sample through
+    // intra_sample resolves the macroblock location and slice availability
+    // for every sample; for a whole edge that is the same answer repeated,
+    // so resolve the edge's macroblock once and copy the samples directly.
     let mut top_len = 0;
-    if has_top {
-        for (i, slot) in top[..size].iter_mut().enumerate() {
-            *slot = sample(bx as i32 + i as i32, by as i32 - 1).unwrap_or(0);
-        }
-        top_len = size;
-        if (0..size).all(|i| sample((bx + size + i) as i32, by as i32 - 1).is_some()) {
-            for (i, slot) in top[size..2 * size].iter_mut().enumerate() {
-                *slot = sample((bx + size + i) as i32, by as i32 - 1).unwrap_or(0);
+    if by > 0 {
+        let y = by - 1;
+        let row = (mb_y + y) * stride + mb_x;
+        if (0..size).all(|i| luma_4x4_index(bx + i, y) < blk) {
+            top[..size].copy_from_slice(&plane[row + bx..row + bx + size]);
+            top_len = size;
+            let tr = bx + size;
+            if tr + size <= 16 && (0..size).all(|i| luma_4x4_index(tr + i, y) < blk) {
+                top[size..2 * size]
+                    .copy_from_slice(&plane[row + tr..row + tr + size]);
+                top_len = 2 * size;
             }
-            top_len = 2 * size;
+        }
+    } else if let Some(mb) = n.mb_b(addr) {
+        let allowed = !constrained || state.at(at_ref(mb)).is_intra();
+        if allowed {
+            let (ox, oy) = n.origin(mb);
+            let row = (oy + 15) * stride + ox;
+            top[..size].copy_from_slice(&plane[row + bx..row + bx + size]);
+            top_len = size;
+            let tr = bx + size;
+            if tr < 16 {
+                // Top-right still lies in the macroblock above.
+                top[size..2 * size]
+                    .copy_from_slice(&plane[row + tr..row + tr + size]);
+                top_len = 2 * size;
+            } else if let Some(right) = n.mb_c(addr) {
+                let allowed = !constrained || state.at(at_ref(right)).is_intra();
+                if allowed {
+                    let (rx, ry) = n.origin(right);
+                    let start = (ry + 15) * stride + rx + (tr - 16);
+                    top[size..2 * size].copy_from_slice(&plane[start..start + size]);
+                    top_len = 2 * size;
+                }
+            }
         }
     }
 
-    let has_left = sample(bx as i32 - 1, by as i32).is_some();
-    if has_left {
-        for (i, slot) in left[..size].iter_mut().enumerate() {
-            *slot = sample(bx as i32 - 1, by as i32 + i as i32).unwrap_or(0);
+    let has_left = if bx > 0 {
+        let x = bx - 1;
+        let col = mb_x + x;
+        let available = (0..size).all(|i| luma_4x4_index(x, by + i) < blk);
+        if available {
+            for i in 0..size {
+                left[i] = plane[(mb_y + by + i) * stride + col];
+            }
         }
-    }
+        available
+    } else {
+        let allowed = n
+            .mb_a(addr)
+            .filter(|&mb| !constrained || state.at(at_ref(mb)).is_intra());
+        if let Some(mb) = allowed {
+            let (ox, oy) = n.origin(mb);
+            let col = ox + 15;
+            for i in 0..size {
+                left[i] = plane[(oy + by + i) * stride + col];
+            }
+            true
+        } else {
+            false
+        }
+    };
 
+    let sample = |x: i32, y: i32| intra_sample(picture, state, addr, x, y, blk, params);
     Neighbours {
-        top: has_top.then(|| &top[..top_len]),
+        top: (top_len > 0).then(|| &top[..top_len]),
         left: has_left.then(|| &left[..size]),
         top_left: sample(bx as i32 - 1, by as i32 - 1),
     }
 }
 
 /// The chroma counterpart. A chroma prediction covers the whole macroblock,
-/// so its neighbours are always in other macroblocks.
+/// so its neighbours are always in other macroblocks, and each edge is one
+/// contiguous row or column of the neighbouring chroma macroblock.
 fn gather_chroma_neighbours<'buf>(
     picture: &Picture,
     state: &PictureState,
@@ -676,21 +834,33 @@ fn gather_chroma_neighbours<'buf>(
     top: &'buf mut [u8; 32],
     left: &'buf mut [u8; 16],
 ) -> Neighbours<'buf> {
+    let n = &state.neighbours;
+    let stride = picture.strides[plane];
+    let data = &picture.planes[plane];
+    let constrained = params.constrained_intra;
+
+    let has_top = match n.mb_b(addr) {
+        Some(mb) if !constrained || state.at(at_ref(mb)).is_intra() => {
+            let (ox, oy) = n.origin(mb);
+            let row = (oy / 2 + 7) * stride + ox / 2;
+            top[..8].copy_from_slice(&data[row..row + 8]);
+            true
+        }
+        _ => false,
+    };
+    let has_left = match n.mb_a(addr) {
+        Some(mb) if !constrained || state.at(at_ref(mb)).is_intra() => {
+            let (ox, oy) = n.origin(mb);
+            let col = ox / 2 + 7;
+            for i in 0..8 {
+                left[i] = data[(oy / 2 + i) * stride + col];
+            }
+            true
+        }
+        _ => false,
+    };
+
     let sample = |x: i32, y: i32| chroma_sample(picture, state, addr, x, y, params, plane);
-
-    let has_top = sample(0, -1).is_some();
-    if has_top {
-        for (i, slot) in top[..8].iter_mut().enumerate() {
-            *slot = sample(i as i32, -1).unwrap_or(0);
-        }
-    }
-    let has_left = sample(-1, 0).is_some();
-    if has_left {
-        for (i, slot) in left[..8].iter_mut().enumerate() {
-            *slot = sample(-1, i as i32).unwrap_or(0);
-        }
-    }
-
     Neighbours {
         top: has_top.then(|| &top[..8]),
         left: has_left.then(|| &left[..8]),
@@ -704,6 +874,7 @@ fn gather_chroma_neighbours<'buf>(
 /// Returns `None` when the sample is in an unavailable macroblock, in a block
 /// of this macroblock that has not been reconstructed yet, or — under
 /// `constrained_intra_pred_flag` — in an inter-coded macroblock.
+#[inline]
 fn intra_sample(
     picture: &Picture,
     state: &PictureState,

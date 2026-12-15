@@ -211,6 +211,7 @@ impl<'a> ArithDecoder<'a> {
 
     /// `DecodeDecision`, spec 9.3.3.2.1: decode one bin against an adaptive
     /// context, updating that context's probability state.
+    #[inline]
     pub fn decode_decision(&mut self, ctx: &mut Context) -> u8 {
         // Which quarter of the 256..511 range we are in selects the row of
         // the LPS table; this is the range quantisation the whole scheme
@@ -245,6 +246,7 @@ impl<'a> ArithDecoder<'a> {
     ///
     /// Used for sign bits and the suffix of large coefficient magnitudes,
     /// where adaptation buys nothing.
+    #[inline]
     pub fn decode_bypass(&mut self) -> u8 {
         self.offset = (self.offset << 1) | self.read_bit();
         if self.offset >= self.range {

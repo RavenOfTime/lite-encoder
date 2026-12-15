@@ -119,10 +119,20 @@ impl PictureDecoder {
         );
         let mut qp = slice.info.slice_qp;
         let total = self.config.width_mbs * self.config.height_mbs;
+        // One residual scratch for the whole slice: every coded block fills
+        // its own slice of it, and reconstruction ignores uncoded blocks, so
+        // clearing the whole struct for every macroblock is wasted work.
+        let mut residual = Residual::default();
         for addr in slice.info.first_mb..total {
             self.state.begin_macroblock(addr, slice_id);
-            let (info, residual) =
-                self.decode_macroblock(&mut d, &mut cx, addr, qp, &slice.info)?;
+            let info = self.decode_macroblock(
+                &mut d,
+                &mut cx,
+                addr,
+                qp,
+                &slice.info,
+                &mut residual,
+            )?;
             qp = info.qp;
             recon::reconstruct(
                 &mut self.picture,
@@ -197,7 +207,8 @@ impl PictureDecoder {
         addr: MbAddr,
         qp: u8,
         slice: &SliceInfo,
-    ) -> Result<(MbInfo, Residual), Error> {
+        residual: &mut Residual,
+    ) -> Result<MbInfo, Error> {
         let SliceInfo {
             kind,
             transform_8x8_enabled: allow_8x8,
@@ -220,7 +231,7 @@ impl PictureDecoder {
             info.qp = qp;
             let mv = skip_mv(&self.state, addr);
             info.fill_motion(0, 0, 16, 16, [mv.0 as i16, mv.1 as i16]);
-            return Ok((info, Residual::default()));
+            return Ok(info);
         }
         let placeholder = MbInfo::skipped();
         let mb_kind = match kind {
@@ -314,15 +325,16 @@ impl PictureDecoder {
             info.qp = mb::next_qp(qp, delta);
             info.qp_delta_nonzero = delta != 0;
         }
-        let residual = decode_residual(
+        decode_residual(
             d,
             cx,
             &self.state,
             addr,
             &mut info,
             self.params.constrained_intra,
-        );
-        Ok((info, residual))
+            residual,
+        )?;
+        Ok(info)
     }
 }
 
@@ -580,8 +592,8 @@ fn decode_residual(
     addr: MbAddr,
     info: &mut MbInfo,
     constrained: bool,
-) -> Residual {
-    let mut out = Residual::default();
+    out: &mut Residual,
+) -> Result<(), Error> {
     let intra16 = matches!(info.mb_type, MbType::Intra16x16 { .. });
     if intra16
         && decode_cbf(
@@ -688,7 +700,7 @@ fn decode_residual(
             }
         }
     }
-    out
+    Ok(())
 }
 
 fn decode_cbf(

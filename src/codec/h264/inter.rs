@@ -134,6 +134,7 @@ const MAX_ROWS: usize = (16 + MARGIN) * 16;
 /// fractional position reads overlapping taps, and the centre position reads
 /// thirty-six source samples for each sample it produces; done per output
 /// sample that is thirty-six clamped loads, and done per block it is one.
+#[inline]
 fn gather(p: &Plane, x0: i32, y0: i32, pw: usize, ph: usize, out: &mut [u8]) {
     // The common case by far: the patch lies wholly inside the reference, so
     // no coordinate needs clamping and each row is one copy.
@@ -155,6 +156,7 @@ fn gather(p: &Plane, x0: i32, y0: i32, pw: usize, ph: usize, out: &mut [u8]) {
 }
 
 /// Copies a block of full samples, for the integer-vector case.
+#[inline]
 fn copy_block(p: &Plane, x0: i32, y0: i32, bw: usize, bh: usize, out: &mut [u8]) {
     if x0 >= 0 && y0 >= 0 && (x0 as usize + bw) <= p.width && (y0 as usize + bh) <= p.height {
         for j in 0..bh {
@@ -397,8 +399,13 @@ pub fn predict_chroma(
 
 /// One neighbouring partition's motion state, for the predictor.
 ///
-/// `ref_idx` of `-1` means the neighbour is unavailable or intra coded; the
-/// spec treats both identically here, substituting a zero vector.
+/// `ref_idx` is `-2` for a neighbour that does not exist — outside the
+/// picture, in another slice, or not yet decoded — and `-1` for a neighbour
+/// that exists but is intra coded. Both carry a zero vector, but spec
+/// 8.4.1.3.1's rule that lets the left neighbour stand in for both upper
+/// ones applies only when the upper neighbours are truly missing, not when
+/// they are merely intra coded. Collapsing the two sentinels predicts the
+/// wrong vector beside an intra-coded macroblock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Neighbour {
     pub mv: (i32, i32),
@@ -406,10 +413,22 @@ pub struct Neighbour {
 }
 
 impl Neighbour {
-    /// The substitute the spec uses for an unavailable or intra neighbour.
+    /// The ref index of a neighbour that does not exist: `PART_NOT_AVAILABLE`.
+    pub const NOT_AVAILABLE: i8 = -2;
+    /// The ref index of a neighbour that exists but is intra coded, which
+    /// is also `NO_REF` in the stored macroblock state.
+    pub const NO_REF: i8 = -1;
+
+    /// A neighbour that does not exist in the picture or slice.
     pub const UNAVAILABLE: Neighbour = Neighbour {
         mv: (0, 0),
-        ref_idx: -1,
+        ref_idx: Self::NOT_AVAILABLE,
+    };
+
+    /// A neighbour that exists but is intra coded: present, with no motion.
+    pub const INTRA: Neighbour = Neighbour {
+        mv: (0, 0),
+        ref_idx: Self::NO_REF,
     };
 }
 
@@ -462,8 +481,13 @@ pub fn predict_mv(
 
     // When both upper neighbours are missing but the left one is present, the
     // left neighbour stands in for all three, which makes the median trivially
-    // equal to it. Spec 8.4.1.3.1.
-    let (b, c) = if b.ref_idx < 0 && c.ref_idx < 0 && a.ref_idx >= 0 {
+    // equal to it. Spec 8.4.1.3.1. "Missing" is the unavailable sentinel
+    // only: an intra-coded upper neighbour exists and contributes a zero
+    // vector to the median even though it carries no motion of its own.
+    let (b, c) = if b.ref_idx == Neighbour::NOT_AVAILABLE
+        && c.ref_idx == Neighbour::NOT_AVAILABLE
+        && a.ref_idx != Neighbour::NOT_AVAILABLE
+    {
         (a, a)
     } else {
         (b, c)
@@ -964,6 +988,55 @@ mod tests {
             Partition::Other,
         );
         assert_eq!(p, (7, -3));
+    }
+
+    /// Only truly *missing* upper neighbours let the left one stand in for
+    /// all three. An intra-coded upper neighbour is present and contributes a
+    /// zero vector to the median rather than being replaced by the left.
+    /// The left neighbour here references a different picture from the one
+    /// being predicted, so substitution would change the predictor.
+    #[test]
+    fn intra_upper_neighbours_do_not_fall_back_to_the_left() {
+        let a = n((7, -3), 1);
+        assert_eq!(
+            predict_mv(
+                a,
+                Neighbour::INTRA,
+                Neighbour::UNAVAILABLE,
+                0,
+                Partition::Other,
+            ),
+            (0, 0),
+            "intra above, unavailable above-right"
+        );
+        assert_eq!(
+            predict_mv(
+                a,
+                Neighbour::UNAVAILABLE,
+                Neighbour::INTRA,
+                0,
+                Partition::Other,
+            ),
+            (0, 0),
+            "unavailable above, intra above-right"
+        );
+        assert_eq!(
+            predict_mv(a, Neighbour::INTRA, Neighbour::INTRA, 0, Partition::Other),
+            (0, 0),
+            "both upper neighbours intra"
+        );
+        // When both upper neighbours really are missing, the left neighbour
+        // still stands in for them even against a different reference.
+        assert_eq!(
+            predict_mv(
+                a,
+                Neighbour::UNAVAILABLE,
+                Neighbour::UNAVAILABLE,
+                0,
+                Partition::Other,
+            ),
+            (7, -3)
+        );
     }
 
     #[test]

@@ -35,8 +35,9 @@ transcode options:
                output's. By default the input is sniffed from its bytes and
                the output taken from its file extension.
   -r FPS       frame rate. Before -i, the rate used to synthesize timestamps
-               for an elementary Annex B input (default 25). After -i, the
-               rate the encoder is configured with (default: the input's).
+               for an elementary Annex B input (default: the SPS VUI timing
+               when present, else 25). After -i, the rate the encoder is
+               configured with (default: the input's).
   -c SPEC      codec for every stream; `-c copy` remuxes without decoding
   -c:v SPEC    video codec: `copy`, or `av1` on a build with --features av1
   -c:a SPEC    audio codec: `copy`
@@ -94,8 +95,10 @@ pub struct TranscodeArgs {
     pub output_format: Option<Container>,
     pub video: CodecSpec,
     pub audio: CodecSpec,
-    pub input_frame_rate: u32,
-    /// `None` means "reuse [`TranscodeArgs::input_frame_rate`]".
+    /// Explicit `-r` before `-i`, overriding the Annex B SPS VUI timing and
+    /// the fallback rate for streams that carry none.
+    pub input_frame_rate: Option<u32>,
+    /// `None` means "reuse the resolved input rate".
     pub output_frame_rate: Option<u32>,
     pub video_bitrate: i32,
     pub overwrite: bool,
@@ -108,8 +111,8 @@ impl TranscodeArgs {
     /// Only an encode reads this, so a build without an encoder feature has
     /// no caller for it outside the tests below.
     #[cfg_attr(not(feature = "av1"), allow(dead_code))]
-    pub fn encoder_frame_rate(&self) -> u32 {
-        self.output_frame_rate.unwrap_or(self.input_frame_rate)
+    pub fn encoder_frame_rate(&self, input_frame_rate: u32) -> u32 {
+        self.output_frame_rate.unwrap_or(input_frame_rate)
     }
 }
 
@@ -253,7 +256,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         // container pair can do, and it never silently spends CPU.
         video: video.unwrap_or(CodecSpec::Copy),
         audio: audio.unwrap_or(CodecSpec::Copy),
-        input_frame_rate: input_frame_rate.unwrap_or(DEFAULT_FRAME_RATE),
+        input_frame_rate,
         output_frame_rate,
         video_bitrate,
         overwrite,
@@ -371,22 +374,27 @@ mod tests {
         ]);
         assert_eq!(t.input_format, Some(Container::AnnexB));
         assert_eq!(t.output_format, Some(Container::Matroska));
-        assert_eq!(t.input_frame_rate, 30);
+        assert_eq!(t.input_frame_rate, Some(30));
         assert_eq!(t.output_frame_rate, Some(15));
-        assert_eq!(t.encoder_frame_rate(), 15);
+        assert_eq!(t.encoder_frame_rate(30), 15);
     }
 
     #[test]
     fn encoder_frame_rate_falls_back_to_the_input_rate() {
         let t = transcode(&["-r", "30", "-i", "in.h264", "-c:v", "av1", "out.webm"]);
+        assert_eq!(t.input_frame_rate, Some(30));
         assert_eq!(t.output_frame_rate, None);
-        assert_eq!(t.encoder_frame_rate(), 30);
+        assert_eq!(t.encoder_frame_rate(30), 30);
+        let detected = transcode(&["-i", "in.h264", "-c:v", "av1", "out.webm"]);
+        assert_eq!(detected.input_frame_rate, None);
+        assert_eq!(detected.encoder_frame_rate(30), 30);
+        assert_eq!(detected.encoder_frame_rate(DEFAULT_FRAME_RATE), 25);
     }
 
     #[test]
     fn defaults_match_the_documented_ones() {
         let t = transcode(&["-i", "in.h264", "out.mkv"]);
-        assert_eq!(t.input_frame_rate, DEFAULT_FRAME_RATE);
+        assert_eq!(t.input_frame_rate, None);
         assert_eq!(t.video_bitrate, DEFAULT_VIDEO_BITRATE);
         assert!(!t.overwrite);
         assert!(!t.verbose);

@@ -15,7 +15,7 @@
 
 use std::time::{Duration, Instant};
 
-use lite_encoder::codec::h264::{annexb, decoder::Frontend};
+use lite_encoder::codec::h264::{annexb, decoder::Frontend, parallel};
 
 /// Minimum acceptable best-pass fps at 1080p (2.0× real time at 30 fps).
 const MIN_FPS_1080P: f64 = 60.0;
@@ -23,11 +23,18 @@ const MIN_FPS_1080P: f64 = 60.0;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = std::env::args()
         .nth(1)
-        .ok_or("usage: bench_h264 INPUT.h264 [passes]")?;
+        .ok_or("usage: bench_h264 INPUT.h264 [passes] [threads]")?;
     let passes: usize = std::env::args()
         .nth(2)
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
+    // Third argument: worker count. One (the default) runs the sequential
+    // path, which is the single-thread acceptance measurement. Zero means
+    // all available cores via `parallel::decode_parallel`.
+    let threads: usize = std::env::args()
+        .nth(3)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
 
     let data = std::fs::read(&input)?;
     let access_units = annexb::access_units(&data);
@@ -37,13 +44,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut frames = 0;
     let mut size = (0, 0);
     for pass in 0..passes {
-        let mut decoder = Frontend::new();
         let start = Instant::now();
         frames = 0;
-        for (i, au) in access_units.iter().enumerate() {
-            for frame in decoder.decode_access_unit(au, Duration::from_millis(i as u64 * 40))? {
+        if threads == 1 {
+            let mut decoder = Frontend::new();
+            for (i, au) in access_units.iter().enumerate() {
+                for frame in
+                    decoder.decode_access_unit(au, Duration::from_millis(i as u64 * 40))?
+                {
+                    size = (frame.width, frame.height);
+                    frames += 1;
+                }
+            }
+        } else {
+            let decoded = parallel::decode_parallel(&data, threads)?;
+            frames = decoded.len();
+            if let Some(frame) = decoded.last() {
                 size = (frame.width, frame.height);
-                frames += 1;
             }
         }
         let elapsed = start.elapsed();

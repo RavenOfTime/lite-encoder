@@ -68,16 +68,27 @@ pub fn dequant_4x4(block: &mut [i32; 16], qp: u8, weight_scale: &[u8; 16], skip_
     let (m, shift) = (qp % 6, qp / 6);
     let start = usize::from(skip_dc);
 
+    // Cameras almost always use flat scaling lists; precomputing the three
+    // position-class scales removes two lookups and a multiply per
+    // coefficient.
+    let scale_at = |pos: usize| {
+        if *weight_scale == FLAT_WEIGHT_SCALE_4X4 {
+            16 * NORM_ADJUST_4X4[m][POS_CLASS_4X4[pos]]
+        } else {
+            level_scale_4x4(weight_scale, m, pos)
+        }
+    };
+
     if qp >= 24 {
         let shift = shift - 4;
         for (pos, c) in block.iter_mut().enumerate().skip(start) {
-            *c = (*c * level_scale_4x4(weight_scale, m, pos)) << shift;
+            *c = (*c * scale_at(pos)) << shift;
         }
     } else {
         let shift = 4 - shift;
         let round = 1 << (shift - 1);
         for (pos, c) in block.iter_mut().enumerate().skip(start) {
-            *c = (*c * level_scale_4x4(weight_scale, m, pos) + round) >> shift;
+            *c = (*c * scale_at(pos) + round) >> shift;
         }
     }
 }
@@ -91,6 +102,16 @@ pub fn dequant_4x4(block: &mut [i32; 16], qp: u8, weight_scale: &[u8; 16], skip_
 /// rather than the DCT itself. They are arithmetic shifts, so they round
 /// toward negative infinity on negative values, and the spec depends on that.
 pub fn inverse_4x4(block: &mut [i32; 16]) {
+    // A block whose only non-zero dequantised coefficient is DC transforms
+    // to a flat residual sample `(dc + 32) >> 6`: every row and column
+    // butterfly reduces to copying the DC term. Checking the fifteen AC
+    // entries is cheaper than running the transform, and the unit test pins
+    // this against the full transform for every possible DC level.
+    if block[1..].iter().all(|&c| c == 0) {
+        let dc = (block[0] + 32) >> 6;
+        block.fill(dc);
+        return;
+    }
     // Rows.
     for i in 0..4 {
         let r = i * 4;
@@ -258,19 +279,26 @@ fn pos_class_8x8(pos: usize) -> usize {
 pub fn dequant_8x8(block: &mut [i32; 64], qp: u8, weight_scale: &[u8; 64]) {
     let qp = qp as usize;
     let (m, shift) = (qp % 6, qp / 6);
+    let flat = *weight_scale == FLAT_WEIGHT_SCALE_8X8;
+    let scale_at = |pos: usize| {
+        let norm = NORM_ADJUST_8X8[m][pos_class_8x8(pos)];
+        if flat {
+            16 * norm
+        } else {
+            weight_scale[pos] as i32 * norm
+        }
+    };
 
     if qp >= 36 {
         let shift = shift - 6;
         for (pos, c) in block.iter_mut().enumerate() {
-            let scale = weight_scale[pos] as i32 * NORM_ADJUST_8X8[m][pos_class_8x8(pos)];
-            *c = (*c * scale) << shift;
+            *c = (*c * scale_at(pos)) << shift;
         }
     } else {
         let shift = 6 - shift;
         let round = 1 << (shift - 1);
         for (pos, c) in block.iter_mut().enumerate() {
-            let scale = weight_scale[pos] as i32 * NORM_ADJUST_8X8[m][pos_class_8x8(pos)];
-            *c = (*c * scale + round) >> shift;
+            *c = (*c * scale_at(pos) + round) >> shift;
         }
     }
 }
@@ -283,6 +311,13 @@ pub fn dequant_8x8(block: &mut [i32; 64], qp: u8, weight_scale: &[u8; 64]) {
 /// a shared `(x + 32) >> 6` at the end. The `>> 2` terms here play the role
 /// the `>> 1` terms play in the 4x4 case.
 pub fn inverse_8x8(block: &mut [i32; 64]) {
+    // Same DC-only shortcut as inverse_4x4: a lone DC coefficient produces
+    // a flat residual block.
+    if block[1..].iter().all(|&c| c == 0) {
+        let dc = (block[0] + 32) >> 6;
+        block.fill(dc);
+        return;
+    }
     for i in 0..8 {
         let r = i * 8;
         butterfly_8(block, r, 1);
@@ -340,9 +375,9 @@ fn butterfly_8(block: &mut [i32; 64], base: usize, step: usize) {
 pub fn add_residual_4x4(dst: &mut [u8], offset: usize, stride: usize, block: &[i32; 16]) {
     for i in 0..4 {
         let row = offset + i * stride;
-        for j in 0..4 {
-            let p = dst[row + j] as i32 + block[i * 4 + j];
-            dst[row + j] = p.clamp(0, 255) as u8;
+        let samples = &mut dst[row..row + 4];
+        for (sample, &residual) in samples.iter_mut().zip(&block[i * 4..i * 4 + 4]) {
+            *sample = (i32::from(*sample) + residual).clamp(0, 255) as u8;
         }
     }
 }
@@ -351,9 +386,9 @@ pub fn add_residual_4x4(dst: &mut [u8], offset: usize, stride: usize, block: &[i
 pub fn add_residual_8x8(dst: &mut [u8], offset: usize, stride: usize, block: &[i32; 64]) {
     for i in 0..8 {
         let row = offset + i * stride;
-        for j in 0..8 {
-            let p = dst[row + j] as i32 + block[i * 8 + j];
-            dst[row + j] = p.clamp(0, 255) as u8;
+        let samples = &mut dst[row..row + 8];
+        for (sample, &residual) in samples.iter_mut().zip(&block[i * 8..i * 8 + 8]) {
+            *sample = (i32::from(*sample) + residual).clamp(0, 255) as u8;
         }
     }
 }
@@ -386,6 +421,144 @@ mod tests {
     ///
     /// Odd coefficients are excluded deliberately: the `>> 1` terms make the
     /// integer transform only piecewise linear on them, which is by design.
+    /// Reference butterflies written out without the DC-only shortcut, so the
+    /// fast path is checked against the full transform rather than against
+    /// the formula the fast path was derived from.
+    fn full_inverse_4x4(block: &mut [i32; 16]) {
+        for i in 0..4 {
+            let r = i * 4;
+            let (d0, d1, d2, d3) = (block[r], block[r + 1], block[r + 2], block[r + 3]);
+            let e0 = d0 + d2;
+            let e1 = d0 - d2;
+            let e2 = (d1 >> 1) - d3;
+            let e3 = d1 + (d3 >> 1);
+            block[r] = e0 + e3;
+            block[r + 1] = e1 + e2;
+            block[r + 2] = e1 - e2;
+            block[r + 3] = e0 - e3;
+        }
+        for j in 0..4 {
+            let (f0, f1, f2, f3) = (block[j], block[j + 4], block[j + 8], block[j + 12]);
+            let g0 = f0 + f2;
+            let g1 = f0 - f2;
+            let g2 = (f1 >> 1) - f3;
+            let g3 = f1 + (f3 >> 1);
+            block[j] = (g0 + g3 + 32) >> 6;
+            block[j + 4] = (g1 + g2 + 32) >> 6;
+            block[j + 8] = (g1 - g2 + 32) >> 6;
+            block[j + 12] = (g0 - g3 + 32) >> 6;
+        }
+    }
+
+    fn full_inverse_8x8(block: &mut [i32; 64]) {
+        for i in 0..8 {
+            let r = i * 8;
+            let d = |k: usize| block[r + k];
+            let (d0, d1, d2, d3, d4, d5, d6, d7) =
+                (d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7));
+            let a0 = d0 + d4;
+            let a2 = d0 - d4;
+            let a4 = (d2 >> 1) - d6;
+            let a6 = (d6 >> 1) + d2;
+            let b0 = a0 + a6;
+            let b2 = a2 + a4;
+            let b4 = a2 - a4;
+            let b6 = a0 - a6;
+            let a1 = -d3 + d5 - d7 - (d7 >> 1);
+            let a3 = d1 + d7 - d3 - (d3 >> 1);
+            let a5 = -d1 + d7 + d5 + (d5 >> 1);
+            let a7 = d3 + d5 + d1 + (d1 >> 1);
+            let b1 = (a7 >> 2) + a1;
+            let b3 = a3 + (a5 >> 2);
+            let b5 = (a3 >> 2) - a5;
+            let b7 = a7 - (a1 >> 2);
+            block[r] = b0 + b7;
+            block[r + 1] = b2 + b5;
+            block[r + 2] = b4 + b3;
+            block[r + 3] = b6 + b1;
+            block[r + 4] = b6 - b1;
+            block[r + 5] = b4 - b3;
+            block[r + 6] = b2 - b5;
+            block[r + 7] = b0 - b7;
+        }
+        for j in 0..8 {
+            let d = |k: usize| block[j + k * 8];
+            let (d0, d1, d2, d3, d4, d5, d6, d7) =
+                (d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7));
+            let a0 = d0 + d4;
+            let a2 = d0 - d4;
+            let a4 = (d2 >> 1) - d6;
+            let a6 = (d6 >> 1) + d2;
+            let b0 = a0 + a6;
+            let b2 = a2 + a4;
+            let b4 = a2 - a4;
+            let b6 = a0 - a6;
+            let a1 = -d3 + d5 - d7 - (d7 >> 1);
+            let a3 = d1 + d7 - d3 - (d3 >> 1);
+            let a5 = -d1 + d7 + d5 + (d5 >> 1);
+            let a7 = d3 + d5 + d1 + (d1 >> 1);
+            let b1 = (a7 >> 2) + a1;
+            let b3 = a3 + (a5 >> 2);
+            let b5 = (a3 >> 2) - a5;
+            let b7 = a7 - (a1 >> 2);
+            block[j] = (b0 + b7 + 32) >> 6;
+            block[j + 8] = (b2 + b5 + 32) >> 6;
+            block[j + 16] = (b4 + b3 + 32) >> 6;
+            block[j + 24] = (b6 + b1 + 32) >> 6;
+            block[j + 32] = (b6 - b1 + 32) >> 6;
+            block[j + 40] = (b4 - b3 + 32) >> 6;
+            block[j + 48] = (b2 - b5 + 32) >> 6;
+            block[j + 56] = (b0 - b7 + 32) >> 6;
+        }
+    }
+
+    /// The DC-only fast path must agree with the full inverse transform at
+    /// every possible DC coefficient, not just at the flat value the shortcut
+    /// returns.
+    #[test]
+    fn dc_only_fast_path_matches_full_transform_for_every_dc() {
+        for dc in -2048..=2047 {
+            let mut fast = [0i32; 16];
+            fast[0] = dc;
+            let mut full = fast;
+            inverse_4x4(&mut fast);
+            full_inverse_4x4(&mut full);
+            assert_eq!(fast, full, "4x4 dc {dc}");
+
+            let mut fast = [0i32; 64];
+            fast[0] = dc;
+            let mut full = fast;
+            inverse_8x8(&mut fast);
+            full_inverse_8x8(&mut full);
+            assert_eq!(fast, full, "8x8 dc {dc}");
+        }
+    }
+
+    #[test]
+    fn flat_weight_scale_fast_path_matches_generic_dequant() {
+        for qp in 0..=51u8 {
+            for skip_dc in [false, true] {
+                let mut fast = [3i32, -7, 2, 11, 5, -1, 8, 16, -4, 6, 0, 9, -13, 4, 7, -2];
+                let mut generic = fast;
+                dequant_4x4(&mut fast, qp, &FLAT_WEIGHT_SCALE_4X4, skip_dc);
+                // Generic path via the same formula with a non-flat branch
+                // forced: compute directly from level_scale_4x4.
+                let q = qp as usize;
+                let (m, sh) = (q % 6, q / 6);
+                let start = usize::from(skip_dc);
+                for (pos, value) in generic.iter_mut().enumerate().skip(start) {
+                    let s = level_scale_4x4(&FLAT_WEIGHT_SCALE_4X4, m, pos);
+                    *value = if qp >= 24 {
+                        (*value * s) << (sh - 4)
+                    } else {
+                        (*value * s + (1 << (4 - sh - 1))) >> (4 - sh)
+                    };
+                }
+                assert_eq!(fast, generic, "4x4 qp {qp} skip_dc {skip_dc}");
+            }
+        }
+    }
+
     #[test]
     fn even_coefficients_superpose() {
         let a: [i32; 16] = [

@@ -11,7 +11,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use lite_encoder::codec::h264::avcc;
+use lite_encoder::codec::h264::{annexb, avcc};
 use lite_encoder::demux::{AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, TsDemuxer};
 use lite_encoder::media::{Codec, Packet, Track, TrackKind};
 use lite_encoder::mux::{MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
@@ -120,7 +120,8 @@ fn encoders_in_this_build() -> &'static str {
 fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
     let data = read_input(&args.input)?;
     let container = input_container(&data, &args.input, args.input_format)?;
-    let mut demuxer = open_demuxer(container, &data, crate::args::DEFAULT_FRAME_RATE)?;
+    let frame_rate = resolve_input_frame_rate(container, &data, None);
+    let mut demuxer = open_demuxer(container, &data, frame_rate)?;
 
     let tracks: Vec<Track> = demuxer.tracks().to_vec();
     let mut stats = vec![StreamStats::default(); tracks.len()];
@@ -237,7 +238,8 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     let data = read_input(&args.input)?;
     let in_container = input_container(&data, &args.input, args.input_format)?;
 
-    let mut demuxer = open_demuxer(in_container, &data, args.input_frame_rate)?;
+    let input_frame_rate = resolve_input_frame_rate(in_container, &data, args.input_frame_rate);
+    let mut demuxer = open_demuxer(in_container, &data, input_frame_rate)?;
     let tracks: Vec<Track> = demuxer.tracks().to_vec();
     for track in &tracks {
         if !registry::can_read(in_container, track.codec) {
@@ -253,7 +255,7 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
             copy(&mut *demuxer, tracks, out_container, &args)
         }
         (CodecSpec::To(Codec::Av1), CodecSpec::Copy) => {
-            transcode_to_av1(&mut *demuxer, tracks, out_container, &args)
+            transcode_to_av1(&mut *demuxer, tracks, out_container, &args, input_frame_rate)
         }
         (CodecSpec::To(codec), _) => Err(Failure::unsupported(format!(
             "no {} encoder in this build; encoders: {}",
@@ -355,6 +357,7 @@ fn transcode_to_av1(
     _tracks: Vec<Track>,
     _out_container: Container,
     _args: &TranscodeArgs,
+    _input_frame_rate: u32,
 ) -> Result<(), Failure> {
     Err(Failure::unsupported(
         "this build has no AV1 encoder; rebuild with `cargo build --release --features av1`",
@@ -367,6 +370,7 @@ fn transcode_to_av1(
     tracks: Vec<Track>,
     out_container: Container,
     args: &TranscodeArgs,
+    input_frame_rate: u32,
 ) -> Result<(), Failure> {
     use lite_encoder::codec::av1::Av1Encoder;
     use lite_encoder::codec::h264::decoder::Frontend;
@@ -396,7 +400,7 @@ fn transcode_to_av1(
         video.id,
         width,
         height,
-        args.encoder_frame_rate(),
+        args.encoder_frame_rate(input_frame_rate),
         args.video_bitrate,
     )?;
 
@@ -533,6 +537,23 @@ impl Muxer for Output {
             Output::Mp4(m) => Muxer::flush(m),
         }
     }
+}
+
+/// The rate adjacent timestamps are stamped at: an explicit `-r`, else the
+/// Annex B SPS VUI timing when the stream declares one, else the historical
+/// 25 fps default.
+fn resolve_input_frame_rate(
+    container: Container,
+    data: &[u8],
+    explicit: Option<u32>,
+) -> u32 {
+    explicit
+        .or_else(|| {
+            (container == Container::AnnexB)
+                .then(|| annexb::sps_frame_rate(data))
+                .flatten()
+        })
+        .unwrap_or(crate::args::DEFAULT_FRAME_RATE)
 }
 
 fn open_demuxer(

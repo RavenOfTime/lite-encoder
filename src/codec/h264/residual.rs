@@ -189,20 +189,39 @@ pub fn decode_coefficients(
     let mut significant = [false; 64];
     let mut num_coeff = max;
     let mut i = 0;
-    while i < num_coeff - 1 {
-        let sig = d.decode_decision(&mut contexts[cat.significant_base() + sig_inc(cat, i)]) == 1;
-        significant[i] = sig;
-        if sig
-            && d.decode_decision(&mut contexts[cat.last_significant_base() + last_inc(cat, i)]) == 1
-        {
-            // This was the last non-zero coefficient; everything after it is
-            // zero and is never coded.
-            num_coeff = i + 1;
-            break;
+    let sig_base = cat.significant_base();
+    let last_base = cat.last_significant_base();
+    if cat == BlockCat::Luma8x8 {
+        // 8x8 significance contexts come from fixed tables rather than the
+        // scan position, so this loop does no per-position match.
+        while i < num_coeff - 1 {
+            let sig = d.decode_decision(&mut contexts[sig_base + SIG_8X8[i] as usize]) == 1;
+            significant[i] = sig;
+            if sig
+                && d.decode_decision(&mut contexts[last_base + LAST_8X8[i] as usize]) == 1
+            {
+                num_coeff = i + 1;
+                break;
+            }
+            i += 1;
+            if d.overran() {
+                return;
+            }
         }
-        i += 1;
-        if d.overran() {
-            return;
+    } else {
+        let chroma_dc = cat == BlockCat::ChromaDc;
+        while i < num_coeff - 1 {
+            let inc = if chroma_dc { i.min(2) } else { i };
+            let sig = d.decode_decision(&mut contexts[sig_base + inc]) == 1;
+            significant[i] = sig;
+            if sig && d.decode_decision(&mut contexts[last_base + inc]) == 1 {
+                num_coeff = i + 1;
+                break;
+            }
+            i += 1;
+            if d.overran() {
+                return;
+            }
         }
     }
     // Falling out of the loop without a "last" flag means the final position
@@ -221,23 +240,36 @@ pub fn decode_coefficients(
     // that expect more.
     let mut num_eq1 = 0u32;
     let mut num_gt1 = 0u32;
+    let base = cat.level_base();
+    let chroma_dc = cat == BlockCat::ChromaDc;
     for pos in (0..num_coeff).rev() {
         if !significant[pos] {
             continue;
         }
 
-        let base = cat.level_base();
         let first_inc = if num_gt1 != 0 {
             0
         } else {
             4.min(1 + num_eq1) as usize
         };
         // Spec 9.3.3.1.3: chroma DC has one context fewer in this bank.
-        let rest_inc = 5 + (4 - usize::from(cat == BlockCat::ChromaDc)).min(num_gt1 as usize);
+        let rest_inc = 5 + (4 - usize::from(chroma_dc)).min(num_gt1 as usize);
 
-        let prefix = d.decode_truncated_unary(14, contexts, |bin| {
-            base + if bin == 0 { first_inc } else { rest_inc }
-        });
+        // Inlined truncated unary: the first bin uses first_inc, every later
+        // bin uses rest_inc. Most levels are 0 or 1, so avoiding a closure
+        // call per bin matters more than the loop's brevity.
+        let prefix = if d.decode_decision(&mut contexts[base + first_inc]) == 0 {
+            0
+        } else {
+            let mut value = 1u32;
+            while value < 14 {
+                if d.decode_decision(&mut contexts[base + rest_inc]) == 0 {
+                    break;
+                }
+                value += 1;
+            }
+            value
+        };
         let magnitude = if prefix == 14 {
             // The prefix saturated, so an Exp-Golomb suffix carries the rest.
             14 + d.decode_exp_golomb_bypass(0)
@@ -264,6 +296,7 @@ pub fn decode_coefficients(
 }
 
 /// `ctxIdxInc` for `significant_coeff_flag` at scan position `i`.
+#[cfg(test)]
 fn sig_inc(cat: BlockCat, i: usize) -> usize {
     match cat {
         BlockCat::Luma8x8 => SIG_8X8[i] as usize,
@@ -276,6 +309,7 @@ fn sig_inc(cat: BlockCat, i: usize) -> usize {
 }
 
 /// `ctxIdxInc` for `last_significant_coeff_flag` at scan position `i`.
+#[cfg(test)]
 fn last_inc(cat: BlockCat, i: usize) -> usize {
     match cat {
         BlockCat::Luma8x8 => LAST_8X8[i] as usize,
