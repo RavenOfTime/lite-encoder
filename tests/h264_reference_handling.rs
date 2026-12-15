@@ -33,8 +33,9 @@ fn tapo_fixture_uses_only_supported_reference_handling_features() {
                 RefMarking::None,
                 "reference NALs must not carry disposable marking"
             );
-            if !slice.list_mods.is_empty() {
-                assert_eq!(slice.list_mods, [RefListMod::Subtract(0)]);
+            if !slice.list_mods[0].is_empty() || !slice.list_mods[1].is_empty() {
+                assert_eq!(slice.list_mods[0], [RefListMod::Subtract(0)]);
+                assert!(slice.list_mods[1].is_empty());
                 saw_list_mod = true;
             }
             if let RefMarking::Adaptive(ops) = &slice.marking {

@@ -62,20 +62,21 @@ pub struct MbInfo {
     /// 8x8 mode is replicated across its four blocks, which is what the
     /// spec's prediction rule reads.
     pub intra_modes: [u8; 16],
-    /// Motion vector per 4x4 luma block, in quarter-pel units. Zero on intra
-    /// macroblocks.
-    pub mv: [[i16; 2]; 16],
-    /// Coded motion vector difference per 4x4 luma block. Kept separately
-    /// from `mv` because CABAC's context for the next `mvd` is the magnitude
-    /// of the neighbouring *differences*, not of the vectors themselves.
-    pub mvd: [[i16; 2]; 16],
-    /// Reference index per 8x8 partition. [`NO_REF`] on intra macroblocks.
-    pub ref_idx: [i8; 4],
-    /// Which reference picture each 8x8 partition was predicted from, as a
-    /// position in the reference buffer, or [`NO_REF`] when intra. Two
-    /// reference indices can name the same picture, so deblocking compares
-    /// this rather than `ref_idx`.
-    pub ref_pic: [i8; 4],
+    /// Motion vector per list and 4x4 luma block, in quarter-pel units. Zero
+    /// on intra macroblocks and for any list a block does not use.
+    pub mv: [[[i16; 2]; 16]; 2],
+    /// Coded motion vector difference per list and 4x4 luma block. Kept
+    /// separately from `mv` because CABAC's context for the next `mvd` is the
+    /// magnitude of the neighbouring *differences*, not of the vectors.
+    pub mvd: [[[i16; 2]; 16]; 2],
+    /// Reference index per list and 8x8 partition. [`NO_REF`] on intra
+    /// macroblocks and for any list a block does not use.
+    pub ref_idx: [[i8; 4]; 2],
+    /// Which reference picture each list's 8x8 partition was predicted from,
+    /// as a position in the reference buffer, or [`NO_REF`] when unused or
+    /// intra. Two reference indices can name the same picture, so deblocking
+    /// compares this rather than `ref_idx`.
+    pub ref_pic: [[i8; 4]; 2],
     /// `coded_block_flag` per 4x4 luma block, one bit each in scan order.
     pub cbf_luma: u16,
     /// `coded_block_flag` for the `I_16x16` luma DC block.
@@ -102,10 +103,10 @@ impl MbInfo {
             chroma_mode: 0,
             qp_delta_nonzero: false,
             intra_modes: [DC_PRED_MODE; 16],
-            mv: [[0; 2]; 16],
-            mvd: [[0; 2]; 16],
-            ref_idx: [0; 4],
-            ref_pic: [0; 4],
+            mv: [[[0; 2]; 16]; 2],
+            mvd: [[[0; 2]; 16]; 2],
+            ref_idx: [[0; 4], [NO_REF; 4]],
+            ref_pic: [[0; 4], [NO_REF; 4]],
             cbf_luma: 0,
             cbf_luma_dc: false,
             cbf_chroma_dc: [false; 2],
@@ -115,12 +116,21 @@ impl MbInfo {
 
     /// A blank macroblock of the given type, before its syntax is decoded.
     pub fn new(mb_type: MbType, qp: u8) -> Self {
-        let intra = mb_type.is_intra();
+        // P macroblocks use list 0 only. B macroblocks start with every
+        // list unused and the decoder fills each used partition's reference
+        // index before reading its differences.
+        let list0 = if mb_type.is_intra()
+            || matches!(mb_type, MbType::InterB { .. } | MbType::InterB8x8)
+        {
+            NO_REF
+        } else {
+            0
+        };
         Self {
             mb_type,
             qp,
-            ref_idx: [if intra { NO_REF } else { 0 }; 4],
-            ref_pic: [if intra { NO_REF } else { 0 }; 4],
+            ref_idx: [[list0; 4], [NO_REF; 4]],
+            ref_pic: [[list0; 4], [NO_REF; 4]],
             ..Self::skipped()
         }
     }
@@ -139,17 +149,17 @@ impl MbInfo {
         self.mb_type == MbType::IntraNxN
     }
 
-    /// The reference index covering a 4x4 luma block.
-    pub fn ref_idx_of_block(&self, blk: u8) -> i8 {
+    /// The reference index covering a 4x4 luma block in `list`.
+    pub fn ref_idx_of_block(&self, list: usize, blk: u8) -> i8 {
         // Both indices are quadrant-major, so the 8x8 partition containing a
         // 4x4 block is just its index divided by four.
-        self.ref_idx[blk as usize / 4]
+        self.ref_idx[list][blk as usize / 4]
     }
 
-    /// The reference picture covering a 4x4 luma block, as a reference buffer
-    /// position, or [`NO_REF`] when intra.
-    pub fn ref_pic_of_block(&self, blk: u8) -> i8 {
-        self.ref_pic[blk as usize / 4]
+    /// The reference picture covering a 4x4 luma block in `list`, as a
+    /// reference buffer position, or [`NO_REF`] when unused or intra.
+    pub fn ref_pic_of_block(&self, list: usize, blk: u8) -> i8 {
+        self.ref_pic[list][blk as usize / 4]
     }
 
     /// `coded_block_flag` for a 4x4 luma block.
@@ -192,28 +202,53 @@ impl MbInfo {
     /// macroblock's vector prediction and by deblocking, neither of which
     /// knows or cares how this one was partitioned. Expanding once at write
     /// time is cheaper than reconstructing the partition layout at each read.
-    pub fn fill_motion(&mut self, x: usize, y: usize, width: usize, height: usize, mv: [i16; 2]) {
+    pub fn fill_motion(
+        &mut self,
+        list: usize,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        mv: [i16; 2],
+    ) {
         for by in (y..y + height).step_by(4) {
             for bx in (x..x + width).step_by(4) {
-                self.mv[super::neighbour::luma_4x4_index(bx, by) as usize] = mv;
+                self.mv[list][super::neighbour::luma_4x4_index(bx, by) as usize] = mv;
             }
         }
     }
 
     /// As [`Self::fill_motion`], for the coded difference.
-    pub fn fill_mvd(&mut self, x: usize, y: usize, width: usize, height: usize, mvd: [i16; 2]) {
+    pub fn fill_mvd(
+        &mut self,
+        list: usize,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        mvd: [i16; 2],
+    ) {
         for by in (y..y + height).step_by(4) {
             for bx in (x..x + width).step_by(4) {
-                self.mvd[super::neighbour::luma_4x4_index(bx, by) as usize] = mvd;
+                self.mvd[list][super::neighbour::luma_4x4_index(bx, by) as usize] = mvd;
             }
         }
     }
 
-    /// Sets the reference index across the 8x8 partitions a rectangle covers.
-    pub fn fill_ref_idx(&mut self, x: usize, y: usize, width: usize, height: usize, ref_idx: i8) {
+    /// Sets the reference index across the 8x8 partitions a rectangle covers
+    /// in `list`.
+    pub fn fill_ref_idx(
+        &mut self,
+        list: usize,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        ref_idx: i8,
+    ) {
         for by in (y..y + height).step_by(8) {
             for bx in (x..x + width).step_by(8) {
-                self.ref_idx[super::neighbour::luma_8x8_index(bx, by) as usize] = ref_idx;
+                self.ref_idx[list][super::neighbour::luma_8x8_index(bx, by) as usize] = ref_idx;
             }
         }
     }
@@ -293,9 +328,9 @@ impl PictureState {
     /// The motion of a neighbouring 4x4 block, in the form vector prediction
     /// wants it.
     ///
-    /// `None` for an unavailable neighbour; an intra neighbour yields
-    /// [`NO_REF`], which [`super::inter::predict_mv`] treats as a zero vector
-    /// against no reference.
+    /// `None` for an unavailable neighbour; an intra neighbour and one that
+    /// does not use `list` both yield [`NO_REF`] against a zero vector, which
+    /// [`super::inter::predict_mv`] treats the same way.
     ///
     /// `curr` and `cur` name the macroblock currently being decoded. A
     /// partition predicts from the partition to its left, and for the
@@ -309,6 +344,7 @@ impl PictureState {
         block: Option<BlockRef>,
         curr: MbAddr,
         cur: &MbInfo,
+        list: usize,
     ) -> super::inter::Neighbour {
         let Some(block) = block else {
             return super::inter::Neighbour::UNAVAILABLE;
@@ -318,15 +354,15 @@ impl PictureState {
         } else {
             self.at(block)
         };
-        if info.is_intra() {
+        if info.is_intra() || info.ref_idx_of_block(list, block.blk) == NO_REF {
             return super::inter::Neighbour::INTRA;
         }
         super::inter::Neighbour {
             mv: (
-                info.mv[block.blk as usize][0] as i32,
-                info.mv[block.blk as usize][1] as i32,
+                info.mv[list][block.blk as usize][0] as i32,
+                info.mv[list][block.blk as usize][1] as i32,
             ),
-            ref_idx: info.ref_idx_of_block(block.blk),
+            ref_idx: info.ref_idx_of_block(list, block.blk),
         }
     }
 
@@ -381,8 +417,8 @@ mod tests {
 
     #[test]
     fn an_intra_macroblock_has_no_reference_and_an_inter_one_has_reference_zero() {
-        assert_eq!(intra_mb().ref_idx, [NO_REF; 4]);
-        assert_eq!(inter_mb().ref_idx, [0; 4]);
+        assert_eq!(intra_mb().ref_idx, [[NO_REF; 4]; 2]);
+        assert_eq!(inter_mb().ref_idx, [[0; 4], [NO_REF; 4]]);
         assert!(intra_mb().is_intra());
         assert!(!inter_mb().is_intra());
     }
@@ -397,7 +433,7 @@ mod tests {
         assert_eq!(mb.intra_modes, [DC_PRED_MODE; 16]);
         // Skip is an inter mode, so it still references picture zero.
         assert!(!mb.is_intra());
-        assert_eq!(mb.ref_idx, [0; 4]);
+        assert_eq!(mb.ref_idx, [[0; 4], [NO_REF; 4]]);
     }
 
     #[test]
@@ -427,9 +463,9 @@ mod tests {
     #[test]
     fn a_blocks_reference_index_comes_from_its_partition() {
         let mut mb = MbInfo::new(MbType::Inter(Partitioning::P8x8), 26);
-        mb.ref_idx = [0, 1, 2, 3];
+        mb.ref_idx[0] = [0, 1, 2, 3];
         for blk in 0..16u8 {
-            assert_eq!(mb.ref_idx_of_block(blk), (blk / 4) as i8);
+            assert_eq!(mb.ref_idx_of_block(0, blk), (blk / 4) as i8);
         }
         // And the partition indices really are the macroblock quadrants.
         assert_eq!(super::super::neighbour::luma_4x4_index(8, 0) / 4, 1);
@@ -440,30 +476,30 @@ mod tests {
     fn filling_motion_covers_exactly_the_partition() {
         let mut mb = inter_mb();
         // The left half of an 8x16 split.
-        mb.fill_motion(0, 0, 8, 16, [4, -8]);
+        mb.fill_motion(0, 0, 0, 8, 16, [4, -8]);
         for blk in 0..16u8 {
             let (x, _) = super::super::neighbour::luma_4x4_origin(blk);
             let expected = if x < 8 { [4, -8] } else { [0, 0] };
-            assert_eq!(mb.mv[blk as usize], expected, "block {blk}");
+            assert_eq!(mb.mv[0][blk as usize], expected, "block {blk}");
         }
     }
 
     #[test]
     fn filling_a_reference_index_covers_the_partitions_it_spans() {
         let mut mb = MbInfo::new(MbType::Inter(Partitioning::P16x8), 26);
-        mb.fill_ref_idx(0, 0, 16, 8, 2);
+        mb.fill_ref_idx(0, 0, 0, 16, 8, 2);
         // The top 16x8 partition spans both upper 8x8 quadrants.
-        assert_eq!(mb.ref_idx, [2, 2, 0, 0]);
+        assert_eq!(mb.ref_idx[0], [2, 2, 0, 0]);
     }
 
     #[test]
     fn a_four_by_four_sub_partition_fills_only_its_own_block() {
         let mut mb = inter_mb();
-        mb.fill_mvd(4, 4, 4, 4, [1, 2]);
+        mb.fill_mvd(0, 4, 4, 4, 4, [1, 2]);
         let blk = super::super::neighbour::luma_4x4_index(4, 4);
         for i in 0..16 {
             let expected = if i == blk as usize { [1, 2] } else { [0, 0] };
-            assert_eq!(mb.mvd[i], expected, "block {i}");
+            assert_eq!(mb.mvd[0][i], expected, "block {i}");
         }
     }
 
@@ -492,7 +528,7 @@ mod tests {
     fn an_intra_neighbour_offers_no_motion() {
         let mut state = PictureState::new(4, 3);
         let mut inter = inter_mb();
-        inter.fill_motion(0, 0, 16, 16, [12, -4]);
+        inter.fill_motion(0, 0, 0, 16, 16, [12, -4]);
         state.put(0, 0, intra_mb());
         state.put(1, 0, inter);
 
@@ -503,18 +539,42 @@ mod tests {
         // An intra neighbour is present but carries no motion: distinct from
         // an unavailable one, which matters to the predictor's fallback rule.
         assert_eq!(
-            state.motion(Some(intra_block), 2, &decoding),
+            state.motion(Some(intra_block), 2, &decoding, 0),
             super::super::inter::Neighbour::INTRA
         );
         assert_eq!(
-            state.motion(None, 2, &decoding),
+            state.motion(None, 2, &decoding, 0),
             super::super::inter::Neighbour::UNAVAILABLE
         );
 
         let inter_block = BlockRef { mb: 1, blk: 5 };
-        let motion = state.motion(Some(inter_block), 2, &decoding);
+        let motion = state.motion(Some(inter_block), 2, &decoding, 0);
         assert_eq!(motion.mv, (12, -4));
         assert_eq!(motion.ref_idx, 0);
+    }
+
+    /// A neighbour that exists but does not use the list is available with
+    /// reference -1, the same as an intra neighbour, not unavailable.
+    #[test]
+    fn a_neighbour_that_does_not_use_the_list_is_present_with_no_reference() {
+        let mut state = PictureState::new(4, 3);
+        let mut inter = inter_mb();
+        inter.fill_motion(0, 0, 0, 16, 16, [12, -4]);
+        state.put(0, 0, intra_mb());
+        // A P macroblock leaves list 1 unused.
+        state.put(1, 0, inter);
+
+        let decoding = MbInfo::skipped();
+        let inter_block = BlockRef { mb: 1, blk: 5 };
+        let intra_block = BlockRef { mb: 0, blk: 5 };
+        assert_eq!(
+            state.motion(Some(inter_block), 2, &decoding, 1),
+            state.motion(Some(intra_block), 2, &decoding, 1)
+        );
+        assert_eq!(
+            state.motion(Some(inter_block), 2, &decoding, 1),
+            super::super::inter::Neighbour::INTRA
+        );
     }
 
     /// The partition being predicted from may be one this same macroblock
@@ -523,10 +583,10 @@ mod tests {
     fn the_macroblock_being_decoded_is_read_from_its_own_state() {
         let state = PictureState::new(4, 3);
         let mut decoding = inter_mb();
-        decoding.fill_motion(0, 0, 8, 16, [-7, 3]);
+        decoding.fill_motion(0, 0, 0, 8, 16, [-7, 3]);
 
         let own_block = BlockRef { mb: 1, blk: 1 };
-        let motion = state.motion(Some(own_block), 1, &decoding);
+        let motion = state.motion(Some(own_block), 1, &decoding, 0);
         assert_eq!(motion.mv, (-7, 3));
     }
 

@@ -7,7 +7,7 @@
 use super::cabac::{ArithDecoder, ContextState, ContextVariant};
 use super::inter;
 use super::loopfilter::{self, FilterParams};
-use super::mb::{self, MbType, Partitioning};
+use super::mb::{self, BMbType, BSubMbType, Lists, MbType, Partitioning};
 use super::neighbour::MbAddr;
 use super::picture::{Cropping, Dpb, Picture, RefMarking};
 use super::recon::{self, ReconParams, Residual};
@@ -42,6 +42,9 @@ pub struct PictureDecoder {
     /// decode because the filter runs after the last slice, by which point
     /// the headers that carry these are gone.
     deblocking: Vec<Deblocking>,
+    /// The current picture's decoding picture order count, used to order B
+    /// slice reference lists.
+    curr_poc: i64,
 }
 
 impl PictureDecoder {
@@ -58,7 +61,14 @@ impl PictureDecoder {
                 weights: None,
             },
             deblocking: Vec::new(),
+            curr_poc: 0,
         }
+    }
+
+    /// Sets the current picture's decoding picture order count before its
+    /// slices are decoded.
+    pub fn set_curr_poc(&mut self, poc: i64) {
+        self.curr_poc = poc;
     }
 
     /// Decodes into buffers an earlier picture finished with.
@@ -73,11 +83,23 @@ impl PictureDecoder {
         state: PictureState,
     ) -> Self {
         debug_assert!(picture.is_sized(config.width_mbs, config.height_mbs));
-        let mut decoder = Self::new(config);
-        decoder.dpb = dpb;
-        decoder.picture = picture;
-        decoder.state = state;
-        decoder
+        // Build directly rather than through `Self::new`, whose throwaway
+        // picture and macroblock state would allocate and fill megabytes
+        // only to be overwritten by the reused buffers just supplied.
+        Self {
+            config,
+            picture,
+            state,
+            dpb,
+            params: ReconParams {
+                scaling: Default::default(),
+                chroma_qp_offset: [0, 0],
+                constrained_intra: false,
+                weights: None,
+            },
+            deblocking: Vec::new(),
+            curr_poc: 0,
+        }
     }
 
     /// Decodes one CABAC slice into this picture.  The caller supplies a
@@ -103,29 +125,46 @@ impl PictureDecoder {
                 .resize(slice_id as usize + 1, Deblocking::default());
         }
         self.deblocking[slice_id as usize] = slice.info.deblocking;
-        let refs = self.dpb.list0(
-            slice.info.frame_num,
-            &slice.list_mods,
-            slice.info.num_ref_idx_l0,
-        )?;
+        let refs = match slice.info.kind {
+            SliceKind::B => self.dpb.b_lists(
+                slice.info.frame_num,
+                self.curr_poc,
+                [
+                    slice.list_mods[0].as_slice(),
+                    slice.list_mods[1].as_slice(),
+                ],
+                [slice.info.num_ref_idx_l0, slice.info.num_ref_idx_l1],
+            )?,
+            SliceKind::P => [
+                self.dpb.list0(
+                    slice.info.frame_num,
+                    &slice.list_mods[0],
+                    slice.info.num_ref_idx_l0,
+                )?,
+                Vec::new(),
+            ],
+            SliceKind::I => [Vec::new(), Vec::new()],
+        };
         // Resolve each list entry to its buffer position once per slice;
         // deblocking compares pictures, and two indices can name the same one.
-        let ref_pics = refs
-            .iter()
-            .map(|picture| {
+        let mut ref_pics: [Vec<i8>; 2] = [Vec::new(), Vec::new()];
+        for (positions, entries) in ref_pics.iter_mut().zip(refs.iter()) {
+            for picture in entries {
                 let position = self.dpb.position(picture).ok_or_else(|| {
                     Error::Decode("reference list entry is not in the buffer".into())
                 })?;
-                i8::try_from(position)
-                    .map_err(|_| Error::Decode("reference picture position exceeds i8".into()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+                positions.push(
+                    i8::try_from(position)
+                        .map_err(|_| Error::Decode("reference picture position exceeds i8".into()))?,
+                );
+            }
+        }
         let mut d = ArithDecoder::new_at_bit(&slice.data, slice.bit_offset as usize)
             .ok_or_else(|| Error::Decode("truncated CABAC slice".into()))?;
         let mut cx = ContextState::new(
             match slice.info.kind {
                 SliceKind::I => ContextVariant::Intra,
-                SliceKind::P => ContextVariant::Inter {
+                SliceKind::P | SliceKind::B => ContextVariant::Inter {
                     cabac_init_idc: slice.info.cabac_init_idc,
                 },
             },
@@ -137,6 +176,7 @@ impl PictureDecoder {
         // its own slice of it, and reconstruction ignores uncoded blocks, so
         // clearing the whole struct for every macroblock is wasted work.
         let mut residual = Residual::default();
+        let placeholder = MbInfo::skipped();
         for addr in slice.info.first_mb..total {
             self.state.begin_macroblock(addr, slice_id);
             let mut info = self.decode_macroblock(
@@ -146,29 +186,32 @@ impl PictureDecoder {
                 qp,
                 &slice.info,
                 &mut residual,
+                &placeholder,
             )?;
             qp = info.qp;
             recon::reconstruct(
                 &mut self.picture,
                 &self.state,
-                &refs,
+                [refs[0].as_slice(), refs[1].as_slice()],
                 addr,
                 &info,
                 &residual,
                 &self.params,
             )
             .map_err(|error| Error::Decode(format!("macroblock {addr} {info:?}: {error}")))?;
-            for part in 0..4 {
-                let ref_idx = info.ref_idx[part];
-                info.ref_pic[part] = if ref_idx == NO_REF {
-                    NO_REF
-                } else {
-                    *ref_pics.get(ref_idx as usize).ok_or_else(|| {
-                        Error::Decode(format!(
-                            "macroblock {addr} references index {ref_idx}, which is not in the list"
-                        ))
-                    })?
-                };
+            for (list, positions) in ref_pics.iter().enumerate() {
+                for part in 0..4 {
+                    let ref_idx = info.ref_idx[list][part];
+                    info.ref_pic[list][part] = if ref_idx == NO_REF {
+                        NO_REF
+                    } else {
+                        *positions.get(ref_idx as usize).ok_or_else(|| {
+                            Error::Decode(format!(
+                                "macroblock {addr} references index {ref_idx}, which is not in list {list}"
+                            ))
+                        })?
+                    };
+                }
             }
             self.state.put(addr, slice_id, info);
             if d.decode_terminate() == 1 {
@@ -226,6 +269,7 @@ impl PictureDecoder {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_macroblock(
         &self,
         d: &mut ArithDecoder<'_>,
@@ -234,48 +278,92 @@ impl PictureDecoder {
         qp: u8,
         slice: &SliceInfo,
         residual: &mut Residual,
+        placeholder: &MbInfo,
     ) -> Result<MbInfo, Error> {
         let SliceInfo {
             kind,
             transform_8x8_enabled: allow_8x8,
             num_ref_idx_l0,
+            num_ref_idx_l1,
             ..
         } = *slice;
-        let skip = kind == SliceKind::P
-            && syntax::decode_mb_skip_flag(
+        let skip = match kind {
+            SliceKind::P => syntax::decode_mb_skip_flag(
                 d,
                 cx,
                 &MbContext {
                     state: &self.state,
-                    cur: &MbInfo::skipped(),
+                    cur: placeholder,
                     addr,
                     constrained_intra: self.params.constrained_intra,
                 },
-            );
+            ),
+            SliceKind::B => {
+                let skipped = syntax::decode_b_mb_skip_flag(
+                    d,
+                    cx,
+                    &MbContext {
+                        state: &self.state,
+                        cur: placeholder,
+                        addr,
+                        constrained_intra: self.params.constrained_intra,
+                    },
+                );
+                if skipped {
+                    return Err(Error::Decode(
+                        "B direct prediction is not supported yet".into(),
+                    ));
+                }
+                false
+            }
+            SliceKind::I => false,
+        };
         if skip {
             let mut info = MbInfo::skipped();
             info.qp = qp;
-            let mv = skip_mv(&self.state, addr);
-            info.fill_motion(0, 0, 16, 16, [mv.0 as i16, mv.1 as i16]);
+            let mv = skip_mv(&self.state, addr, placeholder);
+            info.fill_motion(0, 0, 0, 16, 16, [mv.0 as i16, mv.1 as i16]);
             return Ok(info);
         }
-        let placeholder = MbInfo::skipped();
-        let mb_kind = match kind {
-            SliceKind::I => mb::SliceKind::I,
-            SliceKind::P => mb::SliceKind::P,
+        let ty = if kind == SliceKind::B {
+            let mb_type = syntax::decode_b_mb_type(
+                d,
+                cx,
+                &MbContext {
+                    state: &self.state,
+                    cur: placeholder,
+                    addr,
+                    constrained_intra: self.params.constrained_intra,
+                },
+            )
+            .ok_or_else(|| Error::Decode("invalid CABAC macroblock type".into()))?;
+            match mb_type {
+                BMbType::Direct => {
+                    return Err(Error::Decode(
+                        "B direct prediction is not supported yet".into(),
+                    ))
+                }
+                BMbType::Mb(ty) => ty,
+            }
+        } else {
+            let mb_kind = match kind {
+                SliceKind::I => mb::SliceKind::I,
+                SliceKind::P => mb::SliceKind::P,
+                SliceKind::B => unreachable!(),
+            };
+            syntax::decode_mb_type(
+                d,
+                cx,
+                &MbContext {
+                    state: &self.state,
+                    cur: placeholder,
+                    addr,
+                    constrained_intra: self.params.constrained_intra,
+                },
+                mb_kind,
+            )
+            .ok_or_else(|| Error::Decode("invalid CABAC macroblock type".into()))?
         };
-        let ty = syntax::decode_mb_type(
-            d,
-            cx,
-            &MbContext {
-                state: &self.state,
-                cur: &placeholder,
-                addr,
-                constrained_intra: self.params.constrained_intra,
-            },
-            mb_kind,
-        )
-        .ok_or_else(|| Error::Decode("invalid CABAC macroblock type".into()))?;
         if ty == MbType::IPcm {
             return Err(Error::Decode(
                 "I_PCM macroblocks are not supported by CABAC picture decode".into(),
@@ -316,9 +404,43 @@ impl PictureDecoder {
             )?;
         }
         let mut sub_block_smaller_than_8x8 = false;
-        if let MbType::Inter(shape) = ty {
-            sub_block_smaller_than_8x8 =
-                decode_inter(d, cx, &self.state, addr, &mut info, shape, num_ref_idx_l0)?;
+        match ty {
+            MbType::Inter(shape) => {
+                sub_block_smaller_than_8x8 = decode_inter(
+                    d,
+                    cx,
+                    &self.state,
+                    addr,
+                    &mut info,
+                    shape,
+                    num_ref_idx_l0,
+                )?;
+            }
+            MbType::InterB { shape, lists } => {
+                sub_block_smaller_than_8x8 = decode_inter_b(
+                    d,
+                    cx,
+                    &self.state,
+                    addr,
+                    &mut info,
+                    shape,
+                    Some(lists),
+                    [num_ref_idx_l0, num_ref_idx_l1],
+                )?;
+            }
+            MbType::InterB8x8 => {
+                sub_block_smaller_than_8x8 = decode_inter_b(
+                    d,
+                    cx,
+                    &self.state,
+                    addr,
+                    &mut info,
+                    Partitioning::P8x8,
+                    None,
+                    [num_ref_idx_l0, num_ref_idx_l1],
+                )?;
+            }
+            _ => {}
         }
         if ty.has_coded_block_pattern() {
             let c = MbContext {
@@ -334,7 +456,10 @@ impl PictureDecoder {
         // Spec 7.3.5: `transform_size_8x8_flag` is absent whenever a
         // sub-partition is smaller than 8x8.
         if allow_8x8
-            && matches!(ty, MbType::Inter(_))
+            && matches!(
+                ty,
+                MbType::Inter(_) | MbType::InterB { .. } | MbType::InterB8x8
+            )
             && info.cbp_luma != 0
             && !sub_block_smaller_than_8x8
         {
@@ -372,12 +497,12 @@ impl PictureDecoder {
     }
 }
 
-fn skip_mv(state: &PictureState, addr: MbAddr) -> (i32, i32) {
+fn skip_mv(state: &PictureState, addr: MbAddr, placeholder: &MbInfo) -> (i32, i32) {
     // P_Skip predicts as one 16x16 partition, so its neighbour C is the
     // macroblock above and to the right, not a block inside the one above.
     // A skipped macroblock has no earlier partition of its own, and all
     // three neighbours of a 16x16 partition lie outside it.
-    let (a, b, c) = partition_neighbours(state, addr, &MbInfo::skipped(), 0, 0, 16);
+    let (a, b, c) = partition_neighbours(state, addr, placeholder, 0, 0, 0, 16);
     let n = &state.neighbours;
     inter::predict_skip_mv(a, b, c, n.mb_a(addr).is_some(), n.mb_b(addr).is_some())
 }
@@ -391,19 +516,31 @@ fn partition_neighbours(
     state: &PictureState,
     addr: MbAddr,
     cur: &MbInfo,
+    list: usize,
     x: usize,
     y: usize,
     width: usize,
 ) -> (inter::Neighbour, inter::Neighbour, inter::Neighbour) {
     let n = &state.neighbours;
     (
-        state.motion(n.luma_partition_neighbour(addr, x, y, -1, 0), addr, cur),
-        state.motion(n.luma_partition_neighbour(addr, x, y, 0, -1), addr, cur),
+        state.motion(
+            n.luma_partition_neighbour(addr, x, y, -1, 0),
+            addr,
+            cur,
+            list,
+        ),
+        state.motion(
+            n.luma_partition_neighbour(addr, x, y, 0, -1),
+            addr,
+            cur,
+            list,
+        ),
         state.motion(
             n.luma_partition_neighbour(addr, x, y, width as i32, -1)
                 .or_else(|| n.luma_partition_neighbour(addr, x, y, -1, -1)),
             addr,
             cur,
+            list,
         ),
     )
 }
@@ -515,10 +652,9 @@ fn decode_inter(
             any_smaller_than_8x8 |= *item != super::mb::SubMbType::S8x8;
         }
         if codes_ref_idx {
-            for (part_i, part) in shape.parts().iter().enumerate() {
-                let _ = part_i;
-                let ref_idx = decode_ref_idx(d, cx, state, addr, info, part.x, part.y);
-                info.fill_ref_idx(part.x, part.y, part.width, part.height, ref_idx);
+            for part in shape.parts() {
+                let ref_idx = decode_ref_idx(d, cx, state, addr, info, 0, part.x, part.y);
+                info.fill_ref_idx(0, part.x, part.y, part.width, part.height, ref_idx);
             }
         }
         for (part_i, part) in shape.parts().iter().enumerate() {
@@ -531,6 +667,7 @@ fn decode_inter(
                     state,
                     addr,
                     info,
+                    0,
                     x,
                     y,
                     child.width,
@@ -544,8 +681,8 @@ fn decode_inter(
 
     if codes_ref_idx {
         for part in shape.parts() {
-            let ref_idx = decode_ref_idx(d, cx, state, addr, info, part.x, part.y);
-            info.fill_ref_idx(part.x, part.y, part.width, part.height, ref_idx);
+            let ref_idx = decode_ref_idx(d, cx, state, addr, info, 0, part.x, part.y);
+            info.fill_ref_idx(0, part.x, part.y, part.width, part.height, ref_idx);
         }
     }
     for (part_i, part) in shape.parts().iter().enumerate() {
@@ -555,6 +692,7 @@ fn decode_inter(
             state,
             addr,
             info,
+            0,
             part.x,
             part.y,
             part.width,
@@ -565,13 +703,145 @@ fn decode_inter(
     Ok(false)
 }
 
-/// `ref_idx_l0` for the partition whose top-left corner is at (`x`, `y`).
+/// Decodes the motion syntax of a B macroblock. Spec 7.3.5.
+///
+/// `lists` is `Some` for `InterB` and `None` for `InterB8x8`, whose list
+/// usage comes from the four sub-partition types instead.
+#[allow(clippy::too_many_arguments)]
+fn decode_inter_b(
+    d: &mut ArithDecoder<'_>,
+    cx: &mut ContextState,
+    state: &PictureState,
+    addr: MbAddr,
+    info: &mut MbInfo,
+    shape: Partitioning,
+    lists: Option<[Lists; 2]>,
+    num_ref_idx: [usize; 2],
+) -> Result<bool, Error> {
+    if shape.has_sub_partitions() {
+        let mut sub = [BSubMbType::Inter {
+            shape: super::mb::SubMbType::S8x8,
+            lists: Lists::L0,
+        }; 4];
+        let mut any_smaller_than_8x8 = false;
+        for item in &mut sub {
+            *item = syntax::decode_b_sub_mb_type(d, cx)
+                .ok_or_else(|| Error::Decode("invalid CABAC sub macroblock type".into()))?;
+            match *item {
+                BSubMbType::Direct => {
+                    return Err(Error::Decode(
+                        "B direct prediction is not supported yet".into(),
+                    ))
+                }
+                BSubMbType::Inter {
+                    shape: sub_shape,
+                    ..
+                } => any_smaller_than_8x8 |= sub_shape != super::mb::SubMbType::S8x8,
+            }
+        }
+        let lists_of = |item: BSubMbType| match item {
+            BSubMbType::Direct => unreachable!("direct sub_mb_type was rejected"),
+            BSubMbType::Inter { lists, .. } => lists,
+        };
+        for (list, &num_active) in num_ref_idx.iter().enumerate() {
+            let codes_ref_idx = num_active > 1;
+            for (part_i, part) in shape.parts().iter().enumerate() {
+                if !lists_of(sub[part_i]).uses(list) {
+                    continue;
+                }
+                let ref_idx = if codes_ref_idx {
+                    decode_ref_idx(d, cx, state, addr, info, list, part.x, part.y)
+                } else {
+                    0
+                };
+                info.fill_ref_idx(list, part.x, part.y, part.width, part.height, ref_idx);
+            }
+        }
+        for list in 0..2 {
+            for (part_i, part) in shape.parts().iter().enumerate() {
+                if !lists_of(sub[part_i]).uses(list) {
+                    continue;
+                }
+                let child_shape = match sub[part_i] {
+                    BSubMbType::Direct => unreachable!("direct sub_mb_type was rejected"),
+                    BSubMbType::Inter { shape, .. } => shape,
+                };
+                for child in child_shape.parts() {
+                    let x = part.x + child.x;
+                    let y = part.y + child.y;
+                    decode_motion(
+                        d,
+                        cx,
+                        state,
+                        addr,
+                        info,
+                        list,
+                        x,
+                        y,
+                        child.width,
+                        child.height,
+                        inter::Partition::Other,
+                    );
+                }
+            }
+        }
+        return Ok(any_smaller_than_8x8);
+    }
+
+    let lists = lists.expect("non-8x8 B macroblock carries its lists");
+    let part_lists = |part_i: usize| {
+        if shape == Partitioning::P16x16 {
+            lists[0]
+        } else {
+            lists[part_i]
+        }
+    };
+    for (list, &num_active) in num_ref_idx.iter().enumerate() {
+        let codes_ref_idx = num_active > 1;
+        for (part_i, part) in shape.parts().iter().enumerate() {
+            if !part_lists(part_i).uses(list) {
+                continue;
+            }
+            let ref_idx = if codes_ref_idx {
+                decode_ref_idx(d, cx, state, addr, info, list, part.x, part.y)
+            } else {
+                0
+            };
+            info.fill_ref_idx(list, part.x, part.y, part.width, part.height, ref_idx);
+        }
+    }
+    for list in 0..2 {
+        for (part_i, part) in shape.parts().iter().enumerate() {
+            if !part_lists(part_i).uses(list) {
+                continue;
+            }
+            decode_motion(
+                d,
+                cx,
+                state,
+                addr,
+                info,
+                list,
+                part.x,
+                part.y,
+                part.width,
+                part.height,
+                shape.mv_prediction(part_i),
+            );
+        }
+    }
+    Ok(false)
+}
+
+/// `ref_idx` for the partition whose top-left corner is at (`x`, `y`).
+#[allow(clippy::too_many_arguments)]
 fn decode_ref_idx(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
     state: &PictureState,
     addr: MbAddr,
     info: &MbInfo,
+    list: usize,
     x: usize,
     y: usize,
 ) -> i8 {
@@ -581,7 +851,13 @@ fn decode_ref_idx(
         addr,
         constrained_intra: false,
     };
-    syntax::decode_ref_idx(d, cx, &c, super::neighbour::luma_4x4_index(x, y)) as i8
+    syntax::decode_ref_idx(
+        d,
+        cx,
+        &c,
+        list,
+        super::neighbour::luma_4x4_index(x, y),
+    ) as i8
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,6 +867,7 @@ fn decode_motion(
     state: &PictureState,
     addr: MbAddr,
     info: &mut MbInfo,
+    list: usize,
     x: usize,
     y: usize,
     width: usize,
@@ -598,9 +875,9 @@ fn decode_motion(
     partition: inter::Partition,
 ) {
     let blk = super::neighbour::luma_4x4_index(x, y);
-    // Whatever `ref_idx_l0` decoding left here, which is 0 when the syntax
+    // Whatever `ref_idx` decoding left here, which is 0 when the syntax
     // element was absent.
-    let ref_idx = info.ref_idx_of_block(blk);
+    let ref_idx = info.ref_idx_of_block(list, blk);
     let c = MbContext {
         state,
         cur: info,
@@ -608,17 +885,17 @@ fn decode_motion(
         constrained_intra: false,
     };
     let mvd = [
-        syntax::decode_mvd(d, cx, &c, blk, 0) as i16,
-        syntax::decode_mvd(d, cx, &c, blk, 1) as i16,
+        syntax::decode_mvd(d, cx, &c, list, blk, 0) as i16,
+        syntax::decode_mvd(d, cx, &c, list, blk, 1) as i16,
     ];
-    let (a, b, c_mv) = partition_neighbours(state, addr, info, x, y, width);
+    let (a, b, c_mv) = partition_neighbours(state, addr, info, list, x, y, width);
     let pred = inter::predict_mv(a, b, c_mv, ref_idx, partition);
     let mv = [
         pred.0.saturating_add(i32::from(mvd[0])) as i16,
         pred.1.saturating_add(i32::from(mvd[1])) as i16,
     ];
-    info.fill_mvd(x, y, width, height, mvd);
-    info.fill_motion(x, y, width, height, mv);
+    info.fill_mvd(list, x, y, width, height, mvd);
+    info.fill_motion(list, x, y, width, height, mv);
 }
 
 fn decode_residual(

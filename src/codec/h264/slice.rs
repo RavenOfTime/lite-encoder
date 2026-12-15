@@ -48,6 +48,9 @@ pub struct SliceInfo {
     /// there is more than one to choose between, so getting this wrong
     /// desynchronises CABAC at the first inter macroblock.
     pub num_ref_idx_l0: usize,
+    /// How many entries reference list 1 has for a B slice; zero for P and I
+    /// slices.
+    pub num_ref_idx_l1: usize,
 }
 
 /// Per-slice control of the in-loop deblocking filter, from spec 7.4.3.
@@ -90,6 +93,7 @@ pub struct PictureConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceKind {
     P,
+    B,
     I,
 }
 
@@ -105,9 +109,9 @@ pub struct CabacSlice {
     /// header stays `Copy` while still updating when a new PPS arrives with
     /// the same picture size.
     pub scaling: ScalingLists,
-    /// Short-term `ref_pic_list_modification` commands for list 0. Empty when
-    /// the slice uses the default descending-`PicNum` order.
-    pub list_mods: Vec<RefListMod>,
+    /// Short-term `ref_pic_list_modification` commands per list. Empty when
+    /// the slice uses the default order for that list.
+    pub list_mods: [Vec<RefListMod>; 2],
     /// Explicit weighted prediction for this slice, by `ref_idx_l0`.
     /// `None` when the slice sent no weight table.
     pub weights: Option<WeightTable>,
@@ -155,12 +159,15 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
 
     let kind = match header_data.slice_type.family {
         SliceFamily::P => SliceKind::P,
+        SliceFamily::B => SliceKind::B,
         SliceFamily::I => SliceKind::I,
-        SliceFamily::B => return Err(decode("B slices are outside decoder scope")),
         SliceFamily::SP | SliceFamily::SI => {
             return Err(decode("SP/SI slices are outside decoder scope"))
         }
     };
+    if kind == SliceKind::B && pps.weighted_bipred_idc == 2 {
+        return Err(decode("implicit B weights are not supported yet"));
+    }
     let order = order_info(&header_data, sps, header)?;
     let weights = weight_table(header_data.pred_weight_table.as_ref())?;
     if header_data.redundant_pic_cnt.is_some_and(|count| count > 0) {
@@ -179,7 +186,23 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
         None => pps.num_ref_idx_l0_default_active_minus1,
     } as usize
         + 1;
-    let list_mods = short_term_list_mods(&header_data.ref_pic_list_modification, num_ref_idx_l0)?;
+    let num_ref_idx_l1 = match kind {
+        SliceKind::B => {
+            (match header_data.num_ref_idx_active {
+                Some(NumRefIdxActive::B {
+                    num_ref_idx_l1_active_minus1,
+                    ..
+                }) => num_ref_idx_l1_active_minus1,
+                _ => pps.num_ref_idx_l1_default_active_minus1,
+            }) as usize
+                + 1
+        }
+        SliceKind::P | SliceKind::I => 0,
+    };
+    let list_mods = short_term_list_mods(
+        &header_data.ref_pic_list_modification,
+        [num_ref_idx_l0, num_ref_idx_l1],
+    )?;
     let marking = ref_marking(&header_data.dec_ref_pic_marking)?;
     let slice_qp = (26 + pps.pic_init_qp_minus26 + header_data.slice_qp_delta)
         .try_into()
@@ -239,6 +262,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
                 .is_some_and(|extra| extra.transform_8x8_mode_flag),
             deblocking,
             num_ref_idx_l0,
+            num_ref_idx_l1,
         },
         scaling: scaling_lists(sps, pps),
         list_mods,
@@ -448,31 +472,47 @@ fn skip_cabac_alignment(rbsp: &[u8], header_end: usize) -> Result<usize, Error> 
     Ok(header_end + padding)
 }
 
-/// Collects short-term L0 modifications; rejects long-term reordering and
-/// command counts that overrun list 0.
+/// Collects short-term modifications for both lists; rejects long-term
+/// reordering and command counts that overrun either list.
 fn short_term_list_mods(
     mods: &Option<RefPicListModifications>,
-    num_ref_idx_l0: usize,
-) -> Result<Vec<RefListMod>, Error> {
-    let commands = match mods {
+    num_active: [usize; 2],
+) -> Result<[Vec<RefListMod>; 2], Error> {
+    let (commands_l0, commands_l1): (
+        &[ModificationOfPicNums],
+        &[ModificationOfPicNums],
+    ) = match mods {
         Some(RefPicListModifications::P {
             ref_pic_list_modification_l0,
-        }) => ref_pic_list_modification_l0.as_slice(),
-        Some(RefPicListModifications::B { .. }) => {
-            return Err(decode(
-                "B-slice ref_pic_list_modification is outside decoder scope",
-            ))
-        }
-        Some(RefPicListModifications::I) | None => return Ok(Vec::new()),
+        }) => (ref_pic_list_modification_l0.as_slice(), &[]),
+        Some(RefPicListModifications::B {
+            ref_pic_list_modification_l0,
+            ref_pic_list_modification_l1,
+        }) => (
+            ref_pic_list_modification_l0.as_slice(),
+            ref_pic_list_modification_l1.as_slice(),
+        ),
+        Some(RefPicListModifications::I) | None => (&[], &[]),
     };
+    Ok([
+        short_term_list(commands_l0, num_active[0])?,
+        short_term_list(commands_l1, num_active[1])?,
+    ])
+}
+
+fn short_term_list(
+    commands: &[ModificationOfPicNums],
+    num_active: usize,
+) -> Result<Vec<RefListMod>, Error> {
     // Spec 7.4.3.1: the number of reordering commands may not exceed
-    // num_ref_idx_l0_active_minus1 + 1, because 8.2.4.3.1 places command i at
-    // index i of a list that is only that long. The bound is a conformance
-    // requirement, so a corrupt or hostile stream can break it; reject the
-    // slice here rather than let the reorder run off the end of the list.
-    if commands.len() > num_ref_idx_l0 {
+    // num_ref_idx_active_minus1 + 1 for the list, because 8.2.4.3.1 places
+    // command i at index i of a list that is only that long. The bound is a
+    // conformance requirement, so a corrupt or hostile stream can break it;
+    // reject the slice here rather than let the reorder run off the end of
+    // the list.
+    if commands.len() > num_active {
         return Err(decode(format!(
-            "ref_pic_list_modification carries {} commands for {num_ref_idx_l0} active reference indices",
+            "ref_pic_list_modification carries {} commands for {num_active} active reference indices",
             commands.len()
         )));
     }
@@ -586,8 +626,9 @@ fn ref_marking(marking: &Option<DecRefPicMarking>) -> Result<RefMarking, Error> 
                     "IDR long_term_reference_flag is outside decoder scope",
                 ));
             }
-            // `no_output_of_prior_pics_flag` is a no-op here: there are no B
-            // slices and therefore no delayed pictures waiting to be output.
+            // `no_output_of_prior_pics_flag` is not acted on: the output
+            // queue releases any held pictures in display order at the start
+            // of the new sequence.
             RefMarking::Idr
         }
         Some(DecRefPicMarking::Adaptive(ops)) => {
@@ -781,7 +822,7 @@ mod tests {
 
         let nal = [0x21, 0xe2, 0x27, 0x23, 0x5f, 0xff];
         let slice = parse_cabac(&ctx, &nal).expect("parse");
-        assert_eq!(slice.list_mods, [RefListMod::Subtract(0)]);
+        assert_eq!(slice.list_mods, [vec![RefListMod::Subtract(0)], vec![]]);
         assert_eq!(slice.marking, RefMarking::SlidingWindow);
     }
 
@@ -823,7 +864,7 @@ mod tests {
         let modified = Some(RefPicListModifications::P {
             ref_pic_list_modification_l0: vec![ModificationOfPicNums::LongTermRef(0)],
         });
-        let err = short_term_list_mods(&modified, 1).unwrap_err();
+        let err = short_term_list_mods(&modified, [1, 0]).unwrap_err();
         assert!(err.to_string().contains("long-term"));
     }
 
@@ -835,14 +876,14 @@ mod tests {
                 ModificationOfPicNums::Subtract(0),
             ],
         });
-        let err = short_term_list_mods(&modified, 1).unwrap_err();
+        let err = short_term_list_mods(&modified, [1, 0]).unwrap_err();
         assert!(
             err.to_string()
                 .contains("carries 2 commands for 1 active reference indices"),
             "{err}"
         );
         // The same commands are legal once list 0 is long enough to hold them.
-        assert_eq!(short_term_list_mods(&modified, 2).unwrap().len(), 2);
+        assert_eq!(short_term_list_mods(&modified, [2, 0]).unwrap()[0].len(), 2);
     }
 
     fn pred_weight(weight: i32, offset: i32) -> PredWeight {

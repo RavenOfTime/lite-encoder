@@ -10,6 +10,8 @@
 //! half-implemented. Refusing them outright removes a large share of the
 //! spec's complexity, because interlacing in particular infects reference
 //! handling, deblocking and motion-vector prediction everywhere it is allowed.
+//! B slices with coded motion are decoded; direct prediction and implicit B
+//! weights are rejected with clear errors instead of being half-implemented.
 //!
 //! # What we do not write ourselves
 //!

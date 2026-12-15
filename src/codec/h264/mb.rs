@@ -9,9 +9,9 @@
 //!
 //! # Scope
 //!
-//! I and P slices. B slices need a second reference list, bi-prediction, the
-//! direct modes and their own `mb_type` table; the cameras in scope do not
-//! emit them, and half-supporting them would be worse than refusing them.
+//! I, P and B slices with coded motion. B slices' direct prediction is still
+//! refused at decode time; their reference lists, block types and bi-prediction
+//! are handled here.
 //!
 //! Coded block patterns are the CABAC form throughout: four luma bits and a
 //! two-valued chroma field, exactly as coded. CAVLC would need the mapping in
@@ -20,11 +20,31 @@
 
 use super::intra::Intra16x16Mode;
 
-/// The slice types in scope. Spec table 7-6, minus B, SI and SP.
+/// The slice types in scope. Spec table 7-6, minus SI and SP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceKind {
     I,
     P,
+    B,
+}
+
+/// Which reference lists a B-slice block predicts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lists {
+    L0,
+    L1,
+    Both,
+}
+
+impl Lists {
+    /// Whether this block predicts from `list` (0 or 1).
+    pub fn uses(self, list: usize) -> bool {
+        match self {
+            Lists::L0 => list == 0,
+            Lists::L1 => list == 1,
+            Lists::Both => list < 2,
+        }
+    }
 }
 
 /// What a macroblock is, once `mb_type` has been decoded.
@@ -47,6 +67,12 @@ pub enum MbType {
     IPcm,
     /// A P macroblock with coded motion vectors.
     Inter(Partitioning),
+    /// A B macroblock with coded motion vectors. For a 16x16 block only
+    /// `lists[0]` means anything, and `lists[1]` repeats it; for split
+    /// shapes each entry belongs to its partition in order.
+    InterB { shape: Partitioning, lists: [Lists; 2] },
+    /// `B_8x8`: four 8x8 partitions, each with its own [`BSubMbType`].
+    InterB8x8,
     /// `P_Skip`: no residual, no coded vector, motion inferred from
     /// neighbours. The overwhelming majority of macroblocks in surveillance
     /// footage, where most of the frame does not move.
@@ -72,7 +98,13 @@ impl MbType {
     /// residual at all, so for those the element is absent from the bitstream
     /// entirely — not present-but-zero.
     pub fn has_coded_block_pattern(self) -> bool {
-        matches!(self, MbType::IntraNxN | MbType::Inter(_))
+        matches!(
+            self,
+            MbType::IntraNxN
+                | MbType::Inter(_)
+                | MbType::InterB { .. }
+                | MbType::InterB8x8
+        )
     }
 }
 
@@ -96,6 +128,23 @@ pub enum SubMbType {
     S8x4,
     S4x8,
     S4x4,
+}
+
+/// A B macroblock type, including direct prediction which the decoder refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BMbType {
+    /// `B_Direct_16x16`, not supported by this decoder yet.
+    Direct,
+    Mb(MbType),
+}
+
+/// How one 8x8 partition of a `B_8x8` macroblock is divided, with the lists
+/// it uses. Spec table 7-18.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BSubMbType {
+    /// `B_Direct_8x8`, not supported by this decoder yet.
+    Direct,
+    Inter { shape: SubMbType, lists: Lists },
 }
 
 /// One rectangle of a macroblock, in luma samples relative to its top-left
@@ -203,7 +252,69 @@ pub fn mb_type(slice: SliceKind, value: u32) -> Option<MbType> {
             4 => Some(MbType::Inter(Partitioning::P8x8Ref0)),
             _ => intra_mb_type(value - 5),
         },
+        SliceKind::B => match b_mb_type(value)? {
+            BMbType::Direct => None,
+            BMbType::Mb(ty) => Some(ty),
+        },
     }
+}
+
+/// Spec table 7-14: `mb_type` in a B slice.
+///
+/// Value 0 is direct prediction, returned separately because the decoder
+/// refuses it with its own message.
+pub fn b_mb_type(value: u32) -> Option<BMbType> {
+    use Lists::{Both, L0, L1};
+    let (shape, lists): (Partitioning, [Lists; 2]) = match value {
+        0 => return Some(BMbType::Direct),
+        1 => (Partitioning::P16x16, [L0, L0]),
+        2 => (Partitioning::P16x16, [L1, L1]),
+        3 => (Partitioning::P16x16, [Both, Both]),
+        4 => (Partitioning::P16x8, [L0, L0]),
+        5 => (Partitioning::P8x16, [L0, L0]),
+        6 => (Partitioning::P16x8, [L1, L1]),
+        7 => (Partitioning::P8x16, [L1, L1]),
+        8 => (Partitioning::P16x8, [L0, L1]),
+        9 => (Partitioning::P8x16, [L0, L1]),
+        10 => (Partitioning::P16x8, [L1, L0]),
+        11 => (Partitioning::P8x16, [L1, L0]),
+        12 => (Partitioning::P16x8, [L0, Both]),
+        13 => (Partitioning::P8x16, [L0, Both]),
+        14 => (Partitioning::P16x8, [L1, Both]),
+        15 => (Partitioning::P8x16, [L1, Both]),
+        16 => (Partitioning::P16x8, [Both, L0]),
+        17 => (Partitioning::P8x16, [Both, L0]),
+        18 => (Partitioning::P16x8, [Both, L1]),
+        19 => (Partitioning::P8x16, [Both, L1]),
+        20 => (Partitioning::P16x8, [Both, Both]),
+        21 => (Partitioning::P8x16, [Both, Both]),
+        22 => return Some(BMbType::Mb(MbType::InterB8x8)),
+        _ => return intra_mb_type(value - 23).map(BMbType::Mb),
+    };
+    Some(BMbType::Mb(MbType::InterB { shape, lists }))
+}
+
+/// Spec table 7-18: `sub_mb_type` in a B slice. Value 0 is direct.
+pub fn b_sub_mb_type(value: u32) -> Option<BSubMbType> {
+    use Lists::{Both, L0, L1};
+    use SubMbType::{S4x4, S4x8, S8x4, S8x8};
+    let (shape, lists) = match value {
+        0 => return Some(BSubMbType::Direct),
+        1 => (S8x8, L0),
+        2 => (S8x8, L1),
+        3 => (S8x8, Both),
+        4 => (S8x4, L0),
+        5 => (S4x8, L0),
+        6 => (S8x4, L1),
+        7 => (S4x8, L1),
+        8 => (S8x4, Both),
+        9 => (S4x8, Both),
+        10 => (S4x4, L0),
+        11 => (S4x4, L1),
+        12 => (S4x4, Both),
+        _ => return None,
+    };
+    Some(BSubMbType::Inter { shape, lists })
 }
 
 /// Spec table 7-11: the 26 I macroblock types.

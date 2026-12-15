@@ -1,12 +1,12 @@
 //! Inter prediction: motion compensation and motion vector prediction.
 //!
-//! Spec 8.4. Scope here follows what the streams in scope emit: P slices
-//! only, single- and multi-reference prediction, and explicit P-slice weighted
-//! prediction. That removes bi-prediction, the implicit weighting mode, and
-//! B-slice direct-mode derivation entirely — see the project notes for the
-//! measurement. What remains is the interpolation filters, the median motion
-//! vector predictor, and the single-reference scaling applied after motion
-//! compensation.
+//! Spec 8.4. Scope here follows what the streams in scope emit: P and B
+//! slices, single- and multi-reference prediction, explicit P-slice weighted
+//! prediction, and bi-prediction by averaging list predictions. That removes
+//! the implicit weighting mode and B-slice direct-mode derivation — see the
+//! project notes for the measurement. What remains is the interpolation
+//! filters, the median motion vector predictor, and the weighting applied
+//! after motion compensation.
 //!
 //! # Why the filters look expensive
 //!
@@ -102,6 +102,15 @@ impl Plane<'_> {
 #[inline]
 fn clip1(v: i32) -> u8 {
     v.clamp(0, 255) as u8
+}
+
+/// Averages two predictions sample by sample into `a`, rounding halves up.
+/// Spec 8.4.2.3.1. Both must have the same length.
+pub fn average(a: &mut [u8], b: &[u8]) {
+    debug_assert_eq!(a.len(), b.len());
+    for (sample, &other) in a.iter_mut().zip(b.iter()) {
+        *sample = ((u16::from(*sample) + u16::from(other) + 1) >> 1) as u8;
+    }
 }
 
 /// The six-tap filter `(1, -5, 20, 20, -5, 1)`, unrounded and unshifted.
@@ -616,6 +625,14 @@ mod tests {
             height: h,
             stride: w,
         }
+    }
+
+    #[test]
+    fn averaging_rounds_up_at_the_half() {
+        let mut a = [0u8, 1, 2, 127, 128, 254, 255, 10];
+        let b = [0u8, 1, 3, 128, 129, 255, 255, 20];
+        average(&mut a, &b);
+        assert_eq!(a, [0, 1, 3, 128, 129, 255, 255, 15]);
     }
 
     #[test]

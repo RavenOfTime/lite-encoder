@@ -32,6 +32,7 @@
 //! parameters here rather than assumed zero.
 
 use super::deblock_tables::{ALPHA, BETA, TC0};
+use super::state::NO_REF;
 
 /// Filter thresholds for one edge. Spec 8.7.2.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,12 +76,18 @@ pub struct EdgeBlock {
     pub intra: bool,
     /// Whether the block has any non-zero transform coefficients.
     pub has_coeffs: bool,
-    /// Motion vector, quarter-sample units. Ignored when `intra`.
-    pub mv: (i32, i32),
-    /// Reference picture position in the buffer, or -1 when intra. The
-    /// comparison is between pictures, because two indices can name the same
-    /// one. Spec 8.7.2.1.
-    pub ref_pic: i8,
+    /// Motion vectors per list, quarter-sample units. Ignored when `intra`.
+    pub mv: [(i32, i32); 2],
+    /// Reference picture positions in the buffer per list, or [`NO_REF`] when
+    /// that list is unused or the block is intra. The comparison is between
+    /// pictures, because two indices can name the same one. Spec 8.7.2.1.
+    pub ref_pic: [i8; 2],
+}
+
+/// Whether either motion-vector component differs by a full sample or more.
+#[inline]
+fn far(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.0 - b.0).abs() >= 4 || (a.1 - b.1).abs() >= 4
 }
 
 /// Derive the boundary strength for one edge. Spec 8.7.2.1.
@@ -102,10 +109,32 @@ pub fn boundary_strength(p: EdgeBlock, q: EdgeBlock, macroblock_edge: bool) -> u
     // Both sides are inter coded with no residual, so the only thing that can
     // create a seam is a motion discontinuity. One full sample of difference
     // is the spec's threshold, and motion vectors are in quarter samples.
-    if p.ref_pic != q.ref_pic || (p.mv.0 - q.mv.0).abs() >= 4 || (p.mv.1 - q.mv.1).abs() >= 4 {
+    // The common P case: list 1 is unused on both sides, so this is the
+    // single reference-and-vector comparison.
+    if p.ref_pic[1] == NO_REF && q.ref_pic[1] == NO_REF {
+        return u8::from(p.ref_pic[0] != q.ref_pic[0] || far(p.mv[0], q.mv[0]));
+    }
+    let same_pair = (p.ref_pic[0] == q.ref_pic[0] && p.ref_pic[1] == q.ref_pic[1])
+        || (p.ref_pic[0] == q.ref_pic[1] && p.ref_pic[1] == q.ref_pic[0]);
+    if !same_pair {
         return 1;
     }
-    0
+    if p.ref_pic[0] != p.ref_pic[1] {
+        // Each list of p is matched with the list of q that names the same
+        // picture, since list numbering carries no meaning across a seam.
+        let q_for_p0 = if q.ref_pic[0] == p.ref_pic[0] { 0 } else { 1 };
+        let q_for_p1 = if q.ref_pic[0] == p.ref_pic[1] { 0 } else { 1 };
+        if far(p.mv[0], q.mv[q_for_p0]) || far(p.mv[1], q.mv[q_for_p1]) {
+            return 1;
+        }
+        return 0;
+    }
+    // Both vectors of p use the same picture. A swap of the two vectors
+    // between the sides is still the same motion, so either pairing being
+    // near is enough.
+    let straight = !far(p.mv[0], q.mv[0]) && !far(p.mv[1], q.mv[1]);
+    let crossed = !far(p.mv[0], q.mv[1]) && !far(p.mv[1], q.mv[0]);
+    u8::from(!(straight || crossed))
 }
 
 #[inline]
@@ -387,14 +416,14 @@ mod tests {
         let intra = EdgeBlock {
             intra: true,
             has_coeffs: false,
-            mv: (0, 0),
-            ref_pic: -1,
+            mv: [(0, 0); 2],
+            ref_pic: [NO_REF; 2],
         };
         let inter = EdgeBlock {
             intra: false,
             has_coeffs: false,
-            mv: (0, 0),
-            ref_pic: 0,
+            mv: [(0, 0); 2],
+            ref_pic: [0, NO_REF],
         };
         assert_eq!(boundary_strength(intra, inter, true), 4);
         assert_eq!(boundary_strength(inter, intra, true), 4);
@@ -407,14 +436,14 @@ mod tests {
         let coded = EdgeBlock {
             intra: false,
             has_coeffs: true,
-            mv: (0, 0),
-            ref_pic: 0,
+            mv: [(0, 0); 2],
+            ref_pic: [0, NO_REF],
         };
         let clean = EdgeBlock {
             intra: false,
             has_coeffs: false,
-            mv: (0, 0),
-            ref_pic: 0,
+            mv: [(0, 0); 2],
+            ref_pic: [0, NO_REF],
         };
         assert_eq!(boundary_strength(coded, clean, false), 2);
         assert_eq!(boundary_strength(clean, coded, false), 2);
@@ -425,29 +454,96 @@ mod tests {
         let base = EdgeBlock {
             intra: false,
             has_coeffs: false,
-            mv: (0, 0),
-            ref_pic: 0,
+            mv: [(0, 0); 2],
+            ref_pic: [0, NO_REF],
         };
 
         // Identical motion, nothing to smooth.
         assert_eq!(boundary_strength(base, base, false), 0);
 
         // Three quarter-samples apart is below the one-sample threshold.
-        let near = EdgeBlock { mv: (3, 0), ..base };
+        let near = EdgeBlock {
+            mv: [(3, 0), (0, 0)],
+            ..base
+        };
         assert_eq!(boundary_strength(base, near, false), 0);
 
         // Exactly one full sample apart does trigger it.
-        let far = EdgeBlock { mv: (4, 0), ..base };
+        let far = EdgeBlock {
+            mv: [(4, 0), (0, 0)],
+            ..base
+        };
         assert_eq!(boundary_strength(base, far, false), 1);
         let far_y = EdgeBlock {
-            mv: (0, -4),
+            mv: [(0, -4), (0, 0)],
             ..base
         };
         assert_eq!(boundary_strength(base, far_y, false), 1);
 
         // Different reference pictures, regardless of vector similarity.
-        let other_ref = EdgeBlock { ref_pic: 1, ..base };
+        let other_ref = EdgeBlock {
+            ref_pic: [1, NO_REF],
+            ..base
+        };
         assert_eq!(boundary_strength(base, other_ref, false), 1);
+    }
+
+    /// A block that uses list 0 on one side and list 1 on the other with the
+    /// same picture and vector has no discontinuity: only the pictures matter.
+    #[test]
+    fn a_list_zero_against_a_list_one_with_the_same_picture_is_not_filtered() {
+        let p = EdgeBlock {
+            intra: false,
+            has_coeffs: false,
+            mv: [(8, 4), (0, 0)],
+            ref_pic: [2, NO_REF],
+        };
+        let q = EdgeBlock {
+            intra: false,
+            has_coeffs: false,
+            mv: [(0, 0), (8, 4)],
+            ref_pic: [NO_REF, 2],
+        };
+        assert_eq!(boundary_strength(p, q, false), 0);
+    }
+
+    /// When both sides use the same picture twice, the two vectors can be
+    /// matched straight or crossed; if the crossed match is near, the edge is
+    /// smooth even when both straight matches are far.
+    #[test]
+    fn crossed_vectors_on_the_same_picture_are_near() {
+        let p = EdgeBlock {
+            intra: false,
+            has_coeffs: false,
+            mv: [(0, 0), (8, 0)],
+            ref_pic: [3, 3],
+        };
+        let q = EdgeBlock {
+            intra: false,
+            has_coeffs: false,
+            mv: [(8, 0), (0, 0)],
+            ref_pic: [3, 3],
+        };
+        assert_eq!(boundary_strength(p, q, false), 0);
+    }
+
+    /// One vector against two is not the same pair of pictures, so the edge
+    /// is filtered regardless of the vectors.
+    #[test]
+    fn one_vector_against_two_is_filtered() {
+        let p = EdgeBlock {
+            intra: false,
+            has_coeffs: false,
+            mv: [(0, 0), (0, 0)],
+            ref_pic: [3, NO_REF],
+        };
+        let q = EdgeBlock {
+            intra: false,
+            has_coeffs: false,
+            mv: [(0, 0), (0, 0)],
+            ref_pic: [3, 3],
+        };
+        assert_eq!(boundary_strength(p, q, false), 1);
     }
 
     // -- Filtering --------------------------------------------------------

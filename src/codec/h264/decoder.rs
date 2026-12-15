@@ -168,6 +168,7 @@ impl Frontend {
 
         let poc = self.poc_state.next(&order);
         let mut picture = PictureDecoder::with_resources(config, dpb, buffer, state);
+        picture.set_curr_poc(poc.decoding);
         for (slice_id, slice) in slices.iter().enumerate() {
             picture.decode_slice(slice, slice_id as u32)?;
         }

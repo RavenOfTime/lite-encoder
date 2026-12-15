@@ -41,7 +41,7 @@ fn weighted_fixture_carries_weights_and_repeated_references() {
         if slice.info.kind == SliceKind::P && slice.weights.is_some() {
             saw_weights = true;
         }
-        if !slice.list_mods.is_empty() {
+        if !slice.list_mods[0].is_empty() {
             saw_list_mod = true;
         }
     }

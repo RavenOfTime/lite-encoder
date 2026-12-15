@@ -3,12 +3,13 @@
 //! # Why this is small
 //!
 //! The decoded picture buffer is one of the more intricate parts of H.264 in
-//! general, and almost none of that intricacy is reachable here. Without B
-//! frames there is no reordering, so output order is decode order and picture
-//! order counts never have to be computed. Without long-term references there
-//! is no adaptive marking to track. What remains is a short queue of recent
-//! pictures, ordered so that reference index 0 means "the most recent one",
-//! and a rule for dropping the oldest when it fills.
+//! general, and almost none of that intricacy is reachable here. Picture
+//! order counts are computed in [`super::poc`], so B-slice reference lists
+//! can be ordered by display position, but long-term references and adaptive
+//! marking beyond the short-term MMCO subset are still rejected. What remains
+//! is a short queue of recent reference pictures, ordered so that reference
+//! index 0 means "the most recent one", and a rule for dropping the oldest
+//! when it fills.
 //!
 //! Refusing the rest is deliberate. A decoder that half-implements reference
 //! reordering does not fail on the stream that uses it; it silently predicts
@@ -37,7 +38,7 @@ pub struct Picture {
     /// `frame_num` from the slice header, which is what reference lists are
     /// ordered by.
     pub frame_num: u16,
-    /// The picture order count used for display order.
+    /// The picture order count used to order reference lists and output.
     pub poc: i64,
 }
 
@@ -309,6 +310,61 @@ impl Dpb {
         mods: &[RefListMod],
         num_active: usize,
     ) -> Result<Vec<&Picture>, crate::Error> {
+        let initial = self.refs.iter().collect();
+        self.reorder_list(initial, curr_pic_num, mods, num_active)
+    }
+
+    /// Builds both reference lists for a B slice (spec 8.2.4.2.3).
+    ///
+    /// List 0 starts with pictures below `curr_poc`, highest first, then those
+    /// above it, lowest first. List 1 reverses that: above first in increasing
+    /// order, then below in decreasing order. A picture with the same POC as
+    /// the current one belongs with the later group rather than being dropped.
+    pub fn b_lists(
+        &self,
+        curr_pic_num: u16,
+        curr_poc: i64,
+        mods: [&[RefListMod]; 2],
+        num_active: [usize; 2],
+    ) -> Result<[Vec<&Picture>; 2], crate::Error> {
+        let mut list0: Vec<&Picture> = self.refs.iter().filter(|p| p.poc < curr_poc).collect();
+        list0.sort_by_key(|p| std::cmp::Reverse(p.poc));
+        let mut later: Vec<&Picture> = self.refs.iter().filter(|p| p.poc >= curr_poc).collect();
+        later.sort_by_key(|p| p.poc);
+        list0.extend(later);
+
+        let mut list1: Vec<&Picture> = self.refs.iter().filter(|p| p.poc > curr_poc).collect();
+        list1.sort_by_key(|p| p.poc);
+        let mut earlier: Vec<&Picture> = self.refs.iter().filter(|p| p.poc <= curr_poc).collect();
+        earlier.sort_by_key(|p| std::cmp::Reverse(p.poc));
+        list1.extend(earlier);
+
+        // Spec 8.2.4.2.3: swap the first two entries of list 1 on the full
+        // list when it matches list 0, before modification or truncation.
+        if list1.len() > 1
+            && list1.len() == list0.len()
+            && list0
+                .iter()
+                .zip(list1.iter())
+                .all(|(a, b)| std::ptr::eq(*a, *b))
+        {
+            list1.swap(0, 1);
+        }
+
+        let list0 = self.reorder_list(list0, curr_pic_num, mods[0], num_active[0])?;
+        let list1 = self.reorder_list(list1, curr_pic_num, mods[1], num_active[1])?;
+        Ok([list0, list1])
+    }
+
+    /// Applies short-term list modifications and cuts an initial list to
+    /// `num_active` entries, as spec 8.2.4.3.1 prescribes.
+    fn reorder_list<'a>(
+        &'a self,
+        initial: Vec<&'a Picture>,
+        curr_pic_num: u16,
+        mods: &[RefListMod],
+        num_active: usize,
+    ) -> Result<Vec<&'a Picture>, crate::Error> {
         let num_active = num_active.max(1);
         // Spec 7.4.3.1 bounds the command count by num_ref_idx_l0_active_minus1
         // + 1, because 8.2.4.3.1 below writes command i at index i. The slice
@@ -320,7 +376,7 @@ impl Dpb {
                 mods.len()
             )));
         }
-        let mut list: Vec<Option<&Picture>> = self.refs.iter().map(Some).collect();
+        let mut list: Vec<Option<&Picture>> = initial.into_iter().map(Some).collect();
         list.resize(num_active + 1, None);
 
         if !mods.is_empty() {
@@ -522,6 +578,12 @@ mod tests {
         p
     }
 
+    fn picture_at(frame_num: u16, poc: i64) -> Picture {
+        let mut p = picture_numbered(frame_num);
+        p.poc = poc;
+        p
+    }
+
     #[test]
     fn a_new_picture_is_sized_in_whole_macroblocks_and_is_grey() {
         let p = Picture::new(4, 3);
@@ -631,6 +693,67 @@ mod tests {
         assert_eq!(
             list.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
             vec![2, 3, 1]
+        );
+    }
+
+    #[test]
+    fn b_lists_order_by_picture_order_count() {
+        let mut dpb = Dpb::new(4, 16);
+        // Pushed oldest first: frame 1 has the smallest POC, frame 2 the
+        // largest and frame 3 lies between 0 and the current POC 7.
+        let _ = dpb.push(picture_at(1, 0));
+        let _ = dpb.push(picture_at(2, 10));
+        let _ = dpb.push(picture_at(3, 5));
+        let [list0, list1] = dpb
+            .b_lists(4, 7, [&[], &[]], [3, 3])
+            .expect("b lists");
+        assert_eq!(
+            list0.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
+            vec![3, 1, 2],
+            "below descending, then above ascending"
+        );
+        assert_eq!(
+            list1.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
+            vec![2, 3, 1],
+            "above ascending, then below descending"
+        );
+    }
+
+    /// The list 1 swap runs on the full lists before cutting: with one active
+    /// entry, list 1 still starts at the second picture of the full list.
+    #[test]
+    fn b_list_one_swaps_before_cutting_to_the_active_count() {
+        let mut dpb = Dpb::new(4, 16);
+        let _ = dpb.push(picture_at(1, 0));
+        let _ = dpb.push(picture_at(2, 5));
+        let _ = dpb.push(picture_at(3, 10));
+        let [_, list1] = dpb
+            .b_lists(4, 20, [&[], &[]], [1, 1])
+            .expect("b lists");
+        assert_eq!(
+            list1.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
+            vec![2],
+            "the full-list swap moves the second picture to the front"
+        );
+    }
+
+    #[test]
+    fn a_reference_with_the_current_picture_order_count_is_kept() {
+        let mut dpb = Dpb::new(4, 16);
+        let _ = dpb.push(picture_at(1, 0));
+        let _ = dpb.push(picture_at(2, 5));
+        let [list0, list1] = dpb
+            .b_lists(3, 5, [&[], &[]], [2, 2])
+            .expect("b lists");
+        assert_eq!(
+            list0.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
+            vec![1, 2],
+            "equal POC joins the later group in list 0"
+        );
+        assert_eq!(
+            list1.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
+            vec![2, 1],
+            "equal POC joins the later group in list 1"
         );
     }
 
