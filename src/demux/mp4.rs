@@ -59,7 +59,7 @@ fn read_trak(
 ) -> Result<(Track, Vec<Packet>), Error> {
     let (_, tkhd_body, _) = find_box(data, trak_body, trak_end, b"tkhd")
         .ok_or_else(|| Error::Demux("trak missing tkhd".into()))?;
-    let track_id = u32_at(data, tkhd_body + 12)?;
+    let track_id = u32_after_times(data, tkhd_body)?;
 
     let (_, mdia_body, mdia_end) = find_box(data, trak_body, trak_end, b"mdia")
         .ok_or_else(|| Error::Demux("trak missing mdia".into()))?;
@@ -76,7 +76,7 @@ fn read_trak(
 
     let (_, mdhd_body, _) = find_box(data, mdia_body, mdia_end, b"mdhd")
         .ok_or_else(|| Error::Demux("mdia missing mdhd".into()))?;
-    let timescale = u32_at(data, mdhd_body + 12)? as u64;
+    let timescale = u32_after_times(data, mdhd_body)? as u64;
     if timescale == 0 {
         return Err(Error::Demux("mdhd timescale is zero".into()));
     }
@@ -308,6 +308,22 @@ fn u32_at(data: &[u8], pos: usize) -> Result<u32, Error> {
         .ok_or_else(|| Error::Demux(format!("truncated u32 at offset {pos}")))
 }
 
+/// The `u32` that follows the creation and modification times in a `tkhd`
+/// (track ID) or `mdhd` (timescale) body.
+///
+/// Version 0 boxes store those times in 32 bits each, version 1 boxes in 64.
+/// Writers switch to version 1 once the duration no longer fits in 32 bits.
+fn u32_after_times(data: &[u8], body: usize) -> Result<u32, Error> {
+    match data.get(body) {
+        Some(0) => u32_at(data, body + 12),
+        Some(1) => u32_at(data, body + 20),
+        Some(version) => Err(Error::Demux(format!(
+            "box version {version} is not supported"
+        ))),
+        None => Err(Error::Demux(format!("truncated box at offset {body}"))),
+    }
+}
+
 fn u16_at(data: &[u8], pos: usize) -> Result<u16, Error> {
     data.get(pos..pos + 2)
         .map(|b| u16::from_be_bytes(b.try_into().unwrap()))
@@ -434,6 +450,26 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn reads_the_field_after_the_times_in_both_box_versions() {
+        let mut v0 = vec![0, 0, 0, 0];
+        v0.extend_from_slice(&[0xAA; 8]);
+        v0.extend_from_slice(&90_000u32.to_be_bytes());
+        assert_eq!(u32_after_times(&v0, 0).unwrap(), 90_000);
+
+        let mut v1 = vec![1, 0, 0, 0];
+        v1.extend_from_slice(&[0xAA; 16]);
+        v1.extend_from_slice(&90_000u32.to_be_bytes());
+        assert_eq!(u32_after_times(&v1, 0).unwrap(), 90_000);
+    }
+
+    #[test]
+    fn rejects_unknown_and_truncated_box_versions() {
+        assert!(u32_after_times(&[2; 32], 0).is_err());
+        assert!(u32_after_times(&[1, 0, 0, 0], 0).is_err());
+        assert!(u32_after_times(&[], 0).is_err());
     }
 
     #[test]

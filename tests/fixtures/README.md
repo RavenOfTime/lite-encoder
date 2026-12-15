@@ -56,7 +56,7 @@ reference.
 | Container | Annex B elementary stream |
 | Pictures | **8** (IDR then seven P) |
 | Display size | **352×288** |
-| Profile / tools | High, CABAC, progressive 8-bit 4:2:0, 16×16 partitions |
+| Profile / tools | High, CABAC, progressive 8-bit 4:2:0 (x264 SEI: `analyse=0x3:0x113`, `8x8dct=1`) |
 | Reference handling | SPS `max_num_ref_frames = 3`; PPS default `num_ref_idx_l0_active_minus1 = 2`; P pictures 1 and 2 override the active count to 1 and 2, pictures 3–7 use the three-entry default; no list modification; sliding-window marking |
 | Size on disk | 21 204 bytes |
 

@@ -7,6 +7,11 @@
 //! a fresh [`Frontend`] per GOP reproduces the sequential decoder's output
 //! for that GOP bit for bit.
 //!
+//! A fresh front end starts without parameter sets. When a GOP's IDR access
+//! unit does not repeat SPS/PPS, the decoder prepends the latest sets
+//! carried earlier in the stream, so a parameter-set change between GOPs is
+//! respected.
+//!
 //! The decoder has no picture reordering (no B slices, no output bumping):
 //! every access unit yields its picture immediately in decoding order. That
 //! is what makes concatenating the GOP results in stream order the complete
@@ -23,9 +28,67 @@ use super::decoder::Frontend;
 /// One GOP's slice of the access-unit index list, inclusive start and
 /// exclusive end. Access units are contiguous within a GOP.
 #[derive(Debug, Clone, Copy)]
-struct Gop {
+struct Gop<'a> {
     start: usize,
     end: usize,
+    /// SPS and PPS in effect from earlier in the stream at this GOP's first
+    /// access unit.
+    parameter_sets: ParameterSets<'a>,
+}
+
+/// The most recent SPS and PPS seen in stream order.
+///
+/// A fresh front end per GOP has no parameter sets of its own. When a GOP's
+/// IDR access unit does not repeat them, it inherits what earlier access
+/// units carried, not necessarily the stream's first copies: a stream may
+/// change its parameter sets between GOPs.
+#[derive(Debug, Clone, Copy, Default)]
+struct ParameterSets<'a> {
+    sps: Option<&'a [u8]>,
+    pps: Option<&'a [u8]>,
+}
+
+impl<'a> ParameterSets<'a> {
+    /// Records any SPS or PPS NAL that `access_unit` carries.
+    fn observe(&mut self, access_unit: &'a [u8]) {
+        for nal in annexb::nal_units(access_unit) {
+            match nal.first().map(|header| header & 0x1f) {
+                Some(7) => self.sps = Some(nal),
+                Some(8) => self.pps = Some(nal),
+                _ => {}
+            }
+        }
+    }
+
+    /// `access_unit` with whichever of its parameter sets are missing
+    /// prepended in Annex B form.
+    ///
+    /// Returns `None` when the unit already carries both, or when nothing
+    /// earlier in the stream supplies what it lacks.
+    fn prefix(&self, access_unit: &[u8]) -> Option<Vec<u8>> {
+        let mut has_sps = false;
+        let mut has_pps = false;
+        for nal in annexb::nal_units(access_unit) {
+            match nal.first().map(|header| header & 0x1f) {
+                Some(7) => has_sps = true,
+                Some(8) => has_pps = true,
+                _ => {}
+            }
+        }
+        let sps = if has_sps { None } else { self.sps };
+        let pps = if has_pps { None } else { self.pps };
+        if sps.is_none() && pps.is_none() {
+            return None;
+        }
+        let extra = sps.map_or(0, |nal| 4 + nal.len()) + pps.map_or(0, |nal| 4 + nal.len());
+        let mut prefixed = Vec::with_capacity(extra + access_unit.len());
+        for nal in [sps, pps].into_iter().flatten() {
+            prefixed.extend_from_slice(&[0, 0, 0, 1]);
+            prefixed.extend_from_slice(nal);
+        }
+        prefixed.extend_from_slice(access_unit);
+        Some(prefixed)
+    }
 }
 
 /// Decodes an Annex B stream using up to `threads` workers.
@@ -63,25 +126,21 @@ where
     };
     let access_units = annexb::access_units(data);
     let gops = split_gops(&access_units);
-    let parameter_sets = annexb::parameter_sets(data);
 
     if threads <= 1 || gops.len() <= 1 {
-        return decode_range(&access_units, &gops, &parameter_sets, &pts_for);
+        return decode_range(&access_units, &gops, &pts_for);
     }
 
     let workers = threads.min(gops.len());
     let per_worker = gops.len().div_ceil(workers);
-    let chunks: Vec<&[Gop]> = gops.chunks(per_worker).collect();
+    let chunks: Vec<&[Gop<'_>]> = gops.chunks(per_worker).collect();
     let results: Vec<Result<Vec<Frame>, Error>> = std::thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .iter()
             .map(|chunk| {
                 let access_units = &access_units;
-                let parameter_sets = &parameter_sets;
                 let pts_for = &pts_for;
-                scope.spawn(move || {
-                    decode_range(access_units, chunk, parameter_sets, pts_for)
-                })
+                scope.spawn(move || decode_range(access_units, chunk, pts_for))
             })
             .collect();
         handles
@@ -97,22 +156,29 @@ where
     Ok(frames)
 }
 
-/// Splits access units at IDR access units.
+/// Splits access units at IDR access units and records the parameter sets
+/// each GOP inherits from earlier in the stream.
 ///
 /// A stream without an IDR is one group and takes the sequential fallback.
-fn split_gops(access_units: &[&[u8]]) -> Vec<Gop> {
-    let mut gops: Vec<Gop> = Vec::new();
+fn split_gops<'a>(access_units: &[&'a [u8]]) -> Vec<Gop<'a>> {
+    let mut gops: Vec<Gop<'a>> = Vec::new();
+    let mut parameter_sets = ParameterSets::default();
     for (index, au) in access_units.iter().enumerate() {
+        let au = *au;
         let is_idr = annexb::nal_units(au)
             .any(|nal| nal.first().is_some_and(|header| header & 0x1f == 5));
         if is_idr || gops.is_empty() {
             gops.push(Gop {
                 start: index,
                 end: index + 1,
+                parameter_sets,
             });
         } else if let Some(last) = gops.last_mut() {
             last.end = index + 1;
         }
+        // Parameter sets carried by this unit are part of the unit itself,
+        // so they are only in the prefix for later GOPs.
+        parameter_sets.observe(au);
     }
     gops
 }
@@ -121,8 +187,7 @@ fn split_gops(access_units: &[&[u8]]) -> Vec<Gop> {
 /// GOP.
 fn decode_range<F>(
     access_units: &[&[u8]],
-    gops: &[Gop],
-    parameter_sets: &[u8],
+    gops: &[Gop<'_>],
     pts_for: &F,
 ) -> Result<Vec<Frame>, Error>
 where
@@ -141,32 +206,18 @@ where
             let pts = pts_for(index);
             // A fresh front end has no parameter sets. Usually the IDR
             // access unit repeats SPS/PPS itself (x264 does); if it does
-            // not, prepend the stream's first set so the GOP can decode on
-            // its own.
-            if index == gop.start && !has_parameter_sets(au) && !parameter_sets.is_empty() {
-                let mut prefixed = Vec::with_capacity(parameter_sets.len() + au.len());
-                prefixed.extend_from_slice(parameter_sets);
-                prefixed.extend_from_slice(au);
-                frames.extend(frontend.decode_access_unit(&prefixed, pts)?);
-            } else {
-                frames.extend(frontend.decode_access_unit(au, pts)?);
+            // not, prepend the latest sets carried earlier in the stream so
+            // the GOP can decode on its own.
+            if index == gop.start {
+                if let Some(prefixed) = gop.parameter_sets.prefix(au) {
+                    frames.extend(frontend.decode_access_unit(&prefixed, pts)?);
+                    continue;
+                }
             }
+            frames.extend(frontend.decode_access_unit(au, pts)?);
         }
     }
     Ok(frames)
-}
-
-fn has_parameter_sets(access_unit: &[u8]) -> bool {
-    let mut sps = false;
-    let mut pps = false;
-    for nal in annexb::nal_units(access_unit) {
-        match nal.first().map(|header| header & 0x1f) {
-            Some(7) => sps = true,
-            Some(8) => pps = true,
-            _ => {}
-        }
-    }
-    sps && pps
 }
 
 #[cfg(test)]
@@ -267,5 +318,69 @@ mod tests {
         let expected = sequential(&stream);
         let got = decode_parallel_with_pts(&stream, 2, pts).unwrap();
         assert_same(&got, &expected);
+    }
+
+    fn annex_b(nal: &[u8]) -> Vec<u8> {
+        let mut out = vec![0, 0, 0, 1];
+        out.extend_from_slice(nal);
+        out
+    }
+
+    #[test]
+    fn a_later_gop_inherits_the_parameter_sets_most_recently_sent() {
+        let sps1 = [0x67, 0x11, 0x22];
+        let pps1 = [0x68, 0x33];
+        let idr1 = [0x65, 0x80];
+        let p1 = [0x41, 0x80];
+        let sps2 = [0x67, 0x44, 0x55];
+        let pps2 = [0x68, 0x66];
+        let p2 = [0x41, 0x80];
+        let idr2 = [0x65, 0x80];
+
+        let mut first = annex_b(&sps1);
+        first.extend_from_slice(&annex_b(&pps1));
+        first.extend_from_slice(&annex_b(&idr1));
+        let mut update = annex_b(&sps2);
+        update.extend_from_slice(&annex_b(&pps2));
+        update.extend_from_slice(&annex_b(&p2));
+        let p1_au = annex_b(&p1);
+        let stripped = annex_b(&idr2);
+        let units: [&[u8]; 4] = [&first, &p1_au, &update, &stripped];
+
+        let gops = split_gops(&units);
+        assert_eq!(gops.len(), 2);
+        assert_eq!((gops[0].start, gops[0].end), (0, 3));
+        assert_eq!((gops[1].start, gops[1].end), (3, 4));
+        assert_eq!(gops[1].parameter_sets.sps, Some(&sps2[..]));
+        assert_eq!(gops[1].parameter_sets.pps, Some(&pps2[..]));
+
+        let prefixed = gops[1].parameter_sets.prefix(&stripped).unwrap();
+        let mut expected = annex_b(&sps2);
+        expected.extend_from_slice(&annex_b(&pps2));
+        expected.extend_from_slice(&stripped);
+        assert_eq!(prefixed, expected);
+    }
+
+    #[test]
+    fn prefix_only_adds_the_parameter_sets_the_unit_lacks() {
+        let sps = [0x67, 0x11];
+        let pps = [0x68, 0x22];
+        let idr = [0x65, 0x80];
+        let sets = ParameterSets {
+            sps: Some(&sps),
+            pps: Some(&pps),
+        };
+
+        let mut with_sps = annex_b(&sps);
+        with_sps.extend_from_slice(&annex_b(&idr));
+        let prefixed = sets.prefix(&with_sps).unwrap();
+        let mut expected = annex_b(&pps);
+        expected.extend_from_slice(&with_sps);
+        assert_eq!(prefixed, expected);
+
+        let mut both = annex_b(&sps);
+        both.extend_from_slice(&annex_b(&pps));
+        both.extend_from_slice(&annex_b(&idr));
+        assert!(sets.prefix(&both).is_none());
     }
 }

@@ -1,9 +1,9 @@
 //! Inter prediction: motion compensation and motion vector prediction.
 //!
-//! Spec 8.4. Scope here follows what the test camera actually emits: P slices
-//! only, one reference frame, no weighted prediction. That removes
-//! bi-prediction, the implicit and explicit weighting modes, and B-slice
-//! direct-mode derivation entirely — see the project notes for the
+//! Spec 8.4. Scope here follows what the streams in scope emit: P slices
+//! only, single- and multi-reference prediction, no weighted prediction. That
+//! removes bi-prediction, the implicit and explicit weighting modes, and
+//! B-slice direct-mode derivation entirely — see the project notes for the
 //! measurement. What remains is the interpolation filters and the median
 //! motion vector predictor.
 //!

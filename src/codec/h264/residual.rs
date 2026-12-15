@@ -191,37 +191,18 @@ pub fn decode_coefficients(
     let mut i = 0;
     let sig_base = cat.significant_base();
     let last_base = cat.last_significant_base();
-    if cat == BlockCat::Luma8x8 {
-        // 8x8 significance contexts come from fixed tables rather than the
-        // scan position, so this loop does no per-position match.
-        while i < num_coeff - 1 {
-            let sig = d.decode_decision(&mut contexts[sig_base + SIG_8X8[i] as usize]) == 1;
-            significant[i] = sig;
-            if sig
-                && d.decode_decision(&mut contexts[last_base + LAST_8X8[i] as usize]) == 1
-            {
-                num_coeff = i + 1;
-                break;
-            }
-            i += 1;
-            if d.overran() {
-                return;
-            }
+    // Go through `sig_inc` and `last_inc`, the same lookups the context
+    // tests check, so the tests cannot pass on a copy that never runs.
+    while i < num_coeff - 1 {
+        let sig = d.decode_decision(&mut contexts[sig_base + sig_inc(cat, i)]) == 1;
+        significant[i] = sig;
+        if sig && d.decode_decision(&mut contexts[last_base + last_inc(cat, i)]) == 1 {
+            num_coeff = i + 1;
+            break;
         }
-    } else {
-        let chroma_dc = cat == BlockCat::ChromaDc;
-        while i < num_coeff - 1 {
-            let inc = if chroma_dc { i.min(2) } else { i };
-            let sig = d.decode_decision(&mut contexts[sig_base + inc]) == 1;
-            significant[i] = sig;
-            if sig && d.decode_decision(&mut contexts[last_base + inc]) == 1 {
-                num_coeff = i + 1;
-                break;
-            }
-            i += 1;
-            if d.overran() {
-                return;
-            }
+        i += 1;
+        if d.overran() {
+            return;
         }
     }
     // Falling out of the loop without a "last" flag means the final position
@@ -296,7 +277,7 @@ pub fn decode_coefficients(
 }
 
 /// `ctxIdxInc` for `significant_coeff_flag` at scan position `i`.
-#[cfg(test)]
+#[inline]
 fn sig_inc(cat: BlockCat, i: usize) -> usize {
     match cat {
         BlockCat::Luma8x8 => SIG_8X8[i] as usize,
@@ -309,7 +290,7 @@ fn sig_inc(cat: BlockCat, i: usize) -> usize {
 }
 
 /// `ctxIdxInc` for `last_significant_coeff_flag` at scan position `i`.
-#[cfg(test)]
+#[inline]
 fn last_inc(cat: BlockCat, i: usize) -> usize {
     match cat {
         BlockCat::Luma8x8 => LAST_8X8[i] as usize,
