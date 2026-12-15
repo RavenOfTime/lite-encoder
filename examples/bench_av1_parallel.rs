@@ -3,8 +3,9 @@
 //! Decodes once, then splits frames on the existing 2-second keyframe
 //! boundary (`fps * 2` = 60 frames at 30 fps). Each chunk is a self-contained
 //! encode that already starts on a keyframe, so parallelising across chunks
-//! adds no forced keyframes and no compression penalty versus a single
-//! sequential encode of the same settings.
+//! adds no forced keyframes. Rate control restarts in each chunk, so size and
+//! quality differ slightly from one continuous encode; the N = 1 run here is
+//! already split into chunks, so this example does not show that difference.
 //!
 //! For N = 1..4 this example runs up to N rav1e contexts concurrently, reports
 //! aggregate fps / bytes / PSNR, and prints the PSNR delta versus N = 1 so
