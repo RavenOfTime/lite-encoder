@@ -17,6 +17,25 @@ pub use ts::TsDemuxer;
 use crate::media::{Packet, Track};
 use crate::Error;
 
+/// What kind of track a [`SkippedTrack`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkippedKind {
+    Video,
+    Audio,
+    Other,
+}
+
+/// A track the demuxer found but cannot carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedTrack {
+    pub id: u32,
+    pub kind: SkippedKind,
+    /// What it holds: the four-character code of its sample entry, such as
+    /// `ac-3`. For `mp4a`, which covers several formats, `mp3` or `mp4a.` and
+    /// the object type in hex.
+    pub format: String,
+}
+
 /// Read compressed packets out of a container or elementary stream.
 ///
 /// `tracks` is fixed once the demuxer is constructed: every format we target
@@ -27,4 +46,9 @@ pub trait Demuxer {
 
     /// Next packet in the input, or `None` at end of stream.
     fn read_packet(&mut self) -> Result<Option<Packet>, Error>;
+
+    /// Tracks found in the input that this demuxer cannot carry.
+    fn skipped(&self) -> &[SkippedTrack] {
+        &[]
+    }
 }

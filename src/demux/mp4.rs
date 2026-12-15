@@ -1,4 +1,5 @@
-//! MP4 (ISOBMFF) demux: H.264 video only, mirroring [`super::super::mux::Mp4Muxer`].
+//! MP4 (ISOBMFF) demux: H.264 video and AAC audio, mirroring
+//! [`super::super::mux::Mp4Muxer`].
 //!
 //! Samples are addressed by absolute file offset (`stco`), so `mdat` never
 //! needs to be located explicitly — every sample slices straight out of the
@@ -6,16 +7,33 @@
 //! offsets, for files over 4 GiB) is rejected outright rather than silently
 //! mishandled. `ctts` and `edts/elst` are understood: samples travel in
 //! decode order with their presentation time derived from composition
-//! offsets and any edit list.
+//! offsets and any edit list. Tracks this demuxer cannot carry are reported
+//! through [`Demuxer::skipped`] rather than rejected.
 
+use crate::codec::aac::AudioSpecificConfig;
 use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
 use crate::Error;
 
-use super::Demuxer;
+use super::{Demuxer, SkippedKind, SkippedTrack};
 
 pub struct Mp4Demuxer {
     tracks: Vec<Track>,
+    skipped: Vec<SkippedTrack>,
     packets: std::vec::IntoIter<Packet>,
+}
+
+struct RawPacket {
+    sort_key: i128,
+    pts_ns: i128,
+    packet: Packet,
+}
+
+enum ReadTrak {
+    Supported {
+        track: Track,
+        packets: Vec<RawPacket>,
+    },
+    Skipped(SkippedTrack),
 }
 
 impl Mp4Demuxer {
@@ -29,23 +47,71 @@ impl Mp4Demuxer {
         };
 
         let mut tracks = Vec::new();
+        let mut skipped = Vec::new();
         let mut packets = Vec::new();
         for (_, trak_body, trak_end) in all_boxes(data, moov_body, moov_end, b"trak") {
-            let (track, track_packets) =
-                read_trak(data, trak_body, trak_end, movie_timescale)?;
-            tracks.push(track);
-            packets.extend(track_packets);
+            match read_trak(data, trak_body, trak_end, movie_timescale)? {
+                ReadTrak::Supported {
+                    track,
+                    packets: track_packets,
+                } => {
+                    tracks.push(track);
+                    packets.extend(track_packets);
+                }
+                ReadTrak::Skipped(track) => skipped.push(track),
+            }
         }
         if tracks.is_empty() {
-            return Err(Error::Demux("moov has no trak".into()));
+            if skipped.is_empty() {
+                return Err(Error::Demux("moov has no trak".into()));
+            }
+            let found: Vec<String> = skipped
+                .iter()
+                .map(|s| {
+                    let kind = match s.kind {
+                        SkippedKind::Video => "video",
+                        SkippedKind::Audio => "audio",
+                        SkippedKind::Other => "other",
+                    };
+                    format!("{} {kind}", s.format)
+                })
+                .collect();
+            return Err(Error::Demux(format!(
+                "no usable track (found {})",
+                found.join(", ")
+            )));
+        }
+
+        // Every track's samples share one zero point: the earliest packet in
+        // the file. A negative earliest time moves all tracks up together.
+        let smallest = packets.iter().map(|p| p.pts_ns).min().unwrap_or(0);
+        let shift = if smallest < 0 {
+            smallest
+                .checked_neg()
+                .ok_or_else(|| Error::Demux("timestamp overflow".into()))?
+        } else {
+            0
+        };
+        let mut ordered = Vec::with_capacity(packets.len());
+        for raw in packets {
+            let pts_ns = raw
+                .pts_ns
+                .checked_add(shift)
+                .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+            let pts = u64::try_from(pts_ns)
+                .map_err(|_| Error::Demux("timestamp overflow".into()))?;
+            let mut packet = raw.packet;
+            packet.pts = std::time::Duration::from_nanos(pts);
+            ordered.push((raw.sort_key, packet));
         }
         // Stable sort keeps packets of one track in table order and breaks
         // ties between tracks by the order their `trak` boxes appear.
-        packets.sort_by_key(|(decode_time, _)| *decode_time);
-        let packets: Vec<Packet> = packets.into_iter().map(|(_, packet)| packet).collect();
+        ordered.sort_by_key(|(key, _)| *key);
+        let packets: Vec<Packet> = ordered.into_iter().map(|(_, packet)| packet).collect();
 
         Ok(Mp4Demuxer {
             tracks,
+            skipped,
             packets: packets.into_iter(),
         })
     }
@@ -59,6 +125,69 @@ impl Demuxer for Mp4Demuxer {
     fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
         Ok(self.packets.next())
     }
+
+    fn skipped(&self) -> &[SkippedTrack] {
+        &self.skipped
+    }
+}
+
+fn find_stbl(
+    data: &[u8],
+    mdia_body: usize,
+    mdia_end: usize,
+) -> Result<(usize, usize), Error> {
+    let (_, minf_body, minf_end) = find_box(data, mdia_body, mdia_end, b"minf")
+        .ok_or_else(|| Error::Demux("mdia missing minf".into()))?;
+    let (_, stbl_body, stbl_end) = find_box(data, minf_body, minf_end, b"stbl")
+        .ok_or_else(|| Error::Demux("minf missing stbl".into()))?;
+    Ok((stbl_body, stbl_end))
+}
+
+fn find_stsd(
+    data: &[u8],
+    stbl_body: usize,
+    stbl_end: usize,
+) -> Result<(usize, usize), Error> {
+    let (_, body, end) = find_box(data, stbl_body, stbl_end, b"stsd")
+        .ok_or_else(|| Error::Demux("stbl missing stsd".into()))?;
+    Ok((body, end))
+}
+
+fn fourcc_string(fourcc: [u8; 4]) -> String {
+    fourcc
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// First sample entry's four-character code inside an `stsd` box.
+fn first_entry_fourcc(data: &[u8], stsd_body: usize, stsd_end: usize) -> Option<[u8; 4]> {
+    let start = stsd_body.checked_add(8)?;
+    if start >= stsd_end {
+        return None;
+    }
+    read_box(data, start).ok().map(|(fourcc, _, _)| fourcc)
+}
+
+fn skipped_format(data: &[u8], mdia_body: usize, mdia_end: usize) -> String {
+    let Some((_, minf_body, minf_end)) = find_box(data, mdia_body, mdia_end, b"minf") else {
+        return "????".into();
+    };
+    let Some((_, stbl_body, stbl_end)) = find_box(data, minf_body, minf_end, b"stbl") else {
+        return "????".into();
+    };
+    let Some((_, stsd_body, stsd_end)) = find_box(data, stbl_body, stbl_end, b"stsd") else {
+        return "????".into();
+    };
+    first_entry_fourcc(data, stsd_body, stsd_end)
+        .map(fourcc_string)
+        .unwrap_or_else(|| "????".into())
 }
 
 fn read_trak(
@@ -66,7 +195,7 @@ fn read_trak(
     trak_body: usize,
     trak_end: usize,
     movie_timescale: Option<u64>,
-) -> Result<(Track, Vec<(std::time::Duration, Packet)>), Error> {
+) -> Result<ReadTrak, Error> {
     let (_, tkhd_body, _) = find_box(data, trak_body, trak_end, b"tkhd")
         .ok_or_else(|| Error::Demux("trak missing tkhd".into()))?;
     let track_id = u32_after_times(data, tkhd_body)?;
@@ -76,13 +205,67 @@ fn read_trak(
 
     let (_, hdlr_body, _) = find_box(data, mdia_body, mdia_end, b"hdlr")
         .ok_or_else(|| Error::Demux("mdia missing hdlr".into()))?;
-    let handler = &data[hdlr_body + 8..hdlr_body + 12];
-    if handler != b"vide" {
-        return Err(Error::Demux(format!(
-            "handler {:?} is not supported (video only)",
-            std::str::from_utf8(handler).unwrap_or("?")
-        )));
-    }
+    let handler_start = hdlr_body
+        .checked_add(8)
+        .ok_or_else(|| Error::Demux("hdlr box offset overflows".into()))?;
+    let handler_end = handler_start
+        .checked_add(4)
+        .ok_or_else(|| Error::Demux("hdlr box offset overflows".into()))?;
+    let handler: [u8; 4] = data
+        .get(handler_start..handler_end)
+        .ok_or_else(|| Error::Demux("truncated hdlr box".into()))?
+        .try_into()
+        .unwrap();
+
+    let skipped = |kind, format| {
+        Ok(ReadTrak::Skipped(SkippedTrack {
+            id: track_id,
+            kind,
+            format,
+        }))
+    };
+    let skipped_kind = match &handler {
+        b"vide" => SkippedKind::Video,
+        b"soun" => SkippedKind::Audio,
+        _ => return skipped(SkippedKind::Other, skipped_format(data, mdia_body, mdia_end)),
+    };
+
+    let (stbl_body, stbl_end) = find_stbl(data, mdia_body, mdia_end)?;
+    let (stsd_body, stsd_end) = find_stsd(data, stbl_body, stbl_end)?;
+    let entries_start = stsd_body
+        .checked_add(8)
+        .ok_or_else(|| Error::Demux("stsd box offset overflows".into()))?;
+    let wanted = if skipped_kind == SkippedKind::Video { b"avc1" } else { b"mp4a" };
+    let Some((_, entry_body, entry_end)) = find_box(data, entries_start, stsd_end, wanted) else {
+        let format = first_entry_fourcc(data, stsd_body, stsd_end)
+            .ok_or_else(|| Error::Demux("stsd has no sample entries".into()))?;
+        return skipped(skipped_kind, fourcc_string(format));
+    };
+    let (codec, kind, extra_data) = if skipped_kind == SkippedKind::Video {
+        let (kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
+        (Codec::H264, kind, extra_data)
+    } else {
+        match parse_mp4a(data, entry_body, entry_end)? {
+            Mp4a::Aac {
+                config,
+                channels,
+                extra_data,
+            } => {
+                let kind = TrackKind::Audio {
+                    sample_rate: config.sample_rate,
+                    channels,
+                };
+                (Codec::Aac, kind, extra_data)
+            }
+            Mp4a::NotAac(object_type) => {
+                let format = match object_type {
+                    0x69 | 0x6b => "mp3".into(),
+                    other => format!("mp4a.{other:02x}"),
+                };
+                return skipped(skipped_kind, format);
+            }
+        }
+    };
 
     let (_, mdhd_body, _) = find_box(data, mdia_body, mdia_end, b"mdhd")
         .ok_or_else(|| Error::Demux("mdia missing mdhd".into()))?;
@@ -91,20 +274,19 @@ fn read_trak(
         return Err(Error::Demux("mdhd timescale is zero".into()));
     }
 
-    let (_, minf_body, minf_end) = find_box(data, mdia_body, mdia_end, b"minf")
-        .ok_or_else(|| Error::Demux("mdia missing minf".into()))?;
-    let (_, stbl_body, stbl_end) = find_box(data, minf_body, minf_end, b"stbl")
-        .ok_or_else(|| Error::Demux("minf missing stbl".into()))?;
-
     if find_box(data, stbl_body, stbl_end, b"co64").is_some() {
         return Err(Error::Demux(
             "64-bit chunk offsets (co64) are not supported".into(),
         ));
     }
 
-    let (codec, kind, extra_data) = read_stsd(data, stbl_body, stbl_end)?;
-    let deltas = read_stts(data, stbl_body, stbl_end)?;
     let sizes = read_stsz(data, stbl_body, stbl_end)?;
+    // Every sample is copied out of the file, so without this a small file
+    // whose samples all point at the same bytes could ask for any amount.
+    if sizes.iter().map(|&size| u64::from(size)).sum::<u64>() > data.len() as u64 {
+        return Err(Error::Demux("stsz sizes add up to more than the file".into()));
+    }
+    let deltas = read_stts(data, stbl_body, stbl_end, sizes.len())?;
     if deltas.len() != sizes.len() {
         return Err(Error::Demux(format!(
             "stts covers {} samples, stsz declares {}",
@@ -112,43 +294,48 @@ fn read_trak(
             sizes.len()
         )));
     }
-    let offsets = read_sample_offsets(data, stbl_body, stbl_end, sizes.len())?;
+    let offsets = read_sample_offsets(data, stbl_body, stbl_end, &sizes)?;
     let sync = read_stss(data, stbl_body, stbl_end, sizes.len())?;
     let composition_offsets = read_ctts(data, stbl_body, stbl_end, sizes.len())?;
     let (delay, media_time) = read_edit_list(data, trak_body, trak_end, movie_timescale)?;
+    let delay_ns = i128::try_from(delay.as_nanos())
+        .map_err(|_| Error::Demux("timestamp overflow".into()))?;
 
-    // Decode time is the sum of earlier `stts` deltas; composition time adds
-    // this sample's `ctts` offset. The edit list's `media_time` is the point
-    // in the track that plays first, so subtract it. Taking the smaller of
-    // it and the smallest composition time keeps every `pts` at or above
-    // zero; it also means a file trimmed to start between keyframes shows a
-    // few extra pictures at the beginning, as it does today.
+    // Decode time is the sum of earlier `stts` deltas; composition time
+    // adds this sample's `ctts` offset. Subtract the edit list's
+    // `media_time` (the point in the track that plays first) and add the
+    // edit list's delay, all in signed nanoseconds. The file-wide zero
+    // point is chosen once every track has been read.
     let mut decode_ticks = 0u64;
     let mut decode_times = Vec::with_capacity(sizes.len());
     let mut composition = Vec::with_capacity(sizes.len());
     for (i, &delta) in deltas.iter().enumerate() {
         decode_times.push(decode_ticks);
-        composition.push(
-            i128::from(decode_ticks) + i128::from(composition_offsets[i]),
-        );
+        let composed = i128::from(decode_ticks)
+            .checked_add(i128::from(composition_offsets[i]))
+            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+        composition.push(composed);
         decode_ticks = decode_ticks
             .checked_add(delta)
             .ok_or_else(|| Error::Demux("stts decode time overflows".into()))?;
     }
-    let smallest_composition = composition.iter().copied().min().unwrap_or(0);
-    let start = i128::from(media_time).min(smallest_composition);
 
     let mut packets = Vec::with_capacity(sizes.len());
     for i in 0..sizes.len() {
-        let relative = composition[i]
-            .checked_sub(start)
+        let relative_ticks = composition[i]
+            .checked_sub(i128::from(media_time))
             .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
-        let relative = u64::try_from(relative)
-            .map_err(|_| Error::Demux("timestamp overflow".into()))?;
-        let pts = duration_from_ticks(relative, timescale)?
-            .checked_add(delay)
+        let relative_ns = ticks_to_ns(relative_ticks, timescale)?;
+        let pts_ns = relative_ns
+            .checked_add(delay_ns)
             .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
-        let decode_time = duration_from_ticks(decode_times[i], timescale)?;
+        let decode_ticks_relative = i128::from(decode_times[i])
+            .checked_sub(i128::from(media_time))
+            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+        let sort_key = ticks_to_ns(decode_ticks_relative, timescale)?
+            .checked_add(delay_ns)
+            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+
         let (offset, size) = (offsets[i], sizes[i]);
         let end = offset
             .checked_add(size as usize)
@@ -156,26 +343,34 @@ fn read_trak(
         let bytes = data
             .get(offset..end)
             .ok_or_else(|| Error::Demux(format!("sample {i} at 0x{offset:x} overruns the file")))?;
-        packets.push((
-            decode_time,
-            Packet {
+        packets.push(RawPacket {
+            sort_key,
+            pts_ns,
+            packet: Packet {
                 track: TrackId(track_id),
-                pts,
+                pts: std::time::Duration::ZERO,
                 keyframe: sync[i],
                 data: bytes::Bytes::copy_from_slice(bytes),
             },
-        ));
+        });
     }
 
-    Ok((
-        Track {
+    Ok(ReadTrak::Supported {
+        track: Track {
             id: TrackId(track_id),
             codec,
             kind,
             extra_data,
         },
         packets,
-    ))
+    })
+}
+
+fn ticks_to_ns(ticks: i128, timescale: u64) -> Result<i128, Error> {
+    let ns = ticks
+        .checked_mul(1_000_000_000)
+        .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+    Ok(ns / i128::from(timescale))
 }
 
 fn duration_from_ticks(ticks: u64, timescale: u64) -> Result<std::time::Duration, Error> {
@@ -184,6 +379,239 @@ fn duration_from_ticks(ticks: u64, timescale: u64) -> Result<std::time::Duration
         .and_then(|n| n.checked_div(timescale as u128))
         .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
     Ok(std::time::Duration::from_nanos(ns as u64))
+}
+
+fn parse_avc1(
+    data: &[u8],
+    avc1_body: usize,
+    avc1_end: usize,
+) -> Result<(TrackKind, Vec<u8>), Error> {
+    let width_pos = avc1_body
+        .checked_add(24)
+        .ok_or_else(|| Error::Demux("avc1 box offset overflows".into()))?;
+    let height_pos = avc1_body
+        .checked_add(26)
+        .ok_or_else(|| Error::Demux("avc1 box offset overflows".into()))?;
+    let width = u16_at(data, width_pos)? as u32;
+    let height = u16_at(data, height_pos)? as u32;
+
+    let child_start = avc1_body
+        .checked_add(78)
+        .ok_or_else(|| Error::Demux("avc1 box offset overflows".into()))?;
+    let (_, avcc_body, avcc_end) = find_box(data, child_start, avc1_end, b"avcC")
+        .ok_or_else(|| Error::Demux("avc1 sample entry has no avcC box".into()))?;
+    let extra_data = data
+        .get(avcc_body..avcc_end)
+        .ok_or_else(|| Error::Demux("truncated avcC box".into()))?
+        .to_vec();
+    Ok((TrackKind::Video { width, height }, extra_data))
+}
+
+enum Mp4a {
+    Aac {
+        config: AudioSpecificConfig,
+        channels: u8,
+        extra_data: Vec<u8>,
+    },
+    /// Another format, named by its `esds` object type.
+    NotAac(u8),
+}
+
+fn parse_mp4a(data: &[u8], body: usize, end: usize) -> Result<Mp4a, Error> {
+    let version_pos = body
+        .checked_add(8)
+        .ok_or_else(|| Error::Demux("mp4a box offset overflows".into()))?;
+    if version_pos
+        .checked_add(2)
+        .is_none_or(|stop| stop > end)
+    {
+        return Err(Error::Demux("truncated mp4a sample entry".into()));
+    }
+    let version = u16_at(data, version_pos)?;
+    let child_start = match version {
+        0 => body.checked_add(28),
+        1 => body.checked_add(44),
+        other => {
+            return Err(Error::Demux(format!(
+                "mp4a sample entry version {other} is not supported"
+            )));
+        }
+    }
+    .ok_or_else(|| Error::Demux("mp4a box offset overflows".into()))?;
+    if child_start > end {
+        return Err(Error::Demux("truncated mp4a sample entry".into()));
+    }
+    let channels_pos = body
+        .checked_add(16)
+        .ok_or_else(|| Error::Demux("mp4a box offset overflows".into()))?;
+    if channels_pos
+        .checked_add(2)
+        .is_none_or(|stop| stop > end)
+    {
+        return Err(Error::Demux("truncated mp4a sample entry".into()));
+    }
+    let entry_channels = u8::try_from(u16_at(data, channels_pos)?)
+        .map_err(|_| Error::Demux("mp4a channel count overflows u8".into()))?;
+
+    let esds = find_box(data, child_start, end, b"esds").or_else(|| {
+        let (_, wave_body, wave_end) = find_box(data, child_start, end, b"wave")?;
+        find_box(data, wave_body, wave_end, b"esds")
+    });
+    let (_, esds_body, esds_end) =
+        esds.ok_or_else(|| Error::Demux("mp4a sample entry has no esds box".into()))?;
+    match parse_esds(data, esds_body, esds_end)? {
+        Esds::NotAac(object_type) => Ok(Mp4a::NotAac(object_type)),
+        Esds::Aac { config, extra_data } => {
+            let channels = config.channels.unwrap_or(entry_channels);
+            Ok(Mp4a::Aac {
+                config,
+                channels,
+                extra_data,
+            })
+        }
+    }
+}
+
+enum Esds {
+    Aac {
+        config: AudioSpecificConfig,
+        extra_data: Vec<u8>,
+    },
+    NotAac(u8),
+}
+
+fn parse_esds(data: &[u8], esds_body: usize, esds_end: usize) -> Result<Esds, Error> {
+    let start = esds_body
+        .checked_add(4)
+        .ok_or_else(|| Error::Demux("esds box offset overflows".into()))?;
+    if start > esds_end {
+        return Err(Error::Demux("truncated esds box".into()));
+    }
+    let (tag, tag3_start, tag3_end) = read_descriptor(data, start, esds_end, "esds")?;
+    if tag != 0x03 {
+        return Err(Error::Demux(
+            "esds missing ES_Descriptor (tag 3)".into(),
+        ));
+    }
+    if tag3_start
+        .checked_add(3)
+        .is_none_or(|stop| stop > tag3_end)
+    {
+        return Err(Error::Demux("truncated ES_Descriptor".into()));
+    }
+    let flags = *data
+        .get(tag3_start + 2)
+        .ok_or_else(|| Error::Demux("truncated ES_Descriptor".into()))?;
+    let mut pos = tag3_start + 3;
+    if flags & 0x80 != 0 {
+        pos = add_within(pos, 2, tag3_end, "truncated ES_Descriptor")?;
+    }
+    if flags & 0x40 != 0 {
+        let len = *data
+            .get(pos)
+            .ok_or_else(|| Error::Demux("truncated ES_Descriptor".into()))?;
+        pos = add_within(pos, 1 + len as usize, tag3_end, "truncated ES_Descriptor")?;
+    }
+    if flags & 0x20 != 0 {
+        pos = add_within(pos, 2, tag3_end, "truncated ES_Descriptor")?;
+    }
+
+    let (tag4, tag4_start, tag4_end) = read_descriptor(data, pos, tag3_end, "esds")?;
+    if tag4 != 0x04 {
+        return Err(Error::Demux(
+            "esds missing DecoderConfigDescriptor (tag 4)".into(),
+        ));
+    }
+    // Object type indication plus twelve more bytes precede tag 5.
+    let tag5_pos = add_within(
+        tag4_start,
+        13,
+        tag4_end,
+        "truncated DecoderConfigDescriptor",
+    )?;
+    let object_type = *data
+        .get(tag4_start)
+        .ok_or_else(|| Error::Demux("truncated DecoderConfigDescriptor".into()))?;
+    if !matches!(object_type, 0x40 | 0x66 | 0x67 | 0x68) {
+        return Ok(Esds::NotAac(object_type));
+    }
+    if tag5_pos >= tag4_end {
+        return Err(Error::Demux(
+            "esds missing AudioSpecificConfig (tag 5)".into(),
+        ));
+    }
+    let (tag5, config_start, config_end) =
+        read_descriptor(data, tag5_pos, tag4_end, "esds")?;
+    if tag5 != 0x05 {
+        return Err(Error::Demux(
+            "esds missing AudioSpecificConfig (tag 5)".into(),
+        ));
+    }
+    let bytes = data
+        .get(config_start..config_end)
+        .ok_or_else(|| Error::Demux("truncated AudioSpecificConfig".into()))?;
+    let config = AudioSpecificConfig::parse(bytes)?;
+    Ok(Esds::Aac {
+        config,
+        extra_data: bytes.to_vec(),
+    })
+}
+
+/// One descriptor: `(tag, content_start, content_end)`. The length is 1 to 4
+/// bytes of 7 bits each, with the top bit set when another byte follows.
+fn read_descriptor(
+    data: &[u8],
+    pos: usize,
+    end: usize,
+    what: &str,
+) -> Result<(u8, usize, usize), Error> {
+    let tag = *data
+        .get(pos)
+        .ok_or_else(|| Error::Demux(format!("truncated {what} descriptor")))?;
+    let mut p = pos
+        .checked_add(1)
+        .ok_or_else(|| Error::Demux(format!("{what} descriptor overflows")))?;
+    let mut len = 0u64;
+    let mut done = false;
+    for _ in 0..4 {
+        let byte = *data
+            .get(p)
+            .ok_or_else(|| Error::Demux(format!("truncated {what} descriptor")))?;
+        p = p
+            .checked_add(1)
+            .ok_or_else(|| Error::Demux(format!("{what} descriptor overflows")))?;
+        len = (len << 7) | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            done = true;
+            break;
+        }
+    }
+    if !done {
+        return Err(Error::Demux(format!(
+            "{what} descriptor length exceeds four bytes"
+        )));
+    }
+    let len = usize::try_from(len)
+        .map_err(|_| Error::Demux(format!("{what} descriptor length overflows")))?;
+    let content_end = p
+        .checked_add(len)
+        .ok_or_else(|| Error::Demux(format!("{what} descriptor overflows")))?;
+    if content_end > end {
+        return Err(Error::Demux(format!(
+            "{what} descriptor overruns its box"
+        )));
+    }
+    Ok((tag, p, content_end))
+}
+
+fn add_within(pos: usize, n: usize, end: usize, message: &str) -> Result<usize, Error> {
+    let next = pos
+        .checked_add(n)
+        .ok_or_else(|| Error::Demux(message.into()))?;
+    if next > end {
+        return Err(Error::Demux(message.into()));
+    }
+    Ok(next)
 }
 
 /// Per-sample composition offsets from `ctts`, in track ticks.
@@ -207,6 +635,9 @@ fn read_ctts(
         return Err(Error::Demux(format!(
             "ctts version {version} is not supported"
         )));
+    }
+    if body.checked_add(8).is_none_or(|stop| stop > end) {
+        return Err(Error::Demux("truncated ctts box".into()));
     }
     let entry_count = u32_at(data, body + 4)? as usize;
     let mut offsets = Vec::with_capacity(sample_count);
@@ -267,6 +698,9 @@ fn read_edit_list(
         return Err(Error::Demux(format!(
             "elst version {version} is not supported"
         )));
+    }
+    if body.checked_add(8).is_none_or(|stop| stop > end) {
+        return Err(Error::Demux("truncated elst box".into()));
     }
     let entry_count = u32_at(data, body + 4)? as usize;
     let entry_size = if version == 0 { 12 } else { 20 };
@@ -329,43 +763,47 @@ fn read_edit_list(
     Ok((delay, media_time))
 }
 
-fn read_stsd(
+/// Per-sample decode-time deltas (in track ticks), expanded from `stts` runs.
+fn read_stts(
     data: &[u8],
     stbl_body: usize,
     stbl_end: usize,
-) -> Result<(Codec, TrackKind, Vec<u8>), Error> {
-    let (_, stsd_body, stsd_end) = find_box(data, stbl_body, stbl_end, b"stsd")
-        .ok_or_else(|| Error::Demux("stbl missing stsd".into()))?;
-    // version+flags(4) + entry_count(4) precede the sample entries.
-    let (_, avc1_body, avc1_end) =
-        find_box(data, stsd_body + 8, stsd_end, b"avc1").ok_or_else(|| {
-            Error::Demux("stsd has no avc1 sample entry (video codec unsupported)".into())
-        })?;
-
-    let width = u16_at(data, avc1_body + 24)? as u32;
-    let height = u16_at(data, avc1_body + 26)? as u32;
-
-    let (_, avcc_body, avcc_end) = find_box(data, avc1_body + 78, avc1_end, b"avcC")
-        .ok_or_else(|| Error::Demux("avc1 sample entry has no avcC box".into()))?;
-    let extra_data = data[avcc_body..avcc_end].to_vec();
-
-    Ok((Codec::H264, TrackKind::Video { width, height }, extra_data))
-}
-
-/// Per-sample decode-time deltas (in track ticks), expanded from `stts` runs.
-fn read_stts(data: &[u8], stbl_body: usize, stbl_end: usize) -> Result<Vec<u64>, Error> {
+    sample_count: usize,
+) -> Result<Vec<u64>, Error> {
     let (_, body, end) = find_box(data, stbl_body, stbl_end, b"stts")
         .ok_or_else(|| Error::Demux("stbl missing stts".into()))?;
+    let entries_start = body
+        .checked_add(8)
+        .ok_or_else(|| Error::Demux("stts box offset overflows".into()))?;
+    if entries_start > end {
+        return Err(Error::Demux("truncated stts box".into()));
+    }
     let entry_count = u32_at(data, body + 4)?;
     let mut out = Vec::new();
     for i in 0..entry_count {
-        let off = body + 8 + i as usize * 8;
-        if off + 8 > end {
+        let off = entries_start
+            .checked_add((i as usize).checked_mul(8).ok_or_else(|| {
+                Error::Demux("stts entry overflows".into())
+            })?)
+            .ok_or_else(|| Error::Demux("stts entry overflows".into()))?;
+        let entry_end = off
+            .checked_add(8)
+            .ok_or_else(|| Error::Demux("stts entry overflows".into()))?;
+        if entry_end > end {
             return Err(Error::Demux("stts entry overruns its box".into()));
         }
-        let count = u32_at(data, off)?;
+        let count = u32_at(data, off)? as usize;
         let delta = u32_at(data, off + 4)? as u64;
-        out.extend(std::iter::repeat_n(delta, count as usize));
+        let new_len = out
+            .len()
+            .checked_add(count)
+            .ok_or_else(|| Error::Demux("stts sample count overflows".into()))?;
+        if new_len > sample_count {
+            return Err(Error::Demux(format!(
+                "stts covers {new_len} samples, stsz declares {sample_count}"
+            )));
+        }
+        out.extend(std::iter::repeat_n(delta, count));
     }
     Ok(out)
 }
@@ -373,17 +811,29 @@ fn read_stts(data: &[u8], stbl_body: usize, stbl_end: usize) -> Result<Vec<u64>,
 fn read_stsz(data: &[u8], stbl_body: usize, stbl_end: usize) -> Result<Vec<u32>, Error> {
     let (_, body, end) = find_box(data, stbl_body, stbl_end, b"stsz")
         .ok_or_else(|| Error::Demux("stbl missing stsz".into()))?;
+    let header_end = body
+        .checked_add(12)
+        .ok_or_else(|| Error::Demux("stsz box offset overflows".into()))?;
+    if header_end > end {
+        return Err(Error::Demux("truncated stsz box".into()));
+    }
     let uniform_size = u32_at(data, body + 4)?;
     let sample_count = u32_at(data, body + 8)? as usize;
     if uniform_size != 0 {
+        if sample_count > data.len() {
+            return Err(Error::Demux(
+                "stsz sample_count is larger than the file".into(),
+            ));
+        }
         return Ok(vec![uniform_size; sample_count]);
+    }
+    let available = end - header_end;
+    if sample_count > available / 4 {
+        return Err(Error::Demux("stsz entry count overruns its box".into()));
     }
     let mut out = Vec::with_capacity(sample_count);
     for i in 0..sample_count {
-        let off = body + 12 + i * 4;
-        if off + 4 > end {
-            return Err(Error::Demux("stsz entry overruns its box".into()));
-        }
+        let off = header_end + i * 4;
         out.push(u32_at(data, off)?);
     }
     Ok(out)
@@ -396,41 +846,61 @@ fn read_sample_offsets(
     data: &[u8],
     stbl_body: usize,
     stbl_end: usize,
-    sample_count: usize,
+    sizes: &[u32],
 ) -> Result<Vec<usize>, Error> {
+    let sample_count = sizes.len();
     let (_, stco_body, stco_end) = find_box(data, stbl_body, stbl_end, b"stco")
         .ok_or_else(|| Error::Demux("stbl missing stco".into()))?;
+    let stco_start = stco_body
+        .checked_add(8)
+        .ok_or_else(|| Error::Demux("stco box offset overflows".into()))?;
+    if stco_start > stco_end {
+        return Err(Error::Demux("truncated stco box".into()));
+    }
     let chunk_count = u32_at(data, stco_body + 4)? as usize;
+    if chunk_count > (stco_end - stco_start) / 4 {
+        return Err(Error::Demux("stco entry_count overruns its box".into()));
+    }
     let mut chunk_offsets = Vec::with_capacity(chunk_count);
     for i in 0..chunk_count {
-        let off = stco_body + 8 + i * 4;
-        if off + 4 > stco_end {
-            return Err(Error::Demux("stco entry overruns its box".into()));
-        }
+        let off = stco_start + i * 4;
         chunk_offsets.push(u32_at(data, off)? as usize);
     }
 
     let (_, stsc_body, stsc_end) = find_box(data, stbl_body, stbl_end, b"stsc")
         .ok_or_else(|| Error::Demux("stbl missing stsc".into()))?;
+    let stsc_start = stsc_body
+        .checked_add(8)
+        .ok_or_else(|| Error::Demux("stsc box offset overflows".into()))?;
+    if stsc_start > stsc_end {
+        return Err(Error::Demux("truncated stsc box".into()));
+    }
     let stsc_entries = u32_at(data, stsc_body + 4)?;
+    if stsc_entries as usize > (stsc_end - stsc_start) / 12 {
+        return Err(Error::Demux("stsc entry_count overruns its box".into()));
+    }
     // (first_chunk, samples_per_chunk), 1-based chunk numbers, spec-sorted.
     let mut runs = Vec::with_capacity(stsc_entries as usize);
-    for i in 0..stsc_entries {
-        let off = stsc_body + 8 + i as usize * 12;
-        if off + 12 > stsc_end {
-            return Err(Error::Demux("stsc entry overruns its box".into()));
-        }
+    for i in 0..stsc_entries as usize {
+        let off = stsc_start + i * 12;
         runs.push((u32_at(data, off)? as usize, u32_at(data, off + 4)? as usize));
     }
 
-    let sizes = read_stsz(data, stbl_body, stbl_end)?;
     let mut offsets = Vec::with_capacity(sample_count);
     let mut sample = 0usize;
     for (run_idx, &(first_chunk, samples_per_chunk)) in runs.iter().enumerate() {
-        let last_chunk = runs
-            .get(run_idx + 1)
-            .map(|&(next, _)| next - 1)
-            .unwrap_or(chunk_count);
+        if first_chunk == 0 {
+            return Err(Error::Demux("stsc first_chunk is zero".into()));
+        }
+        let last_chunk = match runs.get(run_idx + 1) {
+            Some(&(next, _)) => next
+                .checked_sub(1)
+                .ok_or_else(|| Error::Demux("stsc chunk numbers decrease".into()))?,
+            None => chunk_count,
+        };
+        if last_chunk < first_chunk {
+            return Err(Error::Demux("stsc chunk numbers decrease".into()));
+        }
         for chunk in first_chunk..=last_chunk {
             let mut pos = *chunk_offsets
                 .get(chunk - 1)
@@ -440,7 +910,9 @@ fn read_sample_offsets(
                     return Err(Error::Demux("stsc describes more samples than stsz".into()));
                 }
                 offsets.push(pos);
-                pos += sizes[sample] as usize;
+                pos = pos
+                    .checked_add(sizes[sample] as usize)
+                    .ok_or_else(|| Error::Demux("sample offset overflows".into()))?;
                 sample += 1;
             }
         }
@@ -464,11 +936,24 @@ fn read_stss(
     let Some((_, body, end)) = find_box(data, stbl_body, stbl_end, b"stss") else {
         return Ok(vec![true; sample_count]);
     };
+    let entries_start = body
+        .checked_add(8)
+        .ok_or_else(|| Error::Demux("stss box offset overflows".into()))?;
+    if entries_start > end {
+        return Err(Error::Demux("truncated stss box".into()));
+    }
     let entry_count = u32_at(data, body + 4)?;
     let mut sync = vec![false; sample_count];
-    for i in 0..entry_count {
-        let off = body + 8 + i as usize * 4;
-        if off + 4 > end {
+    for i in 0..entry_count as usize {
+        let off = entries_start
+            .checked_add(i.checked_mul(4).ok_or_else(|| {
+                Error::Demux("stss entry overflows".into())
+            })?)
+            .ok_or_else(|| Error::Demux("stss entry overflows".into()))?;
+        let entry_end = off
+            .checked_add(4)
+            .ok_or_else(|| Error::Demux("stss entry overflows".into()))?;
+        if entry_end > end {
             return Err(Error::Demux("stss entry overruns its box".into()));
         }
         let sample_number = u32_at(data, off)? as usize;

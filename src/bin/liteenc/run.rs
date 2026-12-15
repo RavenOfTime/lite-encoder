@@ -14,8 +14,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use lite_encoder::codec::h264::{annexb, avcc};
-use lite_encoder::demux::{AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, TsDemuxer};
-use lite_encoder::media::{Codec, Packet, Track, TrackKind};
+use lite_encoder::demux::{
+    AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, SkippedKind, TsDemuxer,
+};
+use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
 #[cfg(feature = "av1")]
 use lite_encoder::media::Decoder;
 use lite_encoder::mux::{MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
@@ -143,6 +145,7 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
 
     let duration = stats.iter().map(|s| s.last_pts).max().unwrap_or_default();
     let total: u64 = stats.iter().map(|s| s.packets).sum();
+    let skipped = demuxer.skipped();
 
     println!(
         "Input #0, {container}, from '{}':",
@@ -151,11 +154,24 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
     println!(
         "  Duration: {}, streams: {}, packets: {total}, size: {}",
         format_timestamp(duration),
-        tracks.len(),
+        tracks.len() + skipped.len(),
         format_size(data.len() as u64),
     );
     for (index, (track, stat)) in tracks.iter().zip(&stats).enumerate() {
         println!("    {}", describe_stream(index, track, stat));
+    }
+    for (offset, track) in skipped.iter().enumerate() {
+        let kind = match track.kind {
+            SkippedKind::Video => "Video",
+            SkippedKind::Audio => "Audio",
+            SkippedKind::Other => "Other",
+        };
+        println!(
+            "    Stream #0:{} (track {}): {kind}: {}, not supported",
+            tracks.len() + offset,
+            track.id,
+            track.format
+        );
     }
     Ok(())
 }
@@ -244,14 +260,33 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
 
     let input_frame_rate = resolve_input_frame_rate(in_container, &data, args.input_frame_rate);
     let mut demuxer = open_demuxer(in_container, &data, input_frame_rate)?;
-    let tracks: Vec<Track> = demuxer.tracks().to_vec();
-    for track in &tracks {
+    check_skipped(&*demuxer, args.no_audio)?;
+    let all_tracks: Vec<Track> = demuxer.tracks().to_vec();
+    for track in &all_tracks {
         if !registry::can_read(in_container, track.codec) {
             return Err(Failure::unsupported(format!(
                 "this build cannot read {} from {in_container}",
                 track.codec.name()
             )));
         }
+    }
+    let tracks: Vec<Track> = if args.no_audio {
+        all_tracks
+            .into_iter()
+            .filter(|track| !matches!(track.kind, TrackKind::Audio { .. }))
+            .collect()
+    } else {
+        all_tracks
+    };
+    if tracks.is_empty() {
+        return Err(Failure::unsupported(
+            "the input only has sound, and -an leaves it out",
+        ));
+    }
+    if out_container == Container::WebM && tracks.iter().any(|t| t.codec == Codec::Aac) {
+        return Err(Failure::unsupported(
+            "WebM cannot hold aac audio; write to a .mkv file to keep the sound, or add -an to leave it out",
+        ));
     }
 
     match (args.video, args.audio) {
@@ -297,14 +332,20 @@ fn copy(
         reframes.push((track.id, reframe));
         out_tracks.push(track);
     }
+    let keep: Vec<TrackId> = out_tracks.iter().map(|t| t.id).collect();
 
     let mut output = Output::new(out_container, create_output(args)?, out_tracks)?;
-    let packets = if reframes.iter().all(|(_, r)| *r == Reframe::None) {
+    let need_filter =
+        args.no_audio || reframes.iter().any(|(_, r)| *r != Reframe::None);
+    let packets = if !need_filter {
         // Nothing to rewrite, so this is the library's own `-c copy`.
         remux::copy_remux(demuxer, &mut output)?
     } else {
         let mut packets = 0;
         while let Some(pkt) = demuxer.read_packet()? {
+            if !keep.contains(&pkt.track) {
+                continue;
+            }
             let reframe = reframes
                 .iter()
                 .find(|(id, _)| *id == pkt.track)
@@ -443,6 +484,7 @@ fn transcode_to_av1(
         check_writable(out_container, track.codec)?;
         out_tracks.push(track.clone());
     }
+    let kept: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
 
     let video_id = video.id;
     let mut output = Output::new(out_container, create_output(args)?, out_tracks)?;
@@ -450,7 +492,9 @@ fn transcode_to_av1(
     let mut packets = 0u64;
     while let Some(pkt) = demuxer.read_packet()? {
         if pkt.track != video_id {
-            held.push_back(pkt);
+            if kept.contains(&pkt.track) {
+                held.push_back(pkt);
+            }
             continue;
         }
         let unit = source.to_annexb(&pkt)?;
@@ -631,6 +675,35 @@ fn output_container(args: &TranscodeArgs) -> Result<Container, Failure> {
             ),
         )
     })
+}
+
+/// Refuse to silently drop a picture or sound track, and report tracks
+/// that are neither picture nor sound.
+fn check_skipped(demuxer: &dyn Demuxer, no_audio: bool) -> Result<(), Failure> {
+    for track in demuxer.skipped() {
+        match track.kind {
+            SkippedKind::Other => {
+                eprintln!(
+                    "leaving out track {} ({}): not video or audio",
+                    track.id, track.format
+                );
+            }
+            SkippedKind::Audio if no_audio => {}
+            SkippedKind::Audio => {
+                return Err(Failure::unsupported(format!(
+                    "cannot copy the {} audio track; add -an to leave the sound out",
+                    track.format
+                )));
+            }
+            SkippedKind::Video => {
+                return Err(Failure::unsupported(format!(
+                    "cannot read the {} video track; MP4 input has to be H.264",
+                    track.format
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_writable(container: Container, codec: Codec) -> Result<(), Failure> {

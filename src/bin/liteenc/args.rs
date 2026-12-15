@@ -42,6 +42,7 @@ transcode options:
   -c SPEC      codec for every stream; `-c copy` remuxes without decoding
   -c:v SPEC    video codec: `copy`, or `av1` on a build with --features av1
   -c:a SPEC    audio codec: `copy`
+  -an          leave out every sound track
   -b:v RATE    target video bitrate, e.g. `1M`, `800k` (default 1M)
   -jobs N      how many 2-second AV1 segments to encode at once. More is
                faster but takes more memory: 4 at 1080p30 use about 2.1 GB.
@@ -66,6 +67,7 @@ examples:
   liteenc -i clip.h264 -c copy clip.mkv
   liteenc -i clip.mp4 -c:v av1 -b:v 800k clip.webm
   liteenc -i clip.mp4 -c:v av1 -jobs 2 clip.webm
+  liteenc -i clip.mp4 -c:v av1 -an clip.webm
   liteenc probe clip.mkv";
 
 /// What the user asked for.
@@ -110,6 +112,8 @@ pub struct TranscodeArgs {
     /// Explicit `-jobs`; `None` lets the encoder pick from the CPU count and
     /// frame size.
     pub jobs: Option<NonZeroUsize>,
+    /// `-an`: leave out every sound track.
+    pub no_audio: bool,
     pub overwrite: bool,
     pub verbose: bool,
 }
@@ -198,6 +202,8 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
     let mut output_frame_rate = None;
     let mut video_bitrate = DEFAULT_VIDEO_BITRATE;
     let mut jobs = None;
+    let mut no_audio = false;
+    let mut audio_flag = false;
     let mut overwrite = false;
     let mut verbose = false;
 
@@ -237,7 +243,11 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
                 audio = Some(spec);
             }
             "-c:v" | "-vcodec" => video = Some(codec_spec(value(&mut it, arg)?)?),
-            "-c:a" | "-acodec" => audio = Some(codec_spec(value(&mut it, arg)?)?),
+            "-c:a" | "-acodec" => {
+                audio = Some(codec_spec(value(&mut it, arg)?)?);
+                audio_flag = true;
+            }
+            "-an" => no_audio = true,
             "-b:v" => video_bitrate = bitrate(value(&mut it, "-b:v")?)?,
             "-jobs" => jobs = Some(job_count(value(&mut it, "-jobs")?)?),
             "-y" => overwrite = true,
@@ -257,6 +267,9 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
     if input == output {
         return err("input and output are the same file");
     }
+    if no_audio && audio_flag {
+        return err("`-an` cannot be combined with `-c:a`");
+    }
 
     Ok(TranscodeArgs {
         input,
@@ -271,6 +284,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         output_frame_rate,
         video_bitrate,
         jobs,
+        no_audio,
         overwrite,
         verbose,
     })
@@ -417,6 +431,7 @@ mod tests {
         assert_eq!(t.input_frame_rate, None);
         assert_eq!(t.video_bitrate, DEFAULT_VIDEO_BITRATE);
         assert_eq!(t.jobs, None);
+        assert!(!t.no_audio);
         assert!(!t.overwrite);
         assert!(!t.verbose);
     }
@@ -443,6 +458,15 @@ mod tests {
             );
         }
         assert!(parse_args(&["-i", "a.h264", "b.webm", "-jobs"]).is_err());
+    }
+
+    #[test]
+    fn dash_an_leaves_out_sound_and_conflicts_with_c_a() {
+        let t = transcode(&["-i", "in.mp4", "-c:v", "av1", "-an", "out.webm"]);
+        assert!(t.no_audio);
+        assert_eq!(t.audio, CodecSpec::Copy);
+        assert!(parse_args(&["-i", "in.mp4", "-an", "-c:a", "copy", "out.mkv"]).is_err());
+        assert!(parse_args(&["-i", "in.mp4", "-c:a", "copy", "-an", "out.mkv"]).is_err());
     }
 
     #[test]

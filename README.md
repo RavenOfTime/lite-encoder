@@ -27,8 +27,10 @@ CLI (`liteenc --help` lists every option and exit code):
 
 ```text
 ./liteenc -i input.h264 -c copy output.mkv
-./liteenc -i input.mp4 -c:v av1 -b:v 800k output.webm   # needs --features av1
-./liteenc -i input.mp4 -c:v av1 -jobs 2 output.webm     # fewer segments at once, less memory
+./liteenc -i input.mp4 -c copy output.mkv               # keeps AAC sound
+./liteenc -i input.mp4 -c:v av1 -b:v 800k output.mkv    # needs --features av1; keeps sound
+./liteenc -i input.mp4 -c:v av1 -an output.webm         # leaves sound out; WebM cannot hold AAC
+./liteenc -i input.mp4 -c:v av1 -jobs 2 output.mkv      # fewer segments at once, less memory
 ./liteenc probe input.mkv
 ./liteenc formats
 ```
@@ -49,13 +51,13 @@ cargo build --release
 | **WebM mux** | EBML/Matroska subset, structurally validated (`tools/ebml_check.py`) |
 | **Annex B read** | `demux::AnnexBDemuxer` — elementary H.264, one video track |
 | **MKV mux/demux** | `mux::MkvMuxer` + `demux::MkvDemuxer` — full Matroska codec list (H.264 included); SimpleBlock only, 1 ms `TimestampScale` only |
-| **MP4 mux/demux** | `mux::Mp4Muxer` + `demux::Mp4Demuxer` — H.264 only, flat (non-fragmented); structurally validated (`tools/mp4_check.py`) |
+| **MP4 mux/demux** | `mux::Mp4Muxer` + `demux::Mp4Demuxer` — H.264 video and AAC audio (copied), flat (non-fragmented); `ctts`, `edts/elst` and `esds`/`AudioSpecificConfig` supported; skipped tracks reported; structurally validated (`tools/mp4_check.py`) |
 | **Annex B ⇄ AVCC reframe** | `codec::h264::avcc` — the bitstream filter MKV/MP4 remux needs (start codes ⇄ length-prefixed NALs + `avcC`) |
 | **MPEG-TS demux** | `demux::TsDemuxer` — single-program H.264 (`stream_type 0x1B`) only; PAT/PMT sections must fit in one 188-byte packet |
 | **`Demuxer` / `Muxer` traits** | `demux`, `mux`; impls: `AnnexBDemuxer`, `MkvDemuxer`, `Mp4Demuxer`, `TsDemuxer`, `WebmMuxer`, `MkvMuxer`, `Mp4Muxer` |
 | **`-c copy` remux** | `remux::copy_remux` — no decode, packets straight to muxer |
 | **`Probe`** | `probe::probe()` sniffs the container (magic bytes + extension); `liteenc probe` then opens its demuxer and lists each stream (codec, dimensions, packets, size, average fps) |
-| **CLI** | **`liteenc`** — `-c copy` remux and H.264 → AV1 transcode (`--features av1`) across Annex B, MKV/WebM, MP4 and MPEG-TS, gated on `registry`; `probe` and `formats` subcommands; ffmpeg-style flags (`-i`, `-f`, `-r`, `-c`/`-c:v`/`-c:a`, `-b:v`, `-jobs`, `-y`/`-n`) and documented exit codes |
+| **CLI** | **`liteenc`** — `-c copy` remux and H.264 → AV1 transcode (`--features av1`) across Annex B, MKV/WebM, MP4 and MPEG-TS, gated on `registry`; `probe` and `formats` subcommands; ffmpeg-style flags (`-i`, `-f`, `-r`, `-c`/`-c:v`/`-c:a`, `-an`, `-b:v`, `-jobs`, `-y`/`-n`) and documented exit codes |
 
 ### Out of scope (removed from product)
 
@@ -72,7 +74,7 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 | Annex B (`.h264`) | **Y** | P | Elementary; today’s bench path. Files with B-frames get their display times from the picture order counts |
 | WebM | — | **Y** | AV1/VP8/VP9 + Vorbis/Opus only |
 | Matroska (`.mkv`) | **Y** | **Y** | Full codec list; SimpleBlock only, no lacing |
-| MP4 (flat) | **Y** | **Y** | H.264 only; `ctts` and `edts/elst` supported for B-frame decode order; `co64` and fMP4/fragmented not attempted |
+| MP4 (flat) | **Y** | **Y** | H.264 video + AAC audio (copy only); `ctts` and `edts/elst` supported for B-frame decode order; skipped tracks reported; `co64` and fMP4/fragmented not attempted |
 | MPEG-TS | **Y** | — | Single-program H.264 only; no audio yet |
 
 | Codec | Decode | Encode | Notes |
@@ -81,7 +83,8 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 | H.265 | P | P | Next decoder |
 | AV1 | P | **Y** (rav1e) | Feature-gated |
 | VP9 / VP8 | P | P | WebM targets |
-| AAC / Opus / Vorbis | P | P | Audio long tail |
+| AAC | — | — | Copied only between MP4 and MKV; setup parsed from `AudioSpecificConfig` (`src/codec/aac.rs`) |
+| Opus / Vorbis | P | P | Audio long tail |
 
 “All formats” means **this table grows row by row**, not a single monolithic
 release. See [`todo.md`](todo.md) for the ordered checklist.

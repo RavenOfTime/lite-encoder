@@ -34,10 +34,11 @@ pub fn support(container: Container, codec: Codec) -> Support {
             read: codec.matroska_id().is_some(),
             write: codec.matroska_id().is_some(),
         },
-        // H.264 video only, both directions; see `mux::Mp4Muxer` / `demux::Mp4Demuxer`.
+        // H.264 video and AAC audio, both directions; see
+        // `mux::Mp4Muxer` / `demux::Mp4Demuxer`.
         Container::Mp4 => Support {
-            read: codec == Codec::H264,
-            write: codec == Codec::H264,
+            read: matches!(codec, Codec::H264 | Codec::Aac),
+            write: matches!(codec, Codec::H264 | Codec::Aac),
         },
         // H.264 read only; see `demux::TsDemuxer`. TS write is not planned.
         Container::MpegTs => Support {
@@ -91,7 +92,7 @@ mod tests {
         assert!(can_read(Container::Mp4, Codec::H264));
         assert!(can_write(Container::Mp4, Codec::H264));
         assert!(!can_read(Container::Mp4, Codec::Av1));
-        assert!(!can_write(Container::Mp4, Codec::Aac));
+        assert!(can_write(Container::Mp4, Codec::Aac));
     }
 
     #[test]
