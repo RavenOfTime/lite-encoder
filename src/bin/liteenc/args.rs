@@ -6,6 +6,7 @@
 //! they appear before or after `-i`. Encoding those rules directly is smaller
 //! than fighting a crate into them, and costs no dependency.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use lite_encoder::media::Codec;
@@ -42,6 +43,10 @@ transcode options:
   -c:v SPEC    video codec: `copy`, or `av1` on a build with --features av1
   -c:a SPEC    audio codec: `copy`
   -b:v RATE    target video bitrate, e.g. `1M`, `800k` (default 1M)
+  -jobs N      how many 2-second AV1 segments to encode at once. More is
+               faster but takes more memory: 4 at 1080p30 use about 2.1 GB.
+               1 encodes the video in one piece. Default: one per 4 CPU
+               cores, fewer when large frames would take more than 2 GB.
   -y           overwrite OUTPUT if it already exists
   -n           never overwrite OUTPUT (the default)
   -v           log to stderr
@@ -60,6 +65,7 @@ exit codes:
 examples:
   liteenc -i clip.h264 -c copy clip.mkv
   liteenc -i clip.mp4 -c:v av1 -b:v 800k clip.webm
+  liteenc -i clip.mp4 -c:v av1 -jobs 2 clip.webm
   liteenc probe clip.mkv";
 
 /// What the user asked for.
@@ -101,6 +107,9 @@ pub struct TranscodeArgs {
     /// `None` means "reuse the resolved input rate".
     pub output_frame_rate: Option<u32>,
     pub video_bitrate: i32,
+    /// Explicit `-jobs`; `None` lets the encoder pick from the CPU count and
+    /// frame size.
+    pub jobs: Option<NonZeroUsize>,
     pub overwrite: bool,
     pub verbose: bool,
 }
@@ -188,6 +197,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
     let mut input_frame_rate = None;
     let mut output_frame_rate = None;
     let mut video_bitrate = DEFAULT_VIDEO_BITRATE;
+    let mut jobs = None;
     let mut overwrite = false;
     let mut verbose = false;
 
@@ -229,6 +239,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
             "-c:v" | "-vcodec" => video = Some(codec_spec(value(&mut it, arg)?)?),
             "-c:a" | "-acodec" => audio = Some(codec_spec(value(&mut it, arg)?)?),
             "-b:v" => video_bitrate = bitrate(value(&mut it, "-b:v")?)?,
+            "-jobs" => jobs = Some(job_count(value(&mut it, "-jobs")?)?),
             "-y" => overwrite = true,
             "-n" => overwrite = false,
             "-v" | "--verbose" => verbose = true,
@@ -259,6 +270,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         input_frame_rate,
         output_frame_rate,
         video_bitrate,
+        jobs,
         overwrite,
         verbose,
     })
@@ -309,6 +321,14 @@ fn frame_rate(value: &str) -> Result<u32, UsageError> {
         Ok(fps) if fps > 0 => Ok(fps),
         _ => err(format!("`-r` needs a positive whole frame rate, got `{value}`")),
     }
+}
+
+fn job_count(value: &str) -> Result<NonZeroUsize, UsageError> {
+    value.parse().map_err(|_| {
+        UsageError(format!(
+            "`-jobs` needs a positive whole number, got `{value}`"
+        ))
+    })
 }
 
 /// Parse a bitrate with ffmpeg's `k`/`M` suffixes, which are powers of ten,
@@ -396,6 +416,7 @@ mod tests {
         let t = transcode(&["-i", "in.h264", "out.mkv"]);
         assert_eq!(t.input_frame_rate, None);
         assert_eq!(t.video_bitrate, DEFAULT_VIDEO_BITRATE);
+        assert_eq!(t.jobs, None);
         assert!(!t.overwrite);
         assert!(!t.verbose);
     }
@@ -409,6 +430,19 @@ mod tests {
         assert!(bitrate("-5").is_err());
         assert!(bitrate("fast").is_err());
         assert!(bitrate("9999M").is_err(), "must not wrap around i32");
+    }
+
+    #[test]
+    fn jobs_takes_a_positive_whole_number() {
+        let t = transcode(&["-i", "a.h264", "-c:v", "av1", "-jobs", "3", "b.webm"]);
+        assert_eq!(t.jobs, NonZeroUsize::new(3));
+        for bad in ["0", "-1", "2.5", "many", ""] {
+            assert!(
+                parse_args(&["-i", "a.h264", "-jobs", bad, "b.webm"]).is_err(),
+                "-jobs {bad:?} must be rejected"
+            );
+        }
+        assert!(parse_args(&["-i", "a.h264", "b.webm", "-jobs"]).is_err());
     }
 
     #[test]

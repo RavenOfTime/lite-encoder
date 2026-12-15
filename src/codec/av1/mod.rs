@@ -7,6 +7,8 @@
 //! bits, so it is rejected. Bitrate is set by the caller (CLI or examples).
 //! See `examples/bench_av1.rs` and `examples/quality_av1.rs`.
 
+pub mod segment;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -15,6 +17,14 @@ use rav1e::prelude::*;
 
 use crate::media::{Codec, Encoder, Frame, Packet, TrackId};
 use crate::Error;
+
+/// Number of frames between keyframes: two seconds at `fps`.
+///
+/// Shared by the encoder configuration and segment splitting so they cannot
+/// drift apart.
+pub fn keyframe_interval(fps: u32) -> u64 {
+    u64::from(fps.max(1)) * 2
+}
 
 /// Encodes decoded frames to AV1 with rav1e, tuned for a supervised
 /// real-time recorder rather than a batch file encoder.
@@ -64,6 +74,7 @@ impl Av1Settings {
     /// Exposed so benchmarks measure the shipping configuration itself rather
     /// than a copy that can drift from it. `bitrate` is in bits per second.
     pub fn encoder_config(&self, width: u32, height: u32, fps: u32, bitrate: i32) -> EncoderConfig {
+        let keyframe_interval = keyframe_interval(fps);
         let fps = u64::from(fps.max(1));
         // When bitrate mode is on, `quantizer` is the *maximum* quantizer
         // (worst quality allowed). rav1e's own CLI sets 255 so the rate
@@ -82,8 +93,8 @@ impl Av1Settings {
             bitrate,
             low_latency: self.low_latency,
             tiles: self.tiles,
-            min_key_frame_interval: fps * 2,
-            max_key_frame_interval: fps * 2,
+            min_key_frame_interval: keyframe_interval,
+            max_key_frame_interval: keyframe_interval,
             ..Default::default()
         }
     }

@@ -28,6 +28,7 @@ CLI (`liteenc --help` lists every option and exit code):
 ```text
 ./liteenc -i input.h264 -c copy output.mkv
 ./liteenc -i input.mp4 -c:v av1 -b:v 800k output.webm   # needs --features av1
+./liteenc -i input.mp4 -c:v av1 -jobs 2 output.webm     # fewer segments at once, less memory
 ./liteenc probe input.mkv
 ./liteenc formats
 ```
@@ -44,7 +45,7 @@ cargo build --release
 | Layer | Status |
 |---|---|
 | **H.264 decode** | Pure Rust, differentially tested vs OpenH264 (`reference-decoder`) |
-| **AV1 encode** | rav1e, optional `--features av1` |
+| **AV1 encode** | rav1e, optional `--features av1`. `liteenc` encodes several 2-second segments at once: one per 4 cores by default, fewer when their decoded frames would pass 2 GB, or as many as `-jobs N` says. Four at once at 1080p30 peak at about 2.1 GB in total |
 | **WebM mux** | EBML/Matroska subset, structurally validated (`tools/ebml_check.py`) |
 | **Annex B read** | `demux::AnnexBDemuxer` — elementary H.264, one video track |
 | **MKV mux/demux** | `mux::MkvMuxer` + `demux::MkvDemuxer` — full Matroska codec list (H.264 included); SimpleBlock only, 1 ms `TimestampScale` only |
@@ -54,7 +55,7 @@ cargo build --release
 | **`Demuxer` / `Muxer` traits** | `demux`, `mux`; impls: `AnnexBDemuxer`, `MkvDemuxer`, `Mp4Demuxer`, `TsDemuxer`, `WebmMuxer`, `MkvMuxer`, `Mp4Muxer` |
 | **`-c copy` remux** | `remux::copy_remux` — no decode, packets straight to muxer |
 | **`Probe`** | `probe::probe()` sniffs the container (magic bytes + extension); `liteenc probe` then opens its demuxer and lists each stream (codec, dimensions, packets, size, average fps) |
-| **CLI** | **`liteenc`** — `-c copy` remux and H.264 → AV1 transcode (`--features av1`) across Annex B, MKV/WebM, MP4 and MPEG-TS, gated on `registry`; `probe` and `formats` subcommands; ffmpeg-style flags (`-i`, `-f`, `-r`, `-c`/`-c:v`/`-c:a`, `-b:v`, `-y`/`-n`) and documented exit codes |
+| **CLI** | **`liteenc`** — `-c copy` remux and H.264 → AV1 transcode (`--features av1`) across Annex B, MKV/WebM, MP4 and MPEG-TS, gated on `registry`; `probe` and `formats` subcommands; ffmpeg-style flags (`-i`, `-f`, `-r`, `-c`/`-c:v`/`-c:a`, `-b:v`, `-jobs`, `-y`/`-n`) and documented exit codes |
 
 ### Out of scope (removed from product)
 

@@ -6,6 +6,8 @@
 //! this build can do, and write through a [`Muxer`]. Anything the registry
 //! says no to fails before a single byte is written.
 
+#[cfg(feature = "av1")]
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -364,6 +366,30 @@ fn transcode_to_av1(
     ))
 }
 
+/// Writes encoded video, putting each held packet from the other tracks in
+/// front of the first video packet that is later than it.
+#[cfg(feature = "av1")]
+fn write_video(
+    output: &mut dyn Muxer,
+    held: &mut VecDeque<Packet>,
+    video: Vec<Packet>,
+) -> Result<u64, Error> {
+    let mut written = 0u64;
+    for packet in video {
+        // Strictly earlier only, on purpose: audio with the same timestamp
+        // as a video keyframe must come after it, so it lands in the cluster
+        // the keyframe opens.
+        while held.front().is_some_and(|p| p.pts < packet.pts) {
+            let earlier = held.pop_front().expect("front exists");
+            output.write_packet(&earlier)?;
+            written += 1;
+        }
+        output.write_packet(&packet)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
 #[cfg(feature = "av1")]
 fn transcode_to_av1(
     demuxer: &mut dyn Demuxer,
@@ -372,9 +398,8 @@ fn transcode_to_av1(
     args: &TranscodeArgs,
     input_frame_rate: u32,
 ) -> Result<(), Failure> {
-    use lite_encoder::codec::av1::Av1Encoder;
+    use lite_encoder::codec::av1::segment::file_encoder;
     use lite_encoder::codec::h264::decoder::Frontend;
-    use lite_encoder::media::Encoder;
 
     let video = tracks
         .iter()
@@ -396,12 +421,13 @@ fn transcode_to_av1(
     let source = SourceFraming::of(video)?;
 
     let mut decoder = Frontend::new();
-    let mut encoder = Av1Encoder::new(
+    let mut encoder = file_encoder(
         video.id,
         width,
         height,
         args.encoder_frame_rate(input_frame_rate),
         args.video_bitrate,
+        args.jobs,
     )?;
 
     let mut out_tracks = vec![Track {
@@ -418,23 +444,21 @@ fn transcode_to_av1(
 
     let video_id = video.id;
     let mut output = Output::new(out_container, create_output(args)?, out_tracks)?;
+    let mut held = VecDeque::new();
     let mut packets = 0u64;
     while let Some(pkt) = demuxer.read_packet()? {
         if pkt.track != video_id {
-            output.write_packet(&pkt)?;
-            packets += 1;
+            held.push_back(pkt);
             continue;
         }
         let unit = source.to_annexb(&pkt)?;
         for frame in decoder.decode_access_unit(&unit, pkt.pts)? {
-            for encoded in encoder.encode(&frame)? {
-                output.write_packet(&encoded)?;
-                packets += 1;
-            }
+            packets += write_video(&mut output, &mut held, encoder.encode(&frame)?)?;
         }
     }
-    for encoded in encoder.flush()? {
-        output.write_packet(&encoded)?;
+    packets += write_video(&mut output, &mut held, encoder.flush()?)?;
+    while let Some(pkt) = held.pop_front() {
+        output.write_packet(&pkt)?;
         packets += 1;
     }
     output.flush()?;
@@ -749,5 +773,94 @@ mod tests {
         assert!(failure.message.contains("mpegts"), "{}", failure.message);
 
         assert!(check_writable(Container::Matroska, Codec::H264).is_ok());
+    }
+
+    #[cfg(feature = "av1")]
+    mod av1_write_order {
+        use super::*;
+        use lite_encoder::media::Packet;
+
+        /// Records the `(track, pts)` of every packet it is given.
+        struct RecordingMuxer {
+            written: Vec<(TrackId, Duration)>,
+        }
+
+        impl RecordingMuxer {
+            fn new() -> Self {
+                RecordingMuxer {
+                    written: Vec::new(),
+                }
+            }
+        }
+
+        impl Muxer for RecordingMuxer {
+            fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
+                self.written.push((pkt.track, pkt.pts));
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        fn packet(track: u32, ms: u64) -> Packet {
+            Packet {
+                track: TrackId(track),
+                pts: Duration::from_millis(ms),
+                keyframe: false,
+                data: bytes::Bytes::from_static(&[0]),
+            }
+        }
+
+        fn pair(track: u32, ms: u64) -> (TrackId, Duration) {
+            (TrackId(track), Duration::from_millis(ms))
+        }
+
+        #[test]
+        fn held_packets_go_before_the_first_later_video_packet() {
+            let mut muxer = RecordingMuxer::new();
+            let mut held = VecDeque::from([
+                packet(2, 100),
+                packet(2, 300),
+                packet(2, 500),
+            ]);
+            let written = write_video(
+                &mut muxer,
+                &mut held,
+                vec![packet(1, 0), packet(1, 200), packet(1, 400)],
+            )
+            .unwrap();
+            assert_eq!(written, 5);
+            assert_eq!(
+                muxer.written,
+                vec![
+                    pair(1, 0),
+                    pair(2, 100),
+                    pair(1, 200),
+                    pair(2, 300),
+                    pair(1, 400),
+                ]
+            );
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].pts, Duration::from_millis(500));
+        }
+
+        #[test]
+        fn held_packet_with_the_same_pts_goes_after_the_video_packet() {
+            let mut muxer = RecordingMuxer::new();
+            let mut held = VecDeque::from([packet(2, 100)]);
+            write_video(
+                &mut muxer,
+                &mut held,
+                vec![packet(1, 100), packet(1, 200)],
+            )
+            .unwrap();
+            assert_eq!(
+                muxer.written,
+                vec![pair(1, 100), pair(2, 100), pair(1, 200)]
+            );
+            assert!(held.is_empty());
+        }
     }
 }
