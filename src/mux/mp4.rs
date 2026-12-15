@@ -33,6 +33,72 @@ struct TrackBuf {
     samples: Vec<Sample>,
 }
 
+/// Decode and composition timing for one track, in `TIMESCALE` ticks.
+struct TrackTiming {
+    /// Decode timestamps in sample order: the samples' PTS values sorted.
+    dts: Vec<u64>,
+    /// Track duration: the largest PTS.
+    duration: u64,
+    /// Largest `dts - pts` over the track, or 0 when none is positive.
+    shift: u64,
+    /// End of the last sample as `stts` describes it: the largest `dts`
+    /// plus the final repeated delta. This is the edit list's duration.
+    stts_duration: u64,
+    /// Per-sample composition offsets, `pts + shift - dts`.
+    offsets: Vec<u32>,
+}
+
+impl TrackTiming {
+    fn has_composition_offsets(&self) -> bool {
+        self.offsets.iter().any(|&offset| offset != 0)
+    }
+}
+
+impl TrackBuf {
+    fn timing(&self) -> Result<TrackTiming, Error> {
+        let mut dts: Vec<u64> = self.samples.iter().map(|s| s.pts_ticks).collect();
+        dts.sort_unstable();
+        let duration = dts.last().copied().unwrap_or(0);
+        let final_delta = if dts.len() >= 2 {
+            dts[dts.len() - 1] - dts[dts.len() - 2]
+        } else {
+            0
+        };
+        let stts_duration = duration
+            .checked_add(final_delta)
+            .ok_or_else(|| Error::Mux("track duration overflows".into()))?;
+        let shift = self
+            .samples
+            .iter()
+            .zip(&dts)
+            .map(|(sample, &dts)| dts.saturating_sub(sample.pts_ticks))
+            .max()
+            .unwrap_or(0);
+        // The edit list stores `media_time` as a signed 32-bit tick count.
+        i32::try_from(shift)
+            .map_err(|_| Error::Mux("edit list media_time overflows i32".into()))?;
+        let mut offsets = Vec::with_capacity(self.samples.len());
+        for (sample, &dts) in self.samples.iter().zip(&dts) {
+            let offset = sample
+                .pts_ticks
+                .checked_add(shift)
+                .and_then(|t| t.checked_sub(dts))
+                .ok_or_else(|| Error::Mux("composition offset overflows".into()))?;
+            offsets.push(
+                u32::try_from(offset)
+                    .map_err(|_| Error::Mux("composition offset overflows u32".into()))?,
+            );
+        }
+        Ok(TrackTiming {
+            dts,
+            duration,
+            shift,
+            stts_duration,
+            offsets,
+        })
+    }
+}
+
 pub struct Mp4Muxer<W: Write> {
     out: W,
     tracks: Vec<TrackBuf>,
@@ -105,7 +171,15 @@ impl<W: Write> Mp4Muxer<W> {
         let ftyp = bx(b"ftyp", &ftyp_body());
         let mdat_payload_start = (ftyp.len() + 8) as u64;
         let mdat = bx(b"mdat", &std::mem::take(&mut self.mdat));
-        let moov = bx(b"moov", &moov_body(&self.tracks, mdat_payload_start));
+        let timings = self
+            .tracks
+            .iter()
+            .map(|track| track.timing())
+            .collect::<Result<Vec<_>, _>>()?;
+        let moov = bx(
+            b"moov",
+            &moov_body(&self.tracks, &timings, mdat_payload_start),
+        );
 
         self.out.write_all(&ftyp)?;
         self.out.write_all(&mdat)?;
@@ -125,18 +199,20 @@ fn ftyp_body() -> Vec<u8> {
     b
 }
 
-fn moov_body(tracks: &[TrackBuf], mdat_payload_start: u64) -> Vec<u8> {
-    let duration = tracks
+fn moov_body(tracks: &[TrackBuf], timings: &[TrackTiming], mdat_payload_start: u64) -> Vec<u8> {
+    let duration = timings
         .iter()
-        .flat_map(|t| t.samples.last())
-        .map(|s| s.pts_ticks)
+        .map(|timing| timing.duration)
         .max()
         .unwrap_or(0);
 
     let mut b = bx(b"mvhd", &mvhd_body(duration));
-    for (i, t) in tracks.iter().enumerate() {
+    for (i, (t, timing)) in tracks.iter().zip(timings).enumerate() {
         let track_id = (i + 1) as u32;
-        b.extend_from_slice(&bx(b"trak", &trak_body(t, track_id, mdat_payload_start)));
+        b.extend_from_slice(&bx(
+            b"trak",
+            &trak_body(t, timing, track_id, mdat_payload_start),
+        ));
     }
     b
 }
@@ -158,16 +234,38 @@ fn mvhd_body(duration_ticks: u64) -> Vec<u8> {
     b
 }
 
-fn trak_body(t: &TrackBuf, track_id: u32, mdat_payload_start: u64) -> Vec<u8> {
-    let duration = t.samples.last().map(|s| s.pts_ticks).unwrap_or(0);
+fn trak_body(
+    t: &TrackBuf,
+    timing: &TrackTiming,
+    track_id: u32,
+    mdat_payload_start: u64,
+) -> Vec<u8> {
+    let duration = timing.duration;
     let (width, height) = match t.track.kind {
         TrackKind::Video { width, height } => (width, height),
         TrackKind::Audio { .. } => unreachable!("Mp4Muxer::new rejects non-H.264 tracks"),
     };
 
     let mut b = bx(b"tkhd", &tkhd_body(track_id, duration, width, height));
-    b.extend_from_slice(&bx(b"mdia", &mdia_body(t, duration, mdat_payload_start)));
+    if timing.has_composition_offsets() {
+        b.extend_from_slice(&edts_body(timing));
+    }
+    b.extend_from_slice(&bx(b"mdia", &mdia_body(t, timing, mdat_payload_start)));
     b
+}
+
+/// One version 0 `elst` entry: the track's duration, with `media_time`
+/// equal to the shift that moved every composition time into place, at rate
+/// 1.0.
+fn edts_body(timing: &TrackTiming) -> Vec<u8> {
+    let media_time = timing.shift as i32;
+    let mut elst = Vec::new();
+    elst.extend_from_slice(&0u32.to_be_bytes()); // version+flags
+    elst.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+    elst.extend_from_slice(&(timing.stts_duration as u32).to_be_bytes()); // segment_duration
+    elst.extend_from_slice(&media_time.to_be_bytes()); // media_time
+    elst.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate = 1.0
+    bx(b"edts", &bx(b"elst", &elst))
 }
 
 fn tkhd_body(track_id: u32, duration_ticks: u64, width: u32, height: u32) -> Vec<u8> {
@@ -189,10 +287,10 @@ fn tkhd_body(track_id: u32, duration_ticks: u64, width: u32, height: u32) -> Vec
     b
 }
 
-fn mdia_body(t: &TrackBuf, duration_ticks: u64, mdat_payload_start: u64) -> Vec<u8> {
-    let mut b = bx(b"mdhd", &mdhd_body(duration_ticks));
+fn mdia_body(t: &TrackBuf, timing: &TrackTiming, mdat_payload_start: u64) -> Vec<u8> {
+    let mut b = bx(b"mdhd", &mdhd_body(timing.duration));
     b.extend_from_slice(&bx(b"hdlr", &hdlr_body()));
-    b.extend_from_slice(&bx(b"minf", &minf_body(t, mdat_payload_start)));
+    b.extend_from_slice(&bx(b"minf", &minf_body(t, timing, mdat_payload_start)));
     b
 }
 
@@ -218,10 +316,10 @@ fn hdlr_body() -> Vec<u8> {
     b
 }
 
-fn minf_body(t: &TrackBuf, mdat_payload_start: u64) -> Vec<u8> {
+fn minf_body(t: &TrackBuf, timing: &TrackTiming, mdat_payload_start: u64) -> Vec<u8> {
     let mut b = bx(b"vmhd", &vmhd_body());
     b.extend_from_slice(&bx(b"dinf", &dinf_body()));
-    b.extend_from_slice(&bx(b"stbl", &stbl_body(t, mdat_payload_start)));
+    b.extend_from_slice(&bx(b"stbl", &stbl_body(t, timing, mdat_payload_start)));
     b
 }
 
@@ -245,9 +343,12 @@ fn dinf_body() -> Vec<u8> {
     bx(b"dref", &dref)
 }
 
-fn stbl_body(t: &TrackBuf, mdat_payload_start: u64) -> Vec<u8> {
+fn stbl_body(t: &TrackBuf, timing: &TrackTiming, mdat_payload_start: u64) -> Vec<u8> {
     let mut b = bx(b"stsd", &stsd_body(&t.track));
-    b.extend_from_slice(&bx(b"stts", &stts_body(&t.samples)));
+    b.extend_from_slice(&bx(b"stts", &stts_body(&timing.dts)));
+    if timing.has_composition_offsets() {
+        b.extend_from_slice(&bx(b"ctts", &ctts_body(&timing.offsets)));
+    }
     b.extend_from_slice(&bx(b"stsc", &stsc_body(t.samples.len())));
     b.extend_from_slice(&bx(b"stsz", &stsz_body(&t.samples)));
     b.extend_from_slice(&bx(b"stco", &stco_body(&t.samples, mdat_payload_start)));
@@ -289,16 +390,17 @@ fn stsd_body(track: &Track) -> Vec<u8> {
     b
 }
 
-/// `sample_count, sample_delta` pairs. The final sample repeats the previous
-/// delta: there is no next timestamp to derive one from, and readers require
-/// every sample to have a positive duration.
-fn stts_body(samples: &[Sample]) -> Vec<u8> {
+/// `sample_count, sample_delta` pairs built from decode timestamps. The
+/// final sample repeats the previous delta: there is no next timestamp to
+/// derive one from, and readers require every sample to have a positive
+/// duration.
+fn stts_body(dts: &[u64]) -> Vec<u8> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
-    for i in 0..samples.len() {
-        let delta = if i + 1 < samples.len() {
-            (samples[i + 1].pts_ticks - samples[i].pts_ticks) as u32
+    for i in 0..dts.len() {
+        let delta = if i + 1 < dts.len() {
+            (dts[i + 1] - dts[i]) as u32
         } else if i > 0 {
-            (samples[i].pts_ticks - samples[i - 1].pts_ticks) as u32
+            (dts[i] - dts[i - 1]) as u32
         } else {
             0
         };
@@ -314,6 +416,27 @@ fn stts_body(samples: &[Sample]) -> Vec<u8> {
     for (count, delta) in runs {
         b.extend_from_slice(&count.to_be_bytes());
         b.extend_from_slice(&delta.to_be_bytes());
+    }
+    b
+}
+
+/// `sample_count, sample_offset` pairs, version 0, compressed into runs of
+/// equal offsets.
+fn ctts_body(offsets: &[u32]) -> Vec<u8> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &offset in offsets {
+        match runs.last_mut() {
+            Some((count, o)) if *o == offset => *count += 1,
+            _ => runs.push((1, offset)),
+        }
+    }
+
+    let mut b = Vec::new();
+    b.extend_from_slice(&0u32.to_be_bytes()); // version 0, flags 0
+    b.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+    for (count, offset) in runs {
+        b.extend_from_slice(&count.to_be_bytes());
+        b.extend_from_slice(&offset.to_be_bytes());
     }
     b
 }

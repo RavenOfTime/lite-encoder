@@ -3,10 +3,10 @@
 //! Samples are addressed by absolute file offset (`stco`), so `mdat` never
 //! needs to be located explicitly — every sample slices straight out of the
 //! file regardless of which box notionally contains it. `co64` (64-bit chunk
-//! offsets, for files over 4 GiB) and `ctts` (composition offsets, i.e.
-//! B-frames) are rejected outright rather than silently mishandled: this
-//! decoder doesn't support B-frames either, so a `ctts` box is a real signal
-//! the file needs reordering we cannot do.
+//! offsets, for files over 4 GiB) is rejected outright rather than silently
+//! mishandled. `ctts` and `edts/elst` are understood: samples travel in
+//! decode order with their presentation time derived from composition
+//! offsets and any edit list.
 
 use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
 use crate::Error;
@@ -23,17 +23,26 @@ impl Mp4Demuxer {
         let (_, moov_body, moov_end) = find_box(data, 0, data.len(), b"moov")
             .ok_or_else(|| Error::Demux("no moov box".into()))?;
 
+        let movie_timescale = match find_box(data, moov_body, moov_end, b"mvhd") {
+            Some((_, body, _)) => Some(u32_after_times(data, body)? as u64),
+            None => None,
+        };
+
         let mut tracks = Vec::new();
         let mut packets = Vec::new();
         for (_, trak_body, trak_end) in all_boxes(data, moov_body, moov_end, b"trak") {
-            let (track, track_packets) = read_trak(data, trak_body, trak_end)?;
+            let (track, track_packets) =
+                read_trak(data, trak_body, trak_end, movie_timescale)?;
             tracks.push(track);
             packets.extend(track_packets);
         }
         if tracks.is_empty() {
             return Err(Error::Demux("moov has no trak".into()));
         }
-        packets.sort_by_key(|p: &Packet| p.pts);
+        // Stable sort keeps packets of one track in table order and breaks
+        // ties between tracks by the order their `trak` boxes appear.
+        packets.sort_by_key(|(decode_time, _)| *decode_time);
+        let packets: Vec<Packet> = packets.into_iter().map(|(_, packet)| packet).collect();
 
         Ok(Mp4Demuxer {
             tracks,
@@ -56,7 +65,8 @@ fn read_trak(
     data: &[u8],
     trak_body: usize,
     trak_end: usize,
-) -> Result<(Track, Vec<Packet>), Error> {
+    movie_timescale: Option<u64>,
+) -> Result<(Track, Vec<(std::time::Duration, Packet)>), Error> {
     let (_, tkhd_body, _) = find_box(data, trak_body, trak_end, b"tkhd")
         .ok_or_else(|| Error::Demux("trak missing tkhd".into()))?;
     let track_id = u32_after_times(data, tkhd_body)?;
@@ -86,11 +96,6 @@ fn read_trak(
     let (_, stbl_body, stbl_end) = find_box(data, minf_body, minf_end, b"stbl")
         .ok_or_else(|| Error::Demux("minf missing stbl".into()))?;
 
-    if find_box(data, stbl_body, stbl_end, b"ctts").is_some() {
-        return Err(Error::Demux(
-            "composition time offsets (B-frames) are not supported".into(),
-        ));
-    }
     if find_box(data, stbl_body, stbl_end, b"co64").is_some() {
         return Err(Error::Demux(
             "64-bit chunk offsets (co64) are not supported".into(),
@@ -109,11 +114,41 @@ fn read_trak(
     }
     let offsets = read_sample_offsets(data, stbl_body, stbl_end, sizes.len())?;
     let sync = read_stss(data, stbl_body, stbl_end, sizes.len())?;
+    let composition_offsets = read_ctts(data, stbl_body, stbl_end, sizes.len())?;
+    let (delay, media_time) = read_edit_list(data, trak_body, trak_end, movie_timescale)?;
 
-    let mut ticks = 0u64;
+    // Decode time is the sum of earlier `stts` deltas; composition time adds
+    // this sample's `ctts` offset. The edit list's `media_time` is the point
+    // in the track that plays first, so subtract it. Taking the smaller of
+    // it and the smallest composition time keeps every `pts` at or above
+    // zero; it also means a file trimmed to start between keyframes shows a
+    // few extra pictures at the beginning, as it does today.
+    let mut decode_ticks = 0u64;
+    let mut decode_times = Vec::with_capacity(sizes.len());
+    let mut composition = Vec::with_capacity(sizes.len());
+    for (i, &delta) in deltas.iter().enumerate() {
+        decode_times.push(decode_ticks);
+        composition.push(
+            i128::from(decode_ticks) + i128::from(composition_offsets[i]),
+        );
+        decode_ticks = decode_ticks
+            .checked_add(delta)
+            .ok_or_else(|| Error::Demux("stts decode time overflows".into()))?;
+    }
+    let smallest_composition = composition.iter().copied().min().unwrap_or(0);
+    let start = i128::from(media_time).min(smallest_composition);
+
     let mut packets = Vec::with_capacity(sizes.len());
     for i in 0..sizes.len() {
-        let pts = duration_from_ticks(ticks, timescale)?;
+        let relative = composition[i]
+            .checked_sub(start)
+            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+        let relative = u64::try_from(relative)
+            .map_err(|_| Error::Demux("timestamp overflow".into()))?;
+        let pts = duration_from_ticks(relative, timescale)?
+            .checked_add(delay)
+            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+        let decode_time = duration_from_ticks(decode_times[i], timescale)?;
         let (offset, size) = (offsets[i], sizes[i]);
         let end = offset
             .checked_add(size as usize)
@@ -121,13 +156,15 @@ fn read_trak(
         let bytes = data
             .get(offset..end)
             .ok_or_else(|| Error::Demux(format!("sample {i} at 0x{offset:x} overruns the file")))?;
-        packets.push(Packet {
-            track: TrackId(track_id),
-            pts,
-            keyframe: sync[i],
-            data: bytes::Bytes::copy_from_slice(bytes),
-        });
-        ticks += deltas[i];
+        packets.push((
+            decode_time,
+            Packet {
+                track: TrackId(track_id),
+                pts,
+                keyframe: sync[i],
+                data: bytes::Bytes::copy_from_slice(bytes),
+            },
+        ));
     }
 
     Ok((
@@ -147,6 +184,149 @@ fn duration_from_ticks(ticks: u64, timescale: u64) -> Result<std::time::Duration
         .and_then(|n| n.checked_div(timescale as u128))
         .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
     Ok(std::time::Duration::from_nanos(ns as u64))
+}
+
+/// Per-sample composition offsets from `ctts`, in track ticks.
+///
+/// Version 0 and version 1 both store the offset as signed 32-bit, because
+/// some writers store negative offsets in version 0. A missing `ctts` means
+/// every offset is zero.
+fn read_ctts(
+    data: &[u8],
+    stbl_body: usize,
+    stbl_end: usize,
+    sample_count: usize,
+) -> Result<Vec<i64>, Error> {
+    let Some((_, body, end)) = find_box(data, stbl_body, stbl_end, b"ctts") else {
+        return Ok(vec![0; sample_count]);
+    };
+    let version = *data
+        .get(body)
+        .ok_or_else(|| Error::Demux("truncated ctts box".into()))?;
+    if version != 0 && version != 1 {
+        return Err(Error::Demux(format!(
+            "ctts version {version} is not supported"
+        )));
+    }
+    let entry_count = u32_at(data, body + 4)? as usize;
+    let mut offsets = Vec::with_capacity(sample_count);
+    for i in 0..entry_count {
+        let off = body
+            .checked_add(8)
+            .and_then(|b| b.checked_add(i.checked_mul(8)?))
+            .ok_or_else(|| Error::Demux("ctts entry overflows".into()))?;
+        let entry_end = off
+            .checked_add(8)
+            .ok_or_else(|| Error::Demux("ctts entry overflows".into()))?;
+        if entry_end > end {
+            return Err(Error::Demux("ctts entry overruns its box".into()));
+        }
+        let count = u32_at(data, off)? as usize;
+        let offset = i64::from(i32_at(data, off + 4)?);
+        let new_len = offsets
+            .len()
+            .checked_add(count)
+            .ok_or_else(|| Error::Demux("ctts sample count overflows".into()))?;
+        if new_len > sample_count {
+            return Err(Error::Demux(format!(
+                "ctts covers {new_len} samples, stsz declares {sample_count}"
+            )));
+        }
+        offsets.extend(std::iter::repeat_n(offset, count));
+    }
+    if offsets.len() != sample_count {
+        return Err(Error::Demux(format!(
+            "ctts covers {} samples, stsz declares {sample_count}",
+            offsets.len()
+        )));
+    }
+    Ok(offsets)
+}
+
+/// The edit list's delay and starting media time: `(delay, media_time)`.
+///
+/// A first entry with `media_time == -1` is a delay; its duration is in the
+/// movie timescale, not the track timescale. The next entry's `media_time`
+/// is the point in the track that plays first, in track ticks.
+fn read_edit_list(
+    data: &[u8],
+    trak_body: usize,
+    trak_end: usize,
+    movie_timescale: Option<u64>,
+) -> Result<(std::time::Duration, i64), Error> {
+    let Some((_, edts_body, edts_end)) = find_box(data, trak_body, trak_end, b"edts") else {
+        return Ok((std::time::Duration::ZERO, 0));
+    };
+    let Some((_, body, end)) = find_box(data, edts_body, edts_end, b"elst") else {
+        return Ok((std::time::Duration::ZERO, 0));
+    };
+    let version = *data
+        .get(body)
+        .ok_or_else(|| Error::Demux("truncated elst box".into()))?;
+    if version != 0 && version != 1 {
+        return Err(Error::Demux(format!(
+            "elst version {version} is not supported"
+        )));
+    }
+    let entry_count = u32_at(data, body + 4)? as usize;
+    let entry_size = if version == 0 { 12 } else { 20 };
+    if entry_count > 2 {
+        return Err(Error::Demux(
+            "edit lists with more than one segment are not supported".into(),
+        ));
+    }
+    let mut entries = Vec::with_capacity(entry_count);
+    for i in 0..entry_count {
+        let off = body
+            .checked_add(8)
+            .and_then(|b| b.checked_add(i.checked_mul(entry_size)?))
+            .ok_or_else(|| Error::Demux("elst entry overflows".into()))?;
+        let entry_end = off
+            .checked_add(entry_size)
+            .ok_or_else(|| Error::Demux("elst entry overflows".into()))?;
+        if entry_end > end {
+            return Err(Error::Demux("elst entry overruns its box".into()));
+        }
+        let (duration, media_time) = if version == 0 {
+            (u64::from(u32_at(data, off)?), i64::from(i32_at(data, off + 4)?))
+        } else {
+            (u64_at(data, off)?, i64_at(data, off + 8)?)
+        };
+        let rate_integer = i16_at(data, off + entry_size - 4)?;
+        let rate_fraction = i16_at(data, off + entry_size - 2)?;
+        entries.push((duration, media_time, rate_integer, rate_fraction));
+    }
+    if entries
+        .iter()
+        .any(|&(_, _, rate_integer, rate_fraction)| rate_integer != 1 || rate_fraction != 0)
+    {
+        return Err(Error::Demux(
+            "edit lists with more than one segment are not supported".into(),
+        ));
+    }
+    let has_delay = entries.first().is_some_and(|entry| entry.1 == -1);
+    if entries.len() > usize::from(has_delay) + 1 {
+        return Err(Error::Demux(
+            "edit lists with more than one segment are not supported".into(),
+        ));
+    }
+    let (delay_ticks, media_time) = if has_delay {
+        let delay = entries[0].0;
+        let media_time = entries.get(1).map_or(0, |entry| entry.1);
+        (delay, media_time)
+    } else {
+        let media_time = entries.first().map_or(0, |entry| entry.1);
+        (0, media_time)
+    };
+    let delay = if delay_ticks == 0 {
+        std::time::Duration::ZERO
+    } else {
+        let scale = movie_timescale
+            .filter(|&scale| scale != 0)
+            .ok_or_else(|| Error::Demux("elst delay needs an mvhd timescale".into()))?;
+        duration_from_ticks(delay_ticks, scale)?
+    };
+    Ok((delay, media_time))
 }
 
 fn read_stsd(
@@ -306,6 +486,30 @@ fn u32_at(data: &[u8], pos: usize) -> Result<u32, Error> {
     data.get(pos..pos + 4)
         .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
         .ok_or_else(|| Error::Demux(format!("truncated u32 at offset {pos}")))
+}
+
+fn i32_at(data: &[u8], pos: usize) -> Result<i32, Error> {
+    data.get(pos..pos + 4)
+        .map(|b| i32::from_be_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| Error::Demux(format!("truncated i32 at offset {pos}")))
+}
+
+fn u64_at(data: &[u8], pos: usize) -> Result<u64, Error> {
+    data.get(pos..pos + 8)
+        .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| Error::Demux(format!("truncated u64 at offset {pos}")))
+}
+
+fn i64_at(data: &[u8], pos: usize) -> Result<i64, Error> {
+    data.get(pos..pos + 8)
+        .map(|b| i64::from_be_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| Error::Demux(format!("truncated i64 at offset {pos}")))
+}
+
+fn i16_at(data: &[u8], pos: usize) -> Result<i16, Error> {
+    data.get(pos..pos + 2)
+        .map(|b| i16::from_be_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| Error::Demux(format!("truncated i16 at offset {pos}")))
 }
 
 /// The `u32` that follows the creation and modification times in a `tkhd`
@@ -475,5 +679,240 @@ mod tests {
     #[test]
     fn rejects_a_file_with_no_moov() {
         assert!(Mp4Demuxer::new(&[0, 0, 0, 8, b'f', b't', b'y', b'p']).is_err());
+    }
+
+    fn mk_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn full_box(payload: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 4];
+        b.extend_from_slice(payload);
+        b
+    }
+
+    type CttsEntry = (u32, i32);
+    type ElstEntry = (u64, i64, i16, i16);
+
+    /// A minimal one-track MP4 with `samples` samples and the requested
+    /// `stts`, `ctts` and `elst` boxes. The track timescale and the movie
+    /// timescale are both 1000.
+    fn synthetic_mp4(
+        deltas: &[u32],
+        ctts: Option<(u8, &[CttsEntry])>,
+        elst: Option<(u8, &[ElstEntry])>,
+    ) -> Vec<u8> {
+        let make_moov = |payload_start: usize| {
+            let samples = deltas.len();
+
+            let mut mvhd = full_box(&[]);
+            mvhd.extend_from_slice(&[0; 8]);
+            mvhd.extend_from_slice(&1000u32.to_be_bytes());
+            mvhd.extend_from_slice(&0u32.to_be_bytes());
+            let mvhd = mk_box(b"mvhd", &mvhd);
+
+            let mut tkhd = full_box(&[]);
+            tkhd.extend_from_slice(&[0; 8]);
+            tkhd.extend_from_slice(&1u32.to_be_bytes());
+            let tkhd = mk_box(b"tkhd", &tkhd);
+
+            let edts = elst.map(|(version, entries)| {
+                let mut body = vec![version, 0, 0, 0];
+                body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+                for &(duration, media_time, rate_integer, rate_fraction) in entries {
+                    if version == 0 {
+                        body.extend_from_slice(&(duration as u32).to_be_bytes());
+                        body.extend_from_slice(&(media_time as i32).to_be_bytes());
+                    } else {
+                        body.extend_from_slice(&duration.to_be_bytes());
+                        body.extend_from_slice(&media_time.to_be_bytes());
+                    }
+                    body.extend_from_slice(&rate_integer.to_be_bytes());
+                    body.extend_from_slice(&rate_fraction.to_be_bytes());
+                }
+                mk_box(b"edts", &mk_box(b"elst", &body))
+            });
+
+            let mut mdhd = full_box(&[]);
+            mdhd.extend_from_slice(&[0; 8]);
+            mdhd.extend_from_slice(&1000u32.to_be_bytes());
+            mdhd.extend_from_slice(&0u32.to_be_bytes());
+            let mdhd = mk_box(b"mdhd", &mdhd);
+
+            let mut hdlr = full_box(&[0; 4]);
+            hdlr.extend_from_slice(b"vide");
+            let hdlr = mk_box(b"hdlr", &hdlr);
+
+            let mut avc1 = vec![0u8; 78];
+            avc1[24..26].copy_from_slice(&352u16.to_be_bytes());
+            avc1[26..28].copy_from_slice(&288u16.to_be_bytes());
+            avc1.extend_from_slice(&mk_box(b"avcC", &[1, 0x64, 0, 0]));
+            let mut stsd = full_box(&1u32.to_be_bytes());
+            stsd.extend_from_slice(&mk_box(b"avc1", &avc1));
+            let stsd = mk_box(b"stsd", &stsd);
+
+            let mut stts = full_box(&(deltas.len() as u32).to_be_bytes());
+            for &delta in deltas {
+                stts.extend_from_slice(&1u32.to_be_bytes());
+                stts.extend_from_slice(&delta.to_be_bytes());
+            }
+            let stts = mk_box(b"stts", &stts);
+
+            let ctts = ctts.map(|(version, entries)| {
+                let mut body = vec![version, 0, 0, 0];
+                body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+                for &(count, offset) in entries {
+                    body.extend_from_slice(&count.to_be_bytes());
+                    body.extend_from_slice(&offset.to_be_bytes());
+                }
+                mk_box(b"ctts", &body)
+            });
+
+            let mut stsc = full_box(&1u32.to_be_bytes());
+            stsc.extend_from_slice(&1u32.to_be_bytes());
+            stsc.extend_from_slice(&1u32.to_be_bytes());
+            stsc.extend_from_slice(&1u32.to_be_bytes());
+            let stsc = mk_box(b"stsc", &stsc);
+
+            let mut stsz = full_box(&0u32.to_be_bytes());
+            stsz.extend_from_slice(&(samples as u32).to_be_bytes());
+            for _ in 0..samples {
+                stsz.extend_from_slice(&1u32.to_be_bytes());
+            }
+            let stsz = mk_box(b"stsz", &stsz);
+
+            let mut stco = full_box(&(samples as u32).to_be_bytes());
+            for i in 0..samples {
+                stco.extend_from_slice(&((payload_start + i) as u32).to_be_bytes());
+            }
+            let stco = mk_box(b"stco", &stco);
+
+            let mut stbl = stsd;
+            stbl.extend_from_slice(&stts);
+            if let Some(ctts) = &ctts {
+                stbl.extend_from_slice(ctts);
+            }
+            stbl.extend_from_slice(&stsc);
+            stbl.extend_from_slice(&stsz);
+            stbl.extend_from_slice(&stco);
+            let stbl = mk_box(b"stbl", &stbl);
+
+            let mut minf = mk_box(b"vmhd", &full_box(&[0; 8]));
+            minf.extend_from_slice(&mk_box(b"dinf", &[]));
+            minf.extend_from_slice(&stbl);
+            let minf = mk_box(b"minf", &minf);
+
+            let mut mdia = mdhd;
+            mdia.extend_from_slice(&hdlr);
+            mdia.extend_from_slice(&minf);
+            let mdia = mk_box(b"mdia", &mdia);
+
+            let mut trak = tkhd;
+            if let Some(edts) = &edts {
+                trak.extend_from_slice(edts);
+            }
+            trak.extend_from_slice(&mdia);
+            let trak = mk_box(b"trak", &trak);
+
+            let mut moov = mvhd;
+            moov.extend_from_slice(&trak);
+            mk_box(b"moov", &moov)
+        };
+
+        let ftyp = mk_box(b"ftyp", b"isom\0\0\0\0isom");
+        // Building the moov twice with a placeholder keeps its size fixed,
+        // so the second pass knows where the sample payloads start.
+        let placeholder = ftyp.len() + make_moov(0).len();
+        let moov = make_moov(placeholder);
+        let mut out = ftyp;
+        out.extend_from_slice(&moov);
+        out.extend(std::iter::repeat_n(0u8, deltas.len()));
+        out
+    }
+
+    fn all_pts(bytes: &[u8]) -> Result<Vec<std::time::Duration>, Error> {
+        let mut demux = Mp4Demuxer::new(bytes)?;
+        let mut pts = Vec::new();
+        while let Some(pkt) = demux.read_packet()? {
+            pts.push(pkt.pts);
+        }
+        Ok(pts)
+    }
+
+    #[test]
+    fn accepts_negative_ctts_offsets() {
+        let bytes = synthetic_mp4(
+            &[1000, 1000, 1000],
+            Some((0, &[(1, -500), (2, 0)])),
+            None,
+        );
+        assert_eq!(
+            all_pts(&bytes).unwrap(),
+            [
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(1500),
+                std::time::Duration::from_millis(2500),
+            ]
+        );
+    }
+
+    #[test]
+    fn adds_a_leading_empty_edit_to_every_pts() {
+        let bytes = synthetic_mp4(
+            &[1000, 1000, 1000],
+            None,
+            Some((0, &[(500, -1, 1, 0), (3000, 0, 1, 0)])),
+        );
+        assert_eq!(
+            all_pts(&bytes).unwrap(),
+            [
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(1500),
+                std::time::Duration::from_millis(2500),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_a_ctts_that_covers_too_few_samples() {
+        let bytes = synthetic_mp4(&[1000, 1000, 1000], Some((0, &[(2, 0)])), None);
+        assert!(Mp4Demuxer::new(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_an_edit_list_with_two_segments() {
+        let bytes = synthetic_mp4(
+            &[1000, 1000],
+            None,
+            Some((0, &[(1000, 0, 1, 0), (1000, 0, 1, 0)])),
+        );
+        let error = Mp4Demuxer::new(&bytes).err().expect("must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("edit lists with more than one segment are not supported"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn media_time_later_than_the_first_picture_starts_at_zero() {
+        let bytes = synthetic_mp4(
+            &[1000, 1000, 1000],
+            None,
+            Some((0, &[(3000, 2000, 1, 0)])),
+        );
+        assert_eq!(
+            all_pts(&bytes).unwrap(),
+            [
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(1000),
+                std::time::Duration::from_millis(2000),
+            ]
+        );
     }
 }

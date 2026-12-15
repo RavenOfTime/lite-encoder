@@ -72,12 +72,12 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 | Annex B (`.h264`) | **Y** | P | Elementary; today’s bench path |
 | WebM | — | **Y** | AV1/VP8/VP9 + Vorbis/Opus only |
 | Matroska (`.mkv`) | **Y** | **Y** | Full codec list; SimpleBlock only, no lacing |
-| MP4 (flat) | **Y** | **Y** | H.264 only; fMP4/fragmented not attempted |
+| MP4 (flat) | **Y** | **Y** | H.264 only; `ctts` and `edts/elst` supported for B-frame decode order; `co64` and fMP4/fragmented not attempted |
 | MPEG-TS | **Y** | — | Single-program H.264 only; no audio yet |
 
 | Codec | Decode | Encode | Notes |
 |---|---|---|---|
-| H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC I/P subset; muxes into MKV/MP4, not WebM |
+| H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC I/P subset with weighted P prediction; B-frame packets remux in decode order (not decoded); muxes into MKV/MP4, not WebM |
 | H.265 | P | P | Next decoder |
 | AV1 | P | **Y** (rav1e) | Feature-gated |
 | VP9 / VP8 | P | P | WebM targets |

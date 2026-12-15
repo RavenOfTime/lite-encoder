@@ -74,7 +74,8 @@ impl MkvDemuxer {
         if tracks.is_empty() {
             return Err(Error::Demux("no Tracks element found".into()));
         }
-        packets.sort_by_key(|p: &Packet| p.pts);
+        // File order is decode order: packets travel as stored, and their
+        // `pts` values may go up and down.
 
         Ok(MkvDemuxer {
             tracks,
@@ -500,6 +501,30 @@ mod tests {
         body.push(flags);
         body.extend_from_slice(data);
         body
+    }
+
+    #[test]
+    fn keeps_decode_order_with_non_monotonic_timestamps() {
+        let mut m = MkvMuxer::new(Vec::new(), vec![h264_track()]).unwrap();
+        for (i, ms) in [0u64, 120, 40, 80].into_iter().enumerate() {
+            m.write_packet(&Packet {
+                track: TrackId(1),
+                pts: Duration::from_millis(ms),
+                keyframe: i == 0,
+                data: bytes::Bytes::copy_from_slice(&[i as u8]),
+            })
+            .unwrap();
+        }
+        m.flush().unwrap();
+        let bytes = m.into_writer_for_test();
+
+        let mut demux = MkvDemuxer::new(&bytes).unwrap();
+        for (i, ms) in [0u64, 120, 40, 80].into_iter().enumerate() {
+            let pkt = demux.read_packet().unwrap().unwrap();
+            assert_eq!(pkt.pts, Duration::from_millis(ms));
+            assert_eq!(&pkt.data[..], &[i as u8]);
+        }
+        assert!(demux.read_packet().unwrap().is_none());
     }
 
     #[test]

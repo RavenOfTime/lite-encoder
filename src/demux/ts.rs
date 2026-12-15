@@ -131,7 +131,8 @@ impl TsDemuxer {
                 data: bytes::Bytes::from(es.to_vec()),
             });
         }
-        packets.sort_by_key(|p: &Packet| p.pts);
+        // File order is decode order: packets travel as stored, and their
+        // `pts` values may go up and down.
 
         let (width, height) = sps_dimensions(&es_concat)
             .ok_or_else(|| Error::Demux("no SPS found in TS video stream".into()))?;
