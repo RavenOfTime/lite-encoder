@@ -17,6 +17,7 @@ use h264_reader::Context;
 
 use crate::Error;
 
+use super::inter::{Weight, WeightTable};
 use super::picture::{Cropping, MmcoOp, RefListMod, RefMarking};
 use super::recon::{ScalingListSyntax, ScalingLists};
 
@@ -99,6 +100,9 @@ pub struct CabacSlice {
     /// Short-term `ref_pic_list_modification` commands for list 0. Empty when
     /// the slice uses the default descending-`PicNum` order.
     pub list_mods: Vec<RefListMod>,
+    /// Explicit weighted prediction for this slice, by `ref_idx_l0`.
+    /// `None` when the slice sent no weight table.
+    pub weights: Option<WeightTable>,
     /// How this picture updates the DPB after decode (spec 8.2.5). Disposable
     /// NALs (`nal_ref_idc == 0`) carry [`RefMarking::None`].
     pub marking: RefMarking,
@@ -149,7 +153,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
             return Err(decode("SP/SI slices are outside decoder scope"))
         }
     };
-    reject_pred_weight_table(header_data.pred_weight_table.as_ref())?;
+    let weights = weight_table(header_data.pred_weight_table.as_ref())?;
     if header_data.redundant_pic_cnt.is_some_and(|count| count > 0) {
         return Err(decode("redundant coded pictures are unsupported"));
     }
@@ -227,6 +231,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
         },
         scaling: scaling_lists(sps, pps),
         list_mods,
+        weights,
         marking,
         data: rbsp[cabac_start / 8..].to_vec(),
         bit_offset: (cabac_start % 8) as u8,
@@ -369,11 +374,85 @@ fn short_term_list_mods(
     Ok(out)
 }
 
-fn reject_pred_weight_table(table: Option<&PredWeightTable>) -> Result<(), Error> {
-    if table.is_some() {
-        return Err(decode("weighted prediction is outside decoder scope"));
+/// Converts the slice's explicit weight table and range-checks the stream
+/// values, which a hostile bitstream could otherwise use to overflow the
+/// weighting multiply. Spec 7.4.3.2.
+fn weight_table(table: Option<&PredWeightTable>) -> Result<Option<WeightTable>, Error> {
+    let Some(table) = table else {
+        return Ok(None);
+    };
+    let luma_denom = table.luma_log2_weight_denom;
+    if luma_denom > 7 {
+        return Err(decode(format!(
+            "luma_log2_weight_denom {luma_denom} is outside 0..=7"
+        )));
     }
-    Ok(())
+    if let Some(chroma_denom) = table.chroma_log2_weight_denom {
+        if chroma_denom > 7 {
+            return Err(decode(format!(
+                "chroma_log2_weight_denom {chroma_denom} is outside 0..=7"
+            )));
+        }
+    }
+    let luma = table
+        .luma_weights
+        .iter()
+        .map(|entry| {
+            entry
+                .as_ref()
+                .map(|w| -> Result<Weight, Error> {
+                    Ok(Weight {
+                        log2_denom: luma_denom as u8,
+                        weight: checked_weight_component(w.weight)?,
+                        offset: checked_weight_component(w.offset)?,
+                    })
+                })
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let chroma = table
+        .chroma_weights
+        .iter()
+        .map(|weights| -> Result<Option<[Weight; 2]>, Error> {
+            // An empty inner list means the slice sent no chroma weight.
+            if weights.is_empty() {
+                return Ok(None);
+            }
+            if weights.len() != 2 {
+                return Err(decode(format!(
+                    "chroma weight entry carries {} components, expected 2",
+                    weights.len()
+                )));
+            }
+            let denom = table.chroma_log2_weight_denom.ok_or_else(|| {
+                decode("chroma weights sent without chroma_log2_weight_denom")
+            })?;
+            let mut out = [Weight {
+                log2_denom: denom as u8,
+                weight: 0,
+                offset: 0,
+            }; 2];
+            for (dst, src) in out.iter_mut().zip(weights.iter()) {
+                *dst = Weight {
+                    log2_denom: denom as u8,
+                    weight: checked_weight_component(src.weight)?,
+                    offset: checked_weight_component(src.offset)?,
+                };
+            }
+            Ok(Some(out))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(WeightTable { luma, chroma }))
+}
+
+/// Rejects weights and offsets outside the spec's -128..=127 range.
+fn checked_weight_component(value: i32) -> Result<i32, Error> {
+    if !(-128..=127).contains(&value) {
+        return Err(decode(format!(
+            "prediction weight or offset {value} is outside -128..=127"
+        )));
+    }
+    Ok(value)
 }
 
 /// Maps `dec_ref_pic_marking` into the short-term ops this decoder supports.
@@ -538,6 +617,7 @@ impl<R: BitRead> BitRead for CountingBits<R> {
 mod tests {
     use super::*;
     use h264_reader::nal::pps::PicParameterSet;
+    use h264_reader::nal::slice::PredWeight;
     use h264_reader::nal::sps::SeqParameterSet;
     use h264_reader::nal::{Nal, RefNal};
 
@@ -648,16 +728,78 @@ mod tests {
         assert_eq!(short_term_list_mods(&modified, 2).unwrap().len(), 2);
     }
 
+    fn pred_weight(weight: i32, offset: i32) -> PredWeight {
+        PredWeight { weight, offset }
+    }
+
     #[test]
-    fn prediction_weight_table_is_rejected() {
+    fn prediction_weight_table_converts_to_per_reference_weights() {
         let table = PredWeightTable {
-            luma_log2_weight_denom: 0,
-            chroma_log2_weight_denom: Some(0),
-            luma_weights: Vec::new(),
-            chroma_weights: Vec::new(),
+            luma_log2_weight_denom: 3,
+            chroma_log2_weight_denom: Some(4),
+            luma_weights: vec![
+                Some(pred_weight(7, -3)),
+                None,
+                Some(pred_weight(-2, 5)),
+            ],
+            chroma_weights: vec![
+                vec![pred_weight(6, 1), pred_weight(5, -2)],
+                vec![],
+                vec![pred_weight(4, -1), pred_weight(3, 2)],
+            ],
         };
-        let err = reject_pred_weight_table(Some(&table)).unwrap_err();
-        assert!(err.to_string().contains("weighted prediction"));
-        assert!(reject_pred_weight_table(None).is_ok());
+        let converted = weight_table(Some(&table))
+            .expect("valid table")
+            .expect("table present");
+        assert_eq!(
+            converted.luma(0),
+            Some(Weight {
+                log2_denom: 3,
+                weight: 7,
+                offset: -3,
+            })
+        );
+        assert_eq!(converted.luma(1), None);
+        assert_eq!(converted.chroma(0, 0).unwrap().weight, 6);
+        assert_eq!(converted.chroma(0, 1).unwrap().offset, -2);
+        assert_eq!(converted.chroma(1, 0), None);
+        assert_eq!(converted.chroma(2, 0).unwrap().log2_denom, 4);
+        assert_eq!(converted.chroma(-1, 0), None);
+        assert_eq!(converted.luma(3), None);
+    }
+
+    #[test]
+    fn prediction_weight_table_rejects_out_of_range_values() {
+        let base = |luma_denom, chroma_denom, luma, chroma| PredWeightTable {
+            luma_log2_weight_denom: luma_denom,
+            chroma_log2_weight_denom: chroma_denom,
+            luma_weights: luma,
+            chroma_weights: chroma,
+        };
+        let err = weight_table(Some(&base(8, Some(0), vec![], vec![]))).unwrap_err();
+        assert!(err.to_string().contains("0..=7"), "{err}");
+
+        let err = weight_table(Some(&base(0, Some(8), vec![], vec![]))).unwrap_err();
+        assert!(err.to_string().contains("0..=7"), "{err}");
+
+        let err = weight_table(Some(&base(
+            0,
+            Some(0),
+            vec![Some(pred_weight(128, 0))],
+            vec![],
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("-128..=127"), "{err}");
+
+        let err = weight_table(Some(&base(
+            0,
+            Some(0),
+            vec![Some(pred_weight(0, -129))],
+            vec![],
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("-128..=127"), "{err}");
+
+        assert!(weight_table(None).unwrap().is_none());
     }
 }

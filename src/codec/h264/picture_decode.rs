@@ -13,7 +13,7 @@ use super::picture::{Cropping, Dpb, Picture, RefMarking};
 use super::recon::{self, ReconParams, Residual};
 use super::residual::{self, BlockCat};
 use super::slice::{CabacSlice, Deblocking, PictureConfig, SliceInfo, SliceKind};
-use super::state::{MbInfo, PictureState, DC_PRED_MODE};
+use super::state::{MbInfo, PictureState, DC_PRED_MODE, NO_REF};
 use super::syntax::{self, MbContext};
 use crate::media::Frame;
 use crate::Error;
@@ -55,6 +55,7 @@ impl PictureDecoder {
                 scaling: Default::default(),
                 chroma_qp_offset: [0, 0],
                 constrained_intra: false,
+                weights: None,
             },
             deblocking: Vec::new(),
         }
@@ -94,6 +95,7 @@ impl PictureDecoder {
         self.params.scaling = slice.scaling.clone();
         self.params.chroma_qp_offset = slice.info.chroma_qp_offset;
         self.params.constrained_intra = slice.info.constrained_intra;
+        self.params.weights = slice.weights.clone();
         // Indexed by slice id, so a gap would silently shift every later
         // slice's filter settings onto the wrong macroblocks.
         if self.deblocking.len() <= slice_id as usize {
@@ -106,6 +108,18 @@ impl PictureDecoder {
             &slice.list_mods,
             slice.info.num_ref_idx_l0,
         )?;
+        // Resolve each list entry to its buffer position once per slice;
+        // deblocking compares pictures, and two indices can name the same one.
+        let ref_pics = refs
+            .iter()
+            .map(|picture| {
+                let position = self.dpb.position(picture).ok_or_else(|| {
+                    Error::Decode("reference list entry is not in the buffer".into())
+                })?;
+                i8::try_from(position)
+                    .map_err(|_| Error::Decode("reference picture position exceeds i8".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut d = ArithDecoder::new_at_bit(&slice.data, slice.bit_offset as usize)
             .ok_or_else(|| Error::Decode("truncated CABAC slice".into()))?;
         let mut cx = ContextState::new(
@@ -125,7 +139,7 @@ impl PictureDecoder {
         let mut residual = Residual::default();
         for addr in slice.info.first_mb..total {
             self.state.begin_macroblock(addr, slice_id);
-            let info = self.decode_macroblock(
+            let mut info = self.decode_macroblock(
                 &mut d,
                 &mut cx,
                 addr,
@@ -144,6 +158,18 @@ impl PictureDecoder {
                 &self.params,
             )
             .map_err(|error| Error::Decode(format!("macroblock {addr} {info:?}: {error}")))?;
+            for part in 0..4 {
+                let ref_idx = info.ref_idx[part];
+                info.ref_pic[part] = if ref_idx == NO_REF {
+                    NO_REF
+                } else {
+                    *ref_pics.get(ref_idx as usize).ok_or_else(|| {
+                        Error::Decode(format!(
+                            "macroblock {addr} references index {ref_idx}, which is not in the list"
+                        ))
+                    })?
+                };
+            }
             self.state.put(addr, slice_id, info);
             if d.decode_terminate() == 1 {
                 break;
@@ -289,8 +315,10 @@ impl PictureDecoder {
                 use_8x8,
             )?;
         }
+        let mut sub_block_smaller_than_8x8 = false;
         if let MbType::Inter(shape) = ty {
-            decode_inter(d, cx, &self.state, addr, &mut info, shape, num_ref_idx_l0)?;
+            sub_block_smaller_than_8x8 =
+                decode_inter(d, cx, &self.state, addr, &mut info, shape, num_ref_idx_l0)?;
         }
         if ty.has_coded_block_pattern() {
             let c = MbContext {
@@ -303,7 +331,13 @@ impl PictureDecoder {
             info.cbp_luma = l;
             info.cbp_chroma = ch;
         }
-        if allow_8x8 && matches!(ty, MbType::Inter(_)) && info.cbp_luma != 0 {
+        // Spec 7.3.5: `transform_size_8x8_flag` is absent whenever a
+        // sub-partition is smaller than 8x8.
+        if allow_8x8
+            && matches!(ty, MbType::Inter(_))
+            && info.cbp_luma != 0
+            && !sub_block_smaller_than_8x8
+        {
             let c = MbContext {
                 state: &self.state,
                 cur: &info,
@@ -465,7 +499,7 @@ fn decode_inter(
     info: &mut MbInfo,
     shape: Partitioning,
     num_ref_idx_l0: usize,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     // Spec 7.3.5.1 and 7.3.5.2: every partition's `ref_idx_l0` is coded
     // before any `mvd_l0`, not interleaved with it. The two loops cannot be
     // merged, and merging them desynchronises CABAC on the first macroblock
@@ -474,9 +508,11 @@ fn decode_inter(
 
     if shape.has_sub_partitions() {
         let mut sub = [super::mb::SubMbType::S8x8; 4];
+        let mut any_smaller_than_8x8 = false;
         for item in &mut sub {
             *item = syntax::decode_sub_mb_type(d, cx)
                 .ok_or_else(|| Error::Decode("invalid CABAC sub macroblock type".into()))?;
+            any_smaller_than_8x8 |= *item != super::mb::SubMbType::S8x8;
         }
         if codes_ref_idx {
             for (part_i, part) in shape.parts().iter().enumerate() {
@@ -503,7 +539,7 @@ fn decode_inter(
                 );
             }
         }
-        return Ok(());
+        return Ok(any_smaller_than_8x8);
     }
 
     if codes_ref_idx {
@@ -526,7 +562,7 @@ fn decode_inter(
             shape.mv_prediction(part_i),
         );
     }
-    Ok(())
+    Ok(false)
 }
 
 /// `ref_idx_l0` for the partition whose top-left corner is at (`x`, `y`).

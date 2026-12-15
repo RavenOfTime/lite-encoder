@@ -71,6 +71,11 @@ pub struct MbInfo {
     pub mvd: [[i16; 2]; 16],
     /// Reference index per 8x8 partition. [`NO_REF`] on intra macroblocks.
     pub ref_idx: [i8; 4],
+    /// Which reference picture each 8x8 partition was predicted from, as a
+    /// position in the reference buffer, or [`NO_REF`] when intra. Two
+    /// reference indices can name the same picture, so deblocking compares
+    /// this rather than `ref_idx`.
+    pub ref_pic: [i8; 4],
     /// `coded_block_flag` per 4x4 luma block, one bit each in scan order.
     pub cbf_luma: u16,
     /// `coded_block_flag` for the `I_16x16` luma DC block.
@@ -100,6 +105,7 @@ impl MbInfo {
             mv: [[0; 2]; 16],
             mvd: [[0; 2]; 16],
             ref_idx: [0; 4],
+            ref_pic: [0; 4],
             cbf_luma: 0,
             cbf_luma_dc: false,
             cbf_chroma_dc: [false; 2],
@@ -114,6 +120,7 @@ impl MbInfo {
             mb_type,
             qp,
             ref_idx: [if intra { NO_REF } else { 0 }; 4],
+            ref_pic: [if intra { NO_REF } else { 0 }; 4],
             ..Self::skipped()
         }
     }
@@ -137,6 +144,12 @@ impl MbInfo {
         // Both indices are quadrant-major, so the 8x8 partition containing a
         // 4x4 block is just its index divided by four.
         self.ref_idx[blk as usize / 4]
+    }
+
+    /// The reference picture covering a 4x4 luma block, as a reference buffer
+    /// position, or [`NO_REF`] when intra.
+    pub fn ref_pic_of_block(&self, blk: u8) -> i8 {
+        self.ref_pic[blk as usize / 4]
     }
 
     /// `coded_block_flag` for a 4x4 luma block.

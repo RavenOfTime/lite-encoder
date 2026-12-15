@@ -207,9 +207,6 @@ fn validate_pps(pps: &PicParameterSet) -> Result<(), Error> {
     if pps.slice_groups.is_some() {
         return Err(Error::Decode("FMO slice groups are unsupported".into()));
     }
-    if pps.weighted_pred_flag {
-        return Err(Error::Decode("weighted P prediction is unsupported".into()));
-    }
     if pps.redundant_pic_cnt_present_flag {
         return Err(Error::Decode(
             "redundant coded pictures are unsupported".into(),
@@ -303,10 +300,7 @@ mod tests {
             .contains("frame number gaps"));
 
         pps.weighted_pred_flag = true;
-        assert!(validate_pps(&pps)
-            .unwrap_err()
-            .to_string()
-            .contains("weighted P prediction"));
+        assert!(validate_pps(&pps).is_ok());
 
         pps.weighted_pred_flag = false;
         pps.redundant_pic_cnt_present_flag = true;

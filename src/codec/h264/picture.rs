@@ -287,6 +287,13 @@ impl Dpb {
         self.refs.get(idx)
     }
 
+    /// The buffer position of this exact picture, for callers that need to
+    /// compare pictures rather than reference indices. Spec 8.7.2.1 compares
+    /// pictures, and two indices can name the same one.
+    pub fn position(&self, picture: &Picture) -> Option<usize> {
+        self.refs.iter().position(|p| std::ptr::eq(p, picture))
+    }
+
     /// Builds reference list 0 for the current picture (spec 8.2.4).
     ///
     /// Starts from the default descending-`PicNum` order already stored in

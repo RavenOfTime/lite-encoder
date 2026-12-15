@@ -232,6 +232,6 @@ fn edge_block(info: &MbInfo, blk: u8) -> EdgeBlock {
         intra: info.is_intra(),
         has_coeffs: info.luma_cbf(blk),
         mv: (i32::from(mv[0]), i32::from(mv[1])),
-        ref_idx: info.ref_idx_of_block(blk),
+        ref_pic: info.ref_pic_of_block(blk),
     }
 }

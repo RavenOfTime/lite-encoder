@@ -24,6 +24,7 @@
 //! spec's structure closely enough to audit, and optimise once real streams
 //! decode correctly.
 
+use super::inter::WeightTable;
 use super::intra::{self, Intra16x16Mode, IntraChromaMode, IntraNxNMode, Neighbours};
 use super::mb::{self, MbType};
 use super::neighbour::{luma_4x4_index, luma_4x4_origin, luma_8x8_origin, MbAddr};
@@ -215,6 +216,9 @@ pub struct ReconParams {
     /// differently, which is why this is a pair and not one value.
     pub chroma_qp_offset: [i32; 2],
     pub constrained_intra: bool,
+    /// Explicit weighted prediction for the current slice, by `ref_idx_l0`.
+    /// `None` leaves every prediction unweighted.
+    pub weights: Option<WeightTable>,
 }
 
 /// One macroblock's decoded coefficient levels, before dequantisation.
@@ -266,7 +270,7 @@ pub fn reconstruct(
     if info.is_intra() {
         predict_intra_luma(picture, state, addr, info, residual, params)?;
     } else {
-        predict_inter(picture, refs, state, addr, info)?;
+        predict_inter(picture, refs, state, addr, info, params.weights.as_ref())?;
         add_luma_residual(picture, state, addr, info, residual, params);
     }
     reconstruct_chroma(picture, state, refs, addr, info, residual, params)?;
@@ -442,22 +446,19 @@ struct BlockMotion {
     mv: (i16, i16),
 }
 
-fn predict_inter(
-    picture: &mut Picture,
-    refs: &[&Picture],
-    state: &PictureState,
-    addr: MbAddr,
-    info: &MbInfo,
-) -> Result<(), Error> {
-    let (mb_x, mb_y) = state.neighbours.origin(addr);
+/// One rectangle of the macroblock's motion grid that shares a reference and
+/// a vector, in luma samples relative to the macroblock's top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MotionRect {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    motion: BlockMotion,
+}
 
-    // Motion compensation is defined per 4x4 block, but a partition — and in
-    // practice whole macroblocks and rectangular stretches across them —
-    // shares one vector and reference. Predicting a larger rectangle with
-    // the same vector produces identical samples because every output
-    // sample's taps depend only on its position and the vector, never on the
-    // block's size. Merging equal neighbours into rectangles cuts a 16x16
-    // inter macroblock from sixteen interpolation setups and gathers to one.
+/// The 4x4 motion grid of an inter macroblock, in raster block order.
+fn motion_grid(info: &MbInfo) -> [BlockMotion; 16] {
     let mut grid = [BlockMotion {
         ref_idx: 0,
         mv: (0, 0),
@@ -471,7 +472,32 @@ fn predict_inter(
             };
         }
     }
+    grid
+}
 
+/// Merges equal neighbouring cells of the 4x4 motion grid into rectangles.
+///
+/// Motion compensation is defined per 4x4 block, but a partition — and in
+/// practice whole macroblocks and rectangular stretches across them — shares
+/// one vector and reference. Predicting a larger rectangle with the same
+/// vector produces identical samples because every output sample's taps
+/// depend only on its position and the vector, never on the block's size.
+/// Merging equal neighbours into rectangles cuts a 16x16 inter macroblock
+/// from sixteen interpolation setups and gathers to one.
+///
+/// Returns the rectangles and how many there are. Chroma uses the same
+/// rectangles at half position and size, as spec 8.4.1.4 requires: each 4x4
+/// luma block owns a 2x2 chroma block.
+fn merge_motion(grid: &[BlockMotion; 16]) -> ([MotionRect; 16], usize) {
+    let empty = MotionRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        motion: grid[0],
+    };
+    let mut rects = [empty; 16];
+    let mut count = 0;
     let mut covered = [false; 16];
     for ry in 0..4 {
         for rx in 0..4 {
@@ -501,26 +527,54 @@ fn predict_inter(
                     covered[y * 4 + x] = true;
                 }
             }
-
-            let ref_idx = motion.ref_idx;
-            let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
-                Error::Decode(format!(
-                    "macroblock {addr} references picture {ref_idx}, which is not in the buffer"
-                ))
-            })?;
-            let (bw, bh) = ((rx_end - rx) * 4, (ry_end - ry) * 4);
-            let mut pred = [0u8; 256];
-            super::inter::predict_luma(
-                &reference.luma(),
-                (mb_x + rx * 4) as i32,
-                (mb_y + ry * 4) as i32,
-                (i32::from(motion.mv.0), i32::from(motion.mv.1)),
-                bw,
-                bh,
-                &mut pred[..bw * bh],
-            );
-            blit(picture, 0, mb_x + rx * 4, mb_y + ry * 4, bw, bh, &pred);
+            rects[count] = MotionRect {
+                x: rx * 4,
+                y: ry * 4,
+                width: (rx_end - rx) * 4,
+                height: (ry_end - ry) * 4,
+                motion,
+            };
+            count += 1;
         }
+    }
+    (rects, count)
+}
+
+fn predict_inter(
+    picture: &mut Picture,
+    refs: &[&Picture],
+    state: &PictureState,
+    addr: MbAddr,
+    info: &MbInfo,
+    weights: Option<&WeightTable>,
+) -> Result<(), Error> {
+    let (mb_x, mb_y) = state.neighbours.origin(addr);
+    let grid = motion_grid(info);
+    let (rects, count) = merge_motion(&grid);
+
+    for rect in &rects[..count] {
+        let motion = rect.motion;
+        let ref_idx = motion.ref_idx;
+        let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
+            Error::Decode(format!(
+                "macroblock {addr} references picture {ref_idx}, which is not in the buffer"
+            ))
+        })?;
+        let (bw, bh) = (rect.width, rect.height);
+        let mut pred = [0u8; 256];
+        super::inter::predict_luma(
+            &reference.luma(),
+            (mb_x + rect.x) as i32,
+            (mb_y + rect.y) as i32,
+            (i32::from(motion.mv.0), i32::from(motion.mv.1)),
+            bw,
+            bh,
+            &mut pred[..bw * bh],
+        );
+        if let Some(weight) = weights.and_then(|w| w.luma(ref_idx)) {
+            super::inter::apply_weight(&mut pred[..bw * bh], weight);
+        }
+        blit(picture, 0, mb_x + rect.x, mb_y + rect.y, bw, bh, &pred);
     }
     Ok(())
 }
@@ -593,6 +647,11 @@ fn reconstruct_chroma(
     }
     let (mb_x, mb_y) = state.neighbours.origin(addr);
     let (cx0, cy0) = (mb_x / 2, mb_y / 2);
+    // Motion rectangles come from the luma 4x4 grid, once for both planes.
+    let inter_rects = (!info.is_intra()).then(|| {
+        let grid = motion_grid(info);
+        merge_motion(&grid)
+    });
 
     for comp in 0..2 {
         let plane = comp + 1;
@@ -613,64 +672,35 @@ fn reconstruct_chroma(
             }
             blit(picture, plane, cx0, cy0, 8, 8, &pred);
         } else {
-            // As in predict_inter: the four chroma 4x4 blocks are often one
-            // 8x8 partition (or an 8x8 quadrant group) sharing a vector, so
-            // merge equal cells into rectangles before filtering.
-            let mut grid = [(0i8, (0i16, 0i16)); 4];
-            for cy in 0..2 {
-                for cx in 0..2 {
-                    let luma_blk = luma_4x4_index(cx * 8, cy * 8);
-                    grid[cy * 2 + cx] = (
-                        info.ref_idx_of_block(luma_blk),
-                        (info.mv[luma_blk as usize][0], info.mv[luma_blk as usize][1]),
-                    );
+            // The same luma rectangles as predict_inter, at half position
+            // and size: each 4x4 luma block's vector moves its own 2x2
+            // chroma block, spec 8.4.1.4.
+            let (rects, count) = inter_rects.as_ref().expect("inter macroblock");
+            for rect in &rects[..*count] {
+                let motion = rect.motion;
+                let ref_idx = motion.ref_idx;
+                let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
+                    Error::Decode(format!("macroblock {addr} references picture {ref_idx}"))
+                })?;
+                let (bw, bh) = (rect.width / 2, rect.height / 2);
+                let mut pred = [0u8; 64];
+                super::inter::predict_chroma(
+                    &reference.chroma(comp),
+                    (cx0 + rect.x / 2) as i32,
+                    (cy0 + rect.y / 2) as i32,
+                    (i32::from(motion.mv.0), i32::from(motion.mv.1)),
+                    bw,
+                    bh,
+                    &mut pred[..bw * bh],
+                );
+                if let Some(weight) = params
+                    .weights
+                    .as_ref()
+                    .and_then(|w| w.chroma(ref_idx, comp))
+                {
+                    super::inter::apply_weight(&mut pred[..bw * bh], weight);
                 }
-            }
-            let mut covered = [false; 4];
-            for cy in 0..2 {
-                for cx in 0..2 {
-                    let cell = cy * 2 + cx;
-                    if covered[cell] {
-                        continue;
-                    }
-                    let (ref_idx, mv) = grid[cell];
-                    let mut cx_end = cx + 1;
-                    if cx_end < 2 && grid[cy * 2 + cx_end] == (ref_idx, mv) && !covered[cy * 2 + cx_end] {
-                        cx_end += 1;
-                    }
-                    let mut cy_end = cy + 1;
-                    if cy_end < 2 && !covered[cy_end * 2 + cx] && grid[cy_end * 2 + cx] == (ref_idx, mv) {
-                        let mut row_matches = true;
-                        for x in cx..cx_end {
-                            if covered[cy_end * 2 + x] || grid[cy_end * 2 + x] != (ref_idx, mv) {
-                                row_matches = false;
-                            }
-                        }
-                        if row_matches {
-                            cy_end += 1;
-                        }
-                    }
-                    for y in cy..cy_end {
-                        for x in cx..cx_end {
-                            covered[y * 2 + x] = true;
-                        }
-                    }
-                    let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
-                        Error::Decode(format!("macroblock {addr} references picture {ref_idx}"))
-                    })?;
-                    let (bw, bh) = ((cx_end - cx) * 4, (cy_end - cy) * 4);
-                    let mut pred = [0u8; 64];
-                    super::inter::predict_chroma(
-                        &reference.chroma(comp),
-                        (cx0 + cx * 4) as i32,
-                        (cy0 + cy * 4) as i32,
-                        (i32::from(mv.0), i32::from(mv.1)),
-                        bw,
-                        bh,
-                        &mut pred[..bw * bh],
-                    );
-                    blit(picture, plane, cx0 + cx * 4, cy0 + cy * 4, bw, bh, &pred);
-                }
+                blit(picture, plane, cx0 + rect.x / 2, cy0 + rect.y / 2, bw, bh, &pred);
             }
         }
 
@@ -985,6 +1015,7 @@ mod tests {
             scaling: ScalingLists::default(),
             chroma_qp_offset: [0; 2],
             constrained_intra: false,
+            weights: None,
         }
     }
 

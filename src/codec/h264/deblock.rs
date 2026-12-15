@@ -77,8 +77,10 @@ pub struct EdgeBlock {
     pub has_coeffs: bool,
     /// Motion vector, quarter-sample units. Ignored when `intra`.
     pub mv: (i32, i32),
-    /// Reference picture index, or -1 when intra.
-    pub ref_idx: i8,
+    /// Reference picture position in the buffer, or -1 when intra. The
+    /// comparison is between pictures, because two indices can name the same
+    /// one. Spec 8.7.2.1.
+    pub ref_pic: i8,
 }
 
 /// Derive the boundary strength for one edge. Spec 8.7.2.1.
@@ -100,7 +102,7 @@ pub fn boundary_strength(p: EdgeBlock, q: EdgeBlock, macroblock_edge: bool) -> u
     // Both sides are inter coded with no residual, so the only thing that can
     // create a seam is a motion discontinuity. One full sample of difference
     // is the spec's threshold, and motion vectors are in quarter samples.
-    if p.ref_idx != q.ref_idx || (p.mv.0 - q.mv.0).abs() >= 4 || (p.mv.1 - q.mv.1).abs() >= 4 {
+    if p.ref_pic != q.ref_pic || (p.mv.0 - q.mv.0).abs() >= 4 || (p.mv.1 - q.mv.1).abs() >= 4 {
         return 1;
     }
     0
@@ -386,13 +388,13 @@ mod tests {
             intra: true,
             has_coeffs: false,
             mv: (0, 0),
-            ref_idx: -1,
+            ref_pic: -1,
         };
         let inter = EdgeBlock {
             intra: false,
             has_coeffs: false,
             mv: (0, 0),
-            ref_idx: 0,
+            ref_pic: 0,
         };
         assert_eq!(boundary_strength(intra, inter, true), 4);
         assert_eq!(boundary_strength(inter, intra, true), 4);
@@ -406,13 +408,13 @@ mod tests {
             intra: false,
             has_coeffs: true,
             mv: (0, 0),
-            ref_idx: 0,
+            ref_pic: 0,
         };
         let clean = EdgeBlock {
             intra: false,
             has_coeffs: false,
             mv: (0, 0),
-            ref_idx: 0,
+            ref_pic: 0,
         };
         assert_eq!(boundary_strength(coded, clean, false), 2);
         assert_eq!(boundary_strength(clean, coded, false), 2);
@@ -424,7 +426,7 @@ mod tests {
             intra: false,
             has_coeffs: false,
             mv: (0, 0),
-            ref_idx: 0,
+            ref_pic: 0,
         };
 
         // Identical motion, nothing to smooth.
@@ -444,7 +446,7 @@ mod tests {
         assert_eq!(boundary_strength(base, far_y, false), 1);
 
         // Different reference pictures, regardless of vector similarity.
-        let other_ref = EdgeBlock { ref_idx: 1, ..base };
+        let other_ref = EdgeBlock { ref_pic: 1, ..base };
         assert_eq!(boundary_strength(base, other_ref, false), 1);
     }
 
