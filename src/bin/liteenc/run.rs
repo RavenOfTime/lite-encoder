@@ -30,6 +30,7 @@ pub const EXIT_OUTPUT_EXISTS: i32 = 4;
 ///
 /// The exit code is the part scripts read, so it is chosen at the point the
 /// failure is detected rather than derived from the message afterwards.
+#[derive(Debug)]
 pub struct Failure {
     pub code: i32,
     pub message: String,

@@ -23,12 +23,13 @@ Input
   → Output
 ```
 
-Planned CLI:
+CLI (`liteenc --help` lists every option and exit code):
 
 ```text
-./liteenc -i input.mp4 -c:v av1 -c:a copy output.webm
 ./liteenc -i input.h264 -c copy output.mkv
+./liteenc -i input.mp4 -c:v av1 -b:v 800k output.webm   # needs --features av1
 ./liteenc probe input.mkv
+./liteenc formats
 ```
 
 Build the binary:
@@ -52,8 +53,8 @@ cargo build --release
 | **MPEG-TS demux** | `demux::TsDemuxer` — single-program H.264 (`stream_type 0x1B`) only; PAT/PMT sections must fit in one 188-byte packet |
 | **`Demuxer` / `Muxer` traits** | `demux`, `mux`; impls: `AnnexBDemuxer`, `MkvDemuxer`, `Mp4Demuxer`, `TsDemuxer`, `WebmMuxer`, `MkvMuxer`, `Mp4Muxer` |
 | **`-c copy` remux** | `remux::copy_remux` — no decode, packets straight to muxer |
-| **`Probe`** | `probe::probe()` — magic bytes + extension, container only (no track parse yet) |
-| **CLI** | **`liteenc`** stub only — `./target/release/liteenc --help` |
+| **`Probe`** | `probe::probe()` sniffs the container (magic bytes + extension); `liteenc probe` then opens its demuxer and lists each stream (codec, dimensions, packets, size, average fps) |
+| **CLI** | **`liteenc`** — `-c copy` remux and H.264 → AV1 transcode (`--features av1`) across Annex B, MKV/WebM, MP4 and MPEG-TS, gated on `registry`; `probe` and `formats` subcommands; ffmpeg-style flags (`-i`, `-f`, `-r`, `-c`/`-c:v`/`-c:a`, `-b:v`, `-y`/`-n`) and documented exit codes |
 
 ### Out of scope (removed from product)
 
@@ -105,6 +106,7 @@ src/mux/       Muxer trait; EBML + shared Matroska core; WebmMuxer, MkvMuxer, Mp
 src/probe.rs   container sniff (magic bytes + extension)
 src/registry.rs  (container, codec) → read/write support table
 src/remux.rs   `-c copy`: demuxer packets straight to a muxer, no decode
+src/bin/liteenc/  CLI: args.rs (ffmpeg-style parsing), run.rs (probe, copy, transcode)
 tools/         independent validators
 examples/      decode benches, diff, write_webm, transcode experiments
 tests/         fixtures and integration tests
