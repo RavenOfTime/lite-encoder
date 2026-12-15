@@ -20,7 +20,29 @@ use std::time::Duration;
 
 use super::inter::Plane;
 use super::neighbour::Neighbourhood;
+use super::state::NO_REF;
 use crate::media::Frame;
+
+/// The motion a reference picture leaves behind for direct prediction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColocatedMb {
+    /// `Picture::id` of the picture each 8x8 block was predicted from.
+    /// Only valid where `ref_idx` is not `NO_REF`.
+    pub ref_id: [u32; 4],
+    /// The index that block used, or `NO_REF` when it was intra.
+    pub ref_idx: [i8; 4],
+    /// Per 4x4 block.
+    pub mv: [[i16; 2]; 16],
+}
+
+impl ColocatedMb {
+    /// An intra or uncovered macroblock: no reference and zero vectors.
+    pub const EMPTY: ColocatedMb = ColocatedMb {
+        ref_id: [0; 4],
+        ref_idx: [NO_REF; 4],
+        mv: [[0; 2]; 16],
+    };
+}
 
 /// A decoded picture, in 4:2:0 planar 8-bit.
 ///
@@ -35,11 +57,18 @@ pub struct Picture {
     pub height: usize,
     pub planes: [Vec<u8>; 3],
     pub strides: [usize; 3],
+    /// Identifies this picture for direct prediction, independently of any
+    /// buffer position it occupies.
+    pub id: u32,
     /// `frame_num` from the slice header, which is what reference lists are
     /// ordered by.
     pub frame_num: u16,
     /// The picture order count used to order reference lists and output.
     pub poc: i64,
+    /// The motion each macroblock leaves behind for direct prediction, filled
+    /// when the picture is finished. Only reference pictures fill it, because
+    /// no other picture is ever read for its motion.
+    pub motion: Vec<ColocatedMb>,
 }
 
 impl Picture {
@@ -61,6 +90,7 @@ impl Picture {
     /// mid-grey afterwards by [`Self::grey_uncovered`], so a hole never shows
     /// whatever reference frame last occupied this buffer.
     pub fn reset(&mut self) {
+        self.id = 0;
         self.frame_num = 0;
         self.poc = 0;
     }
@@ -112,8 +142,10 @@ impl Picture {
                 vec![128; cw * ch],
             ],
             strides: [width, cw, cw],
+            id: 0,
             frame_num: 0,
             poc: 0,
+            motion: vec![ColocatedMb::EMPTY; width_mbs * height_mbs],
         }
     }
 

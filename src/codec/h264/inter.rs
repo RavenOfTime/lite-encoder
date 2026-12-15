@@ -2,9 +2,8 @@
 //!
 //! Spec 8.4. Scope here follows what the streams in scope emit: P and B
 //! slices, single- and multi-reference prediction, explicit P-slice weighted
-//! prediction, and bi-prediction by averaging list predictions. That removes
-//! the implicit weighting mode and B-slice direct-mode derivation — see the
-//! project notes for the measurement. What remains is the interpolation
+//! prediction, implicit B-slice weights and bi-prediction. B-slice direct-mode
+//! derivation lives in [`super::direct`]. What remains is the interpolation
 //! filters, the median motion vector predictor, and the weighting applied
 //! after motion compensation.
 //!
@@ -110,6 +109,17 @@ pub fn average(a: &mut [u8], b: &[u8]) {
     debug_assert_eq!(a.len(), b.len());
     for (sample, &other) in a.iter_mut().zip(b.iter()) {
         *sample = ((u16::from(*sample) + u16::from(other) + 1) >> 1) as u8;
+    }
+}
+
+/// Combines two predictions `a` (list 0) and `b` (list 1) into `a` with
+/// implicit weights: `clip((a * w0 + b * w1 + 32) >> 6)`. Spec 8.4.2.3.2.
+/// Both must have the same length.
+pub fn implicit_average(a: &mut [u8], b: &[u8], w0: i32, w1: i32) {
+    debug_assert_eq!(a.len(), b.len());
+    for (sample, &other) in a.iter_mut().zip(b.iter()) {
+        let v = (i32::from(*sample) * w0 + i32::from(other) * w1 + 32) >> 6;
+        *sample = clip1(v);
     }
 }
 
@@ -661,6 +671,19 @@ mod tests {
                 "s={s} log2_denom={log2_denom} weight={weight} offset={offset}"
             );
         }
+    }
+
+    #[test]
+    fn implicit_weighting_applies_each_list_weight() {
+        // Distinct weights catch a swap: list 0 has w0=48 and list 1 w1=16.
+        let mut a = [100u8, 0, 255];
+        let b = [200u8, 255, 0];
+        implicit_average(&mut a, &b, 48, 16);
+        assert_eq!(a, [125, 64, 191]);
+        // The weights are 6-bit fixed point: w0=w1=32 averages.
+        let mut a = [100u8];
+        implicit_average(&mut a, &[200], 32, 32);
+        assert_eq!(a, [150]);
     }
 
     #[test]

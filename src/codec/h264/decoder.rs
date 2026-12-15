@@ -42,6 +42,11 @@ pub struct Frontend {
     config: Option<PictureConfig>,
     poc_state: PocState,
     queue: OutputQueue,
+    /// Next picture id to hand out; ids name pictures across buffer changes.
+    next_id: u32,
+    /// `frame_num` of the last reference picture, for gap detection when
+    /// the SPS allows gaps.
+    last_reference_frame_num: Option<u16>,
     /// Test hook for exercising an output delay the stream does not declare.
     #[cfg(test)]
     forced_delay: Option<super::output::OutputDelay>,
@@ -149,7 +154,18 @@ impl Frontend {
             self.state = None;
             self.dpb = None;
             self.poc_state = PocState::default();
+            self.last_reference_frame_num = None;
             self.config = Some(config);
+        }
+        if config.gaps_allowed
+            && frame_num_gap(
+                first.info.idr,
+                first.info.frame_num,
+                self.last_reference_frame_num,
+                config.max_frame_num,
+            )
+        {
+            return Err(Error::Decode("frame number gaps are unsupported".into()));
         }
         let dpb = self
             .dpb
@@ -160,6 +176,8 @@ impl Frontend {
             .pop()
             .unwrap_or_else(|| Picture::new(config.width_mbs, config.height_mbs));
         buffer.reset();
+        buffer.id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
         let mut state = self
             .state
             .take()
@@ -174,6 +192,16 @@ impl Frontend {
         }
         picture.picture.poc = poc.output;
         let finished = picture.finish(config.crop, pts, &marking)?;
+        if !matches!(marking, super::picture::RefMarking::None) {
+            self.last_reference_frame_num = Some(if first.info.idr {
+                0
+            } else {
+                finished
+                    .dpb
+                    .get(0)
+                    .map_or(first.info.frame_num, |picture| picture.frame_num)
+            });
+        }
         self.dpb = Some(finished.dpb);
         self.state = Some(finished.state);
         self.spare.extend(finished.recycled);
@@ -223,10 +251,27 @@ fn validate_sps(sps: &SeqParameterSet) -> Result<(), Error> {
     if !matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames) {
         return Err(Error::Decode("interlaced pictures are unsupported".into()));
     }
-    if sps.gaps_in_frame_num_value_allowed_flag {
-        return Err(Error::Decode("frame number gaps are unsupported".into()));
-    }
     Ok(())
+}
+
+/// Whether a non-IDR picture's `frame_num` skips past the last reference
+/// picture when the SPS allows gaps. Without the flag the stream relies on
+/// every increment being present exactly.
+fn frame_num_gap(
+    idr: bool,
+    frame_num: u16,
+    last_reference: Option<u16>,
+    max_frame_num: u32,
+) -> bool {
+    if idr {
+        return false;
+    }
+    let Some(last) = last_reference else {
+        return false;
+    };
+    let last = u32::from(last);
+    let frame_num = u32::from(frame_num);
+    frame_num != last && frame_num != (last + 1) % max_frame_num
 }
 
 fn validate_pps(pps: &PicParameterSet) -> Result<(), Error> {
@@ -320,10 +365,7 @@ mod tests {
         assert!(!pps.redundant_pic_cnt_present_flag);
 
         sps.gaps_in_frame_num_value_allowed_flag = true;
-        assert!(validate_sps(&sps)
-            .unwrap_err()
-            .to_string()
-            .contains("frame number gaps"));
+        assert!(validate_sps(&sps).is_ok());
 
         pps.weighted_pred_flag = true;
         assert!(validate_pps(&pps).is_ok());
@@ -334,6 +376,19 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("redundant coded pictures"));
+    }
+
+    #[test]
+    fn a_real_frame_number_gap_is_detected() {
+        assert!(!frame_num_gap(false, 5, Some(4), 16));
+        assert!(frame_num_gap(false, 6, Some(4), 16));
+        assert!(!frame_num_gap(true, 9, Some(4), 16));
+        // A non-reference picture may repeat the last reference's number.
+        assert!(!frame_num_gap(false, 4, Some(4), 16));
+        // The increment wraps modulo MaxFrameNum.
+        assert!(!frame_num_gap(false, 0, Some(15), 16));
+        assert!(frame_num_gap(false, 1, Some(15), 16));
+        assert!(!frame_num_gap(false, 3, None, 16));
     }
 
     #[test]

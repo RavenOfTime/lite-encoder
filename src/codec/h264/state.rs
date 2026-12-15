@@ -77,6 +77,9 @@ pub struct MbInfo {
     /// intra. Two reference indices can name the same picture, so deblocking
     /// compares this rather than `ref_idx`.
     pub ref_pic: [[i8; 4]; 2],
+    /// One bit per 8x8 block that was predicted with direct or skip. All
+    /// four bits are set for `B_Skip` and `B_Direct_16x16`.
+    pub direct: u8,
     /// `coded_block_flag` per 4x4 luma block, one bit each in scan order.
     pub cbf_luma: u16,
     /// `coded_block_flag` for the `I_16x16` luma DC block.
@@ -107,6 +110,7 @@ impl MbInfo {
             mvd: [[[0; 2]; 16]; 2],
             ref_idx: [[0; 4], [NO_REF; 4]],
             ref_pic: [[0; 4], [NO_REF; 4]],
+            direct: 0,
             cbf_luma: 0,
             cbf_luma_dc: false,
             cbf_chroma_dc: [false; 2],
@@ -119,8 +123,10 @@ impl MbInfo {
         // P macroblocks use list 0 only. B macroblocks start with every
         // list unused and the decoder fills each used partition's reference
         // index before reading its differences.
+        let direct_mb = matches!(mb_type, MbType::BSkip | MbType::BDirect16x16);
         let list0 = if mb_type.is_intra()
             || matches!(mb_type, MbType::InterB { .. } | MbType::InterB8x8)
+            || direct_mb
         {
             NO_REF
         } else {
@@ -131,6 +137,7 @@ impl MbInfo {
             qp,
             ref_idx: [[list0; 4], [NO_REF; 4]],
             ref_pic: [[list0; 4], [NO_REF; 4]],
+            direct: if direct_mb { 0x0f } else { 0 },
             ..Self::skipped()
         }
     }
@@ -140,7 +147,12 @@ impl MbInfo {
     }
 
     pub fn is_skipped(&self) -> bool {
-        self.mb_type == MbType::PSkip
+        self.mb_type.is_skipped()
+    }
+
+    /// Whether the 8x8 block containing 4x4 block `blk` was direct predicted.
+    pub fn is_direct(&self, blk: u8) -> bool {
+        self.direct >> (blk / 4) & 1 == 1
     }
 
     /// Whether this macroblock predicts with `I_NxN`, and so has real intra

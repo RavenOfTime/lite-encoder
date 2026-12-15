@@ -43,6 +43,13 @@ pub struct SliceInfo {
     pub constrained_intra: bool,
     pub chroma_qp_offset: [i32; 2],
     pub transform_8x8_enabled: bool,
+    /// `direct_spatial_mv_pred_flag` in a B slice: true for spatial direct,
+    /// false for temporal.
+    pub direct_spatial: bool,
+    /// `direct_8x8_inference_flag` from the SPS.
+    pub direct_8x8_inference: bool,
+    /// `weighted_bipred_idc` from the PPS.
+    pub weighted_bipred_idc: u8,
     pub deblocking: Deblocking,
     /// How many entries reference list 0 has. `ref_idx_l0` is only coded when
     /// there is more than one to choose between, so getting this wrong
@@ -87,6 +94,8 @@ pub struct PictureConfig {
     pub max_frame_num: u32,
     pub crop: Cropping,
     pub delay: OutputDelay,
+    /// `gaps_in_frame_num_value_allowed_flag` from the SPS.
+    pub gaps_allowed: bool,
 }
 
 /// Slice families this decoder accepts.
@@ -165,9 +174,6 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
             return Err(decode("SP/SI slices are outside decoder scope"))
         }
     };
-    if kind == SliceKind::B && pps.weighted_bipred_idc == 2 {
-        return Err(decode("implicit B weights are not supported yet"));
-    }
     let order = order_info(&header_data, sps, header)?;
     let weights = weight_table(header_data.pred_weight_table.as_ref())?;
     if header_data.redundant_pic_cnt.is_some_and(|count| count > 0) {
@@ -253,6 +259,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
                 max_frame_num: 1 << sps.log2_max_frame_num(),
                 crop,
                 delay: output_delay(sps),
+                gaps_allowed: sps.gaps_in_frame_num_value_allowed_flag,
             },
             constrained_intra: pps.constrained_intra_pred_flag,
             chroma_qp_offset: [pps.chroma_qp_index_offset, second_chroma_offset],
@@ -260,6 +267,9 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
                 .extension
                 .as_ref()
                 .is_some_and(|extra| extra.transform_8x8_mode_flag),
+            direct_spatial: header_data.direct_spatial_mv_pred_flag.unwrap_or(false),
+            direct_8x8_inference: sps.direct_8x8_inference_flag,
+            weighted_bipred_idc: pps.weighted_bipred_idc,
             deblocking,
             num_ref_idx_l0,
             num_ref_idx_l1,

@@ -77,7 +77,7 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 
 | Codec | Decode | Encode | Notes |
 |---|---|---|---|
-| H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC I/P subset with weighted P prediction; B-frame packets remux in decode order (not decoded); muxes into MKV/MP4, not WebM |
+| H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC I/P/B subset with weighted P prediction, implicit B weights and direct prediction; still missing interlaced video, CAVLC, explicit B weights, long-term references and I_PCM blocks; muxes into MKV/MP4, not WebM |
 | H.265 | P | P | Next decoder |
 | AV1 | P | **Y** (rav1e) | Feature-gated |
 | VP9 / VP8 | P | P | WebM targets |
@@ -90,6 +90,8 @@ release. See [`todo.md`](todo.md) for the ordered checklist.
 
 - **Decoders we ship in Rust** are validated bit-exact against a reference
   oracle (OpenH264 for H.264 in CI only — never linked in default builds).
+  OpenH264 does not decode every B picture correctly, so H.264 B-frames are
+  checked against ffmpeg's per-picture checksums instead.
 - **Mux output** is checked with tooling that shares no code with the muxer
   (`tools/ebml_check.py` for WebM/MKV, `tools/mp4_check.py` for MP4).
 - **MPEG-TS read** has no independent validator (there is no `TsMuxer` to

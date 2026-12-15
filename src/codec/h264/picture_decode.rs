@@ -7,10 +7,10 @@
 use super::cabac::{ArithDecoder, ContextState, ContextVariant};
 use super::inter;
 use super::loopfilter::{self, FilterParams};
-use super::mb::{self, BMbType, BSubMbType, Lists, MbType, Partitioning};
+use super::mb::{self, BSubMbType, Lists, MbType, Partitioning};
 use super::neighbour::MbAddr;
-use super::picture::{Cropping, Dpb, Picture, RefMarking};
-use super::recon::{self, ReconParams, Residual};
+use super::picture::{ColocatedMb, Cropping, Dpb, Picture, RefMarking};
+use super::recon::{self, ImplicitWeights, PredictionWeights, ReconParams, Residual};
 use super::residual::{self, BlockCat};
 use super::slice::{CabacSlice, Deblocking, PictureConfig, SliceInfo, SliceKind};
 use super::state::{MbInfo, PictureState, DC_PRED_MODE, NO_REF};
@@ -58,7 +58,7 @@ impl PictureDecoder {
                 scaling: Default::default(),
                 chroma_qp_offset: [0, 0],
                 constrained_intra: false,
-                weights: None,
+                weights: PredictionWeights::None,
             },
             deblocking: Vec::new(),
             curr_poc: 0,
@@ -95,7 +95,7 @@ impl PictureDecoder {
                 scaling: Default::default(),
                 chroma_qp_offset: [0, 0],
                 constrained_intra: false,
-                weights: None,
+                weights: PredictionWeights::None,
             },
             deblocking: Vec::new(),
             curr_poc: 0,
@@ -117,7 +117,6 @@ impl PictureDecoder {
         self.params.scaling = slice.scaling.clone();
         self.params.chroma_qp_offset = slice.info.chroma_qp_offset;
         self.params.constrained_intra = slice.info.constrained_intra;
-        self.params.weights = slice.weights.clone();
         // Indexed by slice id, so a gap would silently shift every later
         // slice's filter settings onto the wrong macroblocks.
         if self.deblocking.len() <= slice_id as usize {
@@ -145,6 +144,16 @@ impl PictureDecoder {
             ],
             SliceKind::I => [Vec::new(), Vec::new()],
         };
+        self.params.weights = match slice.info.kind {
+            SliceKind::P => match &slice.weights {
+                Some(table) => PredictionWeights::Explicit(table.clone()),
+                None => PredictionWeights::None,
+            },
+            SliceKind::B if slice.info.weighted_bipred_idc == 2 => PredictionWeights::Implicit(
+                ImplicitWeights::new(self.curr_poc, &refs[0], &refs[1]),
+            ),
+            _ => PredictionWeights::None,
+        };
         // Resolve each list entry to its buffer position once per slice;
         // deblocking compares pictures, and two indices can name the same one.
         let mut ref_pics: [Vec<i8>; 2] = [Vec::new(), Vec::new()];
@@ -159,6 +168,24 @@ impl PictureDecoder {
                 );
             }
         }
+        let colocated = refs[1].first().copied();
+        let list0_ids: Vec<u32> = refs[0].iter().map(|picture| picture.id).collect();
+        let scales = if slice.info.direct_spatial || refs[1].is_empty() {
+            Vec::new()
+        } else {
+            let poc1 = refs[1][0].poc;
+            refs[0]
+                .iter()
+                .map(|picture| {
+                    super::direct::temporal_scale(self.curr_poc, picture.poc, poc1)
+                })
+                .collect()
+        };
+        let direct_context = DirectContext {
+            colocated,
+            list0_ids,
+            scales,
+        };
         let mut d = ArithDecoder::new_at_bit(&slice.data, slice.bit_offset as usize)
             .ok_or_else(|| Error::Decode("truncated CABAC slice".into()))?;
         let mut cx = ContextState::new(
@@ -187,6 +214,7 @@ impl PictureDecoder {
                 &slice.info,
                 &mut residual,
                 &placeholder,
+                &direct_context,
             )?;
             qp = info.qp;
             recon::reconstruct(
@@ -248,6 +276,9 @@ impl PictureDecoder {
         // skips them so greying first is order-independent for correctness
         // but keeps a damaged picture's holes from looking like old video.
         let concealed_macroblocks = self.picture.grey_uncovered(&self.state.neighbours);
+        if !matches!(marking, RefMarking::None) {
+            fill_colocated(&mut self.picture, &self.state, &self.dpb);
+        }
         loopfilter::filter_picture(
             &mut self.picture,
             &self.state,
@@ -279,6 +310,7 @@ impl PictureDecoder {
         slice: &SliceInfo,
         residual: &mut Residual,
         placeholder: &MbInfo,
+        direct_context: &DirectContext<'_>,
     ) -> Result<MbInfo, Error> {
         let SliceInfo {
             kind,
@@ -310,9 +342,16 @@ impl PictureDecoder {
                     },
                 );
                 if skipped {
-                    return Err(Error::Decode(
-                        "B direct prediction is not supported yet".into(),
-                    ));
+                    let mut info = MbInfo::new(MbType::BSkip, qp);
+                    apply_direct(
+                        &self.state,
+                        addr,
+                        &mut info,
+                        slice,
+                        direct_context,
+                        0x0f,
+                    )?;
+                    return Ok(info);
                 }
                 false
             }
@@ -326,7 +365,7 @@ impl PictureDecoder {
             return Ok(info);
         }
         let ty = if kind == SliceKind::B {
-            let mb_type = syntax::decode_b_mb_type(
+            syntax::decode_b_mb_type(
                 d,
                 cx,
                 &MbContext {
@@ -336,15 +375,7 @@ impl PictureDecoder {
                     constrained_intra: self.params.constrained_intra,
                 },
             )
-            .ok_or_else(|| Error::Decode("invalid CABAC macroblock type".into()))?;
-            match mb_type {
-                BMbType::Direct => {
-                    return Err(Error::Decode(
-                        "B direct prediction is not supported yet".into(),
-                    ))
-                }
-                BMbType::Mb(ty) => ty,
-            }
+            .ok_or_else(|| Error::Decode("invalid CABAC macroblock type".into()))?
         } else {
             let mb_kind = match kind {
                 SliceKind::I => mb::SliceKind::I,
@@ -370,6 +401,9 @@ impl PictureDecoder {
             ));
         }
         let mut info = MbInfo::new(ty, qp);
+        if ty == MbType::BDirect16x16 {
+            apply_direct(&self.state, addr, &mut info, slice, direct_context, 0x0f)?;
+        }
         if let MbType::Intra16x16 {
             cbp_luma,
             cbp_chroma,
@@ -426,6 +460,8 @@ impl PictureDecoder {
                     shape,
                     Some(lists),
                     [num_ref_idx_l0, num_ref_idx_l1],
+                    slice,
+                    direct_context,
                 )?;
             }
             MbType::InterB8x8 => {
@@ -438,6 +474,8 @@ impl PictureDecoder {
                     Partitioning::P8x8,
                     None,
                     [num_ref_idx_l0, num_ref_idx_l1],
+                    slice,
+                    direct_context,
                 )?;
             }
             _ => {}
@@ -455,13 +493,18 @@ impl PictureDecoder {
         }
         // Spec 7.3.5: `transform_size_8x8_flag` is absent whenever a
         // sub-partition is smaller than 8x8.
+        let direct_stops_flag = !slice.direct_8x8_inference && info.direct != 0;
         if allow_8x8
             && matches!(
                 ty,
-                MbType::Inter(_) | MbType::InterB { .. } | MbType::InterB8x8
+                MbType::Inter(_)
+                    | MbType::InterB { .. }
+                    | MbType::InterB8x8
+                    | MbType::BDirect16x16
             )
             && info.cbp_luma != 0
             && !sub_block_smaller_than_8x8
+            && !direct_stops_flag
         {
             let c = MbContext {
                 state: &self.state,
@@ -495,6 +538,108 @@ impl PictureDecoder {
         )?;
         Ok(info)
     }
+}
+
+/// Records the motion direct prediction will read from this reference
+/// picture: each 8x8 block's list 0 motion, or list 1 when it does not use
+/// list 0. Intra and uncovered macroblocks carry no reference and zero
+/// vectors.
+fn fill_colocated(picture: &mut Picture, state: &PictureState, dpb: &Dpb) {
+    let total = picture.motion.len();
+    for addr in 0..total {
+        let mb = if state.neighbours.slice_of(addr).is_none() {
+            ColocatedMb::EMPTY
+        } else {
+            let info = state.get(addr);
+            let mut col = ColocatedMb::EMPTY;
+            if !info.is_intra() {
+                for q in 0..4 {
+                    let list = if info.ref_idx[0][q] != NO_REF {
+                        0
+                    } else if info.ref_idx[1][q] != NO_REF {
+                        1
+                    } else {
+                        continue;
+                    };
+                    col.ref_idx[q] = info.ref_idx[list][q];
+                    let position = info.ref_pic[list][q];
+                    if position != NO_REF {
+                        col.ref_id[q] = dpb
+                            .get(position as usize)
+                            .map_or(0, |reference| reference.id);
+                    }
+                    for blk in q * 4..q * 4 + 4 {
+                        col.mv[blk] = info.mv[list][blk];
+                    }
+                }
+            }
+            col
+        };
+        picture.motion[addr] = mb;
+    }
+}
+
+/// What direct prediction needs from the slice and its reference lists.
+struct DirectContext<'a> {
+    /// The first picture of list 1, which holds the co-located macroblock.
+    colocated: Option<&'a Picture>,
+    /// Picture ids in list 0, in list order.
+    list0_ids: Vec<u32>,
+    /// Temporal scale for each list 0 entry, `None` when `td` is 0.
+    scales: Vec<Option<i32>>,
+}
+
+/// Fills the direct blocks of `info` with direct-predicted references and
+/// vectors. `direct` has one bit per 8x8 block predicted with direct.
+fn apply_direct(
+    state: &PictureState,
+    addr: MbAddr,
+    info: &mut MbInfo,
+    slice: &SliceInfo,
+    context: &DirectContext<'_>,
+    direct: u8,
+) -> Result<(), Error> {
+    if direct == 0 {
+        return Ok(());
+    }
+    let colocated_picture = context.colocated.ok_or_else(|| {
+        Error::Decode("B slice has no list 1 reference for direct prediction".into())
+    })?;
+    let colocated = colocated_picture.motion.get(addr).ok_or_else(|| {
+        Error::Decode("co-located macroblock is missing from its reference picture".into())
+    })?;
+    let motion = if slice.direct_spatial {
+        let neighbours = [0, 1].map(|list| {
+            let (a, b, c) = partition_neighbours(state, addr, info, list, 0, 0, 16);
+            [a, b, c]
+        });
+        super::direct::spatial(
+            neighbours,
+            colocated,
+            slice.direct_8x8_inference,
+            direct,
+        )
+    } else {
+        super::direct::temporal(
+            colocated,
+            slice.direct_8x8_inference,
+            direct,
+            &context.list0_ids,
+            &context.scales,
+        )?
+    };
+    for list in 0..2 {
+        for q in 0..4 {
+            if direct >> q & 1 == 0 {
+                continue;
+            }
+            info.ref_idx[list][q] = motion.ref_idx[list][q];
+            for blk in q * 4..q * 4 + 4 {
+                info.mv[list][blk] = motion.mv[list][blk];
+            }
+        }
+    }
+    Ok(())
 }
 
 fn skip_mv(state: &PictureState, addr: MbAddr, placeholder: &MbInfo) -> (i32, i32) {
@@ -717,6 +862,8 @@ fn decode_inter_b(
     shape: Partitioning,
     lists: Option<[Lists; 2]>,
     num_ref_idx: [usize; 2],
+    slice: &SliceInfo,
+    direct_context: &DirectContext<'_>,
 ) -> Result<bool, Error> {
     if shape.has_sub_partitions() {
         let mut sub = [BSubMbType::Inter {
@@ -724,29 +871,32 @@ fn decode_inter_b(
             lists: Lists::L0,
         }; 4];
         let mut any_smaller_than_8x8 = false;
-        for item in &mut sub {
+        let mut direct = 0u8;
+        for (part_i, item) in sub.iter_mut().enumerate() {
             *item = syntax::decode_b_sub_mb_type(d, cx)
                 .ok_or_else(|| Error::Decode("invalid CABAC sub macroblock type".into()))?;
             match *item {
-                BSubMbType::Direct => {
-                    return Err(Error::Decode(
-                        "B direct prediction is not supported yet".into(),
-                    ))
-                }
+                BSubMbType::Direct => direct |= 1 << part_i,
                 BSubMbType::Inter {
                     shape: sub_shape,
                     ..
                 } => any_smaller_than_8x8 |= sub_shape != super::mb::SubMbType::S8x8,
             }
         }
+        // Direct motion has to exist before any ref_idx or motion is read:
+        // later blocks in this macroblock predict from it.
+        if direct != 0 {
+            info.direct = direct;
+            apply_direct(state, addr, info, slice, direct_context, direct)?;
+        }
         let lists_of = |item: BSubMbType| match item {
-            BSubMbType::Direct => unreachable!("direct sub_mb_type was rejected"),
-            BSubMbType::Inter { lists, .. } => lists,
+            BSubMbType::Direct => None,
+            BSubMbType::Inter { lists, .. } => Some(lists),
         };
         for (list, &num_active) in num_ref_idx.iter().enumerate() {
             let codes_ref_idx = num_active > 1;
             for (part_i, part) in shape.parts().iter().enumerate() {
-                if !lists_of(sub[part_i]).uses(list) {
+                if !lists_of(sub[part_i]).is_some_and(|lists| lists.uses(list)) {
                     continue;
                 }
                 let ref_idx = if codes_ref_idx {
@@ -759,11 +909,14 @@ fn decode_inter_b(
         }
         for list in 0..2 {
             for (part_i, part) in shape.parts().iter().enumerate() {
-                if !lists_of(sub[part_i]).uses(list) {
+                let Some(lists) = lists_of(sub[part_i]) else {
+                    continue;
+                };
+                if !lists.uses(list) {
                     continue;
                 }
                 let child_shape = match sub[part_i] {
-                    BSubMbType::Direct => unreachable!("direct sub_mb_type was rejected"),
+                    BSubMbType::Direct => continue,
                     BSubMbType::Inter { shape, .. } => shape,
                 };
                 for child in child_shape.parts() {
@@ -1057,6 +1210,7 @@ mod tests {
                 depth: 0,
                 release_next: false,
             },
+            gaps_allowed: false,
         }
     }
 
@@ -1072,6 +1226,7 @@ mod tests {
                 depth: 0,
                 release_next: false,
             },
+            gaps_allowed: false,
         };
         let mut decoder = PictureDecoder::new(config);
         decoder.state.begin_macroblock(0, 0);

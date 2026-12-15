@@ -17,11 +17,10 @@
 //!
 //! I, P and B slices, frame coded. `P_8x8ref0` never appears: the spec gives
 //! it no CABAC binarisation, so a stream containing one is not a stream this
-//! path can be asked to decode. B direct prediction and implicit weights are
-//! refused by the picture-level decode loop, not here.
+//! path can be asked to decode.
 
 use super::cabac::{ArithDecoder, ContextState};
-use super::mb::{self, BMbType, BSubMbType, MbType, SliceKind, SubMbType};
+use super::mb::{self, BSubMbType, MbType, SliceKind, SubMbType};
 use super::neighbour::{BlockRef, MbAddr};
 use super::residual::BlockCat;
 use super::state::{MbInfo, PictureState};
@@ -104,10 +103,6 @@ pub fn decode_mb_type(
 ) -> Option<MbType> {
     match slice {
         SliceKind::I => mb::mb_type(SliceKind::I, decode_intra_mb_type(d, cx, Some(c))),
-        SliceKind::B => {
-            let value = decode_b_mb_type_value(d, cx, b_mb_type_neighbours(c));
-            mb::mb_type(SliceKind::B, value)
-        }
         SliceKind::P => {
             // One bin separates the inter types from the intra ones.
             if d.decode_decision(&mut cx[14]) == 0 {
@@ -221,7 +216,7 @@ pub fn decode_b_mb_type(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
     c: &MbContext,
-) -> Option<BMbType> {
+) -> Option<MbType> {
     let value = decode_b_mb_type_value(d, cx, b_mb_type_neighbours(c));
     mb::b_mb_type(value)
 }
@@ -229,10 +224,13 @@ pub fn decode_b_mb_type(
 /// Number of neighbours raising the first bin of the B `mb_type` tree.
 ///
 /// Spec 9.3.3.1.1.3 counts neighbours that are available and are neither
-/// `B_Skip` nor `B_Direct_16x16`. The decoder refuses both before they are
-/// stored, so every available neighbour counts.
+/// `B_Skip` nor `B_Direct_16x16`.
 fn b_mb_type_neighbours(c: &MbContext) -> usize {
-    let counts = |mb: Option<&MbInfo>| usize::from(mb.is_some());
+    let counts = |mb: Option<&MbInfo>| {
+        usize::from(mb.is_some_and(|m| {
+            !matches!(m.mb_type, MbType::BSkip | MbType::BDirect16x16)
+        }))
+    };
     counts(c.mb_a()) + counts(c.mb_b())
 }
 
@@ -503,16 +501,7 @@ pub fn decode_ref_idx(
     list: usize,
     blk: u8,
 ) -> u8 {
-    // A neighbour that already points away from the nearest reference makes
-    // this partition more likely to as well.
-    let refers_away = |n: Option<BlockRef>| {
-        usize::from(n.is_some_and(|n| {
-            let info = c.info(n);
-            !info.is_intra() && info.ref_idx_of_block(list, n.blk) > 0
-        }))
-    };
-    let mut inc = refers_away(c.state.neighbours.luma_4x4_a(c.addr, blk))
-        + 2 * refers_away(c.state.neighbours.luma_4x4_b(c.addr, blk));
+    let mut inc = ref_idx_ctx_inc(c, list, blk);
 
     let mut value = 0;
     // Unbounded unary. After the first bin the context collapses to one of
@@ -523,6 +512,23 @@ pub fn decode_ref_idx(
         value += 1;
     }
     value
+}
+
+/// `ctxIdxInc` for `ref_idx`, spec 9.3.3.1.1.6.
+///
+/// A neighbour that already points away from the nearest reference makes
+/// this partition more likely to as well. A block predicted with direct
+/// has no `ref_idx` in the stream, so it does not count even when its
+/// derived index is above 0.
+fn ref_idx_ctx_inc(c: &MbContext, list: usize, blk: u8) -> usize {
+    let refers_away = |n: Option<BlockRef>| {
+        usize::from(n.is_some_and(|n| {
+            let info = c.info(n);
+            !info.is_intra() && !info.is_direct(n.blk) && info.ref_idx_of_block(list, n.blk) > 0
+        }))
+    };
+    refers_away(c.state.neighbours.luma_4x4_a(c.addr, blk))
+        + 2 * refers_away(c.state.neighbours.luma_4x4_b(c.addr, blk))
 }
 
 /// One component of `mvd`, spec 9.3.3.1.1.7. Contexts 40..46 and 47..53 for
@@ -808,6 +814,46 @@ mod tests {
             3..=32 => 1,
             _ => 2,
         }
+    }
+
+    /// A direct neighbour has no reference index in the stream, so it does
+    /// not raise the context even when its derived index is above zero.
+    /// That includes blocks of the macroblock being decoded.
+    #[test]
+    fn a_direct_neighbour_does_not_raise_the_reference_index_context() {
+        let mut left = MbInfo::new(
+            MbType::InterB {
+                shape: Partitioning::P8x8,
+                lists: [super::super::mb::Lists::L0, super::super::mb::Lists::L0],
+            },
+            26,
+        );
+        left.ref_idx[0] = [1, 1, 1, 1];
+        left.direct = 0b0010;
+        let state = state_with(&[(4, left)]);
+        let cur = inter([0, 0]);
+        let c = context(&state, &cur, 5);
+        // Block 0's left neighbour is block 5 of macroblock 4, whose direct
+        // bit is set for quadrant 1.
+        assert_eq!(ref_idx_ctx_inc(&c, 0, 0), 0);
+
+        let mut left = MbInfo::new(inter([0, 0]).mb_type, 26);
+        left.ref_idx[0] = [1, 1, 1, 1];
+        let state = state_with(&[(4, left)]);
+        let c = context(&state, &cur, 5);
+        assert_eq!(ref_idx_ctx_inc(&c, 0, 0), 1);
+
+        // A block of the macroblock being decoded is read from `cur`.
+        let state = state_with(&[]);
+        let mut cur = MbInfo::new(
+            MbType::InterB8x8,
+            26,
+        );
+        cur.ref_idx[0] = [1, 1, 1, 1];
+        cur.direct = 0b0001;
+        let c = context(&state, &cur, 5);
+        // Block 4's left neighbour is block 3 of the same macroblock.
+        assert_eq!(ref_idx_ctx_inc(&c, 0, 4), 0);
     }
 
     #[test]
