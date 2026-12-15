@@ -13,10 +13,10 @@
 //! repeat some of them still finds them. Sets carried by an access unit
 //! itself replace inherited sets with the same ID.
 //!
-//! The decoder has no picture reordering (no B slices, no output bumping):
-//! every access unit yields its picture immediately in decoding order. That
-//! is what makes concatenating the GOP results in stream order the complete
-//! output, with timestamps assigned by each access unit's global index.
+//! Within a GOP, the decoder hands pictures out in display order, using the
+//! picture order counts. B pictures never cross an IDR, so concatenating the
+//! GOP results in GOP order is the complete output in display order, with
+//! timestamps assigned by each access unit's display position.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -24,11 +24,12 @@ use std::time::Duration;
 use h264_reader::nal::{Nal, RefNal};
 use h264_reader::rbsp::BitRead;
 
-use crate::media::Frame;
+use crate::media::{Decoder, Frame};
 use crate::Error;
 
 use super::annexb;
 use super::decoder::Frontend;
+use super::output::OutputDelay;
 
 /// One GOP's slice of the access-unit index list, inclusive start and
 /// exclusive end. Access units are contiguous within a GOP.
@@ -99,8 +100,9 @@ impl<'a> ParameterSets<'a> {
 /// sequential path, which is also the exact output the parallel path must
 /// reproduce.
 ///
-/// Timestamps are synthesized from the SPS VUI frame rate when present,
-/// otherwise 25 fps, using the same formula as the Annex B demuxer.
+/// Timestamps are synthesized from the picture's display position, using
+/// the SPS VUI frame rate when present, otherwise 25 fps, the same formula
+/// as the Annex B demuxer.
 pub fn decode_parallel(data: &[u8], threads: usize) -> Result<Vec<Frame>, Error> {
     let fps = u64::from(annexb::sps_frame_rate(data).unwrap_or(25));
     decode_parallel_with_pts(data, threads, |index| {
@@ -126,10 +128,11 @@ where
         threads
     };
     let access_units = annexb::access_units(data);
+    let order = annexb::presentation_order(&access_units)?;
     let gops = split_gops(&access_units);
 
     if threads <= 1 || gops.len() <= 1 {
-        return decode_range(&access_units, &gops, &pts_for);
+        return decode_range(&access_units, &gops, &order, &pts_for, None);
     }
 
     let workers = threads.min(gops.len());
@@ -140,8 +143,9 @@ where
             .iter()
             .map(|chunk| {
                 let access_units = &access_units;
+                let order = &order;
                 let pts_for = &pts_for;
-                scope.spawn(move || decode_range(access_units, chunk, pts_for))
+                scope.spawn(move || decode_range(access_units, chunk, order, pts_for, None))
             })
             .collect();
         handles
@@ -190,7 +194,9 @@ fn split_gops<'a>(access_units: &[&'a [u8]]) -> Vec<Gop<'a>> {
 fn decode_range<F>(
     access_units: &[&[u8]],
     gops: &[Gop<'_>],
+    order: &[usize],
     pts_for: &F,
+    forced_delay: Option<OutputDelay>,
 ) -> Result<Vec<Frame>, Error>
 where
     F: Fn(usize) -> Duration,
@@ -198,6 +204,12 @@ where
     let mut frames = Vec::new();
     for gop in gops {
         let mut frontend = Frontend::new();
+        #[cfg(test)]
+        if let Some(delay) = forced_delay {
+            frontend.force_delay(delay);
+        }
+        #[cfg(not(test))]
+        let _ = forced_delay;
         // A fresh front end has no parameter sets. Register the sets
         // carried earlier in the stream, keyed by type and ID, so the GOP
         // can decode on its own; sets carried by its own access units
@@ -210,9 +222,10 @@ where
             .skip(gop.start)
         {
             let au = *au;
-            let pts = pts_for(index);
+            let pts = pts_for(order[index]);
             frames.extend(frontend.decode_access_unit(au, pts)?);
         }
+        frames.extend(frontend.flush()?);
     }
     Ok(frames)
 }
@@ -236,6 +249,7 @@ mod tests {
         for (index, au) in annexb::access_units(data).into_iter().enumerate() {
             frames.extend(frontend.decode_access_unit(au, pts(index)).unwrap());
         }
+        frames.extend(frontend.flush().unwrap());
         frames
     }
 
@@ -247,6 +261,23 @@ mod tests {
             assert_eq!(a.planes, b.planes, "frame {index} pixels");
             assert_eq!(a.concealed_macroblocks, b.concealed_macroblocks);
         }
+    }
+
+    #[test]
+    fn each_gop_flushes_pictures_held_by_its_output_delay() {
+        let units = annexb::access_units(MULTISLICE);
+        let order = annexb::presentation_order(&units).unwrap();
+        let gops = split_gops(&units);
+        let delay = OutputDelay {
+            depth: 1,
+            release_next: false,
+        };
+        let frames = decode_range(&units, &gops, &order, &pts, Some(delay)).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames.iter().map(|frame| frame.pts).collect::<Vec<_>>(),
+            vec![pts(0), pts(1), pts(2)]
+        );
     }
 
     #[test]

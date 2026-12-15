@@ -60,6 +60,8 @@ pub mod intra;
 pub mod loopfilter;
 pub mod mb;
 pub mod neighbour;
+pub mod output;
+pub mod poc;
 pub mod parallel;
 pub mod picture;
 pub mod picture_decode;

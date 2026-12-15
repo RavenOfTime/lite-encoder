@@ -11,7 +11,16 @@
 //! coded frame, no interlacing and no redundant slices, which reduces spec
 //! 7.4.1.2.4 to the two rules in [`starts_access_unit`].
 
-use h264_reader::nal::Nal;
+use h264_reader::nal::pps::PicParameterSet;
+use h264_reader::nal::sps::SeqParameterSet;
+use h264_reader::nal::{Nal, RefNal};
+use h264_reader::rbsp::BitRead;
+use h264_reader::Context;
+
+use crate::Error;
+
+use super::poc::{Poc, PocState};
+use super::slice::parse_order;
 
 /// Every NAL unit payload in an Annex B stream.
 ///
@@ -90,8 +99,8 @@ pub fn sps_dimensions(stream: &[u8]) -> Option<(u32, u32)> {
 /// Elementary streams carry no timestamps, so this is the only rate signal in
 /// the bitstream itself. Spec 7.4.2.1.1: a progressive frame period is
 /// `2 * num_units_in_tick / time_scale` seconds, hence the factor of two.
-/// Returns `None` when the SPS has no timing info, or when it is nonsensical
-/// (a zero tick counter, or a rate that rounds to zero).
+/// Returns `None` when the SPS has no timing info, or when it does not describe
+/// a frame rate (see [`timing_frame_rate`]).
 pub fn sps_frame_rate(stream: &[u8]) -> Option<u32> {
     nal_units(stream).find_map(|nal| {
         if nal.first()? & 0x1f != 7 {
@@ -101,19 +110,25 @@ pub fn sps_frame_rate(stream: &[u8]) -> Option<u32> {
         let sps =
             h264_reader::nal::sps::SeqParameterSet::from_bits(rn.rbsp_bits()).ok()?;
         let timing = sps.vui_parameters.as_ref()?.timing_info.as_ref()?;
-        if timing.num_units_in_tick == 0 || timing.time_scale == 0 {
-            return None;
-        }
-        let fps = f64::from(timing.time_scale) / (2.0 * f64::from(timing.num_units_in_tick));
-        if !fps.is_finite() {
-            return None;
-        }
-        let rounded = fps.round();
-        if rounded < 1.0 || rounded > f64::from(u32::MAX) {
-            return None;
-        }
-        Some(rounded as u32)
+        timing_frame_rate(timing.num_units_in_tick, timing.time_scale)
     })
+}
+
+/// The highest frame rate any H.264 level allows (spec A.3.1).
+const MAX_FRAME_RATE: f64 = 300.0;
+
+/// The frame rate VUI timing stands for, or `None` when it is not one.
+///
+/// Some encoders write the clock of a variable-rate source here instead, such
+/// as 2,000,000 ticks a second. Read as a rate, that would put every picture
+/// at time zero.
+fn timing_frame_rate(num_units_in_tick: u32, time_scale: u32) -> Option<u32> {
+    let fps = f64::from(time_scale) / (2.0 * f64::from(num_units_in_tick));
+    let rounded = fps.round();
+    // A zero tick counter gives infinity or NaN, which this refuses too.
+    (1.0..=MAX_FRAME_RATE)
+        .contains(&rounded)
+        .then_some(rounded as u32)
 }
 
 /// The stream's first SPS and PPS, start codes included, as `extra_data`.
@@ -139,6 +154,136 @@ pub fn parameter_sets(stream: &[u8]) -> Vec<u8> {
         out.extend_from_slice(nal);
     }
     out
+}
+
+/// The display position of each access unit, counted from 0.
+///
+/// A stream with no B slice returns plain file order without parsing
+/// anything else, so files that copy today keep copying even when another
+/// header field is damaged. Otherwise picture order counts are derived and
+/// each sequence (split at a new sequence start) is sorted by its output
+/// order, keeping file order for equal counts.
+pub fn presentation_order(units: &[&[u8]]) -> Result<Vec<usize>, Error> {
+    let mut has_b = false;
+    for unit in units {
+        for nal in nal_units(unit) {
+            if is_b_slice(nal) == Some(true) {
+                has_b = true;
+                break;
+            }
+        }
+        if has_b {
+            break;
+        }
+    }
+    if !has_b {
+        return Ok((0..units.len()).collect());
+    }
+
+    let mut ctx = Context::default();
+    let mut state = PocState::default();
+    let mut outputs = Vec::with_capacity(units.len());
+    let mut starts = Vec::with_capacity(units.len());
+    let mut previous = Poc {
+        decoding: 0,
+        output: 0,
+        starts_sequence: false,
+    };
+
+    for (index, unit) in units.iter().enumerate() {
+        let mut first = None;
+        for nal in nal_units(unit) {
+            let kind = match nal.first() {
+                Some(header) => header & 0x1f,
+                None => continue,
+            };
+            let result = match kind {
+                7 => {
+                    let bits = RefNal::new(nal, &[], true).rbsp_bits();
+                    match SeqParameterSet::from_bits(bits) {
+                        Ok(sps) => {
+                            ctx.put_seq_param_set(sps);
+                            Ok(())
+                        }
+                        Err(e) => Err(Error::Decode(format!("invalid SPS: {e:?}"))),
+                    }
+                }
+                8 => {
+                    let bits = RefNal::new(nal, &[], true).rbsp_bits();
+                    match PicParameterSet::from_bits(&ctx, bits) {
+                        Ok(pps) => {
+                            ctx.put_pic_param_set(pps);
+                            Ok(())
+                        }
+                        Err(e) => Err(Error::Decode(format!("invalid PPS: {e:?}"))),
+                    }
+                }
+                1 | 5 => {
+                    if first.is_none() {
+                        parse_order(&ctx, nal).map(|info| {
+                            first = Some(state.next(&info));
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                let message = match error {
+                    Error::Decode(message) => message,
+                    other => other.to_string(),
+                };
+                return Err(Error::Decode(format!(
+                    "access unit {index}: {message}"
+                )));
+            }
+        }
+        let poc = match first {
+            Some(poc) => poc,
+            None => Poc {
+                decoding: previous.decoding,
+                output: previous.output,
+                starts_sequence: false,
+            },
+        };
+        outputs.push(poc.output);
+        starts.push(poc.starts_sequence);
+        previous = poc;
+    }
+
+    let boundaries = starts
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(index, &starts_sequence)| starts_sequence.then_some(index))
+        .chain(std::iter::once(units.len()));
+    let mut order = vec![0usize; units.len()];
+    let mut position = 0;
+    let mut part_start = 0;
+    for index in boundaries {
+        let mut indices: Vec<usize> = (part_start..index).collect();
+        indices.sort_by_key(|&unit| outputs[unit]);
+        for (place, unit) in indices.into_iter().enumerate() {
+            order[unit] = position + place;
+        }
+        position += index - part_start;
+        part_start = index;
+    }
+    Ok(order)
+}
+
+/// Whether `nal`'s slice header says B, or `None` for a non-slice NAL or a
+/// header that cannot be read that far.
+fn is_b_slice(nal: &[u8]) -> Option<bool> {
+    let kind = *nal.first()? & 0x1f;
+    if !matches!(kind, 1 | 5) {
+        return None;
+    }
+    let mut bits = RefNal::new(nal, &[], true).rbsp_bits();
+    bits.read_ue("first_mb_in_slice").ok()?;
+    let slice_type = bits.read_ue("slice_type").ok()?;
+    Some(matches!(slice_type, 1 | 6))
 }
 
 /// Access units, as slices of the original stream including their start codes.
@@ -253,6 +398,32 @@ mod tests {
         let s = stream(&[(7, true), (5, true), (1, false), (1, true)]);
         let units = access_units(&s);
         assert_eq!(units.concat(), s);
+    }
+
+    #[test]
+    fn vui_timing_that_is_not_a_frame_rate_is_ignored() {
+        assert_eq!(timing_frame_rate(1, 50), Some(25));
+        assert_eq!(timing_frame_rate(1001, 60000), Some(30));
+        assert_eq!(timing_frame_rate(1, 600), Some(300));
+        // A clock, not a rate: seen in variable-rate files from x264.
+        assert_eq!(timing_frame_rate(1, 2_000_000), None);
+        assert_eq!(timing_frame_rate(0, 50), None);
+        assert_eq!(timing_frame_rate(0, 0), None);
+        assert_eq!(timing_frame_rate(1, 0), None);
+        assert_eq!(timing_frame_rate(100, 60), None);
+    }
+
+    #[test]
+    fn streams_without_b_slices_keep_file_order() {
+        for fixture in [
+            &include_bytes!("../../../tests/fixtures/tapo-1080p-cabac-8x8.h264")[..],
+            &include_bytes!("../../../tests/fixtures/openh264-256x128-cabac-2slice.h264")[..],
+            &include_bytes!("../../../tests/fixtures/x264-352x288-ref3-cabac.h264")[..],
+        ] {
+            let units = access_units(fixture);
+            let order = presentation_order(&units).unwrap();
+            assert_eq!(order, (0..units.len()).collect::<Vec<_>>());
+        }
     }
 
     #[test]

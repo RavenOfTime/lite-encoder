@@ -16,6 +16,8 @@ use std::time::Duration;
 use lite_encoder::codec::h264::{annexb, avcc};
 use lite_encoder::demux::{AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, TsDemuxer};
 use lite_encoder::media::{Codec, Packet, Track, TrackKind};
+#[cfg(feature = "av1")]
+use lite_encoder::media::Decoder;
 use lite_encoder::mux::{MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
 use lite_encoder::probe::{self, Container};
 use lite_encoder::{registry, remux, Error};
@@ -455,6 +457,9 @@ fn transcode_to_av1(
         for frame in decoder.decode_access_unit(&unit, pkt.pts)? {
             packets += write_video(&mut output, &mut held, encoder.encode(&frame)?)?;
         }
+    }
+    for frame in decoder.flush()? {
+        packets += write_video(&mut output, &mut held, encoder.encode(&frame)?)?;
     }
     packets += write_video(&mut output, &mut held, encoder.flush()?)?;
     while let Some(pkt) = held.pop_front() {

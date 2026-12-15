@@ -16,6 +16,7 @@
 use std::time::{Duration, Instant};
 
 use lite_encoder::codec::h264::{annexb, decoder::Frontend, parallel};
+use lite_encoder::media::Decoder;
 
 /// Minimum acceptable best-pass fps at 1080p (2.0× real time at 30 fps).
 const MIN_FPS_1080P: f64 = 60.0;
@@ -55,6 +56,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     size = (frame.width, frame.height);
                     frames += 1;
                 }
+            }
+            for frame in decoder.flush()? {
+                size = (frame.width, frame.height);
+                frames += 1;
             }
         } else {
             let decoded = parallel::decode_parallel(&data, threads)?;

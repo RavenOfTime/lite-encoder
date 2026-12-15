@@ -10,7 +10,11 @@ use std::io::Write;
 use std::rc::Rc;
 use std::time::Duration;
 
-use lite_encoder::demux::{Demuxer, MkvDemuxer, Mp4Demuxer};
+use lite_encoder::codec::h264::annexb::presentation_order;
+use lite_encoder::codec::h264::avcc::{
+    access_unit_to_annexb, annexb_parameter_sets, nal_length_size,
+};
+use lite_encoder::demux::{AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer};
 use lite_encoder::media::{Packet, Track};
 use lite_encoder::mux::{MkvMuxer, Mp4Muxer};
 
@@ -160,5 +164,70 @@ fn mp4_to_mkv_to_mp4_keeps_packets_and_millisecond_times() {
     let out = mkv_to_mp4(&mkv_packets, &mkv_tracks);
     let roundtrip = Mp4Demuxer::new(&out).unwrap();
     assert_eq!(roundtrip.tracks().len(), 1);
+    assert_same_packets(roundtrip, &original);
+}
+
+/// The fixture's access units as Annex B, with parameter sets before each
+/// keyframe, plus their file-order decode packets.
+fn fixture_annexb() -> (Vec<Vec<u8>>, Vec<Packet>) {
+    let mut demux = Mp4Demuxer::new(FIXTURE).unwrap();
+    let track = demux.tracks()[0].clone();
+    let parameter_sets = annexb_parameter_sets(&track.extra_data).unwrap();
+    let length_size = nal_length_size(&track.extra_data).unwrap();
+    let mut packets = Vec::new();
+    let mut units = Vec::new();
+    while let Some(pkt) = demux.read_packet().unwrap() {
+        let mut unit = Vec::new();
+        if pkt.keyframe {
+            unit.extend_from_slice(&parameter_sets);
+        }
+        unit.extend_from_slice(&access_unit_to_annexb(&pkt.data, length_size).unwrap());
+        units.push(unit);
+        packets.push(pkt);
+    }
+    (units, packets)
+}
+
+/// The rank of each value in ascending display time, keeping file order on
+/// equal times.
+fn display_ranks(packets: &[Packet]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..packets.len()).collect();
+    indices.sort_by_key(|&index| packets[index].pts);
+    let mut ranks = vec![0usize; packets.len()];
+    for (place, index) in indices.into_iter().enumerate() {
+        ranks[index] = place;
+    }
+    ranks
+}
+
+#[test]
+fn presentation_order_matches_the_rank_of_pts() {
+    let (units, packets) = fixture_annexb();
+    let refs: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+    let order = presentation_order(&refs).unwrap();
+    assert_eq!(order, [0, 4, 2, 1, 3, 7, 5, 6, 8, 12, 10, 9, 11, 15, 13, 14]);
+    assert_eq!(order, display_ranks(&packets));
+}
+
+#[test]
+fn raw_h264_with_b_frames_keeps_display_times_through_mkv() {
+    let (units, _) = fixture_annexb();
+    let refs: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+    let order = presentation_order(&refs).unwrap();
+    let raw: Vec<u8> = units.iter().flatten().copied().collect();
+    const FRAME_RATE: u32 = 30;
+
+    let mut demux = AnnexBDemuxer::new(&raw, FRAME_RATE).unwrap();
+    let tracks = demux.tracks().to_vec();
+    let mut original = Vec::new();
+    while let Some(pkt) = demux.read_packet().unwrap() {
+        let expected = Duration::from_millis(order[original.len()] as u64 * 1000 / u64::from(FRAME_RATE));
+        assert_eq!(pkt.pts, expected, "packet {} pts", original.len());
+        original.push(pkt);
+    }
+    assert_eq!(original.len(), order.len());
+
+    let out = mp4_to_mkv(&original, &tracks);
+    let roundtrip = MkvDemuxer::new(&out).unwrap();
     assert_same_packets(roundtrip, &original);
 }

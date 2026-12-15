@@ -7,7 +7,9 @@
 use std::time::Duration;
 
 use super::Demuxer;
-use crate::codec::h264::annexb::{access_units, nal_units, parameter_sets, sps_dimensions};
+use crate::codec::h264::annexb::{
+    access_units, nal_units, parameter_sets, presentation_order, sps_dimensions,
+};
 use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
 use crate::Error;
 
@@ -17,7 +19,9 @@ pub struct AnnexBDemuxer {
     track: Track,
     units: std::vec::IntoIter<Vec<u8>>,
     frame_rate: u32,
-    index: u64,
+    /// Display position of each packet in file order.
+    order: Vec<usize>,
+    index: usize,
 }
 
 impl AnnexBDemuxer {
@@ -37,11 +41,14 @@ impl AnnexBDemuxer {
         };
 
         let units: Vec<Vec<u8>> = access_units(data).into_iter().map(<[u8]>::to_vec).collect();
+        let refs: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+        let order = presentation_order(&refs)?;
 
         Ok(AnnexBDemuxer {
             track,
             units: units.into_iter(),
             frame_rate,
+            order,
             index: 0,
         })
     }
@@ -57,7 +64,8 @@ impl Demuxer for AnnexBDemuxer {
             return Ok(None);
         };
         let keyframe = nal_units(&data).any(|nal| nal.first().is_some_and(|b| b & 0x1f == 5));
-        let pts = Duration::from_millis(self.index * 1000 / self.frame_rate as u64);
+        let position = self.order[self.index];
+        let pts = Duration::from_millis(position as u64 * 1000 / self.frame_rate as u64);
         self.index += 1;
 
         Ok(Some(Packet {

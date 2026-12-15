@@ -8,17 +8,22 @@
 use h264_reader::nal::pps::{PicParameterSet, PicScalingMatrix};
 use h264_reader::nal::slice::{
     DecRefPicMarking, MemoryManagementControlOperation, ModificationOfPicNums, NumRefIdxActive,
-    PredWeightTable, RefPicListModifications, SliceFamily, SliceHeader,
+    PicOrderCountLsb, PredWeightTable, RefPicListModifications, SliceFamily, SliceHeader,
+    SliceHeaderError,
 };
-use h264_reader::nal::sps::{FrameMbsFlags, ScalingList, SeqParameterSet, SeqScalingMatrix};
-use h264_reader::nal::{NalHeader, UnitType};
+use h264_reader::nal::sps::{
+    FrameMbsFlags, PicOrderCntType, ScalingList, SeqParameterSet, SeqScalingMatrix,
+};
+use h264_reader::nal::{Nal, NalHeader, RefNal, UnitType};
 use h264_reader::rbsp::{self, BitRead, BitReaderError, Numeric, Primitive};
 use h264_reader::Context;
 
 use crate::Error;
 
 use super::inter::{Weight, WeightTable};
+use super::output::{output_delay, OutputDelay};
 use super::picture::{Cropping, MmcoOp, RefListMod, RefMarking};
+use super::poc::{OrderInfo, PocSyntax};
 use super::recon::{ScalingListSyntax, ScalingLists};
 
 /// Header details consumed by the macroblock layer.
@@ -78,6 +83,7 @@ pub struct PictureConfig {
     pub max_refs: usize,
     pub max_frame_num: u32,
     pub crop: Cropping,
+    pub delay: OutputDelay,
 }
 
 /// Slice families this decoder accepts.
@@ -91,6 +97,8 @@ pub enum SliceKind {
 #[derive(Debug)]
 pub struct CabacSlice {
     pub info: SliceInfo,
+    /// Where this picture belongs in display order.
+    pub order: OrderInfo,
     /// Dequantisation weights resolved from this slice's SPS/PPS.
     ///
     /// Carried beside the header rather than inside [`SliceInfo`] so the
@@ -130,8 +138,8 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
 
     let rbsp = rbsp::decode_nal(nal).map_err(Error::Io)?;
     let mut bits = CountingBits::new(rbsp::BitReader::new(&rbsp[..]));
-    let (header_data, sps, pps) = SliceHeader::from_bits(ctx, &mut bits, header)
-        .map_err(|e| decode(format!("invalid slice header: {e:?}")))?;
+    let (header_data, sps, pps) =
+        SliceHeader::from_bits(ctx, &mut bits, header).map_err(slice_header_error)?;
     if !pps.entropy_coding_mode_flag {
         return Err(decode("CAVLC slice; CABAC decoder required"));
     }
@@ -153,6 +161,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
             return Err(decode("SP/SI slices are outside decoder scope"))
         }
     };
+    let order = order_info(&header_data, sps, header)?;
     let weights = weight_table(header_data.pred_weight_table.as_ref())?;
     if header_data.redundant_pic_cnt.is_some_and(|count| count > 0) {
         return Err(decode("redundant coded pictures are unsupported"));
@@ -205,6 +214,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
         });
 
     Ok(CabacSlice {
+        order,
         info: SliceInfo {
             first_mb: header_data.first_mb_in_slice as usize,
             frame_num: header_data.frame_num,
@@ -219,6 +229,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
                 max_refs: sps.max_num_ref_frames as usize,
                 max_frame_num: 1 << sps.log2_max_frame_num(),
                 crop,
+                delay: output_delay(sps),
             },
             constrained_intra: pps.constrained_intra_pred_flag,
             chroma_qp_offset: [pps.chroma_qp_index_offset, second_chroma_offset],
@@ -236,6 +247,112 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
         data: rbsp[cabac_start / 8..].to_vec(),
         bit_offset: (cabac_start % 8) as u8,
     })
+}
+
+/// Reads a slice header to work out its picture order.
+///
+/// Used when copying raw H.264, where the stream may contain B slices,
+/// CAVLC or anything else this decoder refuses. Unescaping is lazy, so the
+/// slice data after the header is never touched.
+pub fn parse_order(ctx: &Context, nal: &[u8]) -> Result<OrderInfo, Error> {
+    let header = nal_header(nal)?;
+    if !matches!(
+        header.nal_unit_type(),
+        UnitType::SliceLayerWithoutPartitioningNonIdr
+            | UnitType::SliceLayerWithoutPartitioningIdr
+    ) {
+        return Err(decode("not a VCL slice NAL"));
+    }
+    let mut bits = RefNal::new(nal, &[], true).rbsp_bits();
+    let (header_data, sps, _) =
+        SliceHeader::from_bits(ctx, &mut bits, header).map_err(slice_header_error)?;
+    if !matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames) {
+        return Err(decode("interlaced pictures are outside decoder scope"));
+    }
+    order_info(&header_data, sps, header)
+}
+
+/// Turns the parsed picture-order syntax into what this module needs.
+fn order_info(
+    header: &SliceHeader,
+    sps: &SeqParameterSet,
+    nal: NalHeader,
+) -> Result<OrderInfo, Error> {
+    let idr = matches!(
+        nal.nal_unit_type(),
+        UnitType::SliceLayerWithoutPartitioningIdr
+    );
+    let resets = matches!(
+        &header.dec_ref_pic_marking,
+        Some(DecRefPicMarking::Adaptive(ops))
+            if ops
+                .iter()
+                .any(|op| matches!(op, MemoryManagementControlOperation::AllRefPicturesUnused))
+    );
+    let syntax = match (&sps.pic_order_cnt, &header.pic_order_cnt_lsb) {
+        (
+            PicOrderCntType::TypeZero {
+                log2_max_pic_order_cnt_lsb_minus4,
+            },
+            Some(PicOrderCountLsb::Frame(lsb)),
+        ) => PocSyntax::Type0 {
+            max_lsb: 1 << (u32::from(*log2_max_pic_order_cnt_lsb_minus4) + 4),
+            lsb: *lsb,
+            delta_bottom: 0,
+        },
+        (
+            PicOrderCntType::TypeZero {
+                log2_max_pic_order_cnt_lsb_minus4,
+            },
+            Some(PicOrderCountLsb::FieldsAbsolute {
+                pic_order_cnt_lsb,
+                delta_pic_order_cnt_bottom,
+            }),
+        ) => PocSyntax::Type0 {
+            max_lsb: 1 << (u32::from(*log2_max_pic_order_cnt_lsb_minus4) + 4),
+            lsb: *pic_order_cnt_lsb,
+            delta_bottom: *delta_pic_order_cnt_bottom,
+        },
+        (
+            PicOrderCntType::TypeOne {
+                offset_for_non_ref_pic,
+                offset_for_top_to_bottom_field,
+                offsets_for_ref_frame,
+                ..
+            },
+            Some(PicOrderCountLsb::FieldsDelta(delta)),
+        ) => PocSyntax::Type1 {
+            offset_for_non_ref_pic: *offset_for_non_ref_pic,
+            offset_for_top_to_bottom: *offset_for_top_to_bottom_field,
+            offsets_for_ref_frame: offsets_for_ref_frame.clone(),
+            delta: *delta,
+        },
+        (PicOrderCntType::TypeTwo, None) => PocSyntax::Type2,
+        _ => {
+            return Err(decode(
+                "slice header and SPS disagree about picture order count type",
+            ))
+        }
+    };
+    Ok(OrderInfo {
+        idr,
+        reference: nal.nal_ref_idc() != 0,
+        frame_num: header.frame_num,
+        max_frame_num: 1 << sps.log2_max_frame_num(),
+        resets,
+        syntax,
+    })
+}
+
+/// Converts the dependency's slice-header error, spelling out the one case
+/// that comes from explicit B-slice weights.
+fn slice_header_error(error: SliceHeaderError) -> Error {
+    match error {
+        SliceHeaderError::UnsupportedSyntax("B frame") => {
+            decode("B slices with explicit weights are not supported")
+        }
+        other => decode(format!("invalid slice header: {other:?}")),
+    }
 }
 
 /// Resolves SPS/PPS scaling matrices into the WeightScale tables reconstruction

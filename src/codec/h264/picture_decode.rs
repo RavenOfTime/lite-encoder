@@ -765,6 +765,7 @@ fn decode_cbf(
 
 #[cfg(test)]
 mod tests {
+    use super::super::output::OutputDelay;
     use super::super::picture::MmcoOp;
     use super::*;
 
@@ -775,6 +776,10 @@ mod tests {
             max_refs: 1,
             max_frame_num: 16,
             crop: Cropping::default(),
+            delay: OutputDelay {
+                depth: 0,
+                release_next: false,
+            },
         }
     }
 
@@ -786,6 +791,10 @@ mod tests {
             max_refs: 1,
             max_frame_num: 16,
             crop: Cropping::default(),
+            delay: OutputDelay {
+                depth: 0,
+                release_next: false,
+            },
         };
         let mut decoder = PictureDecoder::new(config);
         decoder.state.begin_macroblock(0, 0);

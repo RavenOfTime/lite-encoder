@@ -69,7 +69,7 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 
 | Container | Read | Write | Notes |
 |---|---|---|---|
-| Annex B (`.h264`) | **Y** | P | Elementary; today’s bench path |
+| Annex B (`.h264`) | **Y** | P | Elementary; today’s bench path. Files with B-frames get their display times from the picture order counts |
 | WebM | — | **Y** | AV1/VP8/VP9 + Vorbis/Opus only |
 | Matroska (`.mkv`) | **Y** | **Y** | Full codec list; SimpleBlock only, no lacing |
 | MP4 (flat) | **Y** | **Y** | H.264 only; `ctts` and `edts/elst` supported for B-frame decode order; `co64` and fMP4/fragmented not attempted |

@@ -14,8 +14,10 @@ use crate::Error;
 use std::time::Duration;
 
 use super::annexb;
+use super::output::OutputQueue;
 use super::picture::{Dpb, Picture};
 use super::picture_decode::PictureDecoder;
+use super::poc::PocState;
 use super::slice::{self, CabacSlice, PictureConfig};
 use super::state::PictureState;
 
@@ -38,11 +40,21 @@ pub struct Frontend {
     /// coded video sequence can change the picture size, and buffers from the
     /// old one are then the wrong shape rather than merely stale.
     config: Option<PictureConfig>,
+    poc_state: PocState,
+    queue: OutputQueue,
+    /// Test hook for exercising an output delay the stream does not declare.
+    #[cfg(test)]
+    forced_delay: Option<super::output::OutputDelay>,
 }
 
 impl Frontend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_delay(&mut self, delay: super::output::OutputDelay) {
+        self.forced_delay = Some(delay);
     }
 
     /// Registers parameter sets then returns CABAC payloads from `access_unit`.
@@ -105,6 +117,7 @@ impl Frontend {
         let config = first.info.picture;
         let nal_ref_idc = first.info.nal_ref_idc;
         let marking = first.marking.clone();
+        let order = first.order.clone();
         if slices.iter().any(|slice| slice.info.picture != config) {
             return Err(Error::Decode(
                 "access unit mixes picture configurations".into(),
@@ -126,10 +139,16 @@ impl Frontend {
                 "nal_ref_idc and dec_ref_pic_marking disagree".into(),
             ));
         }
+        if slices.iter().any(|slice| slice.order != order) {
+            return Err(Error::Decode(
+                "access unit mixes picture order information".into(),
+            ));
+        }
         if self.config != Some(config) {
             self.spare.clear();
             self.state = None;
             self.dpb = None;
+            self.poc_state = PocState::default();
             self.config = Some(config);
         }
         let dpb = self
@@ -147,15 +166,21 @@ impl Frontend {
             .unwrap_or_else(|| PictureState::new(config.width_mbs, config.height_mbs));
         state.begin_picture();
 
+        let poc = self.poc_state.next(&order);
         let mut picture = PictureDecoder::with_resources(config, dpb, buffer, state);
         for (slice_id, slice) in slices.iter().enumerate() {
             picture.decode_slice(slice, slice_id as u32)?;
         }
+        picture.picture.poc = poc.output;
         let finished = picture.finish(config.crop, pts, &marking)?;
         self.dpb = Some(finished.dpb);
         self.state = Some(finished.state);
         self.spare.extend(finished.recycled);
-        Ok(vec![finished.frame])
+        #[cfg(test)]
+        let delay = self.forced_delay.unwrap_or(config.delay);
+        #[cfg(not(test))]
+        let delay = config.delay;
+        self.queue.push(finished.frame, poc, delay)
     }
 
     fn put_sps(&mut self, nal: &RefNal<'_>) -> Result<(), Error> {
@@ -181,7 +206,7 @@ impl Decoder for Frontend {
     }
 
     fn flush(&mut self) -> Result<Vec<Frame>, Error> {
-        Ok(Vec::new())
+        Ok(self.queue.flush())
     }
 }
 

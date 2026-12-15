@@ -37,6 +37,8 @@ pub struct Picture {
     /// `frame_num` from the slice header, which is what reference lists are
     /// ordered by.
     pub frame_num: u16,
+    /// The picture order count used for display order.
+    pub poc: i64,
 }
 
 impl Picture {
@@ -59,6 +61,7 @@ impl Picture {
     /// whatever reference frame last occupied this buffer.
     pub fn reset(&mut self) {
         self.frame_num = 0;
+        self.poc = 0;
     }
 
     /// Paints mid-grey into every macroblock no slice claimed.
@@ -109,6 +112,7 @@ impl Picture {
             ],
             strides: [width, cw, cw],
             frame_num: 0,
+            poc: 0,
         }
     }
 
