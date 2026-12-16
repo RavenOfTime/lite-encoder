@@ -251,6 +251,11 @@ fn validate_sps(sps: &SeqParameterSet) -> Result<(), Error> {
     if !matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames) {
         return Err(Error::Decode("interlaced pictures are unsupported".into()));
     }
+    // With this flag a quantiser of 0 means samples coded without a
+    // transform, which would decode to wrong pictures here.
+    if sps.chroma_info.qpprime_y_zero_transform_bypass_flag {
+        return Err(Error::Decode("lossless pictures are unsupported".into()));
+    }
     Ok(())
 }
 
@@ -413,6 +418,13 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("only 8-bit"));
+
+        let mut lossless = sps.clone();
+        lossless.chroma_info.qpprime_y_zero_transform_bypass_flag = true;
+        assert!(validate_sps(&lossless)
+            .unwrap_err()
+            .to_string()
+            .contains("lossless"));
 
         let mut interlaced = sps.clone();
         interlaced.frame_mbs_flags = FrameMbsFlags::Fields {
