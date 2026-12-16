@@ -137,6 +137,21 @@ def check_stsd(buf, stsd, handler):
             avc1_boxes = read_boxes(buf, entry.body + 78, entry.end)
             if find(avc1_boxes, b"avcC") is None:
                 errors.append("avc1 sample entry has no avcC box")
+            for colr in [b for b in avc1_boxes if b.fourcc == b"colr"]:
+                if colr.body + 4 > colr.end:
+                    errors.append("colr box is truncated")
+                    continue
+                kind = buf[colr.body:colr.body + 4]
+                if kind == b"nclx":
+                    if colr.end - colr.body < 11:
+                        errors.append("nclx colr box is truncated")
+                elif kind == b"nclc":
+                    if colr.end - colr.body < 10:
+                        errors.append("nclc colr box is truncated")
+                elif kind == b"prof":
+                    pass
+                else:
+                    errors.append("unknown colr type %r" % kind)
         elif entry.fourcc == b"mp4a":
             seen.add(b"soun")
             version = u16(buf, entry.body + 8)
@@ -223,6 +238,32 @@ def tkhd_duration_of(buf, tkhd):
     return None
 
 
+def check_tkhd_matrix(buf, tkhd):
+    version = buf[tkhd.body]
+    if version == 0:
+        off = tkhd.body + 40
+    elif version == 1:
+        off = tkhd.body + 52
+    else:
+        errors.append("tkhd version %d is not supported" % version)
+        return
+    if off + 36 > tkhd.end:
+        errors.append("tkhd is too short to hold its matrix")
+        return
+    a, b, c, d = (int.from_bytes(buf[off + i * 4:off + i * 4 + 4], "big", signed=True)
+                  for i in (0, 1, 3, 4))
+    one = 0x10000
+    turns = [
+        (one, 0, 0, one),
+        (0, one, -one, 0),
+        (-one, 0, 0, -one),
+        (0, -one, one, 0),
+    ]
+    if (a, b, c, d) not in turns:
+        errors.append("tkhd matrix (%d,%d,%d,%d) is not one of the four turns"
+                      % (a, b, c, d))
+
+
 def check_edit_list(buf, trak_boxes, tkhd_duration):
     edts = find(trak_boxes, b"edts")
     if edts is None:
@@ -273,6 +314,7 @@ def main():
             tkhd = find(trak_boxes, b"tkhd")
             tkhd_duration = tkhd_duration_of(data, tkhd) if tkhd else None
             if tkhd:
+                check_tkhd_matrix(data, tkhd)
                 check_edit_list(data, trak_boxes, tkhd_duration)
             mdia = find(trak_boxes, b"mdia")
             if mdia is None:

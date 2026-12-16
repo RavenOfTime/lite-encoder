@@ -128,9 +128,92 @@ impl Codec {
 )]
 pub struct TrackId(pub u32);
 
+/// How far to turn a decoded picture, clockwise, before showing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rotation {
+    #[default]
+    None,
+    Clockwise90,
+    Half,
+    Clockwise270,
+    /// A mirror, a scale or an angle we cannot carry. Treated as no turn.
+    Unsupported,
+}
+
+impl Rotation {
+    /// Width and height after this turn of a `width` by `height` picture.
+    pub fn turned_size(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Rotation::Clockwise90 | Rotation::Clockwise270 => (height, width),
+            Rotation::None | Rotation::Half | Rotation::Unsupported => (width, height),
+        }
+    }
+}
+
+/// What the sample values mean. The numbers are those of ITU-T H.273, which
+/// H.264, AV1, MP4 and Matroska all share. 2 means "not specified".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colour {
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+    /// `Some(true)` is 0 to 255, `Some(false)` is 16 to 235.
+    pub full_range: Option<bool>,
+}
+
+impl Default for Colour {
+    fn default() -> Self {
+        Colour {
+            primaries: Colour::UNSPECIFIED,
+            transfer: Colour::UNSPECIFIED,
+            matrix: Colour::UNSPECIFIED,
+            full_range: None,
+        }
+    }
+}
+
+impl Colour {
+    /// The H.273 number for "not specified".
+    pub const UNSPECIFIED: u8 = 2;
+
+    /// The H.273 number a file holds, which is unspecified when it is larger
+    /// than any H.273 can define.
+    pub fn code(value: u64) -> u8 {
+        u8::try_from(value).unwrap_or(Colour::UNSPECIFIED)
+    }
+
+    /// Whether any field is specified.
+    pub fn is_known(self) -> bool {
+        self != Colour::default()
+    }
+
+    /// Each field from `self` when it is specified there, and otherwise from
+    /// `other`.
+    pub fn or(self, other: Colour) -> Colour {
+        let pick = |own, others| if own == Colour::UNSPECIFIED { others } else { own };
+        Colour {
+            primaries: pick(self.primaries, other.primaries),
+            transfer: pick(self.transfer, other.transfer),
+            matrix: pick(self.matrix, other.matrix),
+            full_range: self.full_range.or(other.full_range),
+        }
+    }
+}
+
+/// What a player needs besides the pictures themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Display {
+    pub rotation: Rotation,
+    pub colour: Colour,
+}
+
 #[derive(Debug, Clone)]
 pub enum TrackKind {
-    Video { width: u32, height: u32 },
+    Video {
+        width: u32,
+        height: u32,
+        display: Display,
+    },
     Audio { sample_rate: u32, channels: u8 },
 }
 
@@ -175,6 +258,107 @@ pub struct Frame {
     pub concealed_macroblocks: u32,
 }
 
+impl Frame {
+    /// The picture turned clockwise by `rotation`, without stride padding.
+    ///
+    /// `None` and `Unsupported` return the frame untouched.
+    pub fn rotated(self, rotation: Rotation) -> Frame {
+        if matches!(rotation, Rotation::None | Rotation::Unsupported) {
+            return self;
+        }
+        let (width, height) = rotation.turned_size(self.width, self.height);
+        let turn = |plane: usize| {
+            let (src, stride) = (&self.planes[plane], self.strides[plane]);
+            let halve = |size: u32| if plane == 0 { size } else { size.div_ceil(2) } as usize;
+            let (plane_width, plane_height) = (halve(self.width), halve(self.height));
+            let mut out = if rotation == Rotation::Half {
+                let mut packed = Vec::with_capacity(plane_width * plane_height);
+                for row in src.chunks(stride).take(plane_height) {
+                    packed.extend_from_slice(&row[..plane_width]);
+                }
+                packed
+            } else {
+                turned_clockwise(src, stride, plane_width, plane_height)
+            };
+            // Reading a packed plane backwards is a half turn. On top of a
+            // quarter turn it makes three quarters.
+            if matches!(rotation, Rotation::Half | Rotation::Clockwise270) {
+                out.reverse();
+            }
+            out
+        };
+        let chroma_stride = width.div_ceil(2) as usize;
+        Frame {
+            planes: [turn(0), turn(1), turn(2)],
+            strides: [width as usize, chroma_stride, chroma_stride],
+            width,
+            height,
+            ..self
+        }
+    }
+}
+
+/// One plane turned 90 degrees clockwise, without stride padding.
+///
+/// Row `y` of the result is column `y` of the source, read upwards. Walking
+/// down a column loads a new cache line for every sample, so this turns 8x8
+/// blocks, and finishes one 64x64 tile of them before the next.
+fn turned_clockwise(src: &[u8], stride: usize, width: usize, height: usize) -> Vec<u8> {
+    const BLOCK: usize = 8;
+    const TILE: usize = 64;
+    let (out_width, out_height) = (height, width);
+    let mut out = vec![0u8; out_width * out_height];
+    // The part of the result that whole blocks cover.
+    let blocks_width = out_width - out_width % BLOCK;
+    let blocks_height = out_height - out_height % BLOCK;
+    for tile_y in (0..blocks_height).step_by(TILE) {
+        for tile_x in (0..blocks_width).step_by(TILE) {
+            for y in (tile_y..(tile_y + TILE).min(blocks_height)).step_by(BLOCK) {
+                for x in (tile_x..(tile_x + TILE).min(blocks_width)).step_by(BLOCK) {
+                    let mut rows = [0u64; BLOCK];
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        let start = (height - 1 - (x + i)) * stride + y;
+                        *row = u64::from_le_bytes(src[start..start + BLOCK].try_into().unwrap());
+                    }
+                    for (i, row) in transpose8(rows).into_iter().enumerate() {
+                        let start = (y + i) * out_width + x;
+                        out[start..start + BLOCK].copy_from_slice(&row.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    for y in 0..out_height {
+        let done = if y < blocks_height { blocks_width } else { 0 };
+        for x in done..out_width {
+            out[y * out_width + x] = src[(height - 1 - x) * stride + y];
+        }
+    }
+    out
+}
+
+/// An 8x8 block of bytes with its rows and columns exchanged. Each `u64` is a
+/// row, with the leftmost byte in the lowest bits.
+fn transpose8(mut rows: [u64; 8]) -> [u64; 8] {
+    /// Exchanges the upper part of row `i` with the lower part of row `j`.
+    fn exchange(rows: &mut [u64; 8], (i, j): (usize, usize), shift: u32, mask: u64) {
+        let difference = ((rows[i] >> shift) ^ rows[j]) & mask;
+        rows[j] ^= difference;
+        rows[i] ^= difference << shift;
+    }
+    // 4x4 blocks, then 2x2 blocks, then single bytes.
+    for i in [0, 1, 2, 3] {
+        exchange(&mut rows, (i, i + 4), 32, 0x0000_0000_FFFF_FFFF);
+    }
+    for i in [0, 1, 4, 5] {
+        exchange(&mut rows, (i, i + 2), 16, 0x0000_FFFF_0000_FFFF);
+    }
+    for i in [0, 2, 4, 6] {
+        exchange(&mut rows, (i, i + 1), 8, 0x00FF_00FF_00FF_00FF);
+    }
+    rows
+}
+
 /// Decode compressed packets to frames.
 ///
 /// The shipping implementation is the pure-Rust decoder. The trait also lets
@@ -202,4 +386,156 @@ pub trait Encoder: Send {
         ))
     }
     fn flush(&mut self) -> Result<Vec<Packet>, crate::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colour_or_takes_each_field_from_the_first_when_specified() {
+        let empty = Colour::default();
+        let full = Colour {
+            primaries: 1,
+            transfer: 18,
+            matrix: 9,
+            full_range: Some(true),
+        };
+        assert_eq!(empty.or(full), full);
+        assert_eq!(full.or(empty), full);
+
+        let partial = Colour {
+            primaries: 6,
+            transfer: 2,
+            matrix: 2,
+            full_range: Some(false),
+        };
+        assert_eq!(
+            partial.or(full),
+            Colour {
+                primaries: 6,
+                transfer: 18,
+                matrix: 9,
+                full_range: Some(false),
+            }
+        );
+        assert_eq!(
+            full.or(partial),
+            Colour {
+                primaries: 1,
+                transfer: 18,
+                matrix: 9,
+                full_range: Some(true),
+            }
+        );
+        assert!(!empty.is_known());
+        assert!(full.is_known());
+        assert!(partial.is_known());
+    }
+
+    /// A frame whose neighbouring samples all differ, with strides wider than
+    /// its planes.
+    fn padded_frame(width: u32, height: u32) -> Frame {
+        let plane = |width: u32, height: u32, base: usize, padding: usize| {
+            let (width, height) = (width as usize, height as usize);
+            let stride = width + padding;
+            let mut samples = vec![0u8; stride * height];
+            for (i, sample) in samples.iter_mut().enumerate() {
+                *sample = (base + i * 3) as u8;
+            }
+            (samples, stride)
+        };
+        let (y, y_stride) = plane(width, height, 0, 5);
+        let (u, u_stride) = plane(width.div_ceil(2), height.div_ceil(2), 100, 3);
+        let (v, v_stride) = plane(width.div_ceil(2), height.div_ceil(2), 200, 7);
+        Frame {
+            pts: Duration::from_millis(123),
+            width,
+            height,
+            planes: [y, u, v],
+            strides: [y_stride, u_stride, v_stride],
+            concealed_macroblocks: 4,
+        }
+    }
+
+    /// Samples of one plane row by row, without the stride padding.
+    fn packed(frame: &Frame, plane: usize) -> Vec<u8> {
+        let halve = |size: u32| if plane == 0 { size } else { size.div_ceil(2) } as usize;
+        frame.planes[plane]
+            .chunks(frame.strides[plane])
+            .take(halve(frame.height))
+            .flat_map(|row| &row[..halve(frame.width)])
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn rotated_turns_every_plane_with_its_own_size() {
+        // The small picture has no whole 8x8 block in a turned plane. The
+        // large one has whole blocks, partial blocks and more than one tile.
+        for (width, height) in [(8, 4), (150, 84)] {
+            for rotation in [Rotation::Clockwise90, Rotation::Half, Rotation::Clockwise270] {
+                let input = padded_frame(width, height);
+                let turned = input.clone().rotated(rotation);
+                assert_eq!(
+                    (turned.width, turned.height),
+                    rotation.turned_size(width, height)
+                );
+                assert_eq!(turned.pts, input.pts);
+                assert_eq!(turned.concealed_macroblocks, input.concealed_macroblocks);
+                for plane in 0..3 {
+                    let (w, h) = if plane == 0 {
+                        (width as usize, height as usize)
+                    } else {
+                        (width as usize / 2, height as usize / 2)
+                    };
+                    let stride = input.strides[plane];
+                    let (out_w, out_h) = match rotation {
+                        Rotation::Half => (w, h),
+                        _ => (h, w),
+                    };
+                    assert_eq!(turned.strides[plane], out_w);
+                    assert_eq!(turned.planes[plane].len(), out_w * out_h);
+                    for y in 0..out_h {
+                        for x in 0..out_w {
+                            let (from_x, from_y) = match rotation {
+                                Rotation::Clockwise90 => (y, h - 1 - x),
+                                Rotation::Half => (w - 1 - x, h - 1 - y),
+                                _ => (w - 1 - y, x),
+                            };
+                            assert_eq!(
+                                turned.planes[plane][y * out_w + x],
+                                input.planes[plane][from_y * stride + from_x],
+                                "{width}x{height} plane {plane} at {x},{y} after {rotation:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_quarter_turns_give_back_the_original() {
+        let input = padded_frame(150, 84);
+        let mut turned = input.clone();
+        for _ in 0..4 {
+            turned = turned.rotated(Rotation::Clockwise90);
+        }
+        assert_eq!((turned.width, turned.height), (150, 84));
+        for plane in 0..3 {
+            assert_eq!(turned.planes[plane], packed(&input, plane));
+        }
+    }
+
+    #[test]
+    fn no_turn_returns_the_frame_without_copying_it() {
+        for rotation in [Rotation::None, Rotation::Unsupported] {
+            let frame = padded_frame(8, 4);
+            let before = frame.planes.each_ref().map(|plane| plane.as_ptr());
+            let after = frame.rotated(rotation);
+            assert_eq!(after.planes.each_ref().map(|plane| plane.as_ptr()), before);
+            assert_eq!((after.width, after.height), (8, 4));
+        }
+    }
 }

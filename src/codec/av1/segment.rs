@@ -27,19 +27,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use crate::media::{Codec, Encoder, Frame, Packet, TrackId};
+use crate::media::{Codec, Colour, Encoder, Frame, Packet, TrackId};
 use crate::Error;
 
-use super::{keyframe_interval, Av1Encoder};
+use super::{keyframe_interval, Av1Encoder, Av1Settings};
 
 /// Encodes frames in 2-second segments concurrently while returning packets
 /// in stream order.
 pub struct SegmentEncoder {
-    track: TrackId,
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate: i32,
+    stream: Stream,
     /// Most segments encoded at once.
     jobs: usize,
     /// Frames per segment: the encoder's keyframe interval.
@@ -53,6 +49,33 @@ pub struct SegmentEncoder {
     cancelled: Arc<AtomicBool>,
 }
 
+/// What the encoder of every segment is made from.
+#[derive(Clone, Copy)]
+struct Stream {
+    track: TrackId,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: i32,
+    colour: Colour,
+}
+
+impl Stream {
+    fn encoder(self) -> Result<Av1Encoder, Error> {
+        Av1Encoder::with_settings(
+            self.track,
+            self.width,
+            self.height,
+            self.fps,
+            self.bitrate,
+            Av1Settings {
+                colour: self.colour,
+                ..Default::default()
+            },
+        )
+    }
+}
+
 impl SegmentEncoder {
     /// Creates an encoder, checking the AV1 configuration immediately.
     ///
@@ -63,19 +86,22 @@ impl SegmentEncoder {
         height: u32,
         fps: u32,
         bitrate: i32,
+        colour: Colour,
         jobs: usize,
     ) -> Result<Self, Error> {
-        let probe = Av1Encoder::new(track, width, height, fps, bitrate)?;
-        let extra_data = probe.extra_data();
-        Ok(Self {
+        let stream = Stream {
             track,
             width,
             height,
             fps,
             bitrate,
+            colour,
+        };
+        Ok(Self {
+            stream,
             jobs: jobs.max(1),
             segment_frames: keyframe_interval(fps) as usize,
-            extra_data,
+            extra_data: stream.encoder()?.extra_data(),
             current: Vec::new(),
             running: VecDeque::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -95,14 +121,11 @@ impl SegmentEncoder {
         }
 
         let frames = std::mem::take(&mut self.current);
-        let (track, width, height, fps, bitrate) =
-            (self.track, self.width, self.height, self.fps, self.bitrate);
+        let stream = self.stream;
         let cancelled = Arc::clone(&self.cancelled);
         let handle = std::thread::Builder::new()
             .name("av1-segment".into())
-            .spawn(move || {
-                encode_segment(track, width, height, fps, bitrate, frames, cancelled)
-            })
+            .spawn(move || encode_segment(stream, frames, cancelled))
             .map_err(Error::Io)?;
         self.running.push_back(handle);
         Ok(out)
@@ -156,15 +179,11 @@ fn join_segment(
 
 /// Encodes one segment with a fresh rav1e context.
 fn encode_segment(
-    track: TrackId,
-    width: u32,
-    height: u32,
-    fps: u32,
-    bitrate: i32,
+    stream: Stream,
     frames: Vec<Frame>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Vec<Packet>, Error> {
-    let mut encoder = Av1Encoder::new(track, width, height, fps, bitrate)?;
+    let mut encoder = stream.encoder()?;
     let mut out = Vec::new();
     // Take the frames by value so each frame's memory is freed as soon as it
     // has been encoded.
@@ -224,6 +243,7 @@ pub fn file_encoder(
     height: u32,
     fps: u32,
     bitrate: i32,
+    colour: Colour,
     jobs: Option<NonZeroUsize>,
 ) -> Result<Box<dyn Encoder>, Error> {
     let jobs = jobs.map(NonZeroUsize::get).unwrap_or_else(|| {
@@ -233,12 +253,18 @@ pub fn file_encoder(
         segment_jobs(cores, width, height, keyframe_interval(fps) as usize)
     });
     if jobs == 1 {
-        Ok(Box::new(Av1Encoder::new(
-            track, width, height, fps, bitrate,
-        )?))
+        let stream = Stream {
+            track,
+            width,
+            height,
+            fps,
+            bitrate,
+            colour,
+        };
+        Ok(Box::new(stream.encoder()?))
     } else {
         Ok(Box::new(SegmentEncoder::new(
-            track, width, height, fps, bitrate, jobs,
+            track, width, height, fps, bitrate, colour, jobs,
         )?))
     }
 }
@@ -298,6 +324,11 @@ mod tests {
             .collect()
     }
 
+    /// An encoder for [`frames`], with four of them in a segment.
+    fn segment_encoder(colour: Colour, jobs: usize) -> SegmentEncoder {
+        SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, colour, jobs).unwrap()
+    }
+
     fn assert_same_packets(actual: &[Packet], expected: &[Packet]) {
         assert_eq!(actual.len(), expected.len(), "packet count");
         for (got, want) in actual.iter().zip(expected) {
@@ -311,8 +342,7 @@ mod tests {
     fn packets_match_encoding_each_segment_on_its_own() {
         let input = frames(10);
         for jobs in 1..=3 {
-            let mut enc =
-                SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, jobs).unwrap();
+            let mut enc = segment_encoder(Colour::default(), jobs);
             let mut actual = Vec::new();
             for frame in &input {
                 actual.extend(enc.encode(frame).unwrap());
@@ -335,7 +365,7 @@ mod tests {
     #[test]
     fn keyframes_fall_only_on_segment_starts() {
         let input = frames(10);
-        let mut enc = SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, 2).unwrap();
+        let mut enc = segment_encoder(Colour::default(), 2);
         let mut packets = Vec::new();
         for frame in &input {
             packets.extend(enc.encode(frame).unwrap());
@@ -364,7 +394,7 @@ mod tests {
     #[test]
     fn a_clip_within_one_segment_matches_a_continuous_encode() {
         let input = frames(3);
-        let mut enc = SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, 2).unwrap();
+        let mut enc = segment_encoder(Colour::default(), 2);
         let mut actual = Vec::new();
         for frame in &input {
             actual.extend(enc.encode(frame).unwrap());
@@ -383,7 +413,7 @@ mod tests {
     #[test]
     fn running_segments_never_exceed_the_job_limit() {
         let input = frames(20);
-        let mut enc = SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, 2).unwrap();
+        let mut enc = segment_encoder(Colour::default(), 2);
         let mut returned = 0usize;
         for frame in &input {
             returned += enc.encode(frame).unwrap().len();
@@ -395,7 +425,7 @@ mod tests {
 
     #[test]
     fn a_worker_error_reaches_the_caller() {
-        let mut enc = SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, 2).unwrap();
+        let mut enc = segment_encoder(Colour::default(), 2);
         for n in 0..4u8 {
             let frame = if n == 2 {
                 synthetic_frame(32, 64, Duration::from_millis(u64::from(n) * 500), n)
@@ -415,11 +445,14 @@ mod tests {
     fn a_cancelled_segment_stops_without_packets() {
         let cancelled = Arc::new(AtomicBool::new(true));
         let error = encode_segment(
-            TrackId(0),
-            64,
-            64,
-            2,
-            60_000,
+            Stream {
+                track: TrackId(0),
+                width: 64,
+                height: 64,
+                fps: 2,
+                bitrate: 60_000,
+                colour: Colour::default(),
+            },
             frames(4),
             cancelled,
         )
@@ -443,11 +476,11 @@ mod tests {
         };
         let chosen = |jobs| {
             let jobs = NonZeroUsize::new(jobs);
-            run(&mut *file_encoder(TrackId(0), 64, 64, 2, 60_000, jobs).unwrap())
+            let colour = Colour::default();
+            run(&mut *file_encoder(TrackId(0), 64, 64, 2, 60_000, colour, jobs).unwrap())
         };
         let whole = run(&mut Av1Encoder::new(TrackId(0), 64, 64, 2, 60_000).unwrap());
-        let segmented =
-            run(&mut SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, 2).unwrap());
+        let segmented = run(&mut segment_encoder(Colour::default(), 2));
         assert!(
             whole.iter().zip(&segmented).any(|(a, b)| a.data != b.data),
             "the two encodes must differ for this test to tell them apart"
@@ -458,8 +491,34 @@ mod tests {
     }
 
     #[test]
+    fn every_segment_carries_the_colour() {
+        let colour = Colour {
+            primaries: 1,
+            transfer: 18,
+            matrix: 9,
+            full_range: Some(true),
+        };
+        let keyframes = |colour| {
+            let mut enc = segment_encoder(colour, 2);
+            let mut packets = Vec::new();
+            for frame in &frames(10) {
+                packets.extend(enc.encode(frame).unwrap());
+            }
+            packets.extend(enc.flush().unwrap());
+            packets.retain(|packet| packet.keyframe);
+            packets
+        };
+        // Every keyframe comes with its own sequence header.
+        let (plain, labelled) = (keyframes(Colour::default()), keyframes(colour));
+        assert_eq!((plain.len(), labelled.len()), (3, 3));
+        for (plain, labelled) in plain.iter().zip(&labelled) {
+            assert_ne!(plain.data, labelled.data, "at {:?}", plain.pts);
+        }
+    }
+
+    #[test]
     fn flushing_without_frames_yields_nothing() {
-        let mut enc = SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, 2).unwrap();
+        let mut enc = segment_encoder(Colour::default(), 2);
         assert!(enc.flush().unwrap().is_empty());
     }
 

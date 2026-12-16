@@ -72,7 +72,8 @@ fn fixture_round_trips_through_mp4_via_the_avcc_bitstream_filter() {
         roundtrip.tracks()[0].kind,
         TrackKind::Video {
             width: 1920,
-            height: 1080
+            height: 1080,
+            ..
         }
     ));
 

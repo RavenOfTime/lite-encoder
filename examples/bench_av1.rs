@@ -94,6 +94,7 @@ fn settings(speed: u8, tiles: usize, low_latency: bool) -> Av1Settings {
         tiles,
         low_latency,
         threads: 0,
+        colour: lite_encoder::media::Colour::default(),
     }
 }
 

@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use super::Demuxer;
 use crate::codec::h264::annexb::{
-    access_units, nal_units, parameter_sets, presentation_order, sps_dimensions,
+    access_units, nal_units, parameter_sets, presentation_order, sps_colour, sps_dimensions,
 };
-use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
+use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
 use crate::Error;
 
 const TRACK_ID: TrackId = TrackId(1);
@@ -36,7 +36,14 @@ impl AnnexBDemuxer {
         let track = Track {
             id: TRACK_ID,
             codec: Codec::H264,
-            kind: TrackKind::Video { width, height },
+            kind: TrackKind::Video {
+                width,
+                height,
+                display: Display {
+                    rotation: Rotation::None,
+                    colour: sps_colour(data),
+                },
+            },
             extra_data: parameter_sets(data),
         };
 
@@ -92,7 +99,8 @@ mod tests {
             demux.tracks()[0].kind,
             TrackKind::Video {
                 width: 1920,
-                height: 1080
+                height: 1080,
+                ..
             }
         ));
         assert!(!demux.tracks()[0].extra_data.is_empty());

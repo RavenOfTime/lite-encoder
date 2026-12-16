@@ -17,9 +17,9 @@ use lite_encoder::codec::h264::{annexb, avcc};
 use lite_encoder::demux::{
     AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, SkippedKind, TsDemuxer,
 };
-use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
+use lite_encoder::media::{Codec, Colour, Packet, Rotation, Track, TrackId, TrackKind};
 #[cfg(feature = "av1")]
-use lite_encoder::media::Decoder;
+use lite_encoder::media::{Decoder, Display};
 use lite_encoder::mux::{MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
 use lite_encoder::probe::{self, Container};
 use lite_encoder::{registry, remux, Error};
@@ -214,7 +214,30 @@ fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
         track.codec.name(),
     )];
     match track.kind {
-        TrackKind::Video { width, height } => parts.push(format!("{width}x{height}")),
+        TrackKind::Video {
+            width,
+            height,
+            display,
+        } => {
+            parts.push(format!("{width}x{height}"));
+            match display.rotation {
+                Rotation::Clockwise90 => parts.push("turned 90 degrees clockwise".into()),
+                Rotation::Half => parts.push("turned 180 degrees".into()),
+                Rotation::Clockwise270 => parts.push("turned 270 degrees clockwise".into()),
+                Rotation::None | Rotation::Unsupported => {}
+            }
+            let colour = display.colour;
+            match (colour.primaries, colour.transfer, colour.matrix) {
+                (1, 1, 1) => parts.push("bt709".into()),
+                (Colour::UNSPECIFIED, Colour::UNSPECIFIED, Colour::UNSPECIFIED) => {}
+                (primaries, transfer, matrix) => {
+                    parts.push(format!("colour {primaries}/{transfer}/{matrix}"));
+                }
+            }
+            if colour.full_range == Some(true) {
+                parts.push("full range".into());
+            }
+        }
         TrackKind::Audio {
             sample_rate,
             channels,
@@ -328,6 +351,7 @@ fn copy(
     let mut reframes = Vec::with_capacity(tracks.len());
     for track in tracks {
         check_writable(out_container, track.codec)?;
+        warn_unsupported_rotation(&track);
         let (track, reframe) = retarget(track, out_container)?;
         reframes.push((track.id, reframe));
         out_tracks.push(track);
@@ -454,7 +478,12 @@ fn transcode_to_av1(
             video.codec.name()
         )));
     }
-    let TrackKind::Video { width, height } = video.kind else {
+    let TrackKind::Video {
+        width,
+        height,
+        display,
+    } = video.kind
+    else {
         unreachable!("selected by the same pattern")
     };
     check_writable(out_container, Codec::Av1)?;
@@ -463,20 +492,35 @@ fn transcode_to_av1(
     // back in front of every keyframe before the decoder sees them.
     let source = SourceFraming::of(video)?;
 
+    for track in &tracks {
+        warn_unsupported_rotation(track);
+    }
+    let rotation = display.rotation;
+    let (encoded_width, encoded_height) = rotation.turned_size(width, height);
+
     let mut decoder = Frontend::new();
     let mut encoder = file_encoder(
         video.id,
-        width,
-        height,
+        encoded_width,
+        encoded_height,
         args.encoder_frame_rate(input_frame_rate),
         args.video_bitrate,
+        display.colour,
         args.jobs,
     )?;
 
     let mut out_tracks = vec![Track {
         id: video.id,
         codec: Codec::Av1,
-        kind: video.kind.clone(),
+        kind: TrackKind::Video {
+            width: encoded_width,
+            height: encoded_height,
+            // The pictures themselves are turned, so players must not.
+            display: Display {
+                rotation: Rotation::None,
+                ..display
+            },
+        },
         extra_data: encoder.extra_data(),
     }];
     // Audio rides along untouched; there is no audio encoder to route it to.
@@ -499,11 +543,13 @@ fn transcode_to_av1(
         }
         let unit = source.to_annexb(&pkt)?;
         for frame in decoder.decode_access_unit(&unit, pkt.pts)? {
-            packets += write_video(&mut output, &mut held, encoder.encode(&frame)?)?;
+            let encoded = encoder.encode(&frame.rotated(rotation))?;
+            packets += write_video(&mut output, &mut held, encoded)?;
         }
     }
     for frame in decoder.flush()? {
-        packets += write_video(&mut output, &mut held, encoder.encode(&frame)?)?;
+        let encoded = encoder.encode(&frame.rotated(rotation))?;
+        packets += write_video(&mut output, &mut held, encoded)?;
     }
     packets += write_video(&mut output, &mut held, encoder.flush()?)?;
     while let Some(pkt) = held.pop_front() {
@@ -706,6 +752,19 @@ fn check_skipped(demuxer: &dyn Demuxer, no_audio: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Says on stderr that a track asks for a turn that cannot be carried.
+fn warn_unsupported_rotation(track: &Track) {
+    if let TrackKind::Video { display, .. } = track.kind {
+        if display.rotation == Rotation::Unsupported {
+            eprintln!(
+                "track {}: only turns of 90, 180 and 270 degrees are supported; \
+                 keeping the picture as stored",
+                track.id.0
+            );
+        }
+    }
+}
+
 fn check_writable(container: Container, codec: Codec) -> Result<(), Failure> {
     if registry::can_write(container, codec) {
         return Ok(());
@@ -767,7 +826,7 @@ fn report(container: Container, args: &TranscodeArgs, packets: u64, bytes: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lite_encoder::media::TrackId;
+    use lite_encoder::media::{Display, TrackId};
 
     #[test]
     fn timestamps_are_formatted_like_ffprobe() {
@@ -811,6 +870,7 @@ mod tests {
             kind: TrackKind::Video {
                 width: 16,
                 height: 16,
+                display: Display::default(),
             },
             // Minimal SPS (profile/level bytes) and PPS, Annex B framed.
             extra_data: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x0a, 0, 0, 0, 1, 0x68, 0xce],

@@ -11,10 +11,10 @@
 //! through [`Demuxer::skipped`] rather than rejected.
 
 use crate::codec::aac::AudioSpecificConfig;
-use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
+use crate::media::{Codec, Colour, Display, Packet, Rotation, Track, TrackId, TrackKind};
 use crate::Error;
 
-use super::{Demuxer, SkippedKind, SkippedTrack};
+use super::{avcc_colour, Demuxer, SkippedKind, SkippedTrack};
 
 pub struct Mp4Demuxer {
     tracks: Vec<Track>,
@@ -196,7 +196,7 @@ fn read_trak(
     trak_end: usize,
     movie_timescale: Option<u64>,
 ) -> Result<ReadTrak, Error> {
-    let (_, tkhd_body, _) = find_box(data, trak_body, trak_end, b"tkhd")
+    let (_, tkhd_body, tkhd_end) = find_box(data, trak_body, trak_end, b"tkhd")
         .ok_or_else(|| Error::Demux("trak missing tkhd".into()))?;
     let track_id = u32_after_times(data, tkhd_body)?;
 
@@ -242,7 +242,10 @@ fn read_trak(
         return skipped(skipped_kind, fourcc_string(format));
     };
     let (codec, kind, extra_data) = if skipped_kind == SkippedKind::Video {
-        let (kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
+        let (mut kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
+        if let TrackKind::Video { display, .. } = &mut kind {
+            display.rotation = read_tkhd_rotation(data, tkhd_body, tkhd_end)?;
+        }
         (Codec::H264, kind, extra_data)
     } else {
         match parse_mp4a(data, entry_body, entry_end)? {
@@ -404,7 +407,70 @@ fn parse_avc1(
         .get(avcc_body..avcc_end)
         .ok_or_else(|| Error::Demux("truncated avcC box".into()))?
         .to_vec();
-    Ok((TrackKind::Video { width, height }, extra_data))
+
+    // `colr` overrides the SPS, field by field.
+    let colour = all_boxes(data, child_start, avc1_end, b"colr")
+        .into_iter()
+        .find_map(|(_, body, end)| parse_colr(data.get(body..end)?))
+        .unwrap_or_default()
+        .or(avcc_colour(&extra_data));
+    Ok((
+        TrackKind::Video {
+            width,
+            height,
+            display: Display {
+                // Held by `tkhd`, which the caller reads.
+                rotation: Rotation::None,
+                colour,
+            },
+        },
+        extra_data,
+    ))
+}
+
+/// Colour from one `colr` box body, or `None` when it is of another type, such
+/// as an ICC profile, or too short.
+fn parse_colr(body: &[u8]) -> Option<Colour> {
+    let code = |pos: usize| -> Option<u8> {
+        let value = u16::from_be_bytes(body.get(pos..pos + 2)?.try_into().ok()?);
+        Some(Colour::code(u64::from(value)))
+    };
+    let full_range = match body.get(..4)? {
+        b"nclx" => Some(body.get(10)? & 0x80 != 0),
+        // QuickTime's older layout ends before the range.
+        b"nclc" => None,
+        _ => return None,
+    };
+    Some(Colour {
+        primaries: code(4)?,
+        transfer: code(6)?,
+        matrix: code(8)?,
+        full_range,
+    })
+}
+
+/// The turn a `tkhd` box's matrix asks for.
+fn read_tkhd_rotation(data: &[u8], body: usize, end: usize) -> Result<Rotation, Error> {
+    const ONE: i32 = 0x0001_0000;
+    const NEGATIVE_ONE: i32 = -ONE;
+    let tkhd = data
+        .get(body..end)
+        .ok_or_else(|| Error::Demux("truncated tkhd box".into()))?;
+    // Version 1 has 8-byte times and duration.
+    let start = if tkhd.first() == Some(&1) { 52 } else { 40 };
+    let matrix = tkhd
+        .get(start..start + 36)
+        .ok_or_else(|| Error::Demux("tkhd is too short to hold a matrix".into()))?;
+    let (a, b) = (i32_at(matrix, 0)?, i32_at(matrix, 4)?);
+    let (c, d) = (i32_at(matrix, 12)?, i32_at(matrix, 16)?);
+    Ok(match (a, b, c, d) {
+        // Some writers leave the matrix empty.
+        (ONE, 0, 0, ONE) | (0, 0, 0, 0) => Rotation::None,
+        (0, ONE, NEGATIVE_ONE, 0) => Rotation::Clockwise90,
+        (NEGATIVE_ONE, 0, 0, NEGATIVE_ONE) => Rotation::Half,
+        (0, NEGATIVE_ONE, ONE, 0) => Rotation::Clockwise270,
+        _ => Rotation::Unsupported,
+    })
 }
 
 enum Mp4a {
@@ -1125,7 +1191,8 @@ mod tests {
             demux.tracks()[0].kind,
             TrackKind::Video {
                 width: 1920,
-                height: 1080
+                height: 1080,
+                ..
             }
         ));
 
@@ -1203,6 +1270,12 @@ mod tests {
             let mut tkhd = full_box(&[]);
             tkhd.extend_from_slice(&[0; 8]);
             tkhd.extend_from_slice(&1u32.to_be_bytes());
+            tkhd.extend_from_slice(&[0; 24]); // reserved, duration, layer, volume
+            let mut matrix = [0u8; 36];
+            matrix[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            matrix[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            matrix[32..36].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+            tkhd.extend_from_slice(&matrix);
             let tkhd = mk_box(b"tkhd", &tkhd);
 
             let edts = elst.map(|(version, entries)| {
@@ -1382,6 +1455,283 @@ mod tests {
                 .contains("edit lists with more than one segment are not supported"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn tkhd_matrix_maps_every_row_in_both_versions() {
+        const ONE: i32 = 0x0001_0000;
+        let cases: [((i32, i32, i32, i32), Rotation); 7] = [
+            ((ONE, 0, 0, ONE), Rotation::None),
+            ((0, ONE, -ONE, 0), Rotation::Clockwise90),
+            ((-ONE, 0, 0, -ONE), Rotation::Half),
+            ((0, -ONE, ONE, 0), Rotation::Clockwise270),
+            ((0, 0, 0, 0), Rotation::None),
+            ((ONE, 0, 0, 0), Rotation::Unsupported),
+            ((0, 0, ONE, 0), Rotation::Unsupported),
+        ];
+        for version in [0u8, 1u8] {
+            let offset = if version == 0 { 40 } else { 52 };
+            for ((a, b, c, d), expected) in cases {
+                let mut body = vec![0u8; offset + 36];
+                body[0] = version;
+                let entries: [i32; 9] = [a, b, 0, c, d, 0, 0, 0, 0];
+                for (i, value) in entries.into_iter().enumerate() {
+                    body[offset + i * 4..offset + i * 4 + 4]
+                        .copy_from_slice(&value.to_be_bytes());
+                }
+                assert_eq!(
+                    read_tkhd_rotation(&body, 0, body.len()).unwrap(),
+                    expected,
+                    "version {version} matrix ({a},{b},{c},{d})"
+                );
+            }
+        }
+        // One byte short of a whole matrix, with more of the file behind it.
+        assert!(read_tkhd_rotation(&[0u8; 100], 0, 75).is_err());
+        assert!(read_tkhd_rotation(&[0u8; 100], 0, 76).is_ok());
+    }
+
+    fn colr_body_nclx(p: u16, t: u16, m: u16, full: bool) -> Vec<u8> {
+        let mut body = b"nclx".to_vec();
+        body.extend_from_slice(&p.to_be_bytes());
+        body.extend_from_slice(&t.to_be_bytes());
+        body.extend_from_slice(&m.to_be_bytes());
+        body.push(if full { 0x80 } else { 0 });
+        body
+    }
+
+    fn colr_body_nclc(p: u16, t: u16, m: u16) -> Vec<u8> {
+        let mut body = b"nclc".to_vec();
+        body.extend_from_slice(&p.to_be_bytes());
+        body.extend_from_slice(&t.to_be_bytes());
+        body.extend_from_slice(&m.to_be_bytes());
+        body
+    }
+
+    #[test]
+    fn colr_boxes_read_nclx_and_nclc() {
+        let body = colr_body_nclx(1, 2, 300, true);
+        assert_eq!(
+            parse_colr(&body),
+            Some(Colour {
+                primaries: 1,
+                transfer: 2,
+                matrix: 2,
+                full_range: Some(true),
+            })
+        );
+        let body = colr_body_nclx(6, 6, 6, false);
+        assert_eq!(
+            parse_colr(&body),
+            Some(Colour {
+                primaries: 6,
+                transfer: 6,
+                matrix: 6,
+                full_range: Some(false),
+            })
+        );
+        let body = colr_body_nclc(1, 18, 9);
+        assert_eq!(
+            parse_colr(&body),
+            Some(Colour {
+                primaries: 1,
+                transfer: 18,
+                matrix: 9,
+                full_range: None,
+            })
+        );
+        assert_eq!(parse_colr(b"profwhatever"), None);
+        for cut in 0..11 {
+            assert_eq!(parse_colr(&colr_body_nclx(1, 1, 1, true)[..cut]), None);
+        }
+    }
+
+    fn avcc_fixture_with_sps(sps_stream: &[u8]) -> Vec<u8> {
+        let mut annexb = sps_stream.to_vec();
+        annexb.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE]);
+        avcc::parameter_set_record(&annexb).unwrap()
+    }
+
+    fn avc1_entry(avcc_record: &[u8], colour_boxes: &[Vec<u8>]) -> Vec<u8> {
+        let mut entry = vec![0u8; 78];
+        entry[24..26].copy_from_slice(&16u16.to_be_bytes());
+        entry[26..28].copy_from_slice(&8u16.to_be_bytes());
+        entry.extend_from_slice(&mk_box(b"avcC", avcc_record));
+        for colr in colour_boxes {
+            entry.extend_from_slice(colr);
+        }
+        entry
+    }
+
+    #[test]
+    fn container_colr_wins_over_the_sps_and_skips_prof() {
+        let sps = crate::codec::h264::annexb::test_sps::sps_stream(Some((false, Some((1, 1, 1)))));
+        let avcc_record = avcc_fixture_with_sps(&sps);
+        let prof = mk_box(b"colr", b"profwhatever");
+        let nclx = mk_box(b"colr", &colr_body_nclx(6, 6, 6, true));
+        let entry = avc1_entry(&avcc_record, &[prof, nclx]);
+        let (kind, _) = parse_avc1(&entry, 0, entry.len()).unwrap();
+        let TrackKind::Video { display, .. } = kind else {
+            panic!("expected video");
+        };
+        assert_eq!(
+            display.colour,
+            Colour {
+                primaries: 6,
+                transfer: 6,
+                matrix: 6,
+                full_range: Some(true),
+            }
+        );
+
+        // `nclc` does not say the range, so that comes from the SPS.
+        let nclc = mk_box(b"colr", &colr_body_nclc(6, 6, 6));
+        let entry = avc1_entry(&avcc_record, &[nclc]);
+        let (kind, _) = parse_avc1(&entry, 0, entry.len()).unwrap();
+        let TrackKind::Video { display, .. } = kind else {
+            panic!("expected video");
+        };
+        assert_eq!(
+            display.colour,
+            Colour {
+                primaries: 6,
+                transfer: 6,
+                matrix: 6,
+                full_range: Some(false),
+            }
+        );
+
+        // Without a colr the SPS supplies the labels.
+        let entry = avc1_entry(&avcc_record, &[]);
+        let (kind, _) = parse_avc1(&entry, 0, entry.len()).unwrap();
+        let TrackKind::Video { display, .. } = kind else {
+            panic!("expected video");
+        };
+        assert_eq!(
+            display.colour,
+            Colour {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                full_range: Some(false),
+            }
+        );
+    }
+
+    fn fixture_track_with_display(display: Display) -> Track {
+        let demux = AnnexBDemuxer::new(FIXTURE, 22).unwrap();
+        let mut track = demux.tracks()[0].clone();
+        if let TrackKind::Video {
+            display: track_display,
+            ..
+        } = &mut track.kind
+        {
+            *track_display = display;
+        }
+        track.extra_data = avcc::parameter_set_record(&track.extra_data).unwrap();
+        track
+    }
+
+    #[test]
+    fn mp4_mkv_mp4_keeps_each_turn_and_full_colour() {
+        let colour = Colour {
+            primaries: 1,
+            transfer: 18,
+            matrix: 9,
+            full_range: Some(true),
+        };
+        for rotation in [
+            Rotation::Clockwise90,
+            Rotation::Half,
+            Rotation::Clockwise270,
+        ] {
+            let display = Display { rotation, colour };
+            let mut demux = AnnexBDemuxer::new(FIXTURE, 22).unwrap();
+            let buf = SharedBuf(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+            let mut mp4 = Mp4Muxer::new(
+                buf.clone(),
+                vec![fixture_track_with_display(display)],
+            )
+            .unwrap();
+            while let Some(pkt) = demux.read_packet().unwrap() {
+                mp4.write_packet(&Packet {
+                    data: bytes::Bytes::from(avcc::access_unit_to_avcc(&pkt.data)),
+                    ..pkt
+                })
+                .unwrap();
+            }
+            mp4.finalize().unwrap();
+            let first_mp4 = buf.0.borrow().clone();
+            assert!(first_mp4.windows(4).any(|w| w == b"colr"));
+
+            let mut mp4_demux = Mp4Demuxer::new(&first_mp4).unwrap();
+            assert_eq!(mp4_demux.tracks()[0].kind_display(), display);
+
+            let mut mkv_bytes = Vec::new();
+            let mut mkv = crate::mux::MkvMuxer::new(
+                &mut mkv_bytes,
+                mp4_demux.tracks().to_vec(),
+            )
+            .unwrap();
+            while let Some(pkt) = mp4_demux.read_packet().unwrap() {
+                mkv.write_packet(&pkt).unwrap();
+            }
+            mkv.finalize().unwrap();
+            assert!(
+                mkv_bytes
+                    .windows(4)
+                    .any(|w| w == [0x42, 0x87, 0x81, 0x04]),
+                "DocTypeVersion 4"
+            );
+
+            let mut mkv_demux = crate::demux::MkvDemuxer::new(&mkv_bytes).unwrap();
+            assert_eq!(mkv_demux.tracks()[0].kind_display(), display);
+
+            let second_buf = SharedBuf(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+            let mut second_mp4 = Mp4Muxer::new(
+                second_buf.clone(),
+                mkv_demux.tracks().to_vec(),
+            )
+            .unwrap();
+            while let Some(pkt) = mkv_demux.read_packet().unwrap() {
+                second_mp4.write_packet(&pkt).unwrap();
+            }
+            second_mp4.finalize().unwrap();
+            let bytes = second_buf.0.borrow().clone();
+            let back = Mp4Demuxer::new(&bytes).unwrap();
+            assert_eq!(back.tracks()[0].kind_display(), display);
+        }
+    }
+
+    trait KindDisplay {
+        fn kind_display(&self) -> Display;
+    }
+
+    impl KindDisplay for Track {
+        fn kind_display(&self) -> Display {
+            match self.kind {
+                TrackKind::Video { display, .. } => display,
+                TrackKind::Audio { .. } => panic!("expected video"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_with_no_colour_or_turn_writes_no_colr() {
+        let mut demux = AnnexBDemuxer::new(FIXTURE, 22).unwrap();
+        let buf = SharedBuf(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
+        let mut mp4 = Mp4Muxer::new(buf.clone(), vec![fixture_track_with_display(Display::default())])
+            .unwrap();
+        while let Some(pkt) = demux.read_packet().unwrap() {
+            mp4.write_packet(&Packet {
+                data: bytes::Bytes::from(avcc::access_unit_to_avcc(&pkt.data)),
+                ..pkt
+            })
+            .unwrap();
+        }
+        mp4.finalize().unwrap();
+        let bytes = buf.0.borrow().clone();
+        assert!(!bytes.windows(4).any(|w| w == b"colr"));
     }
 
     #[test]

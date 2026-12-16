@@ -17,6 +17,7 @@ use h264_reader::nal::{Nal, RefNal};
 use h264_reader::rbsp::BitRead;
 use h264_reader::Context;
 
+use crate::media::Colour;
 use crate::Error;
 
 use super::poc::{Poc, PocState};
@@ -91,6 +92,33 @@ pub fn sps_dimensions(stream: &[u8]) -> Option<(u32, u32)> {
             .pixel_dimensions()
             .ok()
     })
+}
+
+/// Colour labels from the first SPS whose VUI holds them, or the default when
+/// none does.
+///
+/// `video_full_range_flag` counts even when there is no colour description.
+pub fn sps_colour(stream: &[u8]) -> Colour {
+    nal_units(stream)
+        .filter(|nal| nal.first().is_some_and(|b| b & 0x1f == 7))
+        .find_map(|nal| {
+            let rn = h264_reader::nal::RefNal::new(nal, &[], true);
+            let sps = h264_reader::nal::sps::SeqParameterSet::from_bits(rn.rbsp_bits()).ok()?;
+            let signal = sps.vui_parameters?.video_signal_type?;
+            Some(match signal.colour_description {
+                Some(desc) => Colour {
+                    primaries: desc.colour_primaries,
+                    transfer: desc.transfer_characteristics,
+                    matrix: desc.matrix_coefficients,
+                    full_range: Some(signal.video_full_range_flag),
+                },
+                None => Colour {
+                    full_range: Some(signal.video_full_range_flag),
+                    ..Colour::default()
+                },
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// The frame rate declared by the stream's first SPS VUI timing info, rounded
@@ -342,8 +370,124 @@ fn is_vcl(nal: &[u8]) -> bool {
     matches!(nal_unit_type(nal), Some(1..=5))
 }
 
+/// Builds parameter sets for tests that need one no fixture has.
+#[cfg(test)]
+pub(crate) mod test_sps {
+    struct Bits {
+        bytes: Vec<u8>,
+        current: u8,
+        count: u8,
+    }
+
+    impl Bits {
+        fn new() -> Self {
+            Bits {
+                bytes: Vec::new(),
+                current: 0,
+                count: 0,
+            }
+        }
+
+        fn u(&mut self, value: u64, bits: u8) {
+            for shift in (0..bits).rev() {
+                self.current = (self.current << 1) | ((value >> shift) & 1) as u8;
+                self.count += 1;
+                if self.count == 8 {
+                    self.bytes.push(self.current);
+                    self.current = 0;
+                    self.count = 0;
+                }
+            }
+        }
+
+        fn ue(&mut self, value: u64) {
+            let code = value + 1;
+            let bits = 64 - code.leading_zeros() as u8;
+            for _ in 0..bits - 1 {
+                self.u(0, 1);
+            }
+            self.u(code, bits);
+        }
+
+        fn trailing(&mut self) {
+            self.u(1, 1);
+            while self.count != 0 {
+                self.u(0, 1);
+            }
+        }
+    }
+
+    fn escape(rbsp: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut zeros = 0;
+        for &b in rbsp {
+            if zeros >= 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+
+    /// `video_signal_type`: the range flag, then primaries, transfer and matrix.
+    /// `None` is an SPS with no VUI.
+    type Signal = Option<(bool, Option<(u8, u8, u8)>)>;
+
+    /// An Annex B stream holding one baseline-profile SPS.
+    pub(crate) fn sps_stream(signal: Signal) -> Vec<u8> {
+        let mut b = Bits::new();
+        b.u(66, 8); // baseline profile
+        b.u(0, 8);
+        b.u(30, 8);
+        b.ue(0); // seq_parameter_set_id
+        b.ue(0); // log2_max_frame_num_minus4
+        b.ue(0); // pic_order_cnt_type
+        b.ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        b.ue(1); // max_num_ref_frames
+        b.u(0, 1); // gaps_in_frame_num_value_allowed_flag
+        b.ue(19);
+        b.ue(17);
+        b.u(1, 1); // frame_mbs_only_flag
+        b.u(1, 1); // direct_8x8_inference_flag
+        b.u(0, 1); // frame_cropping_flag
+        match signal {
+            None => b.u(0, 1),
+            Some((full_range, colour)) => {
+                b.u(1, 1); // vui_parameters_present_flag
+                b.u(0, 1); // aspect_ratio_info_present_flag
+                b.u(0, 1); // overscan_info_present_flag
+                b.u(1, 1); // video_signal_type_present_flag
+                b.u(5, 3); // video_format
+                b.u(u64::from(full_range), 1);
+                match colour {
+                    None => b.u(0, 1),
+                    Some((p, t, m)) => {
+                        b.u(1, 1);
+                        b.u(u64::from(p), 8);
+                        b.u(u64::from(t), 8);
+                        b.u(u64::from(m), 8);
+                    }
+                }
+                b.u(0, 1); // chroma_loc_info_present_flag
+                b.u(0, 1); // timing_info_present_flag
+                b.u(0, 1); // nal_hrd_parameters_present_flag
+                b.u(0, 1); // vcl_hrd_parameters_present_flag
+                b.u(0, 1); // pic_struct_present_flag
+                b.u(0, 1); // bitstream_restriction_flag
+            }
+        }
+        b.trailing();
+        let mut out = vec![0, 0, 0, 1, 0x67];
+        out.extend_from_slice(&escape(&b.bytes));
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_sps::sps_stream;
     use super::*;
 
     /// Builds an Annex B stream from `(nal_type, four_byte_start_code)` pairs.
@@ -424,6 +568,41 @@ mod tests {
             let order = presentation_order(&units).unwrap();
             assert_eq!(order, (0..units.len()).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn sps_colour_reads_the_vui_and_defaults_when_missing() {
+        assert_eq!(sps_colour(&[]), Colour::default());
+        assert_eq!(sps_colour(&sps_stream(None)), Colour::default());
+        assert_eq!(
+            sps_colour(&sps_stream(Some((true, None)))),
+            Colour {
+                full_range: Some(true),
+                ..Colour::default()
+            }
+        );
+        assert_eq!(
+            sps_colour(&sps_stream(Some((false, Some((1, 1, 1)))))),
+            Colour {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                full_range: Some(false),
+            }
+        );
+        assert_eq!(
+            sps_colour(&sps_stream(Some((true, Some((9, 18, 9)))))),
+            Colour {
+                primaries: 9,
+                transfer: 18,
+                matrix: 9,
+                full_range: Some(true),
+            }
+        );
+        // A damaged SPS is the default, never an error.
+        let mut truncated = sps_stream(Some((true, Some((1, 1, 1)))));
+        truncated.truncate(truncated.len() - 2);
+        assert_eq!(sps_colour(&truncated), Colour::default());
     }
 
     #[test]

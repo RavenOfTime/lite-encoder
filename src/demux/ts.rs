@@ -14,9 +14,9 @@
 //! payloads and `extra_data` follow the same convention as
 //! [`super::AnnexBDemuxer`].
 
-use crate::codec::h264::annexb::{nal_units, parameter_sets, sps_dimensions};
+use crate::codec::h264::annexb::{nal_units, parameter_sets, sps_colour, sps_dimensions};
 use crate::media::time::mpegts_pts_to_duration;
-use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
+use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
 use crate::Error;
 use std::time::Duration;
 
@@ -139,7 +139,14 @@ impl TsDemuxer {
         let track = Track {
             id: TRACK_ID,
             codec: Codec::H264,
-            kind: TrackKind::Video { width, height },
+            kind: TrackKind::Video {
+                width,
+                height,
+                display: Display {
+                    rotation: Rotation::None,
+                    colour: sps_colour(&es_concat),
+                },
+            },
             extra_data: parameter_sets(&es_concat),
         };
 
@@ -432,7 +439,8 @@ mod tests {
             demux.tracks()[0].kind,
             TrackKind::Video {
                 width: 1920,
-                height: 1080
+                height: 1080,
+                ..
             }
         ));
         assert!(!demux.tracks()[0].extra_data.is_empty());

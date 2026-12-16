@@ -169,7 +169,8 @@ fn ts_demuxer_recovers_every_access_unit_with_correct_timing() {
         from_ts.tracks()[0].kind,
         TrackKind::Video {
             width: 1920,
-            height: 1080
+            height: 1080,
+            ..
         }
     ));
     assert!(!from_ts.tracks()[0].extra_data.is_empty());

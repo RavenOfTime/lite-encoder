@@ -13,7 +13,7 @@
 //! [`crate::codec::aac::AudioSpecificConfig`]) and is written inside `esds`.
 
 use crate::codec::aac::AudioSpecificConfig;
-use crate::media::{Codec, Packet, Track, TrackKind};
+use crate::media::{Codec, Colour, Packet, Rotation, Track, TrackKind};
 use crate::Error;
 use std::io::Write;
 use std::time::Duration;
@@ -383,14 +383,18 @@ fn trak_body(
     mdat_payload_start: u64,
 ) -> Result<Vec<u8>, Error> {
     let is_audio = matches!(t.track.kind, TrackKind::Audio { .. });
-    let (width, height) = match t.track.kind {
-        TrackKind::Video { width, height } => (width, height),
-        TrackKind::Audio { .. } => (0, 0),
+    let (width, height, rotation) = match t.track.kind {
+        TrackKind::Video {
+            width,
+            height,
+            display,
+        } => (width, height, display.rotation),
+        TrackKind::Audio { .. } => (0, 0, Rotation::None),
     };
 
     let mut b = bx(
         b"tkhd",
-        &tkhd_body(track_id, durs.total, width, height, is_audio),
+        &tkhd_body(track_id, durs.total, width, height, is_audio, rotation),
     );
     if durs.empty > 0 || timing.has_composition_offsets() || timing.shift != 0 {
         b.extend_from_slice(&edts_body(timing, durs));
@@ -427,6 +431,7 @@ fn tkhd_body(
     width: u32,
     height: u32,
     is_audio: bool,
+    rotation: Rotation,
 ) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&0x0000_0007u32.to_be_bytes()); // version+flags: enabled|in movie|in preview
@@ -440,10 +445,37 @@ fn tkhd_body(
     b.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
     b.extend_from_slice(&(if is_audio { 0x0100u16 } else { 0 }).to_be_bytes()); // volume
     b.extend_from_slice(&[0u8; 2]); // reserved
-    b.extend_from_slice(&unity_matrix());
+    b.extend_from_slice(&tkhd_matrix(rotation, width, height));
     b.extend_from_slice(&(width << 16).to_be_bytes()); // width, 16.16 fixed
     b.extend_from_slice(&(height << 16).to_be_bytes()); // height, 16.16 fixed
     b
+}
+
+/// The `tkhd` matrix for a turn, with `x` and `y` so the turned picture
+/// starts at 0,0.
+fn tkhd_matrix(rotation: Rotation, width: u32, height: u32) -> [u8; 36] {
+    const ONE: i32 = 0x0001_0000;
+    let (a, b, c, d) = match rotation {
+        Rotation::Clockwise90 => (0, ONE, -ONE, 0),
+        Rotation::Half => (-ONE, 0, 0, -ONE),
+        Rotation::Clockwise270 => (0, -ONE, ONE, 0),
+        Rotation::None | Rotation::Unsupported => (ONE, 0, 0, ONE),
+    };
+    let (x, y): (u32, u32) = match rotation {
+        Rotation::Clockwise90 => (height, 0),
+        Rotation::Half => (width, height),
+        Rotation::Clockwise270 => (0, width),
+        Rotation::None | Rotation::Unsupported => (0, 0),
+    };
+    let mut m = [0u8; 36];
+    m[0..4].copy_from_slice(&a.to_be_bytes());
+    m[4..8].copy_from_slice(&b.to_be_bytes());
+    m[12..16].copy_from_slice(&c.to_be_bytes());
+    m[16..20].copy_from_slice(&d.to_be_bytes());
+    m[24..28].copy_from_slice(&(x << 16).to_be_bytes());
+    m[28..32].copy_from_slice(&(y << 16).to_be_bytes());
+    m[32..36].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    m
 }
 
 fn mdia_body(t: &TrackBuf, timing: &TrackTiming, mdat_payload_start: u64) -> Result<Vec<u8>, Error> {
@@ -553,7 +585,12 @@ fn stbl_body(
 fn stsd_body(t: &TrackBuf, timing: &TrackTiming) -> Result<Vec<u8>, Error> {
     let entry = match t.track.codec {
         Codec::H264 => {
-            let TrackKind::Video { width, height } = t.track.kind else {
+            let TrackKind::Video {
+                width,
+                height,
+                display,
+            } = t.track.kind
+            else {
                 unreachable!("Mp4Muxer::new rejects non-video H.264 tracks");
             };
             let avcc = bx(b"avcC", &t.track.extra_data);
@@ -573,6 +610,9 @@ fn stsd_body(t: &TrackBuf, timing: &TrackTiming) -> Result<Vec<u8>, Error> {
             entry.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
             entry.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined = -1
             entry.extend_from_slice(&avcc);
+            if display.colour.is_known() {
+                entry.extend_from_slice(&colr_box(display.colour));
+            }
             bx(b"avc1", &entry)
         }
         Codec::Aac => {
@@ -767,6 +807,21 @@ fn stss_body(samples: &[Sample]) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// An `nclx` `colr` box; unknown numbers are 2 and an unknown range is 0.
+fn colr_box(colour: Colour) -> Vec<u8> {
+    let mut body = Vec::with_capacity(11);
+    body.extend_from_slice(b"nclx");
+    body.extend_from_slice(&u16::from(colour.primaries).to_be_bytes());
+    body.extend_from_slice(&u16::from(colour.transfer).to_be_bytes());
+    body.extend_from_slice(&u16::from(colour.matrix).to_be_bytes());
+    body.push(if colour.full_range == Some(true) {
+        0x80
+    } else {
+        0
+    });
+    bx(b"colr", &body)
+}
+
 fn unity_matrix() -> [u8; 36] {
     let mut m = [0u8; 36];
     m[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // a = 1.0
@@ -786,7 +841,7 @@ fn bx(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{TrackId, TrackKind};
+    use crate::media::{Display, TrackId, TrackKind};
     use std::time::Duration;
 
     fn h264_track() -> Track {
@@ -796,6 +851,7 @@ mod tests {
             kind: TrackKind::Video {
                 width: 1920,
                 height: 1080,
+                display: Display::default(),
             },
             extra_data: vec![1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68],
         }
@@ -854,6 +910,7 @@ mod tests {
             kind: TrackKind::Video {
                 width: 640,
                 height: 480,
+                display: Display::default(),
             },
             extra_data: vec![1],
         };
@@ -868,6 +925,7 @@ mod tests {
             kind: TrackKind::Video {
                 width: 640,
                 height: 480,
+                display: Display::default(),
             },
             extra_data: vec![],
         };

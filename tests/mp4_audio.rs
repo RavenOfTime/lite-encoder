@@ -357,6 +357,12 @@ fn build_moov(tracks: &[TrackSpec], payload_start: u64) -> Vec<u8> {
         let mut tkhd = full_box(&[]);
         tkhd.extend_from_slice(&[0; 8]);
         tkhd.extend_from_slice(&t.id.to_be_bytes());
+        tkhd.extend_from_slice(&[0; 24]); // reserved, duration, layer, volume
+        let mut matrix = [0u8; 36];
+        matrix[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        matrix[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        matrix[32..36].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+        tkhd.extend_from_slice(&matrix);
         let mut trak = mk_box(b"tkhd", &tkhd);
 
         if let Some((version, entries)) = &t.elst {
