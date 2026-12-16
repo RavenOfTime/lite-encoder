@@ -24,12 +24,13 @@
 //! spec's structure closely enough to audit, and optimise once real streams
 //! decode correctly.
 
+use super::inter::WeightTable;
 use super::intra::{self, Intra16x16Mode, IntraChromaMode, IntraNxNMode, Neighbours};
 use super::mb::{self, MbType};
 use super::neighbour::{luma_4x4_index, luma_4x4_origin, luma_8x8_origin, MbAddr};
 use super::picture::Picture;
 use super::residual::{ZIGZAG_4X4, ZIGZAG_8X8};
-use super::state::{MbInfo, PictureState};
+use super::state::{MbInfo, PictureState, NO_REF};
 use super::transform;
 use crate::Error;
 
@@ -74,7 +75,9 @@ impl Default for ScalingLists {
 }
 
 impl ScalingLists {
-    /// Spec Tables 7-3 and 7-4, already remapped to raster WeightScale form.
+    /// Spec Tables 7-3 and 7-4, in the raster WeightScale form dequant
+    /// indexes. The constants already hold raster order, unlike explicit
+    /// scaling lists from the bitstream, which arrive in scan order.
     ///
     /// Used as the NotPresent fallback when resolving a matrix that has no
     /// earlier SPS matrix to inherit from — not as the no-matrix-at-all case,
@@ -82,16 +85,16 @@ impl ScalingLists {
     pub fn default_matrices() -> Self {
         Self {
             weight_4x4: [
-                scan_to_raster_4x4(&transform::DEFAULT_SCALING_LIST_4X4_INTRA),
-                scan_to_raster_4x4(&transform::DEFAULT_SCALING_LIST_4X4_INTRA),
-                scan_to_raster_4x4(&transform::DEFAULT_SCALING_LIST_4X4_INTRA),
-                scan_to_raster_4x4(&transform::DEFAULT_SCALING_LIST_4X4_INTER),
-                scan_to_raster_4x4(&transform::DEFAULT_SCALING_LIST_4X4_INTER),
-                scan_to_raster_4x4(&transform::DEFAULT_SCALING_LIST_4X4_INTER),
+                transform::DEFAULT_SCALING_LIST_4X4_INTRA,
+                transform::DEFAULT_SCALING_LIST_4X4_INTRA,
+                transform::DEFAULT_SCALING_LIST_4X4_INTRA,
+                transform::DEFAULT_SCALING_LIST_4X4_INTER,
+                transform::DEFAULT_SCALING_LIST_4X4_INTER,
+                transform::DEFAULT_SCALING_LIST_4X4_INTER,
             ],
             weight_8x8: [
-                scan_to_raster_8x8(&transform::DEFAULT_SCALING_LIST_8X8_INTRA),
-                scan_to_raster_8x8(&transform::DEFAULT_SCALING_LIST_8X8_INTER),
+                transform::DEFAULT_SCALING_LIST_8X8_INTRA,
+                transform::DEFAULT_SCALING_LIST_8X8_INTER,
             ],
         }
     }
@@ -114,9 +117,9 @@ impl ScalingLists {
                 ScalingListSyntax::Scan(scan) => scan_to_raster_4x4(&scan),
                 ScalingListSyntax::UseDefault => {
                     if i < 3 {
-                        scan_to_raster_4x4(&transform::DEFAULT_SCALING_LIST_4X4_INTRA)
+                        transform::DEFAULT_SCALING_LIST_4X4_INTRA
                     } else {
-                        scan_to_raster_4x4(&transform::DEFAULT_SCALING_LIST_4X4_INTER)
+                        transform::DEFAULT_SCALING_LIST_4X4_INTER
                     }
                 }
                 ScalingListSyntax::NotPresent => {
@@ -134,9 +137,9 @@ impl ScalingLists {
                 ScalingListSyntax::Scan(scan) => scan_to_raster_8x8(&scan),
                 ScalingListSyntax::UseDefault => {
                     if i == 0 {
-                        scan_to_raster_8x8(&transform::DEFAULT_SCALING_LIST_8X8_INTRA)
+                        transform::DEFAULT_SCALING_LIST_8X8_INTRA
                     } else {
-                        scan_to_raster_8x8(&transform::DEFAULT_SCALING_LIST_8X8_INTER)
+                        transform::DEFAULT_SCALING_LIST_8X8_INTER
                     }
                 }
                 ScalingListSyntax::NotPresent => fallback.weight_8x8[i],
@@ -206,6 +209,61 @@ fn scan_to_raster_8x8(scan: &[u8; 64]) -> [u8; 64] {
     out
 }
 
+/// The weighting a slice applies after inter prediction.
+#[derive(Debug, Clone)]
+pub enum PredictionWeights {
+    /// No weights: bi-predicted blocks average their two predictions.
+    None,
+    /// Explicit weights from a P slice's weight table, by `ref_idx_l0`.
+    Explicit(WeightTable),
+    /// Implicit B-slice weights, for every pair of reference indices.
+    Implicit(ImplicitWeights),
+}
+
+/// Implicit B-slice weights, worked out once per slice for every pair of
+/// reference indices. Spec 8.4.2.3.2.
+#[derive(Debug, Clone)]
+pub struct ImplicitWeights {
+    /// `(w0, w1)`, indexed by list 0 index then list 1 index.
+    pairs: Vec<Vec<(i32, i32)>>,
+}
+
+impl ImplicitWeights {
+    pub fn new(curr_poc: i64, list0: &[&Picture], list1: &[&Picture]) -> Self {
+        let pairs = list0
+            .iter()
+            .map(|first| {
+                list1
+                    .iter()
+                    .map(|second| {
+                        let Some(scale) = super::direct::temporal_scale(
+                            curr_poc,
+                            first.poc,
+                            second.poc,
+                        ) else {
+                            return (32, 32);
+                        };
+                        let w1 = scale >> 2;
+                        let w0 = 64 - w1;
+                        if !(-64..=128).contains(&w1) {
+                            (32, 32)
+                        } else {
+                            (w0, w1)
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { pairs }
+    }
+
+    fn pair(&self, l0: i8, l1: i8) -> Option<(i32, i32)> {
+        let l0 = usize::try_from(l0).ok()?;
+        let l1 = usize::try_from(l1).ok()?;
+        self.pairs.get(l0)?.get(l1).copied()
+    }
+}
+
 /// Picture-wide parameters reconstruction needs.
 #[derive(Debug, Clone)]
 pub struct ReconParams {
@@ -215,6 +273,8 @@ pub struct ReconParams {
     /// differently, which is why this is a pair and not one value.
     pub chroma_qp_offset: [i32; 2],
     pub constrained_intra: bool,
+    /// Weighting for the current slice.
+    pub weights: PredictionWeights,
 }
 
 /// One macroblock's decoded coefficient levels, before dequantisation.
@@ -257,19 +317,36 @@ impl Default for Residual {
 pub fn reconstruct(
     picture: &mut Picture,
     state: &PictureState,
-    refs: &[&Picture],
+    refs: [&[&Picture]; 2],
     addr: MbAddr,
     info: &MbInfo,
     residual: &Residual,
     params: &ReconParams,
 ) -> Result<(), Error> {
+    // The luma and chroma predictions cover the same motion rectangles, so
+    // the grid is merged once for the whole macroblock.
+    let inter_rects = (!info.is_intra()).then(|| {
+        let grid = motion_grid(info);
+        merge_motion(&grid)
+    });
     if info.is_intra() {
         predict_intra_luma(picture, state, addr, info, residual, params)?;
     } else {
-        predict_inter(picture, refs, state, addr, info)?;
+        let (rects, count) = inter_rects.as_ref().expect("inter macroblock");
+        predict_inter(
+            picture,
+            refs,
+            state,
+            addr,
+            &rects[..*count],
+            &params.weights,
+        )?;
         add_luma_residual(picture, state, addr, info, residual, params);
     }
-    reconstruct_chroma(picture, state, refs, addr, info, residual, params)?;
+    let rects = inter_rects
+        .as_ref()
+        .map_or(&[][..], |(rects, count)| &rects[..*count]);
+    reconstruct_chroma(picture, state, refs, addr, info, rects, residual, params)?;
     Ok(())
 }
 
@@ -435,43 +512,89 @@ fn dc_index(blk: u8) -> usize {
 
 // -- Inter ----------------------------------------------------------------
 
-/// One 4x4 block's reference choice and vector, in raster block order.
+/// One 4x4 block's reference choice and vector for both lists, in raster
+/// block order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BlockMotion {
-    ref_idx: i8,
-    mv: (i16, i16),
+    ref_idx: [i8; 2],
+    mv: [(i16, i16); 2],
 }
 
-fn predict_inter(
-    picture: &mut Picture,
-    refs: &[&Picture],
-    state: &PictureState,
-    addr: MbAddr,
-    info: &MbInfo,
-) -> Result<(), Error> {
-    let (mb_x, mb_y) = state.neighbours.origin(addr);
+impl BlockMotion {
+    /// The lowest list this block predicts from.
+    fn first_list(&self, addr: MbAddr) -> Result<usize, Error> {
+        self.ref_idx
+            .iter()
+            .position(|&ref_idx| ref_idx != NO_REF)
+            .ok_or_else(|| {
+                Error::Decode(format!("macroblock {addr} predicts from neither list"))
+            })
+    }
 
-    // Motion compensation is defined per 4x4 block, but a partition — and in
-    // practice whole macroblocks and rectangular stretches across them —
-    // shares one vector and reference. Predicting a larger rectangle with
-    // the same vector produces identical samples because every output
-    // sample's taps depend only on its position and the vector, never on the
-    // block's size. Merging equal neighbours into rectangles cuts a 16x16
-    // inter macroblock from sixteen interpolation setups and gathers to one.
+    /// Whether the prediction is the average of one from each list.
+    fn uses_both(&self) -> bool {
+        self.ref_idx.iter().all(|&ref_idx| ref_idx != NO_REF)
+    }
+}
+
+/// One rectangle of the macroblock's motion grid that shares a reference and
+/// a vector, in luma samples relative to the macroblock's top-left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MotionRect {
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    motion: BlockMotion,
+}
+
+/// The 4x4 motion grid of an inter macroblock, in raster block order.
+fn motion_grid(info: &MbInfo) -> [BlockMotion; 16] {
     let mut grid = [BlockMotion {
-        ref_idx: 0,
-        mv: (0, 0),
+        ref_idx: [NO_REF; 2],
+        mv: [(0, 0); 2],
     }; 16];
     for ry in 0..4 {
         for rx in 0..4 {
             let blk = luma_4x4_index(rx * 4, ry * 4);
             grid[ry * 4 + rx] = BlockMotion {
-                ref_idx: info.ref_idx_of_block(blk),
-                mv: (info.mv[blk as usize][0], info.mv[blk as usize][1]),
+                ref_idx: [
+                    info.ref_idx_of_block(0, blk),
+                    info.ref_idx_of_block(1, blk),
+                ],
+                mv: [
+                    (info.mv[0][blk as usize][0], info.mv[0][blk as usize][1]),
+                    (info.mv[1][blk as usize][0], info.mv[1][blk as usize][1]),
+                ],
             };
         }
     }
+    grid
+}
 
+/// Merges equal neighbouring cells of the 4x4 motion grid into rectangles.
+///
+/// Motion compensation is defined per 4x4 block, but a partition — and in
+/// practice whole macroblocks and rectangular stretches across them — shares
+/// one vector and reference. Predicting a larger rectangle with the same
+/// vector produces identical samples because every output sample's taps
+/// depend only on its position and the vector, never on the block's size.
+/// Merging equal neighbours into rectangles cuts a 16x16 inter macroblock
+/// from sixteen interpolation setups and gathers to one.
+///
+/// Returns the rectangles and how many there are. Chroma uses the same
+/// rectangles at half position and size, as spec 8.4.1.4 requires: each 4x4
+/// luma block owns a 2x2 chroma block.
+fn merge_motion(grid: &[BlockMotion; 16]) -> ([MotionRect; 16], usize) {
+    let empty = MotionRect {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        motion: grid[0],
+    };
+    let mut rects = [empty; 16];
+    let mut count = 0;
     let mut covered = [false; 16];
     for ry in 0..4 {
         for rx in 0..4 {
@@ -501,26 +624,79 @@ fn predict_inter(
                     covered[y * 4 + x] = true;
                 }
             }
+            rects[count] = MotionRect {
+                x: rx * 4,
+                y: ry * 4,
+                width: (rx_end - rx) * 4,
+                height: (ry_end - ry) * 4,
+                motion,
+            };
+            count += 1;
+        }
+    }
+    (rects, count)
+}
 
-            let ref_idx = motion.ref_idx;
-            let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
-                Error::Decode(format!(
-                    "macroblock {addr} references picture {ref_idx}, which is not in the buffer"
-                ))
-            })?;
-            let (bw, bh) = ((rx_end - rx) * 4, (ry_end - ry) * 4);
-            let mut pred = [0u8; 256];
+fn predict_inter(
+    picture: &mut Picture,
+    refs: [&[&Picture]; 2],
+    state: &PictureState,
+    addr: MbAddr,
+    rects: &[MotionRect],
+    weights: &PredictionWeights,
+) -> Result<(), Error> {
+    let (mb_x, mb_y) = state.neighbours.origin(addr);
+
+    for rect in rects {
+        let motion = rect.motion;
+        let (bw, bh) = (rect.width, rect.height);
+        let first = motion.first_list(addr)?;
+        let predict = |list: usize, out: &mut [u8]| -> Result<(), Error> {
+            let ref_idx = motion.ref_idx[list];
+            let reference = refs[list]
+                .get(ref_idx.max(0) as usize)
+                .copied()
+                .ok_or_else(|| {
+                    Error::Decode(format!(
+                        "macroblock {addr} references picture {ref_idx}, which is not in the buffer"
+                    ))
+                })?;
             super::inter::predict_luma(
                 &reference.luma(),
-                (mb_x + rx * 4) as i32,
-                (mb_y + ry * 4) as i32,
-                (i32::from(motion.mv.0), i32::from(motion.mv.1)),
+                (mb_x + rect.x) as i32,
+                (mb_y + rect.y) as i32,
+                (i32::from(motion.mv[list].0), i32::from(motion.mv[list].1)),
                 bw,
                 bh,
-                &mut pred[..bw * bh],
+                out,
             );
-            blit(picture, 0, mb_x + rx * 4, mb_y + ry * 4, bw, bh, &pred);
+            Ok(())
+        };
+        let mut pred = [0u8; 256];
+        predict(first, &mut pred[..bw * bh])?;
+        if motion.uses_both() {
+            let mut other = [0u8; 256];
+            predict(1, &mut other[..bw * bh])?;
+            match weights {
+                PredictionWeights::Implicit(table) => {
+                    let (w0, w1) =
+                        table.pair(motion.ref_idx[0], motion.ref_idx[1]).ok_or_else(|| {
+                            Error::Decode(format!(
+                                "macroblock {addr} has no implicit weights for references ({}, {})",
+                                motion.ref_idx[0], motion.ref_idx[1]
+                            ))
+                        })?;
+                    super::inter::implicit_average(&mut pred[..bw * bh], &other[..bw * bh], w0, w1);
+                }
+                _ => super::inter::average(&mut pred[..bw * bh], &other[..bw * bh]),
+            }
+        } else if let PredictionWeights::Explicit(table) = weights {
+            if let Some(weight) = table.luma(motion.ref_idx[first]) {
+                // Only P slices carry explicit weights, so this is list 0.
+                super::inter::apply_weight(&mut pred[..bw * bh], weight);
+            }
         }
+        blit(picture, 0, mb_x + rect.x, mb_y + rect.y, bw, bh, &pred);
     }
     Ok(())
 }
@@ -579,12 +755,14 @@ fn add_luma_residual(
 
 // -- Chroma ---------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn reconstruct_chroma(
     picture: &mut Picture,
     state: &PictureState,
-    refs: &[&Picture],
+    refs: [&[&Picture]; 2],
     addr: MbAddr,
     info: &MbInfo,
+    inter_rects: &[MotionRect],
     residual: &Residual,
     params: &ReconParams,
 ) -> Result<(), Error> {
@@ -613,64 +791,64 @@ fn reconstruct_chroma(
             }
             blit(picture, plane, cx0, cy0, 8, 8, &pred);
         } else {
-            // As in predict_inter: the four chroma 4x4 blocks are often one
-            // 8x8 partition (or an 8x8 quadrant group) sharing a vector, so
-            // merge equal cells into rectangles before filtering.
-            let mut grid = [(0i8, (0i16, 0i16)); 4];
-            for cy in 0..2 {
-                for cx in 0..2 {
-                    let luma_blk = luma_4x4_index(cx * 8, cy * 8);
-                    grid[cy * 2 + cx] = (
-                        info.ref_idx_of_block(luma_blk),
-                        (info.mv[luma_blk as usize][0], info.mv[luma_blk as usize][1]),
-                    );
-                }
-            }
-            let mut covered = [false; 4];
-            for cy in 0..2 {
-                for cx in 0..2 {
-                    let cell = cy * 2 + cx;
-                    if covered[cell] {
-                        continue;
-                    }
-                    let (ref_idx, mv) = grid[cell];
-                    let mut cx_end = cx + 1;
-                    if cx_end < 2 && grid[cy * 2 + cx_end] == (ref_idx, mv) && !covered[cy * 2 + cx_end] {
-                        cx_end += 1;
-                    }
-                    let mut cy_end = cy + 1;
-                    if cy_end < 2 && !covered[cy_end * 2 + cx] && grid[cy_end * 2 + cx] == (ref_idx, mv) {
-                        let mut row_matches = true;
-                        for x in cx..cx_end {
-                            if covered[cy_end * 2 + x] || grid[cy_end * 2 + x] != (ref_idx, mv) {
-                                row_matches = false;
-                            }
-                        }
-                        if row_matches {
-                            cy_end += 1;
-                        }
-                    }
-                    for y in cy..cy_end {
-                        for x in cx..cx_end {
-                            covered[y * 2 + x] = true;
-                        }
-                    }
-                    let reference = refs.get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
-                        Error::Decode(format!("macroblock {addr} references picture {ref_idx}"))
-                    })?;
-                    let (bw, bh) = ((cx_end - cx) * 4, (cy_end - cy) * 4);
-                    let mut pred = [0u8; 64];
+            // The same luma rectangles as predict_inter, at half position
+            // and size: each 4x4 luma block's vector moves its own 2x2
+            // chroma block, spec 8.4.1.4.
+            for rect in inter_rects {
+                let motion = rect.motion;
+                let (bw, bh) = (rect.width / 2, rect.height / 2);
+                let first = motion.first_list(addr)?;
+                let predict = |list: usize, out: &mut [u8]| -> Result<(), Error> {
+                    let ref_idx = motion.ref_idx[list];
+                    let reference = refs[list]
+                        .get(ref_idx.max(0) as usize)
+                        .copied()
+                        .ok_or_else(|| {
+                            Error::Decode(format!("macroblock {addr} references picture {ref_idx}"))
+                        })?;
                     super::inter::predict_chroma(
                         &reference.chroma(comp),
-                        (cx0 + cx * 4) as i32,
-                        (cy0 + cy * 4) as i32,
-                        (i32::from(mv.0), i32::from(mv.1)),
+                        (cx0 + rect.x / 2) as i32,
+                        (cy0 + rect.y / 2) as i32,
+                        (i32::from(motion.mv[list].0), i32::from(motion.mv[list].1)),
                         bw,
                         bh,
-                        &mut pred[..bw * bh],
+                        out,
                     );
-                    blit(picture, plane, cx0 + cx * 4, cy0 + cy * 4, bw, bh, &pred);
+                    Ok(())
+                };
+                let mut pred = [0u8; 64];
+                predict(first, &mut pred[..bw * bh])?;
+                if motion.uses_both() {
+                    let mut other = [0u8; 64];
+                    predict(1, &mut other[..bw * bh])?;
+                    match &params.weights {
+                        PredictionWeights::Implicit(table) => {
+                            let (w0, w1) = table
+                                .pair(motion.ref_idx[0], motion.ref_idx[1])
+                                .ok_or_else(|| {
+                                    Error::Decode(format!(
+                                        "macroblock {addr} has no implicit weights for references ({}, {})",
+                                        motion.ref_idx[0], motion.ref_idx[1]
+                                    ))
+                                })?;
+                            super::inter::implicit_average(
+                                &mut pred[..bw * bh],
+                                &other[..bw * bh],
+                                w0,
+                                w1,
+                            );
+                        }
+                        _ => {
+                            super::inter::average(&mut pred[..bw * bh], &other[..bw * bh]);
+                        }
+                    }
+                } else if let PredictionWeights::Explicit(table) = &params.weights {
+                    if let Some(weight) = table.chroma(motion.ref_idx[first], comp) {
+                        super::inter::apply_weight(&mut pred[..bw * bh], weight);
+                    }
                 }
+                blit(picture, plane, cx0 + rect.x / 2, cy0 + rect.y / 2, bw, bh, &pred);
             }
         }
 
@@ -985,7 +1163,80 @@ mod tests {
             scaling: ScalingLists::default(),
             chroma_qp_offset: [0; 2],
             constrained_intra: false,
+            weights: PredictionWeights::None,
         }
+    }
+
+    fn picture_with_poc(poc: i64) -> Picture {
+        let mut picture = Picture::new(1, 1);
+        picture.poc = poc;
+        picture
+    }
+
+    /// Implicit weights derive a pair for every list 0 and list 1 index,
+    /// defaulting to 32/32 when the pictures share a POC or the weight
+    /// falls outside the spec's range.
+    #[test]
+    fn implicit_weights_are_a_table_for_every_pair_of_indices() {
+        let first = picture_with_poc(0);
+        let second = picture_with_poc(4);
+        let other = picture_with_poc(4);
+        let list0 = [&first, &second];
+        let list1 = [&other];
+        let weights = ImplicitWeights::new(4, &list0, &list1);
+        // cur 4, poc0 0, poc1 4 gives scale 256: w1 = 64, w0 = 0.
+        assert_eq!(weights.pair(0, 0), Some((0, 64)));
+        // cur 4, poc0 4, poc1 4 gives td 0: both 32.
+        assert_eq!(weights.pair(1, 0), Some((32, 32)));
+        assert_eq!(weights.pair(2, 0), None);
+        assert_eq!(weights.pair(0, 1), None);
+        assert_eq!(weights.pair(-1, 0), None);
+    }
+
+    /// Implicit weights apply only to blocks that use both lists. A block
+    /// that uses one list keeps its unweighted prediction.
+    #[test]
+    fn implicit_weights_do_not_apply_to_a_block_using_one_list() {
+        let mut first = Picture::new(1, 1);
+        for plane in &mut first.planes {
+            plane.fill(100);
+        }
+        let mut second = Picture::new(1, 1);
+        for plane in &mut second.planes {
+            plane.fill(200);
+        }
+        let refs = [[&first], [&second]];
+        let mut picture = Picture::new(1, 1);
+        let mut state = PictureState::new(1, 1);
+        state.begin_macroblock(0, 0);
+        let mut info = MbInfo::new(
+            MbType::InterB {
+                shape: Partitioning::P16x16,
+                lists: [super::super::mb::Lists::L0, super::super::mb::Lists::L0],
+            },
+            26,
+        );
+        info.ref_idx[0] = [0; 4];
+        let params = ReconParams {
+            scaling: ScalingLists::default(),
+            chroma_qp_offset: [0; 2],
+            constrained_intra: false,
+            weights: PredictionWeights::Implicit(ImplicitWeights {
+                pairs: vec![vec![(32, 32)]],
+            }),
+        };
+        reconstruct(
+            &mut picture,
+            &state,
+            [&refs[0][..], &refs[1][..]],
+            0,
+            &info,
+            &Residual::default(),
+            &params,
+        )
+        .expect("reconstruct");
+        assert!(picture.planes[0].iter().all(|&s| s == 100));
+        assert!(picture.planes[1].iter().all(|&s| s == 100));
     }
 
     /// De-zigzagging places every level at its scan position, and a block
@@ -1053,7 +1304,7 @@ mod tests {
         reconstruct(
             &mut picture,
             &state,
-            &[],
+            [&[][..], &[][..]],
             0,
             &info,
             &Residual::default(),
@@ -1089,7 +1340,7 @@ mod tests {
         let err = reconstruct(
             &mut picture,
             &state,
-            &[],
+            [&[][..], &[][..]],
             0,
             &info,
             &Residual::default(),
@@ -1120,7 +1371,7 @@ mod tests {
         reconstruct(
             &mut picture,
             &state,
-            &refs,
+            [&refs[..], &[][..]],
             1,
             &info,
             &Residual::default(),
@@ -1152,7 +1403,7 @@ mod tests {
         let err = reconstruct(
             &mut picture,
             &state,
-            &[],
+            [&[][..], &[][..]],
             0,
             &info,
             &Residual::default(),
@@ -1255,6 +1506,36 @@ mod tests {
         assert_eq!(lists.weight_4x4[3], expected.weight_4x4[3]);
         assert_eq!(lists.weight_8x8[0], expected.weight_8x8[0]);
         assert_eq!(lists.weight_8x8[1], expected.weight_8x8[1]);
+    }
+
+    /// The default tables against the spec's own print of them, which is in
+    /// scan order. Written as (value, how many in a row).
+    #[test]
+    fn the_default_matrices_match_the_spec_tables_in_scan_order() {
+        fn expand<const N: usize>(runs: &[(u8, usize)]) -> [u8; N] {
+            let list: Vec<u8> = runs
+                .iter()
+                .flat_map(|&(value, count)| std::iter::repeat_n(value, count))
+                .collect();
+            list.try_into().expect("the runs cover the whole list")
+        }
+        let intra_4x4 = expand(&[(6, 1), (13, 2), (20, 3), (28, 4), (32, 3), (37, 2), (42, 1)]);
+        let inter_4x4 = expand(&[(10, 1), (14, 2), (20, 3), (24, 4), (27, 3), (30, 2), (34, 1)]);
+        let intra_8x8 = expand(&[
+            (6, 1), (10, 2), (13, 1), (11, 1), (13, 1), (16, 4), (18, 5), (23, 6), (25, 7),
+            (27, 8), (29, 7), (31, 6), (33, 5), (36, 4), (38, 3), (40, 2), (42, 1),
+        ]);
+        let inter_8x8 = expand(&[
+            (9, 1), (13, 2), (15, 1), (13, 1), (15, 1), (17, 4), (19, 5), (21, 6), (22, 7),
+            (24, 8), (25, 7), (27, 6), (28, 5), (30, 4), (32, 3), (33, 2), (35, 1),
+        ]);
+        let defaults = ScalingLists::default_matrices();
+        for list in 0..3 {
+            assert_eq!(defaults.weight_4x4[list], scan_to_raster_4x4(&intra_4x4));
+            assert_eq!(defaults.weight_4x4[list + 3], scan_to_raster_4x4(&inter_4x4));
+        }
+        assert_eq!(defaults.weight_8x8[0], scan_to_raster_8x8(&intra_8x8));
+        assert_eq!(defaults.weight_8x8[1], scan_to_raster_8x8(&inter_8x8));
     }
 
     /// A PPS matrix with absent 8x8 lists must keep the SPS 8x8 weights.

@@ -8,16 +8,22 @@
 use h264_reader::nal::pps::{PicParameterSet, PicScalingMatrix};
 use h264_reader::nal::slice::{
     DecRefPicMarking, MemoryManagementControlOperation, ModificationOfPicNums, NumRefIdxActive,
-    PredWeightTable, RefPicListModifications, SliceFamily, SliceHeader,
+    PicOrderCountLsb, PredWeightTable, RefPicListModifications, SliceFamily, SliceHeader,
+    SliceHeaderError,
 };
-use h264_reader::nal::sps::{FrameMbsFlags, ScalingList, SeqParameterSet, SeqScalingMatrix};
-use h264_reader::nal::{NalHeader, UnitType};
+use h264_reader::nal::sps::{
+    FrameMbsFlags, PicOrderCntType, ScalingList, SeqParameterSet, SeqScalingMatrix,
+};
+use h264_reader::nal::{Nal, NalHeader, RefNal, UnitType};
 use h264_reader::rbsp::{self, BitRead, BitReaderError, Numeric, Primitive};
 use h264_reader::Context;
 
 use crate::Error;
 
+use super::inter::{Weight, WeightTable};
+use super::output::{output_delay, OutputDelay};
 use super::picture::{Cropping, MmcoOp, RefListMod, RefMarking};
+use super::poc::{OrderInfo, PocSyntax};
 use super::recon::{ScalingListSyntax, ScalingLists};
 
 /// Header details consumed by the macroblock layer.
@@ -37,11 +43,21 @@ pub struct SliceInfo {
     pub constrained_intra: bool,
     pub chroma_qp_offset: [i32; 2],
     pub transform_8x8_enabled: bool,
+    /// `direct_spatial_mv_pred_flag` in a B slice: true for spatial direct,
+    /// false for temporal.
+    pub direct_spatial: bool,
+    /// `direct_8x8_inference_flag` from the SPS.
+    pub direct_8x8_inference: bool,
+    /// `weighted_bipred_idc` from the PPS.
+    pub weighted_bipred_idc: u8,
     pub deblocking: Deblocking,
     /// How many entries reference list 0 has. `ref_idx_l0` is only coded when
     /// there is more than one to choose between, so getting this wrong
     /// desynchronises CABAC at the first inter macroblock.
     pub num_ref_idx_l0: usize,
+    /// How many entries reference list 1 has for a B slice; zero for P and I
+    /// slices.
+    pub num_ref_idx_l1: usize,
 }
 
 /// Per-slice control of the in-loop deblocking filter, from spec 7.4.3.
@@ -77,12 +93,16 @@ pub struct PictureConfig {
     pub max_refs: usize,
     pub max_frame_num: u32,
     pub crop: Cropping,
+    pub delay: OutputDelay,
+    /// `gaps_in_frame_num_value_allowed_flag` from the SPS.
+    pub gaps_allowed: bool,
 }
 
 /// Slice families this decoder accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceKind {
     P,
+    B,
     I,
 }
 
@@ -90,15 +110,20 @@ pub enum SliceKind {
 #[derive(Debug)]
 pub struct CabacSlice {
     pub info: SliceInfo,
+    /// Where this picture belongs in display order.
+    pub order: OrderInfo,
     /// Dequantisation weights resolved from this slice's SPS/PPS.
     ///
     /// Carried beside the header rather than inside [`SliceInfo`] so the
     /// header stays `Copy` while still updating when a new PPS arrives with
     /// the same picture size.
     pub scaling: ScalingLists,
-    /// Short-term `ref_pic_list_modification` commands for list 0. Empty when
-    /// the slice uses the default descending-`PicNum` order.
-    pub list_mods: Vec<RefListMod>,
+    /// Short-term `ref_pic_list_modification` commands per list. Empty when
+    /// the slice uses the default order for that list.
+    pub list_mods: [Vec<RefListMod>; 2],
+    /// Explicit weighted prediction for this slice, by `ref_idx_l0`.
+    /// `None` when the slice sent no weight table.
+    pub weights: Option<WeightTable>,
     /// How this picture updates the DPB after decode (spec 8.2.5). Disposable
     /// NALs (`nal_ref_idc == 0`) carry [`RefMarking::None`].
     pub marking: RefMarking,
@@ -126,8 +151,8 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
 
     let rbsp = rbsp::decode_nal(nal).map_err(Error::Io)?;
     let mut bits = CountingBits::new(rbsp::BitReader::new(&rbsp[..]));
-    let (header_data, sps, pps) = SliceHeader::from_bits(ctx, &mut bits, header)
-        .map_err(|e| decode(format!("invalid slice header: {e:?}")))?;
+    let (header_data, sps, pps) =
+        SliceHeader::from_bits(ctx, &mut bits, header).map_err(slice_header_error)?;
     if !pps.entropy_coding_mode_flag {
         return Err(decode("CAVLC slice; CABAC decoder required"));
     }
@@ -143,13 +168,14 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
 
     let kind = match header_data.slice_type.family {
         SliceFamily::P => SliceKind::P,
+        SliceFamily::B => SliceKind::B,
         SliceFamily::I => SliceKind::I,
-        SliceFamily::B => return Err(decode("B slices are outside decoder scope")),
         SliceFamily::SP | SliceFamily::SI => {
             return Err(decode("SP/SI slices are outside decoder scope"))
         }
     };
-    reject_pred_weight_table(header_data.pred_weight_table.as_ref())?;
+    let order = order_info(&header_data, sps, header)?;
+    let weights = weight_table(header_data.pred_weight_table.as_ref())?;
     if header_data.redundant_pic_cnt.is_some_and(|count| count > 0) {
         return Err(decode("redundant coded pictures are unsupported"));
     }
@@ -166,7 +192,23 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
         None => pps.num_ref_idx_l0_default_active_minus1,
     } as usize
         + 1;
-    let list_mods = short_term_list_mods(&header_data.ref_pic_list_modification, num_ref_idx_l0)?;
+    let num_ref_idx_l1 = match kind {
+        SliceKind::B => {
+            (match header_data.num_ref_idx_active {
+                Some(NumRefIdxActive::B {
+                    num_ref_idx_l1_active_minus1,
+                    ..
+                }) => num_ref_idx_l1_active_minus1,
+                _ => pps.num_ref_idx_l1_default_active_minus1,
+            }) as usize
+                + 1
+        }
+        SliceKind::P | SliceKind::I => 0,
+    };
+    let list_mods = short_term_list_mods(
+        &header_data.ref_pic_list_modification,
+        [num_ref_idx_l0, num_ref_idx_l1],
+    )?;
     let marking = ref_marking(&header_data.dec_ref_pic_marking)?;
     let slice_qp = (26 + pps.pic_init_qp_minus26 + header_data.slice_qp_delta)
         .try_into()
@@ -201,6 +243,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
         });
 
     Ok(CabacSlice {
+        order,
         info: SliceInfo {
             first_mb: header_data.first_mb_in_slice as usize,
             frame_num: header_data.frame_num,
@@ -215,6 +258,8 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
                 max_refs: sps.max_num_ref_frames as usize,
                 max_frame_num: 1 << sps.log2_max_frame_num(),
                 crop,
+                delay: output_delay(sps),
+                gaps_allowed: sps.gaps_in_frame_num_value_allowed_flag,
             },
             constrained_intra: pps.constrained_intra_pred_flag,
             chroma_qp_offset: [pps.chroma_qp_index_offset, second_chroma_offset],
@@ -222,15 +267,126 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
                 .extension
                 .as_ref()
                 .is_some_and(|extra| extra.transform_8x8_mode_flag),
+            direct_spatial: header_data.direct_spatial_mv_pred_flag.unwrap_or(false),
+            direct_8x8_inference: sps.direct_8x8_inference_flag,
+            weighted_bipred_idc: pps.weighted_bipred_idc,
             deblocking,
             num_ref_idx_l0,
+            num_ref_idx_l1,
         },
         scaling: scaling_lists(sps, pps),
         list_mods,
+        weights,
         marking,
         data: rbsp[cabac_start / 8..].to_vec(),
         bit_offset: (cabac_start % 8) as u8,
     })
+}
+
+/// Reads a slice header to work out its picture order.
+///
+/// Used when copying raw H.264, where the stream may contain B slices,
+/// CAVLC or anything else this decoder refuses. Unescaping is lazy, so the
+/// slice data after the header is never touched.
+pub fn parse_order(ctx: &Context, nal: &[u8]) -> Result<OrderInfo, Error> {
+    let header = nal_header(nal)?;
+    if !matches!(
+        header.nal_unit_type(),
+        UnitType::SliceLayerWithoutPartitioningNonIdr
+            | UnitType::SliceLayerWithoutPartitioningIdr
+    ) {
+        return Err(decode("not a VCL slice NAL"));
+    }
+    let mut bits = RefNal::new(nal, &[], true).rbsp_bits();
+    let (header_data, sps, _) =
+        SliceHeader::from_bits(ctx, &mut bits, header).map_err(slice_header_error)?;
+    if !matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames) {
+        return Err(decode("interlaced pictures are outside decoder scope"));
+    }
+    order_info(&header_data, sps, header)
+}
+
+/// Turns the parsed picture-order syntax into what this module needs.
+fn order_info(
+    header: &SliceHeader,
+    sps: &SeqParameterSet,
+    nal: NalHeader,
+) -> Result<OrderInfo, Error> {
+    let idr = matches!(
+        nal.nal_unit_type(),
+        UnitType::SliceLayerWithoutPartitioningIdr
+    );
+    let resets = matches!(
+        &header.dec_ref_pic_marking,
+        Some(DecRefPicMarking::Adaptive(ops))
+            if ops
+                .iter()
+                .any(|op| matches!(op, MemoryManagementControlOperation::AllRefPicturesUnused))
+    );
+    let syntax = match (&sps.pic_order_cnt, &header.pic_order_cnt_lsb) {
+        (
+            PicOrderCntType::TypeZero {
+                log2_max_pic_order_cnt_lsb_minus4,
+            },
+            Some(PicOrderCountLsb::Frame(lsb)),
+        ) => PocSyntax::Type0 {
+            max_lsb: 1 << (u32::from(*log2_max_pic_order_cnt_lsb_minus4) + 4),
+            lsb: *lsb,
+            delta_bottom: 0,
+        },
+        (
+            PicOrderCntType::TypeZero {
+                log2_max_pic_order_cnt_lsb_minus4,
+            },
+            Some(PicOrderCountLsb::FieldsAbsolute {
+                pic_order_cnt_lsb,
+                delta_pic_order_cnt_bottom,
+            }),
+        ) => PocSyntax::Type0 {
+            max_lsb: 1 << (u32::from(*log2_max_pic_order_cnt_lsb_minus4) + 4),
+            lsb: *pic_order_cnt_lsb,
+            delta_bottom: *delta_pic_order_cnt_bottom,
+        },
+        (
+            PicOrderCntType::TypeOne {
+                offset_for_non_ref_pic,
+                offset_for_top_to_bottom_field,
+                offsets_for_ref_frame,
+                ..
+            },
+            Some(PicOrderCountLsb::FieldsDelta(delta)),
+        ) => PocSyntax::Type1 {
+            offset_for_non_ref_pic: *offset_for_non_ref_pic,
+            offset_for_top_to_bottom: *offset_for_top_to_bottom_field,
+            offsets_for_ref_frame: offsets_for_ref_frame.clone(),
+            delta: *delta,
+        },
+        (PicOrderCntType::TypeTwo, None) => PocSyntax::Type2,
+        _ => {
+            return Err(decode(
+                "slice header and SPS disagree about picture order count type",
+            ))
+        }
+    };
+    Ok(OrderInfo {
+        idr,
+        reference: nal.nal_ref_idc() != 0,
+        frame_num: header.frame_num,
+        max_frame_num: 1 << sps.log2_max_frame_num(),
+        resets,
+        syntax,
+    })
+}
+
+/// Converts the dependency's slice-header error, spelling out the one case
+/// that comes from explicit B-slice weights.
+fn slice_header_error(error: SliceHeaderError) -> Error {
+    match error {
+        SliceHeaderError::UnsupportedSyntax("B frame") => {
+            decode("B slices with explicit weights are not supported")
+        }
+        other => decode(format!("invalid slice header: {other:?}")),
+    }
 }
 
 /// Resolves SPS/PPS scaling matrices into the WeightScale tables reconstruction
@@ -326,31 +482,47 @@ fn skip_cabac_alignment(rbsp: &[u8], header_end: usize) -> Result<usize, Error> 
     Ok(header_end + padding)
 }
 
-/// Collects short-term L0 modifications; rejects long-term reordering and
-/// command counts that overrun list 0.
+/// Collects short-term modifications for both lists; rejects long-term
+/// reordering and command counts that overrun either list.
 fn short_term_list_mods(
     mods: &Option<RefPicListModifications>,
-    num_ref_idx_l0: usize,
-) -> Result<Vec<RefListMod>, Error> {
-    let commands = match mods {
+    num_active: [usize; 2],
+) -> Result<[Vec<RefListMod>; 2], Error> {
+    let (commands_l0, commands_l1): (
+        &[ModificationOfPicNums],
+        &[ModificationOfPicNums],
+    ) = match mods {
         Some(RefPicListModifications::P {
             ref_pic_list_modification_l0,
-        }) => ref_pic_list_modification_l0.as_slice(),
-        Some(RefPicListModifications::B { .. }) => {
-            return Err(decode(
-                "B-slice ref_pic_list_modification is outside decoder scope",
-            ))
-        }
-        Some(RefPicListModifications::I) | None => return Ok(Vec::new()),
+        }) => (ref_pic_list_modification_l0.as_slice(), &[]),
+        Some(RefPicListModifications::B {
+            ref_pic_list_modification_l0,
+            ref_pic_list_modification_l1,
+        }) => (
+            ref_pic_list_modification_l0.as_slice(),
+            ref_pic_list_modification_l1.as_slice(),
+        ),
+        Some(RefPicListModifications::I) | None => (&[], &[]),
     };
+    Ok([
+        short_term_list(commands_l0, num_active[0])?,
+        short_term_list(commands_l1, num_active[1])?,
+    ])
+}
+
+fn short_term_list(
+    commands: &[ModificationOfPicNums],
+    num_active: usize,
+) -> Result<Vec<RefListMod>, Error> {
     // Spec 7.4.3.1: the number of reordering commands may not exceed
-    // num_ref_idx_l0_active_minus1 + 1, because 8.2.4.3.1 places command i at
-    // index i of a list that is only that long. The bound is a conformance
-    // requirement, so a corrupt or hostile stream can break it; reject the
-    // slice here rather than let the reorder run off the end of the list.
-    if commands.len() > num_ref_idx_l0 {
+    // num_ref_idx_active_minus1 + 1 for the list, because 8.2.4.3.1 places
+    // command i at index i of a list that is only that long. The bound is a
+    // conformance requirement, so a corrupt or hostile stream can break it;
+    // reject the slice here rather than let the reorder run off the end of
+    // the list.
+    if commands.len() > num_active {
         return Err(decode(format!(
-            "ref_pic_list_modification carries {} commands for {num_ref_idx_l0} active reference indices",
+            "ref_pic_list_modification carries {} commands for {num_active} active reference indices",
             commands.len()
         )));
     }
@@ -369,11 +541,85 @@ fn short_term_list_mods(
     Ok(out)
 }
 
-fn reject_pred_weight_table(table: Option<&PredWeightTable>) -> Result<(), Error> {
-    if table.is_some() {
-        return Err(decode("weighted prediction is outside decoder scope"));
+/// Converts the slice's explicit weight table and range-checks the stream
+/// values, which a hostile bitstream could otherwise use to overflow the
+/// weighting multiply. Spec 7.4.3.2.
+fn weight_table(table: Option<&PredWeightTable>) -> Result<Option<WeightTable>, Error> {
+    let Some(table) = table else {
+        return Ok(None);
+    };
+    let luma_denom = table.luma_log2_weight_denom;
+    if luma_denom > 7 {
+        return Err(decode(format!(
+            "luma_log2_weight_denom {luma_denom} is outside 0..=7"
+        )));
     }
-    Ok(())
+    if let Some(chroma_denom) = table.chroma_log2_weight_denom {
+        if chroma_denom > 7 {
+            return Err(decode(format!(
+                "chroma_log2_weight_denom {chroma_denom} is outside 0..=7"
+            )));
+        }
+    }
+    let luma = table
+        .luma_weights
+        .iter()
+        .map(|entry| {
+            entry
+                .as_ref()
+                .map(|w| -> Result<Weight, Error> {
+                    Ok(Weight {
+                        log2_denom: luma_denom as u8,
+                        weight: checked_weight_component(w.weight)?,
+                        offset: checked_weight_component(w.offset)?,
+                    })
+                })
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let chroma = table
+        .chroma_weights
+        .iter()
+        .map(|weights| -> Result<Option<[Weight; 2]>, Error> {
+            // An empty inner list means the slice sent no chroma weight.
+            if weights.is_empty() {
+                return Ok(None);
+            }
+            if weights.len() != 2 {
+                return Err(decode(format!(
+                    "chroma weight entry carries {} components, expected 2",
+                    weights.len()
+                )));
+            }
+            let denom = table.chroma_log2_weight_denom.ok_or_else(|| {
+                decode("chroma weights sent without chroma_log2_weight_denom")
+            })?;
+            let mut out = [Weight {
+                log2_denom: denom as u8,
+                weight: 0,
+                offset: 0,
+            }; 2];
+            for (dst, src) in out.iter_mut().zip(weights.iter()) {
+                *dst = Weight {
+                    log2_denom: denom as u8,
+                    weight: checked_weight_component(src.weight)?,
+                    offset: checked_weight_component(src.offset)?,
+                };
+            }
+            Ok(Some(out))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(WeightTable { luma, chroma }))
+}
+
+/// Rejects weights and offsets outside the spec's -128..=127 range.
+fn checked_weight_component(value: i32) -> Result<i32, Error> {
+    if !(-128..=127).contains(&value) {
+        return Err(decode(format!(
+            "prediction weight or offset {value} is outside -128..=127"
+        )));
+    }
+    Ok(value)
 }
 
 /// Maps `dec_ref_pic_marking` into the short-term ops this decoder supports.
@@ -390,8 +636,9 @@ fn ref_marking(marking: &Option<DecRefPicMarking>) -> Result<RefMarking, Error> 
                     "IDR long_term_reference_flag is outside decoder scope",
                 ));
             }
-            // `no_output_of_prior_pics_flag` is a no-op here: there are no B
-            // slices and therefore no delayed pictures waiting to be output.
+            // `no_output_of_prior_pics_flag` is not acted on: the output
+            // queue releases any held pictures in display order at the start
+            // of the new sequence.
             RefMarking::Idr
         }
         Some(DecRefPicMarking::Adaptive(ops)) => {
@@ -538,6 +785,7 @@ impl<R: BitRead> BitRead for CountingBits<R> {
 mod tests {
     use super::*;
     use h264_reader::nal::pps::PicParameterSet;
+    use h264_reader::nal::slice::PredWeight;
     use h264_reader::nal::sps::SeqParameterSet;
     use h264_reader::nal::{Nal, RefNal};
 
@@ -584,7 +832,7 @@ mod tests {
 
         let nal = [0x21, 0xe2, 0x27, 0x23, 0x5f, 0xff];
         let slice = parse_cabac(&ctx, &nal).expect("parse");
-        assert_eq!(slice.list_mods, [RefListMod::Subtract(0)]);
+        assert_eq!(slice.list_mods, [vec![RefListMod::Subtract(0)], vec![]]);
         assert_eq!(slice.marking, RefMarking::SlidingWindow);
     }
 
@@ -626,7 +874,7 @@ mod tests {
         let modified = Some(RefPicListModifications::P {
             ref_pic_list_modification_l0: vec![ModificationOfPicNums::LongTermRef(0)],
         });
-        let err = short_term_list_mods(&modified, 1).unwrap_err();
+        let err = short_term_list_mods(&modified, [1, 0]).unwrap_err();
         assert!(err.to_string().contains("long-term"));
     }
 
@@ -638,26 +886,88 @@ mod tests {
                 ModificationOfPicNums::Subtract(0),
             ],
         });
-        let err = short_term_list_mods(&modified, 1).unwrap_err();
+        let err = short_term_list_mods(&modified, [1, 0]).unwrap_err();
         assert!(
             err.to_string()
                 .contains("carries 2 commands for 1 active reference indices"),
             "{err}"
         );
         // The same commands are legal once list 0 is long enough to hold them.
-        assert_eq!(short_term_list_mods(&modified, 2).unwrap().len(), 2);
+        assert_eq!(short_term_list_mods(&modified, [2, 0]).unwrap()[0].len(), 2);
+    }
+
+    fn pred_weight(weight: i32, offset: i32) -> PredWeight {
+        PredWeight { weight, offset }
     }
 
     #[test]
-    fn prediction_weight_table_is_rejected() {
+    fn prediction_weight_table_converts_to_per_reference_weights() {
         let table = PredWeightTable {
-            luma_log2_weight_denom: 0,
-            chroma_log2_weight_denom: Some(0),
-            luma_weights: Vec::new(),
-            chroma_weights: Vec::new(),
+            luma_log2_weight_denom: 3,
+            chroma_log2_weight_denom: Some(4),
+            luma_weights: vec![
+                Some(pred_weight(7, -3)),
+                None,
+                Some(pred_weight(-2, 5)),
+            ],
+            chroma_weights: vec![
+                vec![pred_weight(6, 1), pred_weight(5, -2)],
+                vec![],
+                vec![pred_weight(4, -1), pred_weight(3, 2)],
+            ],
         };
-        let err = reject_pred_weight_table(Some(&table)).unwrap_err();
-        assert!(err.to_string().contains("weighted prediction"));
-        assert!(reject_pred_weight_table(None).is_ok());
+        let converted = weight_table(Some(&table))
+            .expect("valid table")
+            .expect("table present");
+        assert_eq!(
+            converted.luma(0),
+            Some(Weight {
+                log2_denom: 3,
+                weight: 7,
+                offset: -3,
+            })
+        );
+        assert_eq!(converted.luma(1), None);
+        assert_eq!(converted.chroma(0, 0).unwrap().weight, 6);
+        assert_eq!(converted.chroma(0, 1).unwrap().offset, -2);
+        assert_eq!(converted.chroma(1, 0), None);
+        assert_eq!(converted.chroma(2, 0).unwrap().log2_denom, 4);
+        assert_eq!(converted.chroma(-1, 0), None);
+        assert_eq!(converted.luma(3), None);
+    }
+
+    #[test]
+    fn prediction_weight_table_rejects_out_of_range_values() {
+        let base = |luma_denom, chroma_denom, luma, chroma| PredWeightTable {
+            luma_log2_weight_denom: luma_denom,
+            chroma_log2_weight_denom: chroma_denom,
+            luma_weights: luma,
+            chroma_weights: chroma,
+        };
+        let err = weight_table(Some(&base(8, Some(0), vec![], vec![]))).unwrap_err();
+        assert!(err.to_string().contains("0..=7"), "{err}");
+
+        let err = weight_table(Some(&base(0, Some(8), vec![], vec![]))).unwrap_err();
+        assert!(err.to_string().contains("0..=7"), "{err}");
+
+        let err = weight_table(Some(&base(
+            0,
+            Some(0),
+            vec![Some(pred_weight(128, 0))],
+            vec![],
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("-128..=127"), "{err}");
+
+        let err = weight_table(Some(&base(
+            0,
+            Some(0),
+            vec![Some(pred_weight(0, -129))],
+            vec![],
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("-128..=127"), "{err}");
+
+        assert!(weight_table(None).unwrap().is_none());
     }
 }

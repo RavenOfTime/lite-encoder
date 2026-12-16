@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use lite_encoder::codec::av1::Av1Encoder;
 use lite_encoder::codec::h264::decoder::Frontend;
-use lite_encoder::media::{Encoder, TrackId};
+use lite_encoder::media::{Display, Encoder, TrackId};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/tapo-1080p-cabac-8x8.h264");
 
@@ -56,6 +56,7 @@ fn packet_pts_maps_to_webm_ticks_without_loss_at_millisecond_resolution() {
             kind: TrackKind::Video {
                 width: 16,
                 height: 16,
+                display: Display::default(),
             },
             extra_data: vec![],
         }],

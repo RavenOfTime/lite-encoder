@@ -14,8 +14,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use lite_encoder::codec::h264::{annexb, avcc};
-use lite_encoder::demux::{AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, TsDemuxer};
-use lite_encoder::media::{Codec, Packet, Track, TrackKind};
+use lite_encoder::demux::{
+    AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, SkippedKind, TsDemuxer,
+};
+use lite_encoder::media::{Codec, Colour, Packet, Rotation, Track, TrackId, TrackKind};
+#[cfg(feature = "av1")]
+use lite_encoder::media::{Decoder, Display};
 use lite_encoder::mux::{MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
 use lite_encoder::probe::{self, Container};
 use lite_encoder::{registry, remux, Error};
@@ -141,6 +145,7 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
 
     let duration = stats.iter().map(|s| s.last_pts).max().unwrap_or_default();
     let total: u64 = stats.iter().map(|s| s.packets).sum();
+    let skipped = demuxer.skipped();
 
     println!(
         "Input #0, {container}, from '{}':",
@@ -149,11 +154,24 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
     println!(
         "  Duration: {}, streams: {}, packets: {total}, size: {}",
         format_timestamp(duration),
-        tracks.len(),
+        tracks.len() + skipped.len(),
         format_size(data.len() as u64),
     );
     for (index, (track, stat)) in tracks.iter().zip(&stats).enumerate() {
         println!("    {}", describe_stream(index, track, stat));
+    }
+    for (offset, track) in skipped.iter().enumerate() {
+        let kind = match track.kind {
+            SkippedKind::Video => "Video",
+            SkippedKind::Audio => "Audio",
+            SkippedKind::Other => "Other",
+        };
+        println!(
+            "    Stream #0:{} (track {}): {kind}: {}, not supported",
+            tracks.len() + offset,
+            track.id,
+            track.format
+        );
     }
     Ok(())
 }
@@ -196,7 +214,30 @@ fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
         track.codec.name(),
     )];
     match track.kind {
-        TrackKind::Video { width, height } => parts.push(format!("{width}x{height}")),
+        TrackKind::Video {
+            width,
+            height,
+            display,
+        } => {
+            parts.push(format!("{width}x{height}"));
+            match display.rotation {
+                Rotation::Clockwise90 => parts.push("turned 90 degrees clockwise".into()),
+                Rotation::Half => parts.push("turned 180 degrees".into()),
+                Rotation::Clockwise270 => parts.push("turned 270 degrees clockwise".into()),
+                Rotation::None | Rotation::Unsupported => {}
+            }
+            let colour = display.colour;
+            match (colour.primaries, colour.transfer, colour.matrix) {
+                (1, 1, 1) => parts.push("bt709".into()),
+                (Colour::UNSPECIFIED, Colour::UNSPECIFIED, Colour::UNSPECIFIED) => {}
+                (primaries, transfer, matrix) => {
+                    parts.push(format!("colour {primaries}/{transfer}/{matrix}"));
+                }
+            }
+            if colour.full_range == Some(true) {
+                parts.push("full range".into());
+            }
+        }
         TrackKind::Audio {
             sample_rate,
             channels,
@@ -242,14 +283,33 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
 
     let input_frame_rate = resolve_input_frame_rate(in_container, &data, args.input_frame_rate);
     let mut demuxer = open_demuxer(in_container, &data, input_frame_rate)?;
-    let tracks: Vec<Track> = demuxer.tracks().to_vec();
-    for track in &tracks {
+    check_skipped(&*demuxer, args.no_audio)?;
+    let all_tracks: Vec<Track> = demuxer.tracks().to_vec();
+    for track in &all_tracks {
         if !registry::can_read(in_container, track.codec) {
             return Err(Failure::unsupported(format!(
                 "this build cannot read {} from {in_container}",
                 track.codec.name()
             )));
         }
+    }
+    let tracks: Vec<Track> = if args.no_audio {
+        all_tracks
+            .into_iter()
+            .filter(|track| !matches!(track.kind, TrackKind::Audio { .. }))
+            .collect()
+    } else {
+        all_tracks
+    };
+    if tracks.is_empty() {
+        return Err(Failure::unsupported(
+            "the input only has sound, and -an leaves it out",
+        ));
+    }
+    if out_container == Container::WebM && tracks.iter().any(|t| t.codec == Codec::Aac) {
+        return Err(Failure::unsupported(
+            "WebM cannot hold aac audio; write to a .mkv file to keep the sound, or add -an to leave it out",
+        ));
     }
 
     match (args.video, args.audio) {
@@ -291,18 +351,25 @@ fn copy(
     let mut reframes = Vec::with_capacity(tracks.len());
     for track in tracks {
         check_writable(out_container, track.codec)?;
+        warn_unsupported_rotation(&track);
         let (track, reframe) = retarget(track, out_container)?;
         reframes.push((track.id, reframe));
         out_tracks.push(track);
     }
+    let keep: Vec<TrackId> = out_tracks.iter().map(|t| t.id).collect();
 
     let mut output = Output::new(out_container, create_output(args)?, out_tracks)?;
-    let packets = if reframes.iter().all(|(_, r)| *r == Reframe::None) {
+    let need_filter =
+        args.no_audio || reframes.iter().any(|(_, r)| *r != Reframe::None);
+    let packets = if !need_filter {
         // Nothing to rewrite, so this is the library's own `-c copy`.
         remux::copy_remux(demuxer, &mut output)?
     } else {
         let mut packets = 0;
         while let Some(pkt) = demuxer.read_packet()? {
+            if !keep.contains(&pkt.track) {
+                continue;
+            }
             let reframe = reframes
                 .iter()
                 .find(|(id, _)| *id == pkt.track)
@@ -411,7 +478,12 @@ fn transcode_to_av1(
             video.codec.name()
         )));
     }
-    let TrackKind::Video { width, height } = video.kind else {
+    let TrackKind::Video {
+        width,
+        height,
+        display,
+    } = video.kind
+    else {
         unreachable!("selected by the same pattern")
     };
     check_writable(out_container, Codec::Av1)?;
@@ -420,20 +492,35 @@ fn transcode_to_av1(
     // back in front of every keyframe before the decoder sees them.
     let source = SourceFraming::of(video)?;
 
+    for track in &tracks {
+        warn_unsupported_rotation(track);
+    }
+    let rotation = display.rotation;
+    let (encoded_width, encoded_height) = rotation.turned_size(width, height);
+
     let mut decoder = Frontend::new();
     let mut encoder = file_encoder(
         video.id,
-        width,
-        height,
+        encoded_width,
+        encoded_height,
         args.encoder_frame_rate(input_frame_rate),
         args.video_bitrate,
+        display.colour,
         args.jobs,
     )?;
 
     let mut out_tracks = vec![Track {
         id: video.id,
         codec: Codec::Av1,
-        kind: video.kind.clone(),
+        kind: TrackKind::Video {
+            width: encoded_width,
+            height: encoded_height,
+            // The pictures themselves are turned, so players must not.
+            display: Display {
+                rotation: Rotation::None,
+                ..display
+            },
+        },
         extra_data: encoder.extra_data(),
     }];
     // Audio rides along untouched; there is no audio encoder to route it to.
@@ -441,6 +528,7 @@ fn transcode_to_av1(
         check_writable(out_container, track.codec)?;
         out_tracks.push(track.clone());
     }
+    let kept: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
 
     let video_id = video.id;
     let mut output = Output::new(out_container, create_output(args)?, out_tracks)?;
@@ -448,13 +536,20 @@ fn transcode_to_av1(
     let mut packets = 0u64;
     while let Some(pkt) = demuxer.read_packet()? {
         if pkt.track != video_id {
-            held.push_back(pkt);
+            if kept.contains(&pkt.track) {
+                held.push_back(pkt);
+            }
             continue;
         }
         let unit = source.to_annexb(&pkt)?;
         for frame in decoder.decode_access_unit(&unit, pkt.pts)? {
-            packets += write_video(&mut output, &mut held, encoder.encode(&frame)?)?;
+            let encoded = encoder.encode(&frame.rotated(rotation))?;
+            packets += write_video(&mut output, &mut held, encoded)?;
         }
+    }
+    for frame in decoder.flush()? {
+        let encoded = encoder.encode(&frame.rotated(rotation))?;
+        packets += write_video(&mut output, &mut held, encoded)?;
     }
     packets += write_video(&mut output, &mut held, encoder.flush()?)?;
     while let Some(pkt) = held.pop_front() {
@@ -628,6 +723,48 @@ fn output_container(args: &TranscodeArgs) -> Result<Container, Failure> {
     })
 }
 
+/// Refuse to silently drop a picture or sound track, and report tracks
+/// that are neither picture nor sound.
+fn check_skipped(demuxer: &dyn Demuxer, no_audio: bool) -> Result<(), Failure> {
+    for track in demuxer.skipped() {
+        match track.kind {
+            SkippedKind::Other => {
+                eprintln!(
+                    "leaving out track {} ({}): not video or audio",
+                    track.id, track.format
+                );
+            }
+            SkippedKind::Audio if no_audio => {}
+            SkippedKind::Audio => {
+                return Err(Failure::unsupported(format!(
+                    "cannot copy the {} audio track; add -an to leave the sound out",
+                    track.format
+                )));
+            }
+            SkippedKind::Video => {
+                return Err(Failure::unsupported(format!(
+                    "cannot read the {} video track; MP4 input has to be H.264",
+                    track.format
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Says on stderr that a track asks for a turn that cannot be carried.
+fn warn_unsupported_rotation(track: &Track) {
+    if let TrackKind::Video { display, .. } = track.kind {
+        if display.rotation == Rotation::Unsupported {
+            eprintln!(
+                "track {}: only turns of 90, 180 and 270 degrees are supported; \
+                 keeping the picture as stored",
+                track.id.0
+            );
+        }
+    }
+}
+
 fn check_writable(container: Container, codec: Codec) -> Result<(), Failure> {
     if registry::can_write(container, codec) {
         return Ok(());
@@ -689,7 +826,7 @@ fn report(container: Container, args: &TranscodeArgs, packets: u64, bytes: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lite_encoder::media::TrackId;
+    use lite_encoder::media::{Display, TrackId};
 
     #[test]
     fn timestamps_are_formatted_like_ffprobe() {
@@ -733,6 +870,7 @@ mod tests {
             kind: TrackKind::Video {
                 width: 16,
                 height: 16,
+                display: Display::default(),
             },
             // Minimal SPS (profile/level bytes) and PPS, Annex B framed.
             extra_data: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x0a, 0, 0, 0, 1, 0x68, 0xce],

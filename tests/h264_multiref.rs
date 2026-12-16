@@ -42,7 +42,7 @@ fn ref3_fixture_uses_multi_reference_slice_headers() {
         assert!(slice.info.nal_ref_idc > 0, "picture {index} is a reference");
         assert_eq!(slice.info.picture.max_refs, 3);
         assert!(
-            slice.list_mods.is_empty(),
+            slice.list_mods[0].is_empty() && slice.list_mods[1].is_empty(),
             "picture {index} modifies the default list"
         );
         if index == 0 {

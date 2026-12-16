@@ -4,7 +4,7 @@
 //! that the container itself parses. Run with:
 //!     cargo run --example write_webm -- out.webm
 
-use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
+use lite_encoder::media::{Codec, Display, Packet, Track, TrackId, TrackKind};
 use lite_encoder::mux::WebmMuxer;
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kind: TrackKind::Video {
                 width: 1280,
                 height: 720,
+                display: Display::default(),
             },
             extra_data: vec![],
         },

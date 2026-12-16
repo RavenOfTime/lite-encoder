@@ -14,7 +14,7 @@
 
 use super::ebml::{self, id};
 use crate::media::time::{self, webm_block_offset, webm_ticks, MAX_CLUSTER_SPAN};
-use crate::media::{Codec, Packet, Track, TrackKind};
+use crate::media::{Codec, Colour, Packet, Rotation, Track, TrackKind};
 use crate::Error;
 use std::io::Write;
 use std::time::Duration;
@@ -47,7 +47,7 @@ impl<W: Write> MatroskaMuxer<W> {
         }
 
         let mut head = Vec::new();
-        Self::write_ebml_header(&mut head, doctype);
+        Self::write_ebml_header(&mut head, doctype, &tracks);
         ebml::write_id(&mut head, id::SEGMENT);
         head.extend_from_slice(&ebml::UNKNOWN_SIZE);
         Self::write_info(&mut head);
@@ -67,14 +67,21 @@ impl<W: Write> MatroskaMuxer<W> {
         })
     }
 
-    fn write_ebml_header(out: &mut Vec<u8>, doctype: &str) {
+    fn write_ebml_header(out: &mut Vec<u8>, doctype: &str, tracks: &[Track]) {
+        // `Colour` and `Projection` came with version 4 of the format.
+        let needs_v4 = tracks.iter().any(|t| match t.kind {
+            TrackKind::Video { display, .. } => {
+                display.colour.is_known() || is_turn(display.rotation)
+            }
+            TrackKind::Audio { .. } => false,
+        });
         let mut b = Vec::new();
         ebml::write_uint(&mut b, id::EBML_VERSION, 1);
         ebml::write_uint(&mut b, id::EBML_READ_VERSION, 1);
         ebml::write_uint(&mut b, id::EBML_MAX_ID_LENGTH, 4);
         ebml::write_uint(&mut b, id::EBML_MAX_SIZE_LENGTH, 8);
         ebml::write_string(&mut b, id::DOC_TYPE, doctype);
-        ebml::write_uint(&mut b, id::DOC_TYPE_VERSION, 2);
+        ebml::write_uint(&mut b, id::DOC_TYPE_VERSION, if needs_v4 { 4 } else { 2 });
         ebml::write_uint(&mut b, id::DOC_TYPE_READ_VERSION, 2);
         ebml::write_master(out, id::EBML, &b);
     }
@@ -114,11 +121,17 @@ impl<W: Write> MatroskaMuxer<W> {
             ebml::write_string(&mut e, id::CODEC_ID, codec_id);
 
             match &t.kind {
-                TrackKind::Video { width, height } => {
+                TrackKind::Video {
+                    width,
+                    height,
+                    display,
+                } => {
                     ebml::write_uint(&mut e, id::TRACK_TYPE, 1);
                     let mut v = Vec::new();
                     ebml::write_uint(&mut v, id::PIXEL_WIDTH, *width as u64);
                     ebml::write_uint(&mut v, id::PIXEL_HEIGHT, *height as u64);
+                    write_colour(&mut v, display.colour);
+                    write_projection(&mut v, display.rotation);
                     ebml::write_master(&mut e, id::VIDEO, &v);
                 }
                 TrackKind::Audio {
@@ -239,6 +252,52 @@ impl<W: Write> MatroskaMuxer<W> {
     pub(super) fn media_duration(&self) -> Duration {
         self.last_pts
     }
+}
+
+fn is_turn(rotation: Rotation) -> bool {
+    matches!(
+        rotation,
+        Rotation::Clockwise90 | Rotation::Half | Rotation::Clockwise270
+    )
+}
+
+/// Writes a `Colour` element with only the fields that are known, and
+/// nothing when none is.
+fn write_colour(out: &mut Vec<u8>, colour: Colour) {
+    let mut c = Vec::new();
+    if colour.matrix != Colour::UNSPECIFIED {
+        ebml::write_uint(&mut c, id::MATRIX_COEFFICIENTS, u64::from(colour.matrix));
+    }
+    if let Some(full_range) = colour.full_range {
+        ebml::write_uint(&mut c, id::RANGE, if full_range { 2 } else { 1 });
+    }
+    if colour.transfer != Colour::UNSPECIFIED {
+        ebml::write_uint(
+            &mut c,
+            id::TRANSFER_CHARACTERISTICS,
+            u64::from(colour.transfer),
+        );
+    }
+    if colour.primaries != Colour::UNSPECIFIED {
+        ebml::write_uint(&mut c, id::PRIMARIES, u64::from(colour.primaries));
+    }
+    if !c.is_empty() {
+        ebml::write_master(out, id::COLOUR, &c);
+    }
+}
+
+/// Writes a `Projection` element carrying only `ProjectionPoseRoll` when
+/// there is a turn. Matroska roll counts the opposite way to ours.
+fn write_projection(out: &mut Vec<u8>, rotation: Rotation) {
+    let roll = match rotation {
+        Rotation::Clockwise90 => -90.0,
+        Rotation::Half => 180.0,
+        Rotation::Clockwise270 => 90.0,
+        Rotation::None | Rotation::Unsupported => return,
+    };
+    let mut p = Vec::new();
+    ebml::write_float(&mut p, id::PROJECTION_POSE_ROLL, roll);
+    ebml::write_master(out, id::PROJECTION, &p);
 }
 
 #[cfg(test)]

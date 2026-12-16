@@ -11,6 +11,7 @@ import sys
 MASTER = {
     0x1A45DFA3: "EBML", 0x18538067: "Segment", 0x1549A966: "Info",
     0x1654AE6B: "Tracks", 0xAE: "TrackEntry", 0xE0: "Video", 0xE1: "Audio",
+    0x55B0: "Colour", 0x7670: "Projection",
     0x1F43B675: "Cluster", 0x1C53BB6B: "Cues", 0xBB: "CuePoint",
     0xB7: "CueTrackPositions",
 }
@@ -23,6 +24,10 @@ NAMES = {
     0x9C: "FlagLacing", 0x4286: "EBMLVersion", 0x42F7: "EBMLReadVersion",
     0x42F2: "EBMLMaxIDLength", 0x42F3: "EBMLMaxSizeLength",
     0x4287: "DocTypeVersion", 0x4285: "DocTypeReadVersion",
+    0x55B1: "MatrixCoefficients", 0x55B9: "Range",
+    0x55BA: "TransferCharacteristics", 0x55BB: "Primaries",
+    0x7671: "ProjectionType", 0x7673: "ProjectionPoseYaw",
+    0x7674: "ProjectionPosePitch", 0x7675: "ProjectionPoseRoll",
 }
 
 errors = []

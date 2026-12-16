@@ -54,7 +54,8 @@ fn fixture_round_trips_through_mkv_without_decoding() {
         roundtrip.tracks()[0].kind,
         TrackKind::Video {
             width: 1920,
-            height: 1080
+            height: 1080,
+            ..
         }
     ));
 

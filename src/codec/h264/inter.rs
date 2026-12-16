@@ -1,11 +1,11 @@
 //! Inter prediction: motion compensation and motion vector prediction.
 //!
-//! Spec 8.4. Scope here follows what the streams in scope emit: P slices
-//! only, single- and multi-reference prediction, no weighted prediction. That
-//! removes bi-prediction, the implicit and explicit weighting modes, and
-//! B-slice direct-mode derivation entirely — see the project notes for the
-//! measurement. What remains is the interpolation filters and the median
-//! motion vector predictor.
+//! Spec 8.4. Scope here follows what the streams in scope emit: P and B
+//! slices, single- and multi-reference prediction, explicit P-slice weighted
+//! prediction, implicit B-slice weights and bi-prediction. B-slice direct-mode
+//! derivation lives in [`super::direct`]. What remains is the interpolation
+//! filters, the median motion vector predictor, and the weighting applied
+//! after motion compensation.
 //!
 //! # Why the filters look expensive
 //!
@@ -20,6 +20,60 @@
 //! fractional position is resolved once, and each arm loops over in-bounds
 //! patch samples. The spec's own per-sample wording is kept under
 //! `#[cfg(test)]` and the block paths are checked against it.
+
+/// Explicit weighting for one reference and one plane. Spec 8.4.2.3.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Weight {
+    pub log2_denom: u8,
+    pub weight: i32,
+    pub offset: i32,
+}
+
+/// The weights a P slice sends, indexed by `ref_idx_l0`.
+///
+/// An entry is `None` when the slice sent no weight for that reference, which
+/// leaves its prediction unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WeightTable {
+    pub luma: Vec<Option<Weight>>,
+    /// Cb and Cr.
+    pub chroma: Vec<Option<[Weight; 2]>>,
+}
+
+impl WeightTable {
+    /// The luma weight for `ref_idx`, or `None` when unweighted or out of range.
+    pub fn luma(&self, ref_idx: i8) -> Option<Weight> {
+        let idx = usize::try_from(ref_idx).ok()?;
+        self.luma.get(idx).copied().flatten()
+    }
+
+    /// The weight for chroma component `comp` (0 for Cb, 1 for Cr) at
+    /// `ref_idx`, or `None` when unweighted or out of range.
+    pub fn chroma(&self, ref_idx: i8, comp: usize) -> Option<Weight> {
+        let idx = usize::try_from(ref_idx).ok()?;
+        if comp > 1 {
+            return None;
+        }
+        self.chroma.get(idx).copied().flatten().map(|w| w[comp])
+    }
+}
+
+/// Applies `weight` to predicted samples in place.
+pub fn apply_weight(samples: &mut [u8], weight: Weight) {
+    if weight.log2_denom >= 1 {
+        let log2_denom = i32::from(weight.log2_denom);
+        let round = 1 << (log2_denom - 1);
+        for sample in samples {
+            let v = (i32::from(*sample) * weight.weight + round) >> log2_denom;
+            *sample = clip1(v + weight.offset);
+        }
+    } else {
+        for sample in samples {
+            let v = i32::from(*sample) * weight.weight;
+            *sample = clip1(v + weight.offset);
+        }
+    }
+}
 
 /// A reference picture plane, with the bounds needed for edge clamping.
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +101,26 @@ impl Plane<'_> {
 #[inline]
 fn clip1(v: i32) -> u8 {
     v.clamp(0, 255) as u8
+}
+
+/// Averages two predictions sample by sample into `a`, rounding halves up.
+/// Spec 8.4.2.3.1. Both must have the same length.
+pub fn average(a: &mut [u8], b: &[u8]) {
+    debug_assert_eq!(a.len(), b.len());
+    for (sample, &other) in a.iter_mut().zip(b.iter()) {
+        *sample = ((u16::from(*sample) + u16::from(other) + 1) >> 1) as u8;
+    }
+}
+
+/// Combines two predictions `a` (list 0) and `b` (list 1) into `a` with
+/// implicit weights: `clip((a * w0 + b * w1 + 32) >> 6)`. Spec 8.4.2.3.2.
+/// Both must have the same length.
+pub fn implicit_average(a: &mut [u8], b: &[u8], w0: i32, w1: i32) {
+    debug_assert_eq!(a.len(), b.len());
+    for (sample, &other) in a.iter_mut().zip(b.iter()) {
+        let v = (i32::from(*sample) * w0 + i32::from(other) * w1 + 32) >> 6;
+        *sample = clip1(v);
+    }
 }
 
 /// The six-tap filter `(1, -5, 20, 20, -5, 1)`, unrounded and unshifted.
@@ -560,6 +634,73 @@ mod tests {
             width: w,
             height: h,
             stride: w,
+        }
+    }
+
+    #[test]
+    fn averaging_rounds_up_at_the_half() {
+        let mut a = [0u8, 1, 2, 127, 128, 254, 255, 10];
+        let b = [0u8, 1, 3, 128, 129, 255, 255, 20];
+        average(&mut a, &b);
+        assert_eq!(a, [0, 1, 3, 128, 129, 255, 255, 15]);
+    }
+
+    #[test]
+    fn weighting_rounds_down_and_clips() {
+        let cases = [
+            (100, 1, 3, 0, 150),
+            (101, 1, 1, 0, 51),
+            (100, 6, 64, 5, 105),
+            (100, 1, -1, 127, 77),
+            (200, 1, -2, 127, 0),
+            (255, 0, 127, 127, 255),
+            (10, 0, 1, -20, 0),
+        ];
+        for (s, log2_denom, weight, offset, expected) in cases {
+            let mut samples = [s];
+            apply_weight(
+                &mut samples,
+                Weight {
+                    log2_denom,
+                    weight,
+                    offset,
+                },
+            );
+            assert_eq!(
+                samples[0], expected,
+                "s={s} log2_denom={log2_denom} weight={weight} offset={offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_weighting_applies_each_list_weight() {
+        // Distinct weights catch a swap: list 0 has w0=48 and list 1 w1=16.
+        let mut a = [100u8, 0, 255];
+        let b = [200u8, 255, 0];
+        implicit_average(&mut a, &b, 48, 16);
+        assert_eq!(a, [125, 64, 191]);
+        // The weights are 6-bit fixed point: w0=w1=32 averages.
+        let mut a = [100u8];
+        implicit_average(&mut a, &[200], 32, 32);
+        assert_eq!(a, [150]);
+    }
+
+    #[test]
+    fn a_unit_weight_in_any_denominator_leaves_samples_unchanged() {
+        for d in 0..=6u8 {
+            for value in 0..=255u8 {
+                let mut samples = [value];
+                apply_weight(
+                    &mut samples,
+                    Weight {
+                        log2_denom: d,
+                        weight: 1 << d,
+                        offset: 0,
+                    },
+                );
+                assert_eq!(samples[0], value, "value {value} at log2_denom {d}");
+            }
         }
     }
 

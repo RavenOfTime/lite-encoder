@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use lite_encoder::codec::av1::{Av1Encoder, Av1Settings};
 use lite_encoder::codec::h264::{annexb, decoder::Frontend};
-use lite_encoder::media::{Encoder, Frame, TrackId};
+use lite_encoder::media::{Decoder, Encoder, Frame, TrackId};
 
 /// Minimum acceptable encode fps at 1080p (1.0× real time at 22 fps).
 const MIN_ENCODE_FPS_1080P: f64 = 22.0;
@@ -45,6 +45,10 @@ fn decode_all(data: &[u8]) -> BenchResult {
             size = (frame.width, frame.height);
             frames.push(frame);
         }
+    }
+    for frame in decoder.flush()? {
+        size = (frame.width, frame.height);
+        frames.push(frame);
     }
     Ok((frames, size))
 }
@@ -90,6 +94,7 @@ fn settings(speed: u8, tiles: usize, low_latency: bool) -> Av1Settings {
         tiles,
         low_latency,
         threads: 0,
+        colour: lite_encoder::media::Colour::default(),
     }
 }
 

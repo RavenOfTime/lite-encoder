@@ -55,7 +55,7 @@ impl<W: Write> WebmMuxer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{Packet, TrackId, TrackKind};
+    use crate::media::{Display, Packet, TrackId, TrackKind};
 
     const CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
 
@@ -66,6 +66,7 @@ mod tests {
             kind: TrackKind::Video {
                 width: 1920,
                 height: 1080,
+                display: Display::default(),
             },
             extra_data: vec![],
         }
@@ -115,6 +116,7 @@ mod tests {
             kind: TrackKind::Video {
                 width: 640,
                 height: 480,
+                display: Display::default(),
             },
             extra_data: vec![],
         };

@@ -15,7 +15,7 @@ use std::time::Duration;
 use rav1e::config::SpeedSettings;
 use rav1e::prelude::*;
 
-use crate::media::{Codec, Encoder, Frame, Packet, TrackId};
+use crate::media::{Codec, Colour, Encoder, Frame, Packet, TrackId};
 use crate::Error;
 
 /// Number of frames between keyframes: two seconds at `fps`.
@@ -51,6 +51,8 @@ pub struct Av1Settings {
     pub low_latency: bool,
     /// Zero lets rav1e use its global Rayon pool.
     pub threads: usize,
+    /// Written into the sequence header. The samples are not converted.
+    pub colour: Colour,
 }
 
 impl Default for Av1Settings {
@@ -64,6 +66,7 @@ impl Default for Av1Settings {
             tiles: 32,
             low_latency: true,
             threads: 0,
+            colour: Colour::default(),
         }
     }
 }
@@ -95,9 +98,103 @@ impl Av1Settings {
             tiles: self.tiles,
             min_key_frame_interval: keyframe_interval,
             max_key_frame_interval: keyframe_interval,
+            pixel_range: match self.colour.full_range {
+                Some(true) => PixelRange::Full,
+                Some(false) | None => PixelRange::Limited,
+            },
+            color_description: color_description(self.colour),
             ..Default::default()
         }
     }
+}
+
+/// The colour numbers as rav1e's enums, or `None` when none is specified.
+fn color_description(colour: Colour) -> Option<ColorDescription> {
+    let description = ColorDescription {
+        color_primaries: color_primaries(colour.primaries),
+        transfer_characteristics: transfer_characteristics(colour.transfer),
+        matrix_coefficients: matrix_coefficients(colour.matrix),
+    };
+    let known = description.color_primaries != ColorPrimaries::Unspecified
+        || description.transfer_characteristics != TransferCharacteristics::Unspecified
+        || description.matrix_coefficients != MatrixCoefficients::Unspecified;
+    known.then_some(description)
+}
+
+/// H.273 colour primaries code as a rav1e enum; unknown values become
+/// `Unspecified`.
+fn color_primaries(code: u8) -> ColorPrimaries {
+    [
+        ColorPrimaries::BT709,
+        ColorPrimaries::Unspecified,
+        ColorPrimaries::BT470M,
+        ColorPrimaries::BT470BG,
+        ColorPrimaries::BT601,
+        ColorPrimaries::SMPTE240,
+        ColorPrimaries::GenericFilm,
+        ColorPrimaries::BT2020,
+        ColorPrimaries::XYZ,
+        ColorPrimaries::SMPTE431,
+        ColorPrimaries::SMPTE432,
+        ColorPrimaries::EBU3213,
+    ]
+    .into_iter()
+    .find(|value| *value as u8 == code)
+    .unwrap_or(ColorPrimaries::Unspecified)
+}
+
+/// H.273 transfer characteristics code as a rav1e enum; unknown values
+/// become `Unspecified`.
+fn transfer_characteristics(code: u8) -> TransferCharacteristics {
+    [
+        TransferCharacteristics::BT709,
+        TransferCharacteristics::Unspecified,
+        TransferCharacteristics::BT470M,
+        TransferCharacteristics::BT470BG,
+        TransferCharacteristics::BT601,
+        TransferCharacteristics::SMPTE240,
+        TransferCharacteristics::Linear,
+        TransferCharacteristics::Log100,
+        TransferCharacteristics::Log100Sqrt10,
+        TransferCharacteristics::IEC61966,
+        TransferCharacteristics::BT1361,
+        TransferCharacteristics::SRGB,
+        TransferCharacteristics::BT2020_10Bit,
+        TransferCharacteristics::BT2020_12Bit,
+        TransferCharacteristics::SMPTE2084,
+        TransferCharacteristics::SMPTE428,
+        TransferCharacteristics::HLG,
+    ]
+    .into_iter()
+    .find(|value| *value as u8 == code)
+    .unwrap_or(TransferCharacteristics::Unspecified)
+}
+
+/// H.273 matrix coefficients code as a rav1e enum. 0 is identity (RGB),
+/// which cannot be in 4:2:0, so it becomes `Unspecified`; unknown values
+/// become `Unspecified` too.
+fn matrix_coefficients(code: u8) -> MatrixCoefficients {
+    if code == 0 {
+        return MatrixCoefficients::Unspecified;
+    }
+    [
+        MatrixCoefficients::BT709,
+        MatrixCoefficients::Unspecified,
+        MatrixCoefficients::FCC,
+        MatrixCoefficients::BT470BG,
+        MatrixCoefficients::BT601,
+        MatrixCoefficients::SMPTE240,
+        MatrixCoefficients::YCgCo,
+        MatrixCoefficients::BT2020NCL,
+        MatrixCoefficients::BT2020CL,
+        MatrixCoefficients::SMPTE2085,
+        MatrixCoefficients::ChromatNCL,
+        MatrixCoefficients::ChromatCL,
+        MatrixCoefficients::ICtCp,
+    ]
+    .into_iter()
+    .find(|value| *value as u8 == code)
+    .unwrap_or(MatrixCoefficients::Unspecified)
 }
 
 impl Av1Encoder {
@@ -445,6 +542,68 @@ mod tests {
         let packets = enc.flush().unwrap();
         assert!(!packets.is_empty());
         assert_eq!(packets[0].pts, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn encoder_config_sets_colour_description_and_range() {
+        let settings = Av1Settings {
+            colour: Colour {
+                primaries: 9,
+                transfer: 18,
+                matrix: 9,
+                full_range: Some(true),
+            },
+            ..Default::default()
+        };
+        let config = settings.encoder_config(16, 16, 25, 60_000);
+        assert_eq!(config.pixel_range, PixelRange::Full);
+        let description = config.color_description.expect("colour description");
+        assert_eq!(description.color_primaries, ColorPrimaries::BT2020);
+        assert_eq!(
+            description.transfer_characteristics,
+            TransferCharacteristics::HLG
+        );
+        assert_eq!(description.matrix_coefficients, MatrixCoefficients::BT2020NCL);
+
+        // Unknown numbers become Unspecified and matrix 0 (identity) does too.
+        let settings = Av1Settings {
+            colour: Colour {
+                primaries: 3,
+                transfer: 4,
+                matrix: 0,
+                full_range: Some(false),
+            },
+            ..Default::default()
+        };
+        let config = settings.encoder_config(16, 16, 25, 60_000);
+        assert_eq!(config.pixel_range, PixelRange::Limited);
+        let description = config.color_description.expect("colour description");
+        assert_eq!(description.color_primaries, ColorPrimaries::Unspecified);
+        assert_eq!(
+            description.transfer_characteristics,
+            TransferCharacteristics::BT470M
+        );
+        assert_eq!(
+            description.matrix_coefficients,
+            MatrixCoefficients::Unspecified
+        );
+
+        // Nothing known leaves the description absent and the range limited.
+        let config = Av1Settings::default().encoder_config(16, 16, 25, 60_000);
+        assert_eq!(config.pixel_range, PixelRange::Limited);
+        assert!(config.color_description.is_none());
+
+        // A range alone still sets the range.
+        let settings = Av1Settings {
+            colour: Colour {
+                full_range: Some(true),
+                ..Colour::default()
+            },
+            ..Default::default()
+        };
+        let config = settings.encoder_config(16, 16, 25, 60_000);
+        assert_eq!(config.pixel_range, PixelRange::Full);
+        assert!(config.color_description.is_none());
     }
 
     #[test]

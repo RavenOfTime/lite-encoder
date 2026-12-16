@@ -14,8 +14,10 @@ use crate::Error;
 use std::time::Duration;
 
 use super::annexb;
+use super::output::OutputQueue;
 use super::picture::{Dpb, Picture};
 use super::picture_decode::PictureDecoder;
+use super::poc::PocState;
 use super::slice::{self, CabacSlice, PictureConfig};
 use super::state::PictureState;
 
@@ -38,11 +40,26 @@ pub struct Frontend {
     /// coded video sequence can change the picture size, and buffers from the
     /// old one are then the wrong shape rather than merely stale.
     config: Option<PictureConfig>,
+    poc_state: PocState,
+    queue: OutputQueue,
+    /// Next picture id to hand out; ids name pictures across buffer changes.
+    next_id: u32,
+    /// `frame_num` of the last reference picture, for gap detection when
+    /// the SPS allows gaps.
+    last_reference_frame_num: Option<u16>,
+    /// Test hook for exercising an output delay the stream does not declare.
+    #[cfg(test)]
+    forced_delay: Option<super::output::OutputDelay>,
 }
 
 impl Frontend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_delay(&mut self, delay: super::output::OutputDelay) {
+        self.forced_delay = Some(delay);
     }
 
     /// Registers parameter sets then returns CABAC payloads from `access_unit`.
@@ -105,6 +122,7 @@ impl Frontend {
         let config = first.info.picture;
         let nal_ref_idc = first.info.nal_ref_idc;
         let marking = first.marking.clone();
+        let order = first.order.clone();
         if slices.iter().any(|slice| slice.info.picture != config) {
             return Err(Error::Decode(
                 "access unit mixes picture configurations".into(),
@@ -126,11 +144,28 @@ impl Frontend {
                 "nal_ref_idc and dec_ref_pic_marking disagree".into(),
             ));
         }
+        if slices.iter().any(|slice| slice.order != order) {
+            return Err(Error::Decode(
+                "access unit mixes picture order information".into(),
+            ));
+        }
         if self.config != Some(config) {
             self.spare.clear();
             self.state = None;
             self.dpb = None;
+            self.poc_state = PocState::default();
+            self.last_reference_frame_num = None;
             self.config = Some(config);
+        }
+        if config.gaps_allowed
+            && frame_num_gap(
+                first.info.idr,
+                first.info.frame_num,
+                self.last_reference_frame_num,
+                config.max_frame_num,
+            )
+        {
+            return Err(Error::Decode("frame number gaps are unsupported".into()));
         }
         let dpb = self
             .dpb
@@ -141,21 +176,40 @@ impl Frontend {
             .pop()
             .unwrap_or_else(|| Picture::new(config.width_mbs, config.height_mbs));
         buffer.reset();
+        buffer.id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
         let mut state = self
             .state
             .take()
             .unwrap_or_else(|| PictureState::new(config.width_mbs, config.height_mbs));
         state.begin_picture();
 
+        let poc = self.poc_state.next(&order);
         let mut picture = PictureDecoder::with_resources(config, dpb, buffer, state);
+        picture.set_curr_poc(poc.decoding);
         for (slice_id, slice) in slices.iter().enumerate() {
             picture.decode_slice(slice, slice_id as u32)?;
         }
+        picture.picture.poc = poc.output;
         let finished = picture.finish(config.crop, pts, &marking)?;
+        if !matches!(marking, super::picture::RefMarking::None) {
+            self.last_reference_frame_num = Some(if first.info.idr {
+                0
+            } else {
+                finished
+                    .dpb
+                    .get(0)
+                    .map_or(first.info.frame_num, |picture| picture.frame_num)
+            });
+        }
         self.dpb = Some(finished.dpb);
         self.state = Some(finished.state);
         self.spare.extend(finished.recycled);
-        Ok(vec![finished.frame])
+        #[cfg(test)]
+        let delay = self.forced_delay.unwrap_or(config.delay);
+        #[cfg(not(test))]
+        let delay = config.delay;
+        self.queue.push(finished.frame, poc, delay)
     }
 
     fn put_sps(&mut self, nal: &RefNal<'_>) -> Result<(), Error> {
@@ -181,7 +235,7 @@ impl Decoder for Frontend {
     }
 
     fn flush(&mut self) -> Result<Vec<Frame>, Error> {
-        Ok(Vec::new())
+        Ok(self.queue.flush())
     }
 }
 
@@ -197,18 +251,32 @@ fn validate_sps(sps: &SeqParameterSet) -> Result<(), Error> {
     if !matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames) {
         return Err(Error::Decode("interlaced pictures are unsupported".into()));
     }
-    if sps.gaps_in_frame_num_value_allowed_flag {
-        return Err(Error::Decode("frame number gaps are unsupported".into()));
-    }
     Ok(())
+}
+
+/// Whether a non-IDR picture's `frame_num` skips past the last reference
+/// picture when the SPS allows gaps. Without the flag the stream relies on
+/// every increment being present exactly.
+fn frame_num_gap(
+    idr: bool,
+    frame_num: u16,
+    last_reference: Option<u16>,
+    max_frame_num: u32,
+) -> bool {
+    if idr {
+        return false;
+    }
+    let Some(last) = last_reference else {
+        return false;
+    };
+    let last = u32::from(last);
+    let frame_num = u32::from(frame_num);
+    frame_num != last && frame_num != (last + 1) % max_frame_num
 }
 
 fn validate_pps(pps: &PicParameterSet) -> Result<(), Error> {
     if pps.slice_groups.is_some() {
         return Err(Error::Decode("FMO slice groups are unsupported".into()));
-    }
-    if pps.weighted_pred_flag {
-        return Err(Error::Decode("weighted P prediction is unsupported".into()));
     }
     if pps.redundant_pic_cnt_present_flag {
         return Err(Error::Decode(
@@ -297,16 +365,10 @@ mod tests {
         assert!(!pps.redundant_pic_cnt_present_flag);
 
         sps.gaps_in_frame_num_value_allowed_flag = true;
-        assert!(validate_sps(&sps)
-            .unwrap_err()
-            .to_string()
-            .contains("frame number gaps"));
+        assert!(validate_sps(&sps).is_ok());
 
         pps.weighted_pred_flag = true;
-        assert!(validate_pps(&pps)
-            .unwrap_err()
-            .to_string()
-            .contains("weighted P prediction"));
+        assert!(validate_pps(&pps).is_ok());
 
         pps.weighted_pred_flag = false;
         pps.redundant_pic_cnt_present_flag = true;
@@ -314,6 +376,19 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("redundant coded pictures"));
+    }
+
+    #[test]
+    fn a_real_frame_number_gap_is_detected() {
+        assert!(!frame_num_gap(false, 5, Some(4), 16));
+        assert!(frame_num_gap(false, 6, Some(4), 16));
+        assert!(!frame_num_gap(true, 9, Some(4), 16));
+        // A non-reference picture may repeat the last reference's number.
+        assert!(!frame_num_gap(false, 4, Some(4), 16));
+        // The increment wraps modulo MaxFrameNum.
+        assert!(!frame_num_gap(false, 0, Some(15), 16));
+        assert!(frame_num_gap(false, 1, Some(15), 16));
+        assert!(!frame_num_gap(false, 3, None, 16));
     }
 
     #[test]

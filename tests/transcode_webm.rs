@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use lite_encoder::codec::av1::Av1Encoder;
 use lite_encoder::codec::h264::{annexb, decoder::Frontend};
-use lite_encoder::media::{Codec, Encoder, Track, TrackId, TrackKind};
+use lite_encoder::media::{Codec, Display, Encoder, Track, TrackId, TrackKind};
 use lite_encoder::mux::WebmMuxer;
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/tapo-1080p-cabac-8x8.h264");
@@ -30,6 +30,7 @@ fn fixture_decode_encode_muxes_a_playable_webm() {
         kind: TrackKind::Video {
             width: 1920,
             height: 1080,
+            display: Display::default(),
         },
         extra_data: encoder.extra_data(),
     };

@@ -11,7 +11,17 @@
 //! coded frame, no interlacing and no redundant slices, which reduces spec
 //! 7.4.1.2.4 to the two rules in [`starts_access_unit`].
 
-use h264_reader::nal::Nal;
+use h264_reader::nal::pps::PicParameterSet;
+use h264_reader::nal::sps::SeqParameterSet;
+use h264_reader::nal::{Nal, RefNal};
+use h264_reader::rbsp::BitRead;
+use h264_reader::Context;
+
+use crate::media::Colour;
+use crate::Error;
+
+use super::poc::{Poc, PocState};
+use super::slice::parse_order;
 
 /// Every NAL unit payload in an Annex B stream.
 ///
@@ -84,14 +94,41 @@ pub fn sps_dimensions(stream: &[u8]) -> Option<(u32, u32)> {
     })
 }
 
+/// Colour labels from the first SPS whose VUI holds them, or the default when
+/// none does.
+///
+/// `video_full_range_flag` counts even when there is no colour description.
+pub fn sps_colour(stream: &[u8]) -> Colour {
+    nal_units(stream)
+        .filter(|nal| nal.first().is_some_and(|b| b & 0x1f == 7))
+        .find_map(|nal| {
+            let rn = h264_reader::nal::RefNal::new(nal, &[], true);
+            let sps = h264_reader::nal::sps::SeqParameterSet::from_bits(rn.rbsp_bits()).ok()?;
+            let signal = sps.vui_parameters?.video_signal_type?;
+            Some(match signal.colour_description {
+                Some(desc) => Colour {
+                    primaries: desc.colour_primaries,
+                    transfer: desc.transfer_characteristics,
+                    matrix: desc.matrix_coefficients,
+                    full_range: Some(signal.video_full_range_flag),
+                },
+                None => Colour {
+                    full_range: Some(signal.video_full_range_flag),
+                    ..Colour::default()
+                },
+            })
+        })
+        .unwrap_or_default()
+}
+
 /// The frame rate declared by the stream's first SPS VUI timing info, rounded
 /// to the nearest whole frame per second.
 ///
 /// Elementary streams carry no timestamps, so this is the only rate signal in
 /// the bitstream itself. Spec 7.4.2.1.1: a progressive frame period is
 /// `2 * num_units_in_tick / time_scale` seconds, hence the factor of two.
-/// Returns `None` when the SPS has no timing info, or when it is nonsensical
-/// (a zero tick counter, or a rate that rounds to zero).
+/// Returns `None` when the SPS has no timing info, or when it does not describe
+/// a frame rate (see [`timing_frame_rate`]).
 pub fn sps_frame_rate(stream: &[u8]) -> Option<u32> {
     nal_units(stream).find_map(|nal| {
         if nal.first()? & 0x1f != 7 {
@@ -101,19 +138,25 @@ pub fn sps_frame_rate(stream: &[u8]) -> Option<u32> {
         let sps =
             h264_reader::nal::sps::SeqParameterSet::from_bits(rn.rbsp_bits()).ok()?;
         let timing = sps.vui_parameters.as_ref()?.timing_info.as_ref()?;
-        if timing.num_units_in_tick == 0 || timing.time_scale == 0 {
-            return None;
-        }
-        let fps = f64::from(timing.time_scale) / (2.0 * f64::from(timing.num_units_in_tick));
-        if !fps.is_finite() {
-            return None;
-        }
-        let rounded = fps.round();
-        if rounded < 1.0 || rounded > f64::from(u32::MAX) {
-            return None;
-        }
-        Some(rounded as u32)
+        timing_frame_rate(timing.num_units_in_tick, timing.time_scale)
     })
+}
+
+/// The highest frame rate any H.264 level allows (spec A.3.1).
+const MAX_FRAME_RATE: f64 = 300.0;
+
+/// The frame rate VUI timing stands for, or `None` when it is not one.
+///
+/// Some encoders write the clock of a variable-rate source here instead, such
+/// as 2,000,000 ticks a second. Read as a rate, that would put every picture
+/// at time zero.
+fn timing_frame_rate(num_units_in_tick: u32, time_scale: u32) -> Option<u32> {
+    let fps = f64::from(time_scale) / (2.0 * f64::from(num_units_in_tick));
+    let rounded = fps.round();
+    // A zero tick counter gives infinity or NaN, which this refuses too.
+    (1.0..=MAX_FRAME_RATE)
+        .contains(&rounded)
+        .then_some(rounded as u32)
 }
 
 /// The stream's first SPS and PPS, start codes included, as `extra_data`.
@@ -139,6 +182,136 @@ pub fn parameter_sets(stream: &[u8]) -> Vec<u8> {
         out.extend_from_slice(nal);
     }
     out
+}
+
+/// The display position of each access unit, counted from 0.
+///
+/// A stream with no B slice returns plain file order without parsing
+/// anything else, so files that copy today keep copying even when another
+/// header field is damaged. Otherwise picture order counts are derived and
+/// each sequence (split at a new sequence start) is sorted by its output
+/// order, keeping file order for equal counts.
+pub fn presentation_order(units: &[&[u8]]) -> Result<Vec<usize>, Error> {
+    let mut has_b = false;
+    for unit in units {
+        for nal in nal_units(unit) {
+            if is_b_slice(nal) == Some(true) {
+                has_b = true;
+                break;
+            }
+        }
+        if has_b {
+            break;
+        }
+    }
+    if !has_b {
+        return Ok((0..units.len()).collect());
+    }
+
+    let mut ctx = Context::default();
+    let mut state = PocState::default();
+    let mut outputs = Vec::with_capacity(units.len());
+    let mut starts = Vec::with_capacity(units.len());
+    let mut previous = Poc {
+        decoding: 0,
+        output: 0,
+        starts_sequence: false,
+    };
+
+    for (index, unit) in units.iter().enumerate() {
+        let mut first = None;
+        for nal in nal_units(unit) {
+            let kind = match nal.first() {
+                Some(header) => header & 0x1f,
+                None => continue,
+            };
+            let result = match kind {
+                7 => {
+                    let bits = RefNal::new(nal, &[], true).rbsp_bits();
+                    match SeqParameterSet::from_bits(bits) {
+                        Ok(sps) => {
+                            ctx.put_seq_param_set(sps);
+                            Ok(())
+                        }
+                        Err(e) => Err(Error::Decode(format!("invalid SPS: {e:?}"))),
+                    }
+                }
+                8 => {
+                    let bits = RefNal::new(nal, &[], true).rbsp_bits();
+                    match PicParameterSet::from_bits(&ctx, bits) {
+                        Ok(pps) => {
+                            ctx.put_pic_param_set(pps);
+                            Ok(())
+                        }
+                        Err(e) => Err(Error::Decode(format!("invalid PPS: {e:?}"))),
+                    }
+                }
+                1 | 5 => {
+                    if first.is_none() {
+                        parse_order(&ctx, nal).map(|info| {
+                            first = Some(state.next(&info));
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                let message = match error {
+                    Error::Decode(message) => message,
+                    other => other.to_string(),
+                };
+                return Err(Error::Decode(format!(
+                    "access unit {index}: {message}"
+                )));
+            }
+        }
+        let poc = match first {
+            Some(poc) => poc,
+            None => Poc {
+                decoding: previous.decoding,
+                output: previous.output,
+                starts_sequence: false,
+            },
+        };
+        outputs.push(poc.output);
+        starts.push(poc.starts_sequence);
+        previous = poc;
+    }
+
+    let boundaries = starts
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(index, &starts_sequence)| starts_sequence.then_some(index))
+        .chain(std::iter::once(units.len()));
+    let mut order = vec![0usize; units.len()];
+    let mut position = 0;
+    let mut part_start = 0;
+    for index in boundaries {
+        let mut indices: Vec<usize> = (part_start..index).collect();
+        indices.sort_by_key(|&unit| outputs[unit]);
+        for (place, unit) in indices.into_iter().enumerate() {
+            order[unit] = position + place;
+        }
+        position += index - part_start;
+        part_start = index;
+    }
+    Ok(order)
+}
+
+/// Whether `nal`'s slice header says B, or `None` for a non-slice NAL or a
+/// header that cannot be read that far.
+fn is_b_slice(nal: &[u8]) -> Option<bool> {
+    let kind = *nal.first()? & 0x1f;
+    if !matches!(kind, 1 | 5) {
+        return None;
+    }
+    let mut bits = RefNal::new(nal, &[], true).rbsp_bits();
+    bits.read_ue("first_mb_in_slice").ok()?;
+    let slice_type = bits.read_ue("slice_type").ok()?;
+    Some(matches!(slice_type, 1 | 6))
 }
 
 /// Access units, as slices of the original stream including their start codes.
@@ -197,8 +370,124 @@ fn is_vcl(nal: &[u8]) -> bool {
     matches!(nal_unit_type(nal), Some(1..=5))
 }
 
+/// Builds parameter sets for tests that need one no fixture has.
+#[cfg(test)]
+pub(crate) mod test_sps {
+    struct Bits {
+        bytes: Vec<u8>,
+        current: u8,
+        count: u8,
+    }
+
+    impl Bits {
+        fn new() -> Self {
+            Bits {
+                bytes: Vec::new(),
+                current: 0,
+                count: 0,
+            }
+        }
+
+        fn u(&mut self, value: u64, bits: u8) {
+            for shift in (0..bits).rev() {
+                self.current = (self.current << 1) | ((value >> shift) & 1) as u8;
+                self.count += 1;
+                if self.count == 8 {
+                    self.bytes.push(self.current);
+                    self.current = 0;
+                    self.count = 0;
+                }
+            }
+        }
+
+        fn ue(&mut self, value: u64) {
+            let code = value + 1;
+            let bits = 64 - code.leading_zeros() as u8;
+            for _ in 0..bits - 1 {
+                self.u(0, 1);
+            }
+            self.u(code, bits);
+        }
+
+        fn trailing(&mut self) {
+            self.u(1, 1);
+            while self.count != 0 {
+                self.u(0, 1);
+            }
+        }
+    }
+
+    fn escape(rbsp: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut zeros = 0;
+        for &b in rbsp {
+            if zeros >= 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+
+    /// `video_signal_type`: the range flag, then primaries, transfer and matrix.
+    /// `None` is an SPS with no VUI.
+    type Signal = Option<(bool, Option<(u8, u8, u8)>)>;
+
+    /// An Annex B stream holding one baseline-profile SPS.
+    pub(crate) fn sps_stream(signal: Signal) -> Vec<u8> {
+        let mut b = Bits::new();
+        b.u(66, 8); // baseline profile
+        b.u(0, 8);
+        b.u(30, 8);
+        b.ue(0); // seq_parameter_set_id
+        b.ue(0); // log2_max_frame_num_minus4
+        b.ue(0); // pic_order_cnt_type
+        b.ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        b.ue(1); // max_num_ref_frames
+        b.u(0, 1); // gaps_in_frame_num_value_allowed_flag
+        b.ue(19);
+        b.ue(17);
+        b.u(1, 1); // frame_mbs_only_flag
+        b.u(1, 1); // direct_8x8_inference_flag
+        b.u(0, 1); // frame_cropping_flag
+        match signal {
+            None => b.u(0, 1),
+            Some((full_range, colour)) => {
+                b.u(1, 1); // vui_parameters_present_flag
+                b.u(0, 1); // aspect_ratio_info_present_flag
+                b.u(0, 1); // overscan_info_present_flag
+                b.u(1, 1); // video_signal_type_present_flag
+                b.u(5, 3); // video_format
+                b.u(u64::from(full_range), 1);
+                match colour {
+                    None => b.u(0, 1),
+                    Some((p, t, m)) => {
+                        b.u(1, 1);
+                        b.u(u64::from(p), 8);
+                        b.u(u64::from(t), 8);
+                        b.u(u64::from(m), 8);
+                    }
+                }
+                b.u(0, 1); // chroma_loc_info_present_flag
+                b.u(0, 1); // timing_info_present_flag
+                b.u(0, 1); // nal_hrd_parameters_present_flag
+                b.u(0, 1); // vcl_hrd_parameters_present_flag
+                b.u(0, 1); // pic_struct_present_flag
+                b.u(0, 1); // bitstream_restriction_flag
+            }
+        }
+        b.trailing();
+        let mut out = vec![0, 0, 0, 1, 0x67];
+        out.extend_from_slice(&escape(&b.bytes));
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_sps::sps_stream;
     use super::*;
 
     /// Builds an Annex B stream from `(nal_type, four_byte_start_code)` pairs.
@@ -253,6 +542,67 @@ mod tests {
         let s = stream(&[(7, true), (5, true), (1, false), (1, true)]);
         let units = access_units(&s);
         assert_eq!(units.concat(), s);
+    }
+
+    #[test]
+    fn vui_timing_that_is_not_a_frame_rate_is_ignored() {
+        assert_eq!(timing_frame_rate(1, 50), Some(25));
+        assert_eq!(timing_frame_rate(1001, 60000), Some(30));
+        assert_eq!(timing_frame_rate(1, 600), Some(300));
+        // A clock, not a rate: seen in variable-rate files from x264.
+        assert_eq!(timing_frame_rate(1, 2_000_000), None);
+        assert_eq!(timing_frame_rate(0, 50), None);
+        assert_eq!(timing_frame_rate(0, 0), None);
+        assert_eq!(timing_frame_rate(1, 0), None);
+        assert_eq!(timing_frame_rate(100, 60), None);
+    }
+
+    #[test]
+    fn streams_without_b_slices_keep_file_order() {
+        for fixture in [
+            &include_bytes!("../../../tests/fixtures/tapo-1080p-cabac-8x8.h264")[..],
+            &include_bytes!("../../../tests/fixtures/openh264-256x128-cabac-2slice.h264")[..],
+            &include_bytes!("../../../tests/fixtures/x264-352x288-ref3-cabac.h264")[..],
+        ] {
+            let units = access_units(fixture);
+            let order = presentation_order(&units).unwrap();
+            assert_eq!(order, (0..units.len()).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn sps_colour_reads_the_vui_and_defaults_when_missing() {
+        assert_eq!(sps_colour(&[]), Colour::default());
+        assert_eq!(sps_colour(&sps_stream(None)), Colour::default());
+        assert_eq!(
+            sps_colour(&sps_stream(Some((true, None)))),
+            Colour {
+                full_range: Some(true),
+                ..Colour::default()
+            }
+        );
+        assert_eq!(
+            sps_colour(&sps_stream(Some((false, Some((1, 1, 1)))))),
+            Colour {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                full_range: Some(false),
+            }
+        );
+        assert_eq!(
+            sps_colour(&sps_stream(Some((true, Some((9, 18, 9)))))),
+            Colour {
+                primaries: 9,
+                transfer: 18,
+                matrix: 9,
+                full_range: Some(true),
+            }
+        );
+        // A damaged SPS is the default, never an error.
+        let mut truncated = sps_stream(Some((true, Some((1, 1, 1)))));
+        truncated.truncate(truncated.len() - 2);
+        assert_eq!(sps_colour(&truncated), Colour::default());
     }
 
     #[test]

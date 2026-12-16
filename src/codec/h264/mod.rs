@@ -10,6 +10,9 @@
 //! half-implemented. Refusing them outright removes a large share of the
 //! spec's complexity, because interlacing in particular infects reference
 //! handling, deblocking and motion-vector prediction everywhere it is allowed.
+//! B slices are decoded, including coded motion, direct prediction and
+//! implicit weights. Still missing are interlaced video, CAVLC, explicit B
+//! weights, long-term references and I_PCM blocks.
 //!
 //! # What we do not write ourselves
 //!
@@ -53,6 +56,7 @@ pub mod cabac_tables;
 pub mod deblock;
 pub mod deblock_tables;
 pub mod decoder;
+pub mod direct;
 #[cfg(feature = "reference-decoder")]
 pub mod differential;
 pub mod inter;
@@ -60,6 +64,8 @@ pub mod intra;
 pub mod loopfilter;
 pub mod mb;
 pub mod neighbour;
+pub mod output;
+pub mod poc;
 pub mod parallel;
 pub mod picture;
 pub mod picture_decode;

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use lite_encoder::codec::av1::Av1Settings;
 use lite_encoder::codec::h264::{annexb, decoder::Frontend};
-use lite_encoder::media::Frame;
+use lite_encoder::media::{Decoder, Frame};
 
 use rav1e::prelude::*;
 
@@ -57,6 +57,10 @@ fn decode_frames(data: &[u8]) -> Vec<Frame> {
                 break;
             }
         }
+    }
+    match decoder.flush() {
+        Ok(flushed) => frames.extend(flushed),
+        Err(error) => eprintln!("decoder flush failed: {error}"),
     }
     frames
 }
@@ -223,6 +227,7 @@ fn settings(speed: u8, tiles: usize, low_latency: bool) -> Av1Settings {
         tiles,
         low_latency,
         threads: 0,
+        colour: lite_encoder::media::Colour::default(),
     }
 }
 

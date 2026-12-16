@@ -57,7 +57,7 @@ impl<W: Write> MkvMuxer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{Packet, TrackId, TrackKind};
+    use crate::media::{Colour, Display, Packet, Rotation, TrackId, TrackKind};
 
     fn h264_track() -> Track {
         Track {
@@ -66,6 +66,7 @@ mod tests {
             kind: TrackKind::Video {
                 width: 1920,
                 height: 1080,
+                display: Display::default(),
             },
             extra_data: vec![0x00, 0x00, 0x00, 0x01, 0x67],
         }
@@ -104,6 +105,48 @@ mod tests {
         m.write_packet(&pkt(40, false)).unwrap();
         let out = drain(m);
         assert!(out.windows(4).any(|w| w == [0x1F, 0x43, 0xB6, 0x75]));
+    }
+
+    #[test]
+    fn plain_files_keep_doc_type_version_2_and_write_no_colour_or_projection() {
+        let out = drain(MkvMuxer::new(Vec::new(), vec![h264_track()]).unwrap());
+        assert!(
+            out.windows(4).any(|w| w == [0x42, 0x87, 0x81, 0x02]),
+            "DocTypeVersion 2"
+        );
+        assert!(!out.windows(2).any(|w| w == [0x55, 0xB0]), "no Colour");
+        assert!(!out.windows(2).any(|w| w == [0x76, 0x70]), "no Projection");
+    }
+
+    #[test]
+    fn projection_roll_counts_the_opposite_way_in_files() {
+        let cases = [
+            (Rotation::Clockwise90, -90.0f64),
+            (Rotation::Half, 180.0),
+            (Rotation::Clockwise270, 90.0),
+        ];
+        for (rotation, roll) in cases {
+            let mut track = h264_track();
+            if let TrackKind::Video { display, .. } = &mut track.kind {
+                *display = Display {
+                    rotation,
+                    colour: Colour::default(),
+                };
+            }
+            let mut m = MkvMuxer::new(Vec::new(), vec![track]).unwrap();
+            m.write_packet(&pkt(0, true)).unwrap();
+            let out = drain(m);
+            let mut expected = vec![0x76, 0x75, 0x88];
+            expected.extend_from_slice(&roll.to_be_bytes());
+            assert!(
+                out.windows(expected.len()).any(|w| w == expected),
+                "roll {roll} for {rotation:?}"
+            );
+            assert!(
+                out.windows(4).any(|w| w == [0x42, 0x87, 0x81, 0x04]),
+                "DocTypeVersion 4"
+            );
+        }
     }
 
     #[test]

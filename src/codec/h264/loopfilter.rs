@@ -227,11 +227,22 @@ fn edge_strengths(
 }
 
 fn edge_block(info: &MbInfo, blk: u8) -> EdgeBlock {
-    let mv = info.mv[blk as usize];
     EdgeBlock {
         intra: info.is_intra(),
         has_coeffs: info.luma_cbf(blk),
-        mv: (i32::from(mv[0]), i32::from(mv[1])),
-        ref_idx: info.ref_idx_of_block(blk),
+        mv: [
+            (
+                i32::from(info.mv[0][blk as usize][0]),
+                i32::from(info.mv[0][blk as usize][1]),
+            ),
+            (
+                i32::from(info.mv[1][blk as usize][0]),
+                i32::from(info.mv[1][blk as usize][1]),
+            ),
+        ],
+        ref_pic: [
+            info.ref_pic_of_block(0, blk),
+            info.ref_pic_of_block(1, blk),
+        ],
     }
 }

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use lite_encoder::codec::h264::{annexb, avcc};
 use lite_encoder::demux::{Demuxer, MkvDemuxer};
-use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
+use lite_encoder::media::{Codec, Display, Packet, Track, TrackId, TrackKind};
 use lite_encoder::mux::MkvMuxer;
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/openh264-256x128-cabac-2slice.h264");
@@ -114,6 +114,7 @@ fn segments_keep_audio_and_video_in_order() {
         kind: TrackKind::Video {
             width: 256,
             height: 128,
+            display: Display::default(),
         },
         extra_data: avcc::parameter_set_record(&annexb::parameter_sets(FIXTURE))
             .expect("avcC record"),

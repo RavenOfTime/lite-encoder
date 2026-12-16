@@ -14,8 +14,38 @@ pub use mkv::MkvDemuxer;
 pub use mp4::Mp4Demuxer;
 pub use ts::TsDemuxer;
 
-use crate::media::{Packet, Track};
+use crate::codec::h264::{annexb::sps_colour, avcc};
+use crate::media::{Colour, Packet, Track};
 use crate::Error;
+
+/// What kind of track a [`SkippedTrack`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkippedKind {
+    Video,
+    Audio,
+    Other,
+}
+
+/// A track the demuxer found but cannot carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedTrack {
+    pub id: u32,
+    pub kind: SkippedKind,
+    /// What it holds: the four-character code of its sample entry, such as
+    /// `ac-3`. For `mp4a`, which covers several formats, `mp3` or `mp4a.` and
+    /// the object type in hex.
+    pub format: String,
+}
+
+/// Colour labels from the SPS inside an `avcC` record.
+///
+/// A record that cannot be read gives the default here. The code that needs
+/// its parameter sets reports the fault.
+fn avcc_colour(avcc_record: &[u8]) -> Colour {
+    avcc::annexb_parameter_sets(avcc_record)
+        .map(|sets| sps_colour(&sets))
+        .unwrap_or_default()
+}
 
 /// Read compressed packets out of a container or elementary stream.
 ///
@@ -27,4 +57,9 @@ pub trait Demuxer {
 
     /// Next packet in the input, or `None` at end of stream.
     fn read_packet(&mut self) -> Result<Option<Packet>, Error>;
+
+    /// Tracks found in the input that this demuxer cannot carry.
+    fn skipped(&self) -> &[SkippedTrack] {
+        &[]
+    }
 }
