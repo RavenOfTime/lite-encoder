@@ -4,8 +4,8 @@
 //! actual instruction: what kind of prediction to run, how the macroblock is
 //! carved up, and which coefficients to expect. They are separated from the
 //! entropy decoder that produces the number because the same tables serve
-//! CABAC and, if it ever lands, CAVLC, and because a wrong entry here is far
-//! easier to find in a table test than in a decoded picture.
+//! CABAC and CAVLC, and because a wrong entry here is far easier to find in
+//! a table test than in a decoded picture.
 //!
 //! # Scope
 //!
@@ -13,10 +13,9 @@
 //! macroblocks. B direct prediction's motion derivation lives in
 //! [`super::direct`].
 //!
-//! Coded block patterns are the CABAC form throughout: four luma bits and a
-//! two-valued chroma field, exactly as coded. CAVLC would need the mapping in
-//! table 9-4 to get here, which is one more reason the CAVLC path is a
-//! separate concern rather than a flag inside this one.
+//! Coded block patterns are the expanded form throughout: four luma bits and
+//! a two-valued chroma field. CAVLC maps its coded value through table 9-4
+//! before reaching here.
 
 use super::intra::Intra16x16Mode;
 

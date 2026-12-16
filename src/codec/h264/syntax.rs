@@ -444,7 +444,16 @@ pub fn decode_coded_block_pattern(
     }
 
     // Chroma is two bins: "any coefficients at all", then "AC as well as DC".
-    let chroma_of = |mb: Option<&MbInfo>| mb.map_or(0, |m| m.cbp_chroma);
+    // A raw neighbour counts as having chroma coefficients in both bins.
+    let chroma_of = |mb: Option<&MbInfo>| {
+        mb.map_or(0, |m| {
+            if m.mb_type == MbType::IPcm {
+                2
+            } else {
+                m.cbp_chroma
+            }
+        })
+    };
     let (a, b) = (chroma_of(c.mb_a()), chroma_of(c.mb_b()));
     let inc = usize::from(a > 0) + 2 * usize::from(b > 0);
     if d.decode_decision(&mut cx[77 + inc]) == 0 {

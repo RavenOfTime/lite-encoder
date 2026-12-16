@@ -1,8 +1,8 @@
 //! H.264 front end: parameter-set lifetime plus slice hand-off.
 //!
 //! This is intentionally below `media::Decoder` for now. It owns long-lived
-//! SPS/PPS state and turns one Annex B access unit into CABAC slices; picture
-//! assembly calls it before running macroblock reconstruction.
+//! SPS/PPS state and turns one Annex B access unit into entropy-coded slices;
+//! picture assembly calls it before running macroblock reconstruction.
 
 use h264_reader::nal::pps::PicParameterSet;
 use h264_reader::nal::sps::{ChromaFormat, FrameMbsFlags, SeqParameterSet};
@@ -18,7 +18,7 @@ use super::output::OutputQueue;
 use super::picture::{Dpb, Picture};
 use super::picture_decode::PictureDecoder;
 use super::poc::PocState;
-use super::slice::{self, CabacSlice, PictureConfig};
+use super::slice::{self, PictureConfig, Slice};
 use super::state::PictureState;
 
 /// Persistent parsing state for one H.264 elementary stream.
@@ -67,7 +67,7 @@ impl Frontend {
     /// Input must use Annex B start codes. Parameter sets can arrive in this
     /// access unit or an earlier one; `Context` keeps them until replaced by a
     /// newer set with the same ID, as H.264 requires.
-    pub fn parse_access_unit(&mut self, access_unit: &[u8]) -> Result<Vec<CabacSlice>, Error> {
+    pub fn parse_access_unit(&mut self, access_unit: &[u8]) -> Result<Vec<Slice>, Error> {
         let mut slices = Vec::new();
         for bytes in annexb::nal_units(access_unit) {
             let nal = RefNal::new(bytes, &[], true);
@@ -80,7 +80,7 @@ impl Frontend {
                 UnitType::PicParameterSet => self.put_pps(&nal)?,
                 UnitType::SliceLayerWithoutPartitioningNonIdr
                 | UnitType::SliceLayerWithoutPartitioningIdr => {
-                    slices.push(slice::parse_cabac(&self.context, bytes)?);
+                    slices.push(slice::parse(&self.context, bytes)?);
                 }
                 // Data partitioning, SVC/MVC, auxiliary/depth pictures, and
                 // reserved/unspecified NAL types cannot be ignored: doing so
@@ -442,7 +442,68 @@ mod tests {
     }
 
     #[test]
-    fn cavlc_slice_is_rejected_without_reference_decoder() {
+    fn cavlc_slice_parses_and_starts_at_the_header_end() {
+        use h264_reader::rbsp::{BitRead, BitReaderError, Numeric, Primitive, self};
+
+        struct Counting<R> {
+            inner: R,
+            bits: usize,
+        }
+        impl<R: BitRead> BitRead for Counting<R> {
+            fn read_ue(&mut self, name: &'static str) -> Result<u32, BitReaderError> {
+                let mut zeros = 0u32;
+                while !self.read_bool(name)? {
+                    zeros += 1;
+                    if zeros > 31 {
+                        return Err(BitReaderError::ExpGolombTooLarge(name));
+                    }
+                }
+                if zeros == 0 {
+                    Ok(0)
+                } else {
+                    Ok((1 << zeros) - 1 + self.read::<u32>(zeros, name)?)
+                }
+            }
+            fn read_se(&mut self, name: &'static str) -> Result<i32, BitReaderError> {
+                let value = self.read_ue(name)?;
+                let sign = ((value & 1) as i32 * 2) - 1;
+                Ok(((value >> 1) as i32 + (value & 1) as i32) * sign)
+            }
+            fn read_bool(&mut self, name: &'static str) -> Result<bool, BitReaderError> {
+                let value = self.inner.read_bool(name)?;
+                self.bits += 1;
+                Ok(value)
+            }
+            fn read<U: Numeric>(
+                &mut self,
+                bit_count: u32,
+                name: &'static str,
+            ) -> Result<U, BitReaderError> {
+                let value = self.inner.read(bit_count, name)?;
+                self.bits += bit_count as usize;
+                Ok(value)
+            }
+            fn read_to<V: Primitive>(&mut self, name: &'static str) -> Result<V, BitReaderError> {
+                let value = self.inner.read_to(name)?;
+                self.bits += std::mem::size_of::<V>() * 8;
+                Ok(value)
+            }
+            fn skip(&mut self, bit_count: u32, name: &'static str) -> Result<(), BitReaderError> {
+                self.inner.skip(bit_count, name)?;
+                self.bits += bit_count as usize;
+                Ok(())
+            }
+            fn has_more_rbsp_data(&mut self, name: &'static str) -> Result<bool, BitReaderError> {
+                self.inner.has_more_rbsp_data(name)
+            }
+            fn finish_rbsp(self) -> Result<(), BitReaderError> {
+                self.inner.finish_rbsp()
+            }
+            fn finish_sei_payload(self) -> Result<(), BitReaderError> {
+                self.inner.finish_sei_payload()
+            }
+        }
+
         let (sps, mut pps) = camera_parameter_sets();
         pps.entropy_coding_mode_flag = false;
 
@@ -460,9 +521,27 @@ mod tests {
                     .is_some_and(|header| matches!(header & 0x1f, 1 | 5))
             })
             .expect("fixture VCL slice missing");
-        let error = slice::parse_cabac(&context, slice).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("CAVLC slice; CABAC decoder required"));
+        let parsed = slice::parse(&context, slice).expect("CAVLC slice should parse");
+        assert!(!parsed.info.cabac, "slice should be marked CAVLC");
+
+        let nal_header = h264_reader::nal::NalHeader::new(slice[0]).expect("header");
+        let rbsp = rbsp::decode_nal(slice).expect("rbsp");
+        let mut bits = Counting {
+            inner: rbsp::BitReader::new(&rbsp[..]),
+            bits: 0,
+        };
+        h264_reader::nal::slice::SliceHeader::from_bits(&context, &mut bits, nal_header)
+            .expect("slice header");
+        let header_end = bits.bits;
+        assert_eq!(
+            parsed.data.as_slice(),
+            &rbsp[header_end / 8..],
+            "CAVLC data should begin at the header's byte"
+        );
+        assert_eq!(
+            parsed.bit_offset as usize,
+            header_end % 8,
+            "CAVLC data should begin at the header's bit"
+        );
     }
 }

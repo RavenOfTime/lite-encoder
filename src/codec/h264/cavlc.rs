@@ -1,0 +1,1443 @@
+//! CAVLC bit reading, lookup tables and coefficient blocks, spec 9.2.
+//!
+//! CAVLC packs the same macroblock syntax as CABAC into variable-length
+//! codes at arbitrary bit positions. The tables in [`super::cavlc_tables`] are
+//! turned into direct-indexed decode tables here at compile time.
+
+use super::cavlc_tables::{
+    Code, CBP_INTER, CBP_INTRA, COEFF_TOKEN, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CHROMA_DC,
+};
+use super::entropy::Entropy;
+use super::mb::{self, BSubMbType, MbType, SubMbType};
+use super::neighbour::MbAddr;
+use super::recon::Residual;
+use super::slice::SliceKind;
+use super::state::{MbInfo, PictureState};
+use super::syntax::MbContext;
+use crate::Error;
+
+/// One entry of a direct-indexed code lookup. A length of zero is not a code.
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    pub(super) value: u16,
+    pub(super) len: u8,
+}
+
+const INVALID: Entry = Entry { value: 0, len: 0 };
+
+const fn token_lookup<const N: usize>(src: &[[Code; 4]; 17]) -> [Entry; N] {
+    let mut out = [INVALID; N];
+    let mut total = 0usize;
+    while total < 17 {
+        let mut ones = 0usize;
+        while ones < 4 {
+            let (code, len) = src[total][ones];
+            if len != 0 {
+                let mut bitlen = 0u8;
+                let mut c = code;
+                while c != 0 {
+                    c >>= 1;
+                    bitlen += 1;
+                }
+                let lz = len - bitlen;
+                let rem = len - lz - 1;
+                let value = ((total as u16) << 2) | ones as u16;
+                if rem >= 3 {
+                    let next3 = (code >> (rem - 3)) & 7;
+                    let idx = lz as usize * 8 + next3 as usize;
+                    out[idx] = Entry { value, len };
+                } else {
+                    let k = 3 - rem;
+                    let free = 1u16 << k;
+                    let base_next = (code & ((1u16 << rem) - 1)) << k;
+                    let mut i = 0u16;
+                    while i < free {
+                        let idx = lz as usize * 8 + (base_next + i) as usize;
+                        out[idx] = Entry { value, len };
+                        i += 1;
+                    }
+                }
+            }
+            ones += 1;
+        }
+        total += 1;
+    }
+    out
+}
+
+const fn chroma_token_lookup() -> [Entry; 256] {
+    let mut out = [INVALID; 256];
+    let mut total = 0usize;
+    while total < 17 {
+        let mut ones = 0usize;
+        while ones < 4 {
+            let (code, len) = COEFF_TOKEN[4][total][ones];
+            if len != 0 {
+                let value = ((total as u16) << 2) | ones as u16;
+                let shift = 8 - len as u32;
+                let free = 1u32 << shift;
+                let base = (code as u32) << shift;
+                let mut i = 0u32;
+                while i < free {
+                    out[(base + i) as usize] = Entry { value, len };
+                    i += 1;
+                }
+            }
+            ones += 1;
+        }
+        total += 1;
+    }
+    out
+}
+
+const fn total_zeros_lookup() -> [[Entry; 512]; 15] {
+    let mut out = [[INVALID; 512]; 15];
+    let mut row = 0usize;
+    while row < 15 {
+        let mut zeros = 0usize;
+        while zeros < 16 {
+            let (code, len) = TOTAL_ZEROS[row][zeros];
+            if len != 0 {
+                let shift = 9 - len as u32;
+                let free = 1u32 << shift;
+                let base = (code as u32) << shift;
+                let mut i = 0u32;
+                while i < free {
+                    out[row][(base + i) as usize] = Entry {
+                        value: zeros as u16,
+                        len,
+                    };
+                    i += 1;
+                }
+            }
+            zeros += 1;
+        }
+        row += 1;
+    }
+    out
+}
+
+const fn chroma_total_zeros_lookup() -> [[Entry; 8]; 3] {
+    let mut out = [[INVALID; 8]; 3];
+    let mut row = 0usize;
+    while row < 3 {
+        let mut zeros = 0usize;
+        while zeros < 4 {
+            let (code, len) = TOTAL_ZEROS_CHROMA_DC[row][zeros];
+            if len != 0 {
+                let shift = 3 - len as u32;
+                let free = 1u32 << shift;
+                let base = (code as u32) << shift;
+                let mut i = 0u32;
+                while i < free {
+                    out[row][(base + i) as usize] = Entry {
+                        value: zeros as u16,
+                        len,
+                    };
+                    i += 1;
+                }
+            }
+            zeros += 1;
+        }
+        row += 1;
+    }
+    out
+}
+
+const fn run_short_lookup() -> [[Entry; 8]; 6] {
+    let mut out = [[INVALID; 8]; 6];
+    let mut row = 0usize;
+    while row < 6 {
+        let mut run = 0usize;
+        while run < 15 {
+            let (code, len) = RUN_BEFORE[row][run];
+            if len != 0 {
+                let shift = 3 - len as u32;
+                let free = 1u32 << shift;
+                let base = (code as u32) << shift;
+                let mut i = 0u32;
+                while i < free {
+                    out[row][(base + i) as usize] = Entry {
+                        value: run as u16,
+                        len,
+                    };
+                    i += 1;
+                }
+            }
+            run += 1;
+        }
+        row += 1;
+    }
+    out
+}
+
+const fn run_long_lookup() -> [Entry; 2048] {
+    let mut out = [INVALID; 2048];
+    let mut run = 0usize;
+    while run < 15 {
+        let (code, len) = RUN_BEFORE[6][run];
+        if len != 0 {
+            let shift = 11 - len as u32;
+            let free = 1u32 << shift;
+            let base = (code as u32) << shift;
+            let mut i = 0u32;
+            while i < free {
+                out[(base + i) as usize] = Entry {
+                    value: run as u16,
+                    len,
+                };
+                i += 1;
+            }
+        }
+        run += 1;
+    }
+    out
+}
+
+static TOKEN_0: [Entry; 120] = token_lookup::<120>(&COEFF_TOKEN[0]);
+static TOKEN_1: [Entry; 104] = token_lookup::<104>(&COEFF_TOKEN[1]);
+static TOKEN_2: [Entry; 80] = token_lookup::<80>(&COEFF_TOKEN[2]);
+static TOKEN_CHROMA_DC: [Entry; 256] = chroma_token_lookup();
+static TOTAL_ZEROS_T: [[Entry; 512]; 15] = total_zeros_lookup();
+static TOTAL_ZEROS_CHROMA_DC_T: [[Entry; 8]; 3] = chroma_total_zeros_lookup();
+static RUN_SHORT_T: [[Entry; 8]; 6] = run_short_lookup();
+static RUN_LONG_T: [Entry; 2048] = run_long_lookup();
+
+fn invalid<T>(what: &str) -> Result<T, Error> {
+    Err(Error::Decode(format!("invalid CAVLC {what}")))
+}
+
+/// Bit reader over one CAVLC slice's data.
+///
+/// Reads past the end yield zeros. The position is the count of bits read
+/// from the start of `data`, including the slice header's initial offset.
+pub(super) struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    count: u32,
+    next_bit: usize,
+    last_one: usize,
+}
+
+impl<'a> Bits<'a> {
+    pub(super) fn new(data: &'a [u8], bit_offset: u8) -> Result<Self, Error> {
+        let start = bit_offset as usize;
+        let mut last_one = None;
+        for (index, &byte) in data.iter().enumerate().rev() {
+            if byte != 0 {
+                let within = 7 - byte.trailing_zeros() as usize;
+                last_one = Some(index * 8 + within);
+                break;
+            }
+        }
+        let last_one = last_one
+            .ok_or_else(|| Error::Decode("CAVLC slice has no stop bit".into()))?;
+        if last_one < start {
+            return Err(Error::Decode("CAVLC slice has no stop bit".into()));
+        }
+        Ok(Self {
+            data,
+            pos: start,
+            buf: 0,
+            count: 0,
+            next_bit: start,
+            last_one,
+        })
+    }
+
+    fn refill(&mut self) {
+        while self.count < 32 {
+            let total = self.data.len() * 8;
+            if self.next_bit >= total {
+                self.count += 8;
+                self.next_bit += 8;
+                continue;
+            }
+            let index = self.next_bit >> 3;
+            let shift = self.next_bit & 7;
+            let bits = 8 - shift;
+            let byte = self.data[index];
+            let chunk = u64::from(byte & ((1u16 << bits) - 1) as u8);
+            self.buf |= chunk << (64 - self.count as usize - bits);
+            self.count += bits as u32;
+            self.next_bit += bits;
+        }
+    }
+
+    /// Next `n` bits as a right-aligned number, without consuming them.
+    fn peek(&mut self, n: usize) -> u32 {
+        debug_assert!(n <= 32);
+        if n == 0 {
+            return 0;
+        }
+        if self.count < n as u32 {
+            self.refill();
+        }
+        (self.buf >> (64 - n)) as u32
+    }
+
+    pub(super) fn skip(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if self.count < n as u32 {
+            self.refill();
+        }
+        self.pos += n;
+        self.buf <<= n;
+        self.count -= n as u32;
+    }
+
+    pub(super) fn u(&mut self, n: usize) -> Result<u32, Error> {
+        if n > 32 {
+            return invalid("fixed-length field wider than 32 bits");
+        }
+        let value = self.peek(n);
+        self.skip(n);
+        Ok(value)
+    }
+
+    fn leading_zeros(&mut self, max: usize) -> Result<usize, Error> {
+        let window = self.peek(32);
+        let zeros = window.leading_zeros() as usize;
+        if zeros > max {
+            return invalid("code with too many leading zeros");
+        }
+        Ok(zeros)
+    }
+
+    pub(super) fn ue(&mut self) -> Result<u32, Error> {
+        let zeros = self.leading_zeros(31)?;
+        self.skip(zeros + 1);
+        let suffix = if zeros == 0 {
+            0u64
+        } else {
+            u64::from(self.u(zeros)?)
+        };
+        let value = ((1u64 << zeros) - 1) + suffix;
+        u32::try_from(value).map_err(|_| Error::Decode("CAVLC ue value overflows u32".into()))
+    }
+
+    pub(super) fn se(&mut self) -> Result<i32, Error> {
+        let code = i64::from(self.ue()?);
+        let value = if code % 2 == 1 {
+            (code + 1) / 2
+        } else {
+            -(code / 2)
+        };
+        i32::try_from(value).map_err(|_| Error::Decode("CAVLC se value overflows i32".into()))
+    }
+
+    /// Truncated Exp-Golomb with values 0..=max. For max 1 the single bit
+    /// is inverted, as the standard specifies.
+    pub(super) fn te(&mut self, max: u32) -> Result<u32, Error> {
+        if max == 1 {
+            return Ok(1 - self.u(1)?);
+        }
+        let value = self.ue()?;
+        if value > max {
+            return invalid("truncated Exp-Golomb value above its maximum");
+        }
+        Ok(value)
+    }
+
+    /// True while there is more slice data before the trailing stop bit.
+    pub(super) fn more_rbsp_data(&self) -> bool {
+        self.pos < self.last_one
+    }
+
+    #[cfg(test)]
+    pub(super) fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub(super) fn align_to_byte(&mut self) {
+        let remainder = self.pos % 8;
+        if remainder != 0 {
+            self.skip(8 - remainder);
+        }
+    }
+
+    pub(super) fn bytes_left(&self) -> usize {
+        self.data.len().saturating_sub(self.pos / 8)
+    }
+
+    pub(super) fn past_stop_bit(&self) -> bool {
+        self.pos > self.last_one
+    }
+
+    fn coeff_token(&mut self, nc: i32) -> Result<(u8, u8), Error> {
+        if nc < 0 {
+            let idx = self.peek(8) as usize;
+            let entry = TOKEN_CHROMA_DC[idx];
+            if entry.len == 0 {
+                return invalid("coeff_token");
+            }
+            self.skip(entry.len as usize);
+            let total = (entry.value >> 2) as u8;
+            let ones = (entry.value & 3) as u8;
+            if ones > total {
+                return invalid("coeff_token trailing ones above total coefficients");
+            }
+            return Ok((total, ones));
+        }
+        if nc >= 8 {
+            let n = self.u(6)?;
+            if n == 3 {
+                return Ok((0, 0));
+            }
+            let total = (n >> 2) + 1;
+            let ones = n & 3;
+            if ones > total {
+                return invalid("coeff_token trailing ones above total coefficients");
+            }
+            return Ok((total as u8, ones as u8));
+        }
+        let (table, max_lz): (&[Entry], usize) = match nc {
+            0..=1 => (&TOKEN_0, 14),
+            2..=3 => (&TOKEN_1, 12),
+            _ => (&TOKEN_2, 9),
+        };
+        let window = self.peek(32);
+        let lz = window.leading_zeros() as usize;
+        if lz > max_lz {
+            return invalid("coeff_token");
+        }
+        let next3 = (window >> (28 - lz)) & 7;
+        let entry = table[lz * 8 + next3 as usize];
+        if entry.len == 0 {
+            return invalid("coeff_token");
+        }
+        self.skip(entry.len as usize);
+        let total = (entry.value >> 2) as u8;
+        let ones = (entry.value & 3) as u8;
+        if ones > total {
+            return invalid("coeff_token trailing ones above total coefficients");
+        }
+        Ok((total, ones))
+    }
+
+    fn total_zeros(&mut self, total: u8, chroma_dc: bool) -> Result<u8, Error> {
+        let entry = if chroma_dc {
+            let row = (total as usize) - 1;
+            TOTAL_ZEROS_CHROMA_DC_T[row][self.peek(3) as usize]
+        } else {
+            let row = (total as usize) - 1;
+            TOTAL_ZEROS_T[row][self.peek(9) as usize]
+        };
+        if entry.len == 0 {
+            return invalid("total_zeros");
+        }
+        self.skip(entry.len as usize);
+        Ok(entry.value as u8)
+    }
+
+    fn run_before(&mut self, zeros_left: u8) -> Result<u8, Error> {
+        let entry = if zeros_left > 6 {
+            RUN_LONG_T[self.peek(11) as usize]
+        } else {
+            RUN_SHORT_T[(zeros_left as usize) - 1][self.peek(3) as usize]
+        };
+        if entry.len == 0 {
+            return invalid("run_before");
+        }
+        self.skip(entry.len as usize);
+        Ok(entry.value as u8)
+    }
+}
+
+/// Decodes one CAVLC coefficient block into `out`, in scan order.
+///
+/// `nc` is the neighbour-derived table selector, or -1 for the chroma DC
+/// block. `max` is 4, 15 or 16, the number of coefficient positions this
+/// block occupies. Returns the block's total coefficient count for the
+/// neighbours of later blocks.
+pub(super) fn decode_block(
+    bits: &mut Bits<'_>,
+    nc: i32,
+    max: usize,
+    out: &mut [i32],
+) -> Result<u8, Error> {
+    debug_assert_eq!(out.len(), max);
+    out.fill(0);
+    let chroma_dc = nc < 0;
+    let (total_u8, ones_u8) = bits.coeff_token(nc)?;
+    let total = total_u8 as usize;
+    if total > max {
+        return invalid("block with too many coefficients");
+    }
+    if total == 0 {
+        return Ok(0);
+    }
+    let ones = ones_u8 as usize;
+    if ones > total || ones > 3 {
+        return invalid("coeff_token trailing ones out of range");
+    }
+
+    let mut suffix_length: u32 = if total > 10 && ones < 3 { 1 } else { 0 };
+    let mut level = [0i32; 16];
+    for (i, slot) in level.iter_mut().enumerate().take(total) {
+        if i < ones {
+            let sign = bits.u(1)?;
+            *slot = if sign == 1 { -1 } else { 1 };
+            continue;
+        }
+        let prefix = bits.leading_zeros(25)?;
+        bits.skip(prefix + 1);
+        let mut code = (prefix.min(15) as i64) << suffix_length;
+        let size = if prefix == 14 && suffix_length == 0 {
+            4
+        } else if prefix >= 15 {
+            (prefix - 3) as u32
+        } else {
+            suffix_length
+        };
+        code += i64::from(bits.u(size as usize)?);
+        if prefix >= 15 && suffix_length == 0 {
+            code += 15;
+        }
+        if prefix >= 16 {
+            code += (1i64 << (prefix - 3)) - 4096;
+        }
+        if i == ones && ones < 3 {
+            code += 2;
+        }
+        let value = if code % 2 == 0 {
+            (code + 2) >> 1
+        } else {
+            (-code - 1) >> 1
+        };
+        *slot = value as i32;
+        if suffix_length == 0 {
+            suffix_length = 1;
+        }
+        if value.abs() > (3i64 << (suffix_length - 1)) && suffix_length < 6 {
+            suffix_length += 1;
+        }
+    }
+
+    let mut zeros_left: i32 = if total < max {
+        i32::from(bits.total_zeros(total_u8, chroma_dc)?)
+    } else {
+        0
+    };
+    if zeros_left + total as i32 > max as i32 {
+        return invalid("total_zeros above block size");
+    }
+    let mut position: i32 = zeros_left + total as i32 - 1;
+    for (i, &value) in level.iter().enumerate().take(total) {
+        if position < 0 || position as usize >= max {
+            return invalid("coefficient position outside block");
+        }
+        out[position as usize] = value;
+        let run = if zeros_left > 0 && i < total - 1 {
+            i32::from(bits.run_before(zeros_left as u8)?)
+        } else {
+            0
+        };
+        if run > zeros_left {
+            return invalid("run_before above zeros_left");
+        }
+        zeros_left -= run;
+        position -= 1 + run;
+    }
+    Ok(total_u8)
+}
+
+/// The CAVLC reader: the bit stream, the per-macroblock coefficient counts
+/// used to derive nC, and the current skip run in P and B slices.
+pub(super) struct Cavlc<'a> {
+    bits: Bits<'a>,
+    counts: Vec<[u8; 24]>,
+    run: Option<u32>,
+}
+
+impl<'a> Cavlc<'a> {
+    pub(super) fn new(bits: Bits<'a>, counts: Vec<[u8; 24]>) -> Self {
+        Self {
+            bits,
+            counts,
+            run: None,
+        }
+    }
+
+    pub(super) fn into_counts(self) -> Vec<[u8; 24]> {
+        self.counts
+    }
+
+    fn luma_nc(counts: &[[u8; 24]], state: &PictureState, addr: MbAddr, blk: u8) -> i32 {
+        let n = &state.neighbours;
+        let left = n
+            .luma_4x4_a(addr, blk)
+            .map(|b| i32::from(counts[b.mb][b.blk as usize]));
+        let above = n
+            .luma_4x4_b(addr, blk)
+            .map(|b| i32::from(counts[b.mb][b.blk as usize]));
+        match (left, above) {
+            (Some(left), Some(above)) => (left + above + 1) >> 1,
+            (Some(value), None) | (None, Some(value)) => value,
+            (None, None) => 0,
+        }
+    }
+
+    fn chroma_nc(
+        counts: &[[u8; 24]],
+        state: &PictureState,
+        addr: MbAddr,
+        comp: usize,
+        blk: u8,
+    ) -> i32 {
+        let offset = 16 + comp * 4;
+        let n = &state.neighbours;
+        let left = n
+            .chroma_4x4_neighbour(addr, blk, -1, 0)
+            .map(|b| i32::from(counts[b.mb][offset + b.blk as usize]));
+        let above = n
+            .chroma_4x4_neighbour(addr, blk, 0, -1)
+            .map(|b| i32::from(counts[b.mb][offset + b.blk as usize]));
+        match (left, above) {
+            (Some(left), Some(above)) => (left + above + 1) >> 1,
+            (Some(value), None) | (None, Some(value)) => value,
+            (None, None) => 0,
+        }
+    }
+}
+
+impl Entropy for Cavlc<'_> {
+    fn skipped(&mut self, c: &MbContext<'_>, _b_slice: bool) -> Result<bool, Error> {
+        let run = match self.run.take() {
+            Some(run) => run,
+            None => self.bits.ue()?,
+        };
+        if run == 0 {
+            return Ok(false);
+        }
+        // A run that has reached 0 is kept: the next macroblock is coded,
+        // and no new run is read before it.
+        self.run = Some(run - 1);
+        self.counts[c.addr] = [0; 24];
+        Ok(true)
+    }
+
+    fn mb_type(&mut self, _c: &MbContext<'_>, kind: SliceKind) -> Result<MbType, Error> {
+        let value = self.bits.ue()?;
+        let ty = match kind {
+            SliceKind::I => mb::mb_type(mb::SliceKind::I, value),
+            SliceKind::P => mb::mb_type(mb::SliceKind::P, value),
+            SliceKind::B => mb::b_mb_type(value),
+        };
+        ty.ok_or_else(|| Error::Decode(format!("invalid CAVLC macroblock type {value}")))
+    }
+
+    fn sub_mb_type(&mut self) -> Result<SubMbType, Error> {
+        let value = self.bits.ue()?;
+        mb::sub_mb_type(value)
+            .ok_or_else(|| Error::Decode(format!("invalid CAVLC sub macroblock type {value}")))
+    }
+
+    fn b_sub_mb_type(&mut self) -> Result<BSubMbType, Error> {
+        let value = self.bits.ue()?;
+        mb::b_sub_mb_type(value).ok_or_else(|| {
+            Error::Decode(format!("invalid CAVLC B sub macroblock type {value}"))
+        })
+    }
+
+    fn transform_size_8x8(&mut self, _c: &MbContext<'_>) -> Result<bool, Error> {
+        Ok(self.bits.u(1)? == 1)
+    }
+
+    fn intra_pred_mode(&mut self, predicted: u8) -> Result<u8, Error> {
+        if self.bits.u(1)? == 1 {
+            return Ok(predicted);
+        }
+        let mode = self.bits.u(3)? as u8;
+        Ok(mode + u8::from(mode >= predicted))
+    }
+
+    fn intra_chroma_pred_mode(&mut self, _c: &MbContext<'_>) -> Result<u8, Error> {
+        let mode = self.bits.ue()?;
+        if mode > 3 {
+            return Err(Error::Decode(format!(
+                "CAVLC intra_chroma_pred_mode {mode} is outside 0..=3"
+            )));
+        }
+        Ok(mode as u8)
+    }
+
+    fn coded_block_pattern(&mut self, c: &MbContext<'_>) -> Result<(u8, u8), Error> {
+        let value = self.bits.ue()?;
+        if value >= 48 {
+            return Err(Error::Decode(format!(
+                "CAVLC coded_block_pattern {value} is outside 0..=47"
+            )));
+        }
+        let table = if c.cur.mb_type == MbType::IntraNxN {
+            &CBP_INTRA
+        } else {
+            &CBP_INTER
+        };
+        let packed = table[value as usize];
+        Ok((packed & 15, packed >> 4))
+    }
+
+    fn mb_qp_delta(&mut self, _previous_was_nonzero: bool) -> Result<i32, Error> {
+        let delta = self.bits.se()?;
+        if !(-26..=25).contains(&delta) {
+            return Err(Error::Decode(format!(
+                "CAVLC mb_qp_delta {delta} is outside -26..=25"
+            )));
+        }
+        Ok(delta)
+    }
+
+    fn ref_idx(
+        &mut self,
+        _c: &MbContext<'_>,
+        _list: usize,
+        _blk: u8,
+        active: usize,
+    ) -> Result<i8, Error> {
+        let index = match active {
+            0 | 1 => 0,
+            2 => self.bits.te(1)? as usize,
+            _ => {
+                let value = self.bits.ue()? as usize;
+                if value >= active {
+                    return Err(Error::Decode(format!(
+                        "CAVLC ref_idx {value} is outside {active} active references"
+                    )));
+                }
+                value
+            }
+        };
+        Ok(index as i8)
+    }
+
+    fn mvd(&mut self, _c: &MbContext<'_>, _list: usize, _blk: u8) -> Result<[i16; 2], Error> {
+        let x = self.bits.se()?;
+        let y = self.bits.se()?;
+        let x = i16::try_from(x)
+            .map_err(|_| Error::Decode(format!("CAVLC mvd {x} does not fit i16")))?;
+        let y = i16::try_from(y)
+            .map_err(|_| Error::Decode(format!("CAVLC mvd {y} does not fit i16")))?;
+        Ok([x, y])
+    }
+
+    fn residual(
+        &mut self,
+        state: &PictureState,
+        addr: MbAddr,
+        info: &mut MbInfo,
+        _constrained: bool,
+        out: &mut Residual,
+    ) -> Result<(), Error> {
+        self.counts[addr] = [0; 24];
+        let intra16 = matches!(info.mb_type, MbType::Intra16x16 { .. });
+        if intra16 {
+            let nc = Self::luma_nc(&self.counts, state, addr, 0);
+            let total = decode_block(&mut self.bits, nc, 16, &mut out.luma_dc)?;
+            info.cbf_luma_dc = total > 0;
+        }
+        if info.transform_8x8 {
+            for blk in 0..4u8 {
+                if info.cbp_luma >> blk & 1 == 0 {
+                    continue;
+                }
+                out.luma_8x8[blk as usize] = [0; 64];
+                let mut any = false;
+                for k in 0..4u8 {
+                    let luma_blk = blk * 4 + k;
+                    let nc = Self::luma_nc(&self.counts, state, addr, luma_blk);
+                    let mut levels = [0i32; 16];
+                    let total = decode_block(&mut self.bits, nc, 16, &mut levels)?;
+                    self.counts[addr][luma_blk as usize] = total;
+                    any |= total > 0;
+                    for (i, &value) in levels.iter().enumerate() {
+                        out.luma_8x8[blk as usize][4 * i + k as usize] = value;
+                    }
+                }
+                if any {
+                    for block in blk * 4..blk * 4 + 4 {
+                        info.set_luma_cbf(block, true);
+                    }
+                }
+            }
+        } else {
+            for group in 0..4u8 {
+                if info.cbp_luma >> group & 1 == 0 {
+                    continue;
+                }
+                for within in 0..4u8 {
+                    let blk = group * 4 + within;
+                    let nc = Self::luma_nc(&self.counts, state, addr, blk);
+                    let total = if intra16 {
+                        // Reconstruction fills position 0 from the DC block.
+                        let ac = &mut out.luma[blk as usize][1..];
+                        decode_block(&mut self.bits, nc, 15, ac)?
+                    } else {
+                        decode_block(
+                            &mut self.bits,
+                            nc,
+                            16,
+                            &mut out.luma[blk as usize],
+                        )?
+                    };
+                    self.counts[addr][blk as usize] = total;
+                    if total > 0 {
+                        info.set_luma_cbf(blk, true);
+                    }
+                }
+            }
+        }
+        if info.cbp_chroma != 0 {
+            for comp in 0..2 {
+                let total =
+                    decode_block(&mut self.bits, -1, 4, &mut out.chroma_dc[comp])?;
+                info.cbf_chroma_dc[comp] = total > 0;
+            }
+        }
+        if info.cbp_chroma == 2 {
+            for comp in 0..2 {
+                for blk in 0..4u8 {
+                    let nc = Self::chroma_nc(&self.counts, state, addr, comp, blk);
+                    let ac = &mut out.chroma[comp][blk as usize][1..];
+                    let total = decode_block(&mut self.bits, nc, 15, ac)?;
+                    self.counts[addr][16 + comp * 4 + blk as usize] = total;
+                    if total > 0 {
+                        info.set_chroma_cbf(comp, blk, true);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn slice_ends(&mut self) -> Result<bool, Error> {
+        if self.bits.past_stop_bit() {
+            return Err(Error::Decode(
+                "CAVLC slice data ran past its stop bit".into(),
+            ));
+        }
+        if self.run.is_some_and(|run| run > 0) {
+            return Ok(false);
+        }
+        Ok(!self.bits.more_rbsp_data())
+    }
+
+    fn finish(&self) -> Result<(), Error> {
+        if self.run.is_some_and(|run| run > 0) {
+            return Err(Error::Decode(
+                "CAVLC skip run runs past the end of the picture".into(),
+            ));
+        }
+        if self.bits.past_stop_bit() {
+            return Err(Error::Decode(
+                "CAVLC slice data ran past its stop bit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn raw_block(&mut self, addr: MbAddr) -> Result<[u8; 384], Error> {
+        self.bits.align_to_byte();
+        if self.bits.bytes_left() < 384 {
+            return Err(Error::Decode(
+                "CAVLC I_PCM block has fewer than 384 bytes left".into(),
+            ));
+        }
+        let mut raw = [0u8; 384];
+        for byte in &mut raw {
+            *byte = self.bits.u(8)? as u8;
+        }
+        self.counts[addr] = [16; 24];
+        Ok(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sum_space(codes: &[Code]) -> u64 {
+        codes
+            .iter()
+            .filter(|&&(_, len)| len != 0)
+            .map(|&(_, len)| 65536u64 >> len)
+            .sum()
+    }
+
+    fn assert_prefix_free(codes: &[Code], name: &str) {
+        let valid: Vec<Code> = codes.iter().copied().filter(|&(_, l)| l != 0).collect();
+        for (i, &(a, la)) in valid.iter().enumerate() {
+            for (j, &(b, lb)) in valid.iter().enumerate() {
+                if i == j || la > lb {
+                    continue;
+                }
+                let prefix_b = if lb == la { b } else { b >> (lb - la) };
+                assert!(
+                    prefix_b != a,
+                    "{name}: code {a}/{la} starts code {b}/{lb}"
+                );
+            }
+        }
+    }
+
+    /// Every code in every table is checked for prefix-freeness and for the
+    /// fraction of the code space it uses.
+    #[test]
+    fn tables_are_prefix_free_and_use_the_expected_code_space() {
+        let mut all: Vec<Vec<Code>> = Vec::new();
+        for (t, table) in COEFF_TOKEN.iter().enumerate() {
+            let codes: Vec<Code> = table.iter().flatten().copied().collect();
+            all.push(codes);
+            let expected = [65534, 65528, 65472, 63488, 65536][t];
+            assert_eq!(sum_space(&all[t]), expected, "coeff_token table {t}");
+        }
+        for (row, entries) in TOTAL_ZEROS.iter().enumerate() {
+            let codes: Vec<Code> = entries.to_vec();
+            let expected = if row == 0 { 65408 } else { 65536 };
+            assert_eq!(sum_space(&codes), expected, "total_zeros row {row}");
+            all.push(codes);
+        }
+        for (row, entries) in TOTAL_ZEROS_CHROMA_DC.iter().enumerate() {
+            let codes: Vec<Code> = entries.to_vec();
+            assert_eq!(
+                sum_space(&codes),
+                65536,
+                "chroma DC total_zeros row {row}"
+            );
+            all.push(codes);
+        }
+        for (row, entries) in RUN_BEFORE.iter().enumerate() {
+            let codes: Vec<Code> = entries.to_vec();
+            let expected = if row == 6 { 65504 } else { 65536 };
+            assert_eq!(sum_space(&codes), expected, "run_before row {row}");
+            all.push(codes);
+        }
+        for (i, codes) in all.iter().enumerate() {
+            assert_prefix_free(codes, &format!("table {i}"));
+        }
+    }
+
+    #[test]
+    fn coded_block_pattern_tables_hold_each_value_once() {
+        let mut seen = [false; 48];
+        for &value in &super::super::cavlc_tables::CBP_INTRA {
+            let value = value as usize;
+            assert!(value < 48 && !seen[value], "I_NxN pattern {value}");
+            seen[value] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+        let mut seen = [false; 48];
+        for &value in &super::super::cavlc_tables::CBP_INTER {
+            let value = value as usize;
+            assert!(value < 48 && !seen[value], "inter pattern {value}");
+            seen[value] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+
+    // Small test-only bit writer.
+    #[derive(Default)]
+    struct Writer {
+        bits: Vec<u8>,
+    }
+
+    impl Writer {
+        fn put(&mut self, value: u32, len: usize) {
+            for i in (0..len).rev() {
+                self.bits.push(((value >> i) & 1) as u8);
+            }
+        }
+
+        fn code(&mut self, code: Code) {
+            self.put(u32::from(code.0), code.1 as usize);
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            let mut bits = self.bits.clone();
+            bits.push(1);
+            while !bits.len().is_multiple_of(8) {
+                bits.push(0);
+            }
+            bits.chunks(8)
+                .map(|chunk| {
+                    chunk.iter().fold(0u8, |acc, &bit| (acc << 1) | bit)
+                })
+                .collect()
+        }
+    }
+
+    fn bits_of(text: &str) -> Vec<u8> {
+        let mut bits: Vec<u8> = text.bytes().map(|b| b - b'0').collect();
+        while !bits.len().is_multiple_of(8) {
+            bits.push(0);
+        }
+        bits.chunks(8)
+            .map(|chunk| {
+                chunk.iter().fold(0u8, |acc, &bit| (acc << 1) | bit)
+            })
+            .collect()
+    }
+
+    fn decode_block_bits(text: &str, nc: i32, max: usize) -> Result<(Vec<i32>, u8), Error> {
+        let data = bits_of(text);
+        let mut bits = Bits::new(&data, 0)?;
+        let mut out = vec![0; max];
+        let total = decode_block(&mut bits, nc, max, &mut out)?;
+        Ok((out, total))
+    }
+
+    /// Every code in every table is found by the lookup with its right length.
+    #[test]
+    fn every_code_is_found_by_its_lookup() {
+        // coeff_token tables 0..4.
+        for (t, table) in COEFF_TOKEN.iter().enumerate() {
+            for (total, row) in table.iter().enumerate() {
+                for (ones, &(code, len)) in row.iter().enumerate() {
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut writer = Writer::default();
+                    writer.put(u32::from(code), len as usize);
+                    let data = writer.bytes();
+                    let mut bits = Bits::new(&data, 0).unwrap();
+                    let nc = match t {
+                        0 => 0,
+                        1 => 2,
+                        2 => 4,
+                        3 => 8,
+                        _ => -1,
+                    };
+                    let (got_total, got_ones) = bits.coeff_token(nc).unwrap();
+                    assert_eq!(
+                        (got_total as usize, got_ones as usize),
+                        (total, ones),
+                        "coeff_token table {t} code {code}/{len}"
+                    );
+                    assert_eq!(bits.position(), len as usize, "table {t} length");
+                }
+            }
+        }
+        for (row, entries) in TOTAL_ZEROS.iter().enumerate() {
+            for (zeros, &(code, len)) in entries.iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let mut writer = Writer::default();
+                writer.put(u32::from(code), len as usize);
+                let data = writer.bytes();
+                let mut bits = Bits::new(&data, 0).unwrap();
+                let got = bits.total_zeros((row + 1) as u8, false).unwrap();
+                assert_eq!(got as usize, zeros, "total_zeros row {row}");
+                assert_eq!(bits.position(), len as usize, "total_zeros length");
+            }
+        }
+        for (row, entries) in TOTAL_ZEROS_CHROMA_DC.iter().enumerate() {
+            for (zeros, &(code, len)) in entries.iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let mut writer = Writer::default();
+                writer.put(u32::from(code), len as usize);
+                let data = writer.bytes();
+                let mut bits = Bits::new(&data, 0).unwrap();
+                let got = bits.total_zeros((row + 1) as u8, true).unwrap();
+                assert_eq!(got as usize, zeros, "chroma total_zeros row {row}");
+                assert_eq!(
+                    bits.position(),
+                    len as usize,
+                    "chroma total_zeros length"
+                );
+            }
+        }
+        for (row, entries) in RUN_BEFORE.iter().enumerate() {
+            for (run, &(code, len)) in entries.iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let mut writer = Writer::default();
+                writer.put(u32::from(code), len as usize);
+                let data = writer.bytes();
+                let mut bits = Bits::new(&data, 0).unwrap();
+                let zeros_left = if row == 6 { 7 } else { (row + 1) as u8 };
+                let got = bits.run_before(zeros_left).unwrap();
+                assert_eq!(got as usize, run, "run_before row {row}");
+                assert_eq!(bits.position(), len as usize, "run_before length");
+            }
+        }
+    }
+
+    /// A bit pattern that no code matches is an error, never a wrong block.
+    #[test]
+    fn a_pattern_that_is_no_code_is_an_error() {
+        // coeff_token tables 0, 1 and 2: one leading zero past the maximum.
+        for (nc, zeros) in [(0, 15), (2, 13), (4, 10)] {
+            let text = format!("{}1", "0".repeat(zeros));
+            let data = bits_of(&text);
+            let mut bits = Bits::new(&data, 0).unwrap();
+            assert!(bits.coeff_token(nc).is_err(), "coeff_token nc {nc}");
+        }
+        // coeff_token table 3: 000010 has trailing ones above total.
+        let data = bits_of("000010");
+        let mut bits = Bits::new(&data, 0).unwrap();
+        assert!(bits.coeff_token(8).is_err());
+        // total_zeros row 0 leaves 000000000 unused.
+        let data = [0u8, 0, 0, 0x01];
+        let mut bits = Bits::new(&data, 0).unwrap();
+        assert!(bits.total_zeros(1, false).is_err());
+        // run_before row 6 leaves 00000000000 unused.
+        let data = [0u8, 0, 0, 0x01];
+        let mut bits = Bits::new(&data, 0).unwrap();
+        assert!(bits.run_before(7).is_err());
+    }
+
+    /// The worked examples from the brief, all with nC 0 and max 16.
+    #[test]
+    fn worked_examples_decode_to_their_coefficients() {
+        let check = |bits: &str, expected: &[i32]| {
+            let (out, total) = decode_block_bits(bits, 0, 16).unwrap();
+            let mut padded = expected.to_vec();
+            padded.resize(16, 0);
+            assert_eq!(out, padded, "bits {bits}, total {total}");
+            assert_eq!(total as usize, expected.iter().filter(|&&v| v != 0).count());
+        };
+        check("000010001110010111101101", &[0, 3, 0, 1, -1, -1, 0, 1]);
+        check(
+            "000000011010001001000010111001100",
+            &[-2, 4, 3, -3, 0, 0, -1],
+        );
+        check(
+            "0001110001110010",
+            &[0, 0, 0, 1, 0, 1, 0, 0, 0, -1],
+        );
+    }
+
+    /// Single coefficients exercise every level prefix shape.
+    #[test]
+    fn single_coefficients_decode_to_their_levels() {
+        let cases: &[(usize, &str, i32)] = &[
+            (0, "", 2),
+            (13, "", -8),
+            (14, "0000", 9),
+            (14, "1111", -16),
+            (15, "000000000000", 17),
+            (15, "111111111111", -2064),
+            (16, "0000000000000", 2065),
+            (17, "00000000000000", 6161),
+        ];
+        for &(prefix, suffix, want) in cases {
+            let text = format!(
+                "000101{}{}{}1",
+                "0".repeat(prefix),
+                "1",
+                suffix
+            );
+            let (out, total) = decode_block_bits(&text, 0, 16).unwrap();
+            assert_eq!(total, 1, "prefix {prefix} suffix {suffix}");
+            assert_eq!(out[0], want, "prefix {prefix} suffix {suffix}");
+            assert!(out[1..].iter().all(|&v| v == 0));
+        }
+    }
+
+    /// The `I_16x16` DC block uses the nC of block 0 but its own count is
+    /// not stored; block 0's count is its AC count, which is zero when the
+    /// coded block pattern leaves AC blocks out.
+    #[test]
+    fn intra_16x16_dc_count_is_not_stored_as_block_zero() {
+        use super::super::entropy::Entropy;
+        use super::super::intra::Intra16x16Mode;
+        use super::super::state::{MbInfo, PictureState};
+
+        let state = PictureState::new(2, 2);
+        let mut info = MbInfo::new(
+            MbType::Intra16x16 {
+                mode: Intra16x16Mode::Dc,
+                cbp_luma: 0,
+                cbp_chroma: 0,
+            },
+            26,
+        );
+        // One DC coefficient of level 2, no zeros, nC 0.
+        let data = bits_of("00010111");
+        let bits = Bits::new(&data, 0).unwrap();
+        let mut cavlc = Cavlc::new(bits, vec![[0u8; 24]; 4]);
+        let mut out = Residual::default();
+        cavlc
+            .residual(&state, 0, &mut info, false, &mut out)
+            .unwrap();
+        assert!(info.cbf_luma_dc);
+        assert_eq!(out.luma_dc[0], 2);
+        let counts = cavlc.into_counts();
+        assert_eq!(counts[0], [0; 24]);
+    }
+
+    /// A coded block pattern bit only says that four coefficient blocks
+    /// follow. When all four are empty the 8x8 block has no coefficients, and
+    /// the deblocking filter must not treat it as if it had.
+    #[test]
+    fn an_empty_8x8_block_is_not_marked_as_coded() {
+        let state = PictureState::new(2, 2);
+        let mut info = MbInfo::new(MbType::Inter(mb::Partitioning::P16x16), 26);
+        info.transform_8x8 = true;
+        info.cbp_luma = 0b0011;
+        // Four empty blocks, then one coefficient of level 2 and three empty
+        // blocks, whose nC is 0 or 1 and so use the same table.
+        let data = bits_of("1111000101111111");
+        let mut cavlc = Cavlc::new(Bits::new(&data, 0).unwrap(), vec![[0u8; 24]; 4]);
+        let mut out = Residual::default();
+        cavlc
+            .residual(&state, 0, &mut info, false, &mut out)
+            .unwrap();
+        for blk in 0..16 {
+            assert_eq!(info.luma_cbf(blk), (4..8).contains(&blk), "block {blk}");
+        }
+        assert_eq!(out.luma_8x8[0], [0; 64]);
+        assert_eq!(out.luma_8x8[1][0], 2);
+    }
+
+    /// Reads past the end give zeros, so running out of data has to be
+    /// noticed by position.
+    #[test]
+    fn running_past_the_stop_bit_is_an_error() {
+        let new = |data| Cavlc::new(Bits::new(data, 0).unwrap(), vec![[0u8; 24]; 1]);
+        // Seven bits of data, then the stop bit.
+        let mut cavlc = new(&[0x01]);
+        cavlc.bits.skip(7);
+        assert!(cavlc.slice_ends().unwrap());
+        assert!(cavlc.finish().is_ok());
+        cavlc.bits.skip(1);
+        assert!(cavlc.slice_ends().is_err());
+        assert!(cavlc.finish().is_err());
+
+        // A raw block needs all of its 384 bytes.
+        assert!(new(&[0xff; 383]).raw_block(0).is_err());
+        assert_eq!(new(&[0xff; 385]).raw_block(0).unwrap(), [0xff; 384]);
+    }
+
+    // -- Random block round trips ----------------------------------------
+
+    fn token_code(table: i32, total: u8, ones: u8) -> Code {
+        if table < 0 {
+            COEFF_TOKEN[4][total as usize][ones as usize]
+        } else {
+            COEFF_TOKEN[table as usize][total as usize][ones as usize]
+        }
+    }
+
+    fn write_token(writer: &mut Writer, nc: i32, total: u8, ones: u8) {
+        if nc >= 8 {
+            let n = if total == 0 {
+                3u32
+            } else {
+                (u32::from(total - 1) << 2) | u32::from(ones)
+            };
+            writer.put(n, 6);
+            return;
+        }
+        let table = match nc {
+            -1 => -1,
+            0 | 1 => 0,
+            2 | 3 => 1,
+            _ => 2,
+        };
+        let code = token_code(table, total, ones);
+        assert!(code.1 != 0, "no token code for table {table} {total}/{ones}");
+        writer.code(code);
+    }
+
+    fn write_total_zeros(writer: &mut Writer, total: u8, zeros: u8, chroma_dc: bool) {
+        let code = if chroma_dc {
+            TOTAL_ZEROS_CHROMA_DC[total as usize - 1][zeros as usize]
+        } else {
+            TOTAL_ZEROS[total as usize - 1][zeros as usize]
+        };
+        assert!(code.1 != 0, "no total_zeros code {total}/{zeros}");
+        writer.code(code);
+    }
+
+    fn write_run_before(writer: &mut Writer, zeros_left: u8, run: u8) {
+        let row = if zeros_left > 6 {
+            6
+        } else {
+            zeros_left as usize - 1
+        };
+        let code = RUN_BEFORE[row][run as usize];
+        assert!(code.1 != 0, "no run_before code {zeros_left}/{run}");
+        writer.code(code);
+    }
+
+    fn write_level(
+        writer: &mut Writer,
+        level: i32,
+        suffix_length: &mut u32,
+        i: usize,
+        ones: usize,
+    ) {
+        let l = i64::from(level);
+        let mut code = if l > 0 { 2 * l - 2 } else { -2 * l - 1 };
+        if i == ones && ones < 3 {
+            code -= 2;
+        }
+        let sl = *suffix_length;
+        if code < (14i64 << sl) {
+            let p = (code >> sl) as u32;
+            let suffix = (code & ((1i64 << sl) - 1)) as u32;
+            writer.put(0, p as usize);
+            writer.put(1, 1);
+            writer.put(suffix, sl as usize);
+        } else if sl == 0 && code < 30 {
+            writer.put(0, 14);
+            writer.put(1, 1);
+            writer.put((code - 14) as u32, 4);
+        } else if sl > 0 && code < (15i64 << sl) {
+            writer.put(0, 14);
+            writer.put(1, 1);
+            writer.put((code - (14i64 << sl)) as u32, sl as usize);
+        } else {
+            let mut p = 15u32;
+            loop {
+                let base = (15i64 << sl)
+                    + if sl == 0 { 15 } else { 0 }
+                    + if p >= 16 {
+                        (1i64 << (p - 3)) - 4096
+                    } else {
+                        0
+                    };
+                let size = p - 3;
+                if code < base + (1i64 << size) {
+                    let suffix = (code - base) as u32;
+                    writer.put(0, p as usize);
+                    writer.put(1, 1);
+                    writer.put(suffix, size as usize);
+                    break;
+                }
+                p += 1;
+            }
+        }
+        if *suffix_length == 0 {
+            *suffix_length = 1;
+        }
+        if l.abs() > (3i64 << (*suffix_length - 1)) && *suffix_length < 6 {
+            *suffix_length += 1;
+        }
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn range(&mut self, lo: u64, hi: u64) -> u64 {
+            lo + self.next() % (hi - lo + 1)
+        }
+    }
+
+    /// Random blocks of every total, ones, max and nC table written and read
+    /// back, checking the coefficient positions and the returned total.
+    #[test]
+    fn random_blocks_round_trip() {
+        let mut rng = Lcg(0x5eed_1234_abcd_ef01);
+        let ncs: &[i32] = &[-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 31];
+        for round in 0..2000 {
+            let (nc, max) = match round % 3 {
+                0 => (-1, 4),
+                1 => (ncs[1 + (round % (ncs.len() - 1))], 15),
+                _ => (ncs[1 + (round % (ncs.len() - 1))], 16),
+            };
+            let total = rng.range(0, max as u64) as u8;
+            let ones_limit = u64::from(total).min(3);
+            let ones = rng.range(0, ones_limit) as u8;
+            let zeros_total = if total as usize == max {
+                0
+            } else {
+                rng.range(0, (max - total as usize) as u64) as u8
+            };
+
+            let mut levels = vec![0i32; total as usize];
+            for (i, level) in levels.iter_mut().enumerate() {
+                let magnitude = if i < ones as usize {
+                    1
+                } else if i == ones as usize && ones < 3 {
+                    rng.range(2, 2000) as i32
+                } else {
+                    rng.range(1, 2000) as i32
+                };
+                let sign = if rng.next() & 1 == 0 { 1 } else { -1 };
+                *level = magnitude * sign;
+            }
+
+            // Split zeros_total into runs between coefficients, leaving the
+            // rest as low-frequency zeros before the first coefficient.
+            let run_count = total.saturating_sub(1) as usize;
+            let mut runs = vec![0u8; run_count];
+            let mut zeros_left = zeros_total;
+            for (i, slot) in runs.iter_mut().enumerate() {
+                if zeros_left > 0 && i < run_count - 1 {
+                    let value = rng.range(0, u64::from(zeros_left)) as u8;
+                    *slot = value;
+                    zeros_left -= value;
+                } else if zeros_left > 0 && i == run_count - 1 {
+                    *slot = zeros_left;
+                    zeros_left = 0;
+                }
+            }
+
+            let mut writer = Writer::default();
+            write_token(&mut writer, nc, total, ones);
+            if total > 0 {
+                let mut suffix_length: u32 = if total > 10 && ones < 3 { 1 } else { 0 };
+                for (i, level) in levels.iter().copied().enumerate() {
+                    if i < ones as usize {
+                        writer.put(u32::from(level < 0), 1);
+                    } else {
+                        write_level(&mut writer, level, &mut suffix_length, i, ones as usize);
+                    }
+                }
+                let chroma_dc = nc < 0;
+                if (total as usize) < max {
+                    write_total_zeros(&mut writer, total, zeros_total, chroma_dc);
+                }
+                let mut remaining = zeros_total;
+                for &run in &runs {
+                    if remaining > 0 {
+                        write_run_before(&mut writer, remaining, run);
+                        remaining -= run;
+                    }
+                }
+            }
+
+            let data = writer.bytes();
+            let mut bits = Bits::new(&data, 0).unwrap();
+            let mut out = vec![0; max];
+            let got_total = decode_block(&mut bits, nc, max, &mut out).unwrap();
+            assert_eq!(got_total, total, "round {round} nc {nc} max {max}");
+
+            let mut expected = vec![0i32; max];
+            if total > 0 {
+                let mut remaining = zeros_total as i32;
+                let mut position =
+                    remaining + total as i32 - 1;
+                if position >= max as i32 {
+                    // Writer should never produce this.
+                    panic!("round {round}: position {position} >= {max}");
+                }
+                for i in 0..total as usize {
+                    let pos = position as usize;
+                    expected[pos] = levels[i];
+                    if remaining > 0 && i < total as usize - 1 {
+                        let run = runs[i] as i32;
+                        remaining -= run;
+                    }
+                    position -= 1;
+                    if i < total as usize - 1 {
+                        position -= runs[i] as i32;
+                    }
+                }
+            }
+            assert_eq!(out, expected, "round {round} nc {nc} max {max} total {total} ones {ones}");
+        }
+    }
+}

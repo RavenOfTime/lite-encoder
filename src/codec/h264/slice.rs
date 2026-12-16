@@ -1,8 +1,9 @@
-//! Slice-header parsing and CABAC payload hand-off.
+//! Slice-header parsing and slice-data hand-off.
 //!
 //! `h264-reader` intentionally exposes a syntax reader, not its bit cursor.
-//! CABAC starts after one-bits that pad the slice header to a byte boundary, so a
-//! decoder needs that cursor. `CountingBits` supplies it while still letting
+//! CABAC starts after one-bits that pad the slice header to a byte boundary,
+//! while CAVLC starts at the straight bit after the header, so a decoder
+//! needs that cursor. `CountingBits` supplies it while still letting
 //! `h264-reader` own every slice-header grammar detail.
 
 use h264_reader::nal::pps::{PicParameterSet, PicScalingMatrix};
@@ -58,6 +59,8 @@ pub struct SliceInfo {
     /// How many entries reference list 1 has for a B slice; zero for P and I
     /// slices.
     pub num_ref_idx_l1: usize,
+    /// Whether the slice's entropy coding uses CABAC; false is CAVLC.
+    pub cabac: bool,
 }
 
 /// Per-slice control of the in-loop deblocking filter, from spec 7.4.3.
@@ -106,9 +109,9 @@ pub enum SliceKind {
     I,
 }
 
-/// A parsed CABAC slice. `data` begins at CABAC's arithmetic-decoder input.
+/// A parsed slice. For CABAC, `data` begins at the arithmetic-decoder input.
 #[derive(Debug)]
-pub struct CabacSlice {
+pub struct Slice {
     pub info: SliceInfo,
     /// Where this picture belongs in display order.
     pub order: OrderInfo,
@@ -132,14 +135,14 @@ pub struct CabacSlice {
     pub bit_offset: u8,
 }
 
-/// Parses one complete VCL NAL and locates its byte-aligned CABAC payload.
+/// Parses one complete VCL NAL and locates its slice data.
 ///
 /// The returned payload excludes NAL header, emulation-prevention bytes,
-/// slice header, and `cabac_alignment_one_bit` padding. That syntax element is
-/// a one-bit repeated until the next byte boundary (not one followed by
-/// zeroes). CAVLC is deliberately
-/// rejected here: it begins at an arbitrary bit and belongs to its own reader.
-pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
+/// slice header, and for CABAC `cabac_alignment_one_bit` padding. That syntax
+/// element is a one-bit repeated until the next byte boundary (not one
+/// followed by zeroes). CAVLC has no alignment: its data begins at the bit
+/// straight after the header.
+pub fn parse(ctx: &Context, nal: &[u8]) -> Result<Slice, Error> {
     let header = nal_header(nal)?;
     let idr = header.nal_unit_type() == UnitType::SliceLayerWithoutPartitioningIdr;
     if !matches!(
@@ -153,9 +156,6 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
     let mut bits = CountingBits::new(rbsp::BitReader::new(&rbsp[..]));
     let (header_data, sps, pps) =
         SliceHeader::from_bits(ctx, &mut bits, header).map_err(slice_header_error)?;
-    if !pps.entropy_coding_mode_flag {
-        return Err(decode("CAVLC slice; CABAC decoder required"));
-    }
     if !matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames) {
         return Err(decode("interlaced pictures are outside decoder scope"));
     }
@@ -223,7 +223,11 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
         beta_offset: bits.beta_offset_div2 * 2,
     };
     let header_end = bits.bits_read();
-    let cabac_start = skip_cabac_alignment(&rbsp, header_end)?;
+    let data_start = if pps.entropy_coding_mode_flag {
+        skip_cabac_alignment(&rbsp, header_end)?
+    } else {
+        header_end
+    };
     let crop = sps
         .frame_cropping
         .as_ref()
@@ -242,7 +246,7 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
             extra.second_chroma_qp_index_offset
         });
 
-    Ok(CabacSlice {
+    Ok(Slice {
         order,
         info: SliceInfo {
             first_mb: header_data.first_mb_in_slice as usize,
@@ -273,13 +277,14 @@ pub fn parse_cabac(ctx: &Context, nal: &[u8]) -> Result<CabacSlice, Error> {
             deblocking,
             num_ref_idx_l0,
             num_ref_idx_l1,
+            cabac: pps.entropy_coding_mode_flag,
         },
         scaling: scaling_lists(sps, pps),
         list_mods,
         weights,
         marking,
-        data: rbsp[cabac_start / 8..].to_vec(),
-        bit_offset: (cabac_start % 8) as u8,
+        data: rbsp[data_start / 8..].to_vec(),
+        bit_offset: (data_start % 8) as u8,
     })
 }
 
@@ -831,7 +836,7 @@ mod tests {
         ctx.put_pic_param_set(pps);
 
         let nal = [0x21, 0xe2, 0x27, 0x23, 0x5f, 0xff];
-        let slice = parse_cabac(&ctx, &nal).expect("parse");
+        let slice = parse(&ctx, &nal).expect("parse");
         assert_eq!(slice.list_mods, [vec![RefListMod::Subtract(0)], vec![]]);
         assert_eq!(slice.marking, RefMarking::SlidingWindow);
     }

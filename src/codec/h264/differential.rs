@@ -258,14 +258,39 @@ mod tests {
         assert!(report.matches(), "{report}");
     }
 
+    /// CAVLC is the other entropy coding of the same macroblock syntax.
+    /// OpenH264's encoder writes it, so this is the second-decoder check
+    /// for CAVLC I and P pictures across three picture sizes.
     #[test]
-    fn cavlc_slices_are_rejected_before_macroblock_decode() {
-        let stream = synthesize_cavlc(64, 48, 1, 1).expect("encode");
-        let access_unit = annexb::access_units(&stream.annexb)[0];
-        let error = Frontend::new().parse_access_unit(access_unit).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("CAVLC slice; CABAC decoder required"));
+    fn cavlc_slices_decode_and_match_the_reference() {
+        let (w, h, frames, gop) = (64, 48, 1, 1);
+        let stream = synthesize_cavlc(w, h, frames, gop).expect("encode");
+        let mut frontend = Frontend::new();
+        let mut saw = 0;
+        for access_unit in annexb::access_units(&stream.annexb) {
+            for slice in frontend.parse_access_unit(access_unit).expect("parse") {
+                assert!(!slice.info.cabac, "synthesize_cavlc produced a CABAC slice");
+                saw += 1;
+            }
+        }
+        assert_eq!(saw, 1, "expected one CAVLC slice");
+
+        for (w, h) in [(64, 48), (176, 144), (208, 120)] {
+            for (frames, gop) in [(3, 1), (6, 4)] {
+                let stream = synthesize_cavlc(w, h, frames, gop).expect("encode");
+                let mut frontend = Frontend::new();
+                for access_unit in annexb::access_units(&stream.annexb) {
+                    for slice in frontend.parse_access_unit(access_unit).expect("parse") {
+                        assert!(!slice.info.cabac, "synthesize_cavlc produced a CABAC slice");
+                    }
+                }
+                let mut subject = Frontend::new();
+                let report = compare(&stream.annexb, &mut subject).expect("compare");
+                assert_eq!(report.reference_frames, frames, "{w}x{h} gop {gop}");
+                assert_eq!(report.subject_frames, frames, "{w}x{h} gop {gop}");
+                assert!(report.matches(), "{w}x{h} gop {gop}: {report}");
+            }
+        }
     }
 
     /// Sizes that are not a whole number of macroblocks, and pictures wide
@@ -335,8 +360,7 @@ mod tests {
         assert!(info.transform_8x8_enabled, "fixture does not enable 8x8");
         assert_eq!(info.picture.width_mbs * 16, 1920);
 
-        // Reaching `parse_cabac` at all means `entropy_coding_mode_flag` was
-        // set; it rejects CAVLC outright.
+        assert!(info.cabac, "fixture is not marked as CABAC");
         let idr = annexb::nal_units(units[0]).any(|n| {
             RefNal::new(n, &[], true).header().unwrap().nal_unit_type()
                 == UnitType::SliceLayerWithoutPartitioningIdr
