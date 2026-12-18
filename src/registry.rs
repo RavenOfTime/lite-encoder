@@ -16,9 +16,10 @@ pub struct Support {
 /// What this build can do with `codec` inside `container`.
 pub fn support(container: Container, codec: Codec) -> Support {
     match container {
-        // Elementary H.264 read only; nothing else lives in an Annex B file.
+        // Elementary H.264 or H.265 read only; nothing else lives in an
+        // Annex B file.
         Container::AnnexB => Support {
-            read: codec == Codec::H264,
+            read: matches!(codec, Codec::H264 | Codec::H265),
             write: false,
         },
         // WebM is a Matroska subset restricted to a handful of codecs. Both
@@ -34,15 +35,16 @@ pub fn support(container: Container, codec: Codec) -> Support {
             read: codec.matroska_id().is_some(),
             write: codec.matroska_id().is_some(),
         },
-        // H.264 video and AAC audio, both directions; see
+        // H.264 or H.265 video and AAC audio, both directions; see
         // `mux::Mp4Muxer` / `demux::Mp4Demuxer`.
         Container::Mp4 => Support {
-            read: matches!(codec, Codec::H264 | Codec::Aac),
-            write: matches!(codec, Codec::H264 | Codec::Aac),
+            read: matches!(codec, Codec::H264 | Codec::H265 | Codec::Aac),
+            write: matches!(codec, Codec::H264 | Codec::H265 | Codec::Aac),
         },
-        // H.264 read only; see `demux::TsDemuxer`. TS write is not planned.
+        // H.264 or H.265 read only; see `demux::TsDemuxer`. TS write is
+        // not planned.
         Container::MpegTs => Support {
-            read: codec == Codec::H264,
+            read: matches!(codec, Codec::H264 | Codec::H265),
             write: false,
         },
     }
@@ -61,10 +63,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn annexb_reads_h264_only() {
+    fn annexb_reads_h264_and_h265() {
         assert!(can_read(Container::AnnexB, Codec::H264));
+        assert!(can_read(Container::AnnexB, Codec::H265));
         assert!(!can_read(Container::AnnexB, Codec::Av1));
         assert!(!can_write(Container::AnnexB, Codec::H264));
+        assert!(!can_write(Container::AnnexB, Codec::H265));
     }
 
     #[test]
@@ -88,16 +92,19 @@ mod tests {
     }
 
     #[test]
-    fn mp4_reads_and_writes_h264_only() {
+    fn mp4_reads_and_writes_h264_and_h265() {
         assert!(can_read(Container::Mp4, Codec::H264));
         assert!(can_write(Container::Mp4, Codec::H264));
+        assert!(can_read(Container::Mp4, Codec::H265));
+        assert!(can_write(Container::Mp4, Codec::H265));
         assert!(!can_read(Container::Mp4, Codec::Av1));
         assert!(can_write(Container::Mp4, Codec::Aac));
     }
 
     #[test]
-    fn mpeg_ts_reads_h264_only() {
+    fn mpeg_ts_reads_h264_and_h265() {
         assert!(can_read(Container::MpegTs, Codec::H264));
+        assert!(can_read(Container::MpegTs, Codec::H265));
         assert!(!can_read(Container::MpegTs, Codec::Av1));
         assert!(!can_write(Container::MpegTs, Codec::H264));
     }

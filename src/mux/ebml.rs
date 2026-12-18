@@ -27,11 +27,15 @@ pub mod id {
     pub const FLAG_LACING: u32 = 0x9C;
     pub const CODEC_ID: u32 = 0x86;
     pub const CODEC_PRIVATE: u32 = 0x63A2;
+    pub const CODEC_DELAY: u32 = 0x56AA;
     pub const DEFAULT_DURATION: u32 = 0x0233_83E3;
 
     pub const VIDEO: u32 = 0xE0;
     pub const PIXEL_WIDTH: u32 = 0xB0;
     pub const PIXEL_HEIGHT: u32 = 0xBA;
+    pub const DISPLAY_WIDTH: u32 = 0x54B0;
+    pub const DISPLAY_HEIGHT: u32 = 0x54BA;
+    pub const DISPLAY_UNIT: u32 = 0x54B2;
 
     pub const COLOUR: u32 = 0x55B0;
     pub const MATRIX_COEFFICIENTS: u32 = 0x55B1;

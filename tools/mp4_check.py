@@ -1,10 +1,14 @@
 """Independent structural validator for the MP4 files we emit.
 
 Walks the ISOBMFF box tree without using any of the muxer's own logic, and
-cross-checks the sample tables against `mdat`: every `stco` offset must land
-inside `mdat`, `stts`/`stsz`/`stco` must agree on sample count, `mdhd` must
-equal the sum of `stts`, and a track's edit list durations must add up to its
-`tkhd` duration.
+cross-checks the sample tables against `mdat`: every chunk's samples must walk
+through `stsc`, `stco` (or `co64`) and `stsz`, landing inside `mdat` with each
+sample filled exactly by length-prefixed NAL units; `stts`/`stsz` must agree on
+sample count; `mdhd` must equal the sum of `stts` exactly (ffmpeg's own files
+often add the last sample's delta, but this checker is for ours); and a
+track's edit list durations must add up to its `tkhd` duration. `avc1` and `hvc1`/`hev1`
+entries are checked for their `avcC` and `hvcC` records, including the hvcC
+array completeness rules.
 
 Usage: python tools/mp4_check.py FILE
 """
@@ -28,13 +32,20 @@ def read_boxes(buf, start, end):
             break
         size = int.from_bytes(buf[pos:pos + 4], "big")
         fourcc = buf[pos + 4:pos + 8]
-        if size < 8:
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                errors.append("truncated 64-bit box size at 0x%x" % pos)
+                break
+            size = int.from_bytes(buf[pos + 8:pos + 16], "big")
+            header = 16
+        if size < header:
             errors.append("box %r at 0x%x has impossible size %d" % (fourcc, pos, size))
             break
         if pos + size > end:
             errors.append("box %r at 0x%x overruns its parent" % (fourcc, pos))
             break
-        out.append(Box(fourcc, pos, pos + 8, pos + size))
+        out.append(Box(fourcc, pos, pos + header, pos + size))
         stats["boxes"] += 1
         pos += size
     return out
@@ -122,45 +133,171 @@ def check_esds(buf, esds):
         return
 
 
+def check_pasp_colr(buf, entry, boxes, name):
+    for pasp in [b for b in boxes if b.fourcc == b"pasp"]:
+        if pasp.end - pasp.body != 8:
+            errors.append("pasp box is not 8 bytes")
+        elif u32(buf, pasp.body) == 0 or u32(buf, pasp.body + 4) == 0:
+            errors.append("pasp box has a 0 spacing")
+    for colr in [b for b in boxes if b.fourcc == b"colr"]:
+        if colr.body + 4 > colr.end:
+            errors.append("colr box is truncated")
+            continue
+        kind = buf[colr.body:colr.body + 4]
+        if kind == b"nclx":
+            if colr.end - colr.body < 11:
+                errors.append("nclx colr box is truncated")
+        elif kind == b"nclc":
+            if colr.end - colr.body < 10:
+                errors.append("nclc colr box is truncated")
+        elif kind == b"prof":
+            pass
+        else:
+            errors.append("unknown colr type %r" % kind)
+
+
+def check_avcc(buf, avcc):
+    """Return the NAL length size of an avcC record, or None if unusable."""
+    if avcc.body + 5 > avcc.end:
+        errors.append("avcC box is too short (%d bytes)" % (avcc.end - avcc.body))
+        return None
+    return (buf[avcc.body + 4] & 3) + 1
+
+
+def check_hvcc(buf, hvcc, fourcc):
+    """Check an hvcC record and return its NAL length size, or None if unusable."""
+    length = hvcc.end - hvcc.body
+    if length < 23:
+        errors.append("hvcC box is too short (%d bytes)" % length)
+        return None
+    if buf[hvcc.body] != 1:
+        errors.append("hvcC configurationVersion %d is not 1" % buf[hvcc.body])
+        return None
+    length_size = (buf[hvcc.body + 21] & 3) + 1
+    array_count = buf[hvcc.body + 22]
+    pos = hvcc.body + 23
+    completeness = {}
+    for i in range(array_count):
+        if pos + 3 > hvcc.end:
+            errors.append("hvcC array %d header is truncated" % i)
+            return None
+        array_type = buf[pos] & 0x3f
+        array_complete = buf[pos] >> 7
+        nal_count = u16(buf, pos + 1)
+        pos += 3
+        completeness.setdefault(array_type, []).append(array_complete)
+        for j in range(nal_count):
+            if pos + 2 > hvcc.end:
+                errors.append(
+                    "hvcC array %d NAL %d length is truncated" % (i, j)
+                )
+                return None
+            nal_length = u16(buf, pos)
+            pos += 2
+            if nal_length < 2:
+                errors.append(
+                    "hvcC array %d NAL %d is %d bytes, shorter than 2"
+                    % (i, j, nal_length)
+                )
+                return None
+            if pos + nal_length > hvcc.end:
+                errors.append(
+                    "hvcC array %d NAL %d overruns the box by %d bytes"
+                    % (i, j, pos + nal_length - hvcc.end)
+                )
+                return None
+            own_type = (buf[pos] >> 1) & 0x3f
+            if own_type != array_type:
+                errors.append(
+                    "hvcC array %d NAL %d has type %d, array says %d"
+                    % (i, j, own_type, array_type)
+                )
+            pos += nal_length
+    if pos != hvcc.end:
+        errors.append(
+            "hvcC arrays end at 0x%x, box ends at 0x%x" % (pos, hvcc.end)
+        )
+        return None
+    for param_type in (32, 33, 34):
+        if fourcc == b"hvc1":
+            if param_type not in completeness:
+                errors.append(
+                    "hvc1 hvcC has no array for NAL unit type %d" % param_type
+                )
+            else:
+                for flag in completeness[param_type]:
+                    if flag != 1:
+                        errors.append(
+                            "hvc1 hvcC NAL type %d array completeness is %d, expected 1"
+                            % (param_type, flag)
+                        )
+        else:
+            for flag in completeness.get(param_type, []):
+                if flag != 0:
+                    errors.append(
+                        "hev1 hvcC NAL type %d array completeness is %d, expected 0"
+                        % (param_type, flag)
+                    )
+    return length_size
+
+
 def check_stsd(buf, stsd, handler):
+    if stsd.body + 8 > stsd.end:
+        errors.append("stsd box is truncated")
+        return []
     entries = read_boxes(buf, stsd.body + 8, stsd.end)
     if not entries:
         errors.append("stsd has no sample entries")
-        return
+        return []
     seen = set()
+    descriptions = []
     for entry in entries:
         if entry.fourcc == b"avc1":
             seen.add(b"vide")
             # avc1 body: reserved(6)+data_ref_index(2)+predefined(16)+dims(4)+
             # res(8)+reserved(4)+frame_count(2)+compressorname(32)+depth(2)+
             # predefined(2) = 78 bytes, then nested boxes.
+            if entry.body + 78 > entry.end:
+                errors.append("truncated avc1 sample entry")
+                descriptions.append((entry.fourcc, None))
+                continue
             avc1_boxes = read_boxes(buf, entry.body + 78, entry.end)
-            if find(avc1_boxes, b"avcC") is None:
+            avcc = find(avc1_boxes, b"avcC")
+            if avcc is None:
                 errors.append("avc1 sample entry has no avcC box")
-            for colr in [b for b in avc1_boxes if b.fourcc == b"colr"]:
-                if colr.body + 4 > colr.end:
-                    errors.append("colr box is truncated")
-                    continue
-                kind = buf[colr.body:colr.body + 4]
-                if kind == b"nclx":
-                    if colr.end - colr.body < 11:
-                        errors.append("nclx colr box is truncated")
-                elif kind == b"nclc":
-                    if colr.end - colr.body < 10:
-                        errors.append("nclc colr box is truncated")
-                elif kind == b"prof":
-                    pass
-                else:
-                    errors.append("unknown colr type %r" % kind)
+                length_size = None
+            else:
+                length_size = check_avcc(buf, avcc)
+            check_pasp_colr(buf, entry, avc1_boxes, "avc1")
+            descriptions.append((entry.fourcc, length_size))
+        elif entry.fourcc in (b"hvc1", b"hev1"):
+            seen.add(b"vide")
+            if entry.body + 78 > entry.end:
+                errors.append("truncated %s sample entry" % entry.fourcc.decode("ascii"))
+                descriptions.append((entry.fourcc, None))
+                continue
+            hevc_boxes = read_boxes(buf, entry.body + 78, entry.end)
+            hvcc = find(hevc_boxes, b"hvcC")
+            if hvcc is None:
+                errors.append(
+                    "%s sample entry has no hvcC box" % entry.fourcc.decode("ascii")
+                )
+                length_size = None
+            else:
+                length_size = check_hvcc(buf, hvcc, entry.fourcc)
+            check_pasp_colr(buf, entry, hevc_boxes, entry.fourcc.decode("ascii"))
+            descriptions.append((entry.fourcc, length_size))
         elif entry.fourcc == b"mp4a":
             seen.add(b"soun")
             version = u16(buf, entry.body + 8)
             if version not in (0, 1):
                 errors.append("mp4a sample entry version %d is not supported" % version)
+                descriptions.append((entry.fourcc, None))
                 continue
             child_start = entry.body + (28 if version == 0 else 44)
             if child_start > entry.end:
                 errors.append("truncated mp4a sample entry")
+                descriptions.append((entry.fourcc, None))
                 continue
             children = read_boxes(buf, child_start, entry.end)
             esds = find(children, b"esds")
@@ -172,31 +309,84 @@ def check_stsd(buf, stsd, handler):
                 errors.append("mp4a sample entry has no esds box")
             else:
                 check_esds(buf, esds)
+            descriptions.append((entry.fourcc, None))
         else:
             errors.append("stsd has unknown sample entry %r" % entry.fourcc)
+            descriptions.append((entry.fourcc, None))
     if handler not in seen:
         errors.append("stsd entries do not match handler %r" % handler)
+    return descriptions
 
 
-def check_stbl(buf, stbl, mdat, handler, mdhd_duration):
+def check_sample(buf, start, size, fourcc, length_size, mdat, track, sample):
+    end = start + size
+    if start < mdat.body or end > mdat.end:
+        errors.append(
+            "sample %d of %r track falls outside mdat (0x%x..0x%x)"
+            % (sample, track, start, end)
+        )
+        return
+    if length_size is None:
+        return
+    pos = start
+    while pos < end:
+        if pos + length_size > end:
+            errors.append(
+                "sample %d of %r track has a truncated NAL length at 0x%x"
+                % (sample, track, pos)
+            )
+            return
+        nal_length = int.from_bytes(buf[pos:pos + length_size], "big")
+        pos += length_size
+        if nal_length < (2 if fourcc in (b"hvc1", b"hev1") else 1):
+            errors.append(
+                "sample %d of %r track has a %d-byte NAL unit"
+                % (sample, track, nal_length)
+            )
+            return
+        if pos + nal_length > end:
+            errors.append(
+                "sample %d of %r track has a NAL unit overrunning it by %d bytes"
+                % (sample, track, pos + nal_length - end)
+            )
+            return
+        if fourcc == b"hvc1":
+            b0 = buf[pos]
+            b1 = buf[pos + 1]
+            nal_type = (b0 >> 1) & 0x3f
+            layer = ((b0 & 1) << 5) | (b1 >> 3)
+            if layer == 0 and nal_type in (32, 33, 34):
+                errors.append(
+                    "hvc1 sample %d of %r track holds layer-0 NAL unit type %d"
+                    % (sample, track, nal_type)
+                )
+        pos += nal_length
+
+
+def check_stbl(buf, stbl, mdat, handler, mdhd_duration, track_name):
     boxes = read_boxes(buf, stbl.body, stbl.end)
     stsd = find(boxes, b"stsd")
     stts = find(boxes, b"stts")
     stsz = find(boxes, b"stsz")
-    stco = find(boxes, b"stco")
     stsc = find(boxes, b"stsc")
-    if not all([stsd, stts, stsz, stco, stsc]):
-        errors.append("stbl missing one of stsd/stts/stsz/stco/stsc")
+    stco = find(boxes, b"stco")
+    co64 = find(boxes, b"co64")
+    if not all([stsd, stts, stsz, stsc]) or (stco is None and co64 is None):
+        errors.append("stbl missing one of stsd/stts/stsz/stsc/stco or co64")
+        return
+    if stco is not None and co64 is not None:
+        errors.append("stbl has both stco and co64")
         return
 
-    check_stsd(buf, stsd, handler)
+    descriptions = check_stsd(buf, stsd, handler)
 
-    sample_count = u32(buf, stsz.body + 8)  # version+flags(4), sample_size(4), then count
-    stco_count = u32(buf, stco.body + 4)
-    if sample_count != stco_count:
-        errors.append("stsz sample_count %d != stco entry_count %d" % (sample_count, stco_count))
-
+    if stts.body + 8 > stts.end:
+        errors.append("stts box is truncated")
+        return
     stts_entries = u32(buf, stts.body + 4)
+    if stts_entries > (stts.end - (stts.body + 8)) // 8:
+        errors.append("stts declares %d entries, more than the box holds" % stts_entries)
+        return
     stts_total = 0
     stts_duration = 0
     for i in range(stts_entries):
@@ -205,17 +395,127 @@ def check_stbl(buf, stbl, mdat, handler, mdhd_duration):
         delta = u32(buf, off + 4)
         stts_total += count
         stts_duration += count * delta
+
+    if stsz.body + 12 > stsz.end:
+        errors.append("stsz box is truncated")
+        return
+    sample_size_const = u32(buf, stsz.body + 4)
+    sample_count = u32(buf, stsz.body + 8)
+    if sample_size_const == 0:
+        if sample_count > (stsz.end - (stsz.body + 12)) // 4:
+            errors.append(
+                "stsz declares %d sizes, more than the box holds" % sample_count
+            )
+            return
     if stts_total != sample_count:
         errors.append("stts covers %d samples, stsz declares %d" % (stts_total, sample_count))
-    if mdhd_duration is not None and stts_duration != mdhd_duration:
+    if mdhd_duration is not None and mdhd_duration != stts_duration:
         errors.append(
             "mdhd duration %d != stts sum %d" % (mdhd_duration, stts_duration)
         )
 
-    for i in range(stco_count):
-        offset = u32(buf, stco.body + 8 + i * 4)
-        if not (mdat.body <= offset < mdat.end):
-            errors.append("stco[%d] offset 0x%x falls outside mdat" % (i, offset))
+    table = stco if stco is not None else co64
+    if table.body + 8 > table.end:
+        errors.append("%s box is truncated" % table.fourcc.decode("ascii"))
+        return
+    chunk_count = u32(buf, table.body + 4)
+    word = 4 if table.fourcc == b"stco" else 8
+    if chunk_count > (table.end - (table.body + 8)) // word:
+        errors.append(
+            "%s declares %d chunks, more than the box holds"
+            % (table.fourcc.decode("ascii"), chunk_count)
+        )
+        return
+    offsets = []
+    for i in range(chunk_count):
+        off = table.body + 8 + i * word
+        offsets.append(u32(buf, off) if word == 4 else u64(buf, off))
+
+    if stsc.body + 8 > stsc.end:
+        errors.append("stsc box is truncated")
+        return
+    stsc_entries = u32(buf, stsc.body + 4)
+    if stsc_entries > (stsc.end - (stsc.body + 8)) // 12:
+        errors.append("stsc declares %d entries, more than the box holds" % stsc_entries)
+        return
+    runs = []
+    previous_first = 0
+    for i in range(stsc_entries):
+        off = stsc.body + 8 + i * 12
+        first_chunk = u32(buf, off)
+        samples_per_chunk = u32(buf, off + 4)
+        desc_index = u32(buf, off + 8)
+        if first_chunk < 1 or first_chunk <= previous_first:
+            errors.append(
+                "stsc[%d] first_chunk %d is not after %d"
+                % (i, first_chunk, previous_first)
+            )
+            return
+        if samples_per_chunk == 0:
+            errors.append("stsc[%d] has 0 samples per chunk" % i)
+            return
+        if desc_index < 1 or desc_index > len(descriptions):
+            errors.append(
+                "stsc[%d] sample description %d is out of range 1..%d"
+                % (i, desc_index, len(descriptions))
+            )
+            return
+        if first_chunk > chunk_count:
+            errors.append(
+                "stsc[%d] first_chunk %d is beyond the %d chunks"
+                % (i, first_chunk, chunk_count)
+            )
+            return
+        runs.append((first_chunk, chunk_count, samples_per_chunk, desc_index))
+        previous_first = first_chunk
+    if chunk_count and (not runs or runs[0][0] != 1):
+        errors.append("stsc does not start at chunk 1")
+        return
+    for i in range(len(runs)):
+        first, _, samples_per_chunk, desc_index = runs[i]
+        last = (runs[i + 1][0] - 1) if i + 1 < len(runs) else chunk_count
+        runs[i] = (first, last, samples_per_chunk, desc_index)
+
+    total_samples = sum((last - first + 1) * spc
+                        for first, last, spc, _ in runs)
+    if total_samples != sample_count:
+        errors.append(
+            "stsc covers %d samples, stsz declares %d"
+            % (total_samples, sample_count)
+        )
+        return
+
+    sample_index = 0
+    for first, last, samples_per_chunk, desc_index in runs:
+        fourcc, length_size = descriptions[desc_index - 1]
+        for chunk in range(first - 1, last):
+            chunk_offset = offsets[chunk]
+            if not (mdat.body <= chunk_offset < mdat.end):
+                errors.append(
+                    "chunk %d offset 0x%x falls outside mdat"
+                    % (chunk, chunk_offset)
+                )
+                sample_index += samples_per_chunk
+                continue
+            if sample_size_const != 0:
+                chunk_bytes = samples_per_chunk * sample_size_const
+                if chunk_offset + chunk_bytes > mdat.end:
+                    errors.append(
+                        "chunk %d runs past mdat by %d bytes"
+                        % (chunk, chunk_offset + chunk_bytes - mdat.end)
+                    )
+                    sample_index += samples_per_chunk
+                    continue
+            pos = chunk_offset
+            for _ in range(samples_per_chunk):
+                if sample_size_const != 0:
+                    size = sample_size_const
+                else:
+                    size = u32(buf, stsz.body + 12 + sample_index * 4)
+                check_sample(buf, pos, size, fourcc, length_size, mdat,
+                             track_name, sample_index)
+                pos += size
+                sample_index += 1
 
 
 def mdhd_duration_of(buf, mdhd):
@@ -309,7 +609,7 @@ def main():
         traks = [b for b in moov_boxes if b.fourcc == b"trak"]
         if not traks:
             errors.append("moov has no trak")
-        for trak in traks:
+        for trak_index, trak in enumerate(traks):
             trak_boxes = read_boxes(data, trak.body, trak.end)
             tkhd = find(trak_boxes, b"tkhd")
             tkhd_duration = tkhd_duration_of(data, tkhd) if tkhd else None
@@ -331,6 +631,9 @@ def main():
             if hdlr is None:
                 errors.append("mdia missing hdlr")
                 handler = None
+            elif hdlr.body + 12 > hdlr.end:
+                errors.append("hdlr box is truncated")
+                handler = None
             else:
                 handler = data[hdlr.body + 8:hdlr.body + 12]
             minf = find(mdia_boxes, b"minf")
@@ -350,7 +653,8 @@ def main():
             if stbl is None:
                 errors.append("minf missing stbl")
                 continue
-            check_stbl(data, stbl, mdat, handler, mdhd_duration)
+            check_stbl(data, stbl, mdat, handler, mdhd_duration,
+                       "trak %d" % trak_index)
 
     print("parsed %d boxes over %d bytes" % (stats["boxes"], len(data)))
     if errors:

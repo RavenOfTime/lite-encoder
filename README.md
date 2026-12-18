@@ -27,6 +27,7 @@ CLI (`liteenc --help` lists every option and exit code):
 
 ```text
 ./liteenc -i input.h264 -c copy output.mkv
+./liteenc -i input.hevc -c copy output.mp4              # H.265: hvc1, or hev1 when settings change mid-stream
 ./liteenc -i input.mp4 -c copy output.mkv               # keeps AAC sound
 ./liteenc -i input.mp4 -c:v av1 -b:v 800k output.mkv    # needs --features av1; keeps sound
 ./liteenc -i input.mp4 -c:v av1 -an output.webm         # leaves sound out; WebM cannot hold AAC
@@ -47,13 +48,15 @@ cargo build --release
 | Layer | Status |
 |---|---|
 | **H.264 decode** | Pure Rust, differentially tested vs OpenH264 (`reference-decoder`) |
+| **H.265 decode** | Pure Rust I pictures only, 8-bit 4:2:0 (`codec::h265::decoder`, `examples/decode_hevc`): slice data, intra prediction, residual transforms, deblocking and SAO; checked against ffmpeg's picture CRCs; P/B pictures and conversion come next |
 | **AV1 encode** | rav1e, optional `--features av1`. `liteenc` encodes several 2-second segments at once: one per 4 cores by default, fewer when their decoded frames would pass 2 GB, or as many as `-jobs N` says. Four at once at 1080p30 peak at about 2.1 GB in total |
 | **WebM mux** | EBML/Matroska subset, structurally validated (`tools/ebml_check.py`) |
-| **Annex B read** | `demux::AnnexBDemuxer` — elementary H.264, one video track |
-| **MKV mux/demux** | `mux::MkvMuxer` + `demux::MkvDemuxer` — full Matroska codec list (H.264 included); SimpleBlock only, 1 ms `TimestampScale` only |
-| **MP4 mux/demux** | `mux::Mp4Muxer` + `demux::Mp4Demuxer` — H.264 video and AAC audio (copied), flat (non-fragmented); `ctts`, `edts/elst` and `esds`/`AudioSpecificConfig` supported; skipped tracks reported; structurally validated (`tools/mp4_check.py`) |
-| **Annex B ⇄ AVCC reframe** | `codec::h264::avcc` — the bitstream filter MKV/MP4 remux needs (start codes ⇄ length-prefixed NALs + `avcC`) |
-| **MPEG-TS demux** | `demux::TsDemuxer` — single-program H.264 (`stream_type 0x1B`) only; PAT/PMT sections must fit in one 188-byte packet |
+| **Annex B read** | `demux::AnnexBDemuxer` — elementary H.264 or H.265, one video track |
+| **H.265 read/copy** | `codec::h265` — VPS/SPS/PPS, slice segment headers, POC/display order, `hvcC` record and Annex B reframing; reads Annex B, MPEG-TS, MP4 (`hvc1`/`hev1`) and MKV; writes MP4 (`hvc1`/`hev1`) and MKV; I-picture decoding is the row above |
+| **MKV mux/demux** | `mux::MkvMuxer` + `demux::MkvDemuxer` — full Matroska codec list (H.264 and H.265 included); SimpleBlock only, 1 ms `TimestampScale` only |
+| **MP4 mux/demux** | `mux::Mp4Muxer` + `demux::Mp4Demuxer` — H.264 or H.265 video and AAC audio (copied), flat (non-fragmented); `ctts`, `edts/elst`, `avcC`/`hvcC` and `esds`/`AudioSpecificConfig` supported; skipped tracks reported; structurally validated (`tools/mp4_check.py`) |
+| **Annex B ⇄ AVCC/HVCC reframe** | `codec::h264::avcc` and `codec::h265::hvcc` — the bitstream filters MKV/MP4 remux needs (start codes ⇄ length-prefixed NALs + `avcC`/`hvcC`) |
+| **MPEG-TS demux** | `demux::TsDemuxer` — single-program H.264 or H.265 (`stream_type 0x1B` or `0x24`) only; PAT/PMT sections must fit in one 188-byte packet |
 | **`Demuxer` / `Muxer` traits** | `demux`, `mux`; impls: `AnnexBDemuxer`, `MkvDemuxer`, `Mp4Demuxer`, `TsDemuxer`, `WebmMuxer`, `MkvMuxer`, `Mp4Muxer` |
 | **`-c copy` remux** | `remux::copy_remux` — no decode, packets straight to muxer |
 | **`Probe`** | `probe::probe()` sniffs the container (magic bytes + extension); `liteenc probe` then opens its demuxer and lists each stream (codec, dimensions, packets, size, average fps) |
@@ -71,17 +74,17 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 
 | Container | Read | Write | Notes |
 |---|---|---|---|
-| Annex B (`.h264`) | **Y** | P | Elementary; today’s bench path. Files with B-frames get their display times from the picture order counts |
+| Annex B (`.h264`, `.hevc`) | **Y** | P | Elementary H.264 or H.265; today’s bench path. Files with B-frames get their display times from the picture order counts |
 | WebM | — | **Y** | AV1/VP8/VP9 + Vorbis/Opus only |
-| Matroska (`.mkv`) | **Y** | **Y** | Full codec list; SimpleBlock only, no lacing; rotation and colour information kept |
-| MP4 (flat) | **Y** | **Y** | H.264 video + AAC audio (copy only); `ctts` and `edts/elst` supported for B-frame decode order; rotation and colour information kept; skipped tracks reported; `co64` and fMP4/fragmented not attempted |
-| MPEG-TS | **Y** | — | Single-program H.264 only; no audio yet |
+| Matroska (`.mkv`) | **Y** | **Y** | Full codec list (H.264 and H.265 included); SimpleBlock only, no lacing; rotation, colour and pixel shape information kept; the codec delay is honoured |
+| MP4 (flat) | **Y** | **Y** | H.264 or H.265 video + AAC audio (copy only); `ctts`, `edts/elst`, `avcC`/`hvcC` supported; rotation, colour and pixel shape information kept; input over 4 GB is read; skipped tracks reported; fMP4/fragmented not attempted |
+| MPEG-TS | **Y** | — | Single-program H.264 or H.265 (`stream_type 0x1B` or `0x24`) only; no audio yet |
 
 | Codec | Decode | Encode | Notes |
 |---|---|---|---|
 | H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC and CAVLC I/P/B subset with weighted P prediction, implicit B weights, direct prediction and I_PCM raw blocks; still missing interlaced video, explicit B weights, long-term references and lossless (`-qp 0`) video; muxes into MKV/MP4, not WebM |
-| H.265 | P | P | Next decoder |
-| AV1 | P | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour information is kept |
+| H.265 | **Y** (I only) | P | I pictures decode in 8-bit 4:2:0 (slice data, intra prediction, transforms, deblocking, SAO; `examples/decode_hevc`), verified against ffmpeg; reading, probing and copying work in Annex B, MP4, MKV and MPEG-TS; P/B pictures, other bit depths/chroma formats and converting H.265 come next |
+| AV1 | P | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour and pixel shape information are kept |
 | VP9 / VP8 | P | P | WebM targets |
 | AAC | — | — | Copied only between MP4 and MKV; setup parsed from `AudioSpecificConfig` (`src/codec/aac.rs`) |
 | Opus / Vorbis | P | P | Audio long tail |
@@ -134,6 +137,12 @@ H.264 decode (first frame to PGM):
 
 ```text
 cargo run --example decode_h264 -- input.h264 first-frame.pgm
+```
+
+H.265 I-picture decode (cropped pictures to raw YUV):
+
+```text
+cargo run --release --example decode_hevc -- input.hevc --yuv out.yuv
 ```
 
 Bit-exact check vs OpenH264 (dev only):

@@ -7,9 +7,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use lite_encoder::demux::{Demuxer, MkvDemuxer};
-use lite_encoder::media::{Colour, Display, Rotation, TrackKind};
+use lite_encoder::media::{Colour, Display, PixelAspect, Rotation, TrackKind};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/x264-aac-352x288.mp4");
+const SAR_FIXTURE: &[u8] =
+    include_bytes!("fixtures/x264-aac-352x288-sar16x11.mp4");
 
 struct TempDir(PathBuf);
 
@@ -307,6 +309,7 @@ fn a_turned_coloured_conversion_turns_the_picture_and_keeps_its_labels() {
         Display {
             rotation: Rotation::None,
             colour,
+            pixel_aspect: PixelAspect::SQUARE,
         }
     );
 
@@ -318,4 +321,77 @@ fn a_turned_coloured_conversion_turns_the_picture_and_keeps_its_labels() {
         }
     }
     assert_eq!(found, Some((1, 1, 1, true)));
+}
+
+fn turn_tkhd_90(bytes: &mut [u8]) {
+    let tkhd = find(bytes, b"tkhd");
+    let body = tkhd + 4;
+    let version = bytes[body];
+    let matrix = body + if version == 0 { 40 } else { 52 };
+    let one = 0x0001_0000i32;
+    let entries = [0i32, one, -one, 0];
+    for (index, offset) in [0, 4, 12, 16].into_iter().enumerate() {
+        bytes[matrix + offset..matrix + offset + 4]
+            .copy_from_slice(&entries[index].to_be_bytes());
+    }
+}
+
+#[test]
+fn conversion_keeps_a_16_11_pixel_shape_unturned_and_turned() {
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "liteenc-transcode-sar-{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&dir.0).expect("create temp dir");
+    let cases = [
+        (false, (352u32, 288u32), PixelAspect::new(16, 11).unwrap(), 16u8, 9u8),
+        (true, (288u32, 352u32), PixelAspect::new(11, 16).unwrap(), 9u8, 16u8),
+    ];
+    for (turned, expected_size, expected_aspect, display_width, display_height) in cases {
+        let input = dir
+            .0
+            .join(if turned { "turned.mp4" } else { "plain.mp4" });
+        let output = dir
+            .0
+            .join(if turned { "turned-out.mkv" } else { "plain-out.mkv" });
+        let mut bytes = SAR_FIXTURE.to_vec();
+        if turned {
+            turn_tkhd_90(&mut bytes);
+        }
+        std::fs::write(&input, bytes).expect("write input");
+        let status = Command::new(env!("CARGO_BIN_EXE_liteenc"))
+            .arg("-i")
+            .arg(&input)
+            .arg("-c:v")
+            .arg("av1")
+            .arg(&output)
+            .status()
+            .expect("run liteenc");
+        assert!(status.success(), "conversion failed");
+
+        let out_bytes = std::fs::read(&output).expect("read output");
+        for pattern in [
+            vec![0x54, 0xB0, 0x81, display_width],
+            vec![0x54, 0xBA, 0x81, display_height],
+            vec![0x54, 0xB2, 0x81, 3],
+        ] {
+            assert!(
+                out_bytes.windows(pattern.len()).any(|w| w == pattern),
+                "missing {pattern:?}"
+            );
+        }
+
+        let demux = MkvDemuxer::new(&out_bytes).expect("output demux");
+        let TrackKind::Video {
+            width,
+            height,
+            display,
+        } = &demux.tracks()[0].kind
+        else {
+            panic!("expected video track");
+        };
+        assert_eq!((*width, *height), expected_size);
+        assert_eq!(display.rotation, Rotation::None);
+        assert_eq!(display.pixel_aspect, expected_aspect);
+    }
 }

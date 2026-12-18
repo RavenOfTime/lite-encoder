@@ -4,3 +4,4 @@ pub mod aac;
 #[cfg(feature = "av1")]
 pub mod av1;
 pub mod h264;
+pub mod h265;

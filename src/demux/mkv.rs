@@ -9,34 +9,57 @@
 //! scope — the whole file is parsed into memory rather than streamed, which
 //! matches the "cheap remux" scope this reader exists for.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use crate::media::time::{from_webm_ticks, WEBM_TIMESTAMP_SCALE_NS};
-use crate::media::{Codec, Colour, Display, Packet, Rotation, Track, TrackId, TrackKind};
+use crate::media::{
+    Codec, Colour, Display, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
+};
 use crate::mux::ebml::id;
 use crate::Error;
 
-use super::{avcc_colour, Demuxer};
+use super::{avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, Demuxer};
 
 pub struct MkvDemuxer {
     tracks: Vec<Track>,
     packets: std::vec::IntoIter<Packet>,
 }
 
+struct RawPacket {
+    track: u32,
+    ticks: i64,
+    keyframe: bool,
+    data: bytes::Bytes,
+}
+
 impl MkvDemuxer {
     pub fn new(data: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes(bytes::Bytes::copy_from_slice(data))
+    }
+
+    /// Read from `data`, with each packet's bytes a slice of the same buffer.
+    pub fn from_bytes(source: bytes::Bytes) -> Result<Self, Error> {
+        let data: &[u8] = &source;
         let (header_id, header_size, header_body_start) = read_element(data, 0)?;
         if header_id != id::EBML {
             return Err(Error::Demux("not an EBML file".into()));
         }
         // DocType isn't load-bearing: both webm and matroska parse the same.
+        let header_size =
+            header_size.ok_or_else(|| Error::Demux("EBML header has unknown size".into()))?;
         let after_header = header_body_start
-            + header_size.ok_or_else(|| Error::Demux("EBML header has unknown size".into()))?;
+            .checked_add(header_size)
+            .ok_or_else(|| Error::Demux("EBML header size overflows".into()))?;
 
         let (seg_id, seg_size, seg_body_start) = read_element(data, after_header)?;
         if seg_id != id::SEGMENT {
             return Err(Error::Demux("expected a Segment element".into()));
         }
         let seg_end = match seg_size {
-            Some(size) => seg_body_start + size,
+            Some(size) => seg_body_start
+                .checked_add(size)
+                .ok_or_else(|| Error::Demux("Segment size overflows".into()))?,
             // Unknown size: our own muxers only use this for Segment, and
             // Segment is the last top-level element, so it runs to EOF.
             None => data.len(),
@@ -46,16 +69,21 @@ impl MkvDemuxer {
         }
 
         let mut tracks = Vec::new();
+        let mut delays: HashMap<u32, i64> = HashMap::new();
         let mut scale_ns = WEBM_TIMESTAMP_SCALE_NS;
-        let mut packets = Vec::new();
+        let mut raw_packets = Vec::new();
 
         let mut pos = seg_body_start;
         while pos < seg_end {
             let (eid, body, next) = read_child(data, pos, seg_end, "Segment")?;
             match eid {
                 id::INFO => scale_ns = read_timestamp_scale(body)?,
-                id::TRACKS => tracks = read_tracks(body)?,
-                id::CLUSTER => read_cluster(body, scale_ns, &mut packets)?,
+                id::TRACKS => {
+                    let (read, track_delays) = read_tracks(body)?;
+                    tracks = read;
+                    delays = track_delays;
+                }
+                id::CLUSTER => read_cluster(&source, body, scale_ns, &mut raw_packets)?,
                 // Cues, Attachments, Tags, Chapters, SeekHead: not needed to
                 // recover packets, so skipped rather than rejected.
                 _ => {}
@@ -67,7 +95,39 @@ impl MkvDemuxer {
             return Err(Error::Demux("no Tracks element found".into()));
         }
         // File order is decode order: packets travel as stored, and their
-        // `pts` values may go up and down.
+        // `pts` values may go up and down. Each track's delay is taken off
+        // its packets now, once every Tracks element (wherever it sits) has
+        // been read, and time below zero moves every track up together.
+        let mut delayed = Vec::with_capacity(raw_packets.len());
+        for raw in raw_packets {
+            let delay = delays.get(&raw.track).copied().unwrap_or(0);
+            let ticks = raw
+                .ticks
+                .checked_sub(delay)
+                .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+            delayed.push(RawPacket { ticks, ..raw });
+        }
+        let smallest = delayed.iter().map(|p| p.ticks).min().unwrap_or(0);
+        let shift = if smallest < 0 {
+            smallest
+                .checked_neg()
+                .ok_or_else(|| Error::Demux("timestamp overflow".into()))?
+        } else {
+            0
+        };
+        let mut packets = Vec::with_capacity(delayed.len());
+        for raw in delayed {
+            let ticks = raw
+                .ticks
+                .checked_add(shift)
+                .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
+            packets.push(Packet {
+                track: TrackId(raw.track),
+                pts: webm_ticks_to_duration(ticks)?,
+                keyframe: raw.keyframe,
+                data: raw.data,
+            });
+        }
 
         Ok(MkvDemuxer {
             tracks,
@@ -98,25 +158,29 @@ fn read_timestamp_scale(info: &[u8]) -> Result<u64, Error> {
     Ok(WEBM_TIMESTAMP_SCALE_NS)
 }
 
-fn read_tracks(tracks_body: &[u8]) -> Result<Vec<Track>, Error> {
+fn read_tracks(tracks_body: &[u8]) -> Result<(Vec<Track>, HashMap<u32, i64>), Error> {
     let mut out = Vec::new();
+    let mut delays = HashMap::new();
     let mut pos = 0;
     while pos < tracks_body.len() {
         let (eid, body, next) = read_child(tracks_body, pos, tracks_body.len(), "Tracks")?;
         if eid == id::TRACK_ENTRY {
-            out.push(read_track_entry(body)?);
+            let (track, delay) = read_track_entry(body)?;
+            delays.insert(track.id.0, delay);
+            out.push(track);
         }
         pos = next;
     }
-    Ok(out)
+    Ok((out, delays))
 }
 
-fn read_track_entry(entry: &[u8]) -> Result<Track, Error> {
+fn read_track_entry(entry: &[u8]) -> Result<(Track, i64), Error> {
     let mut number: Option<u32> = None;
     let mut codec_id: Option<String> = None;
     let mut extra_data = Vec::new();
-    let mut video: Option<(u32, u32, Display)> = None;
+    let mut video: Option<(u32, u32, Display, Option<PixelAspect>)> = None;
     let mut audio: Option<(u32, u8)> = None;
+    let mut codec_delay: Option<u64> = None;
 
     let mut pos = 0;
     while pos < entry.len() {
@@ -132,6 +196,7 @@ fn read_track_entry(entry: &[u8]) -> Result<Track, Error> {
                 )
             }
             id::CODEC_PRIVATE => extra_data = body.to_vec(),
+            id::CODEC_DELAY => codec_delay = Some(read_uint(body)),
             id::VIDEO => video = Some(read_video(body)?),
             id::AUDIO => audio = Some(read_audio(body)?),
             _ => {}
@@ -142,10 +207,20 @@ fn read_track_entry(entry: &[u8]) -> Result<Track, Error> {
     let number = number.ok_or_else(|| Error::Demux("TrackEntry missing TrackNumber".into()))?;
     let codec_id = codec_id.ok_or_else(|| Error::Demux("TrackEntry missing CodecID".into()))?;
     let codec = codec_from_matroska_id(&codec_id)?;
+    let delay = codec_delay_to_ticks(codec_delay.unwrap_or(0))?;
 
-    let kind = if let Some((width, height, mut display)) = video {
+    let kind = if let Some((width, height, mut display, stated_aspect)) = video {
+        if let Some(pixel_aspect) = stated_aspect {
+            display.pixel_aspect = pixel_aspect;
+        } else if codec == Codec::H264 {
+            display.pixel_aspect = avcc_pixel_aspect(&extra_data).unwrap_or_default();
+        } else if codec == Codec::H265 {
+            display.pixel_aspect = hvcc_pixel_aspect(&extra_data).unwrap_or_default();
+        }
         if codec == Codec::H264 {
             display.colour = display.colour.or(avcc_colour(&extra_data));
+        } else if codec == Codec::H265 {
+            display.colour = display.colour.or(hvcc_colour(&extra_data));
         }
         TrackKind::Video {
             width,
@@ -163,34 +238,59 @@ fn read_track_entry(entry: &[u8]) -> Result<Track, Error> {
         )));
     };
 
-    Ok(Track {
-        id: TrackId(number),
-        codec,
-        kind,
-        extra_data,
-    })
+    Ok((
+        Track {
+            id: TrackId(number),
+            codec,
+            kind,
+            extra_data,
+        },
+        delay,
+    ))
 }
 
-fn read_video(body: &[u8]) -> Result<(u32, u32, Display), Error> {
+fn read_video(body: &[u8]) -> Result<(u32, u32, Display, Option<PixelAspect>), Error> {
     let mut width = None;
     let mut height = None;
     let mut display = Display::default();
+    let mut display_width = None;
+    let mut display_height = None;
+    let mut display_unit = None;
     let mut pos = 0;
     while pos < body.len() {
         let (eid, child, next) = read_child(body, pos, body.len(), "Video")?;
         match eid {
             id::PIXEL_WIDTH => width = Some(read_uint(child) as u32),
             id::PIXEL_HEIGHT => height = Some(read_uint(child) as u32),
+            id::DISPLAY_WIDTH => display_width = Some(read_uint(child)),
+            id::DISPLAY_HEIGHT => display_height = Some(read_uint(child)),
+            id::DISPLAY_UNIT => display_unit = Some(read_uint(child)),
             id::COLOUR => display.colour = read_colour(child)?,
             id::PROJECTION => display.rotation = read_projection(child)?,
             _ => {}
         }
         pos = next;
     }
-    match (width, height) {
-        (Some(w), Some(h)) => Ok((w, h, display)),
-        _ => Err(Error::Demux("Video element missing dimensions".into())),
-    }
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        _ => return Err(Error::Demux("Video element missing dimensions".into())),
+    };
+    // With DisplayUnit 0 to 3 the defaults fill a missing display size with
+    // the stored size, which makes square pixels. Any other unit states
+    // nothing, so the caller may fall back to the SPS.
+    let pixel_aspect = if display_unit.unwrap_or(0) <= 3 {
+        let display_width = display_width.unwrap_or(u64::from(w));
+        let display_height = display_height.unwrap_or(u64::from(h));
+        let wide = u128::from(h) * u128::from(display_width);
+        let high = u128::from(w) * u128::from(display_height);
+        u64::try_from(wide)
+            .ok()
+            .zip(u64::try_from(high).ok())
+            .and_then(|(wide, high)| PixelAspect::new(wide, high))
+    } else {
+        None
+    };
+    Ok((w, h, display, pixel_aspect))
 }
 
 fn read_colour(body: &[u8]) -> Result<Colour, Error> {
@@ -272,7 +372,12 @@ fn read_audio(body: &[u8]) -> Result<(u32, u8), Error> {
     }
 }
 
-fn read_cluster(cluster: &[u8], scale_ns: u64, packets: &mut Vec<Packet>) -> Result<(), Error> {
+fn read_cluster(
+    source: &bytes::Bytes,
+    cluster: &[u8],
+    scale_ns: u64,
+    packets: &mut Vec<RawPacket>,
+) -> Result<(), Error> {
     if scale_ns != WEBM_TIMESTAMP_SCALE_NS {
         return Err(Error::Demux(format!(
             "TimestampScale {scale_ns} ns is not supported; only {WEBM_TIMESTAMP_SCALE_NS} (1 ms) is"
@@ -289,12 +394,12 @@ fn read_cluster(cluster: &[u8], scale_ns: u64, packets: &mut Vec<Packet>) -> Res
             id::SIMPLE_BLOCK => {
                 let base = base_ticks
                     .ok_or_else(|| Error::Demux("SimpleBlock before Cluster Timestamp".into()))?;
-                packets.push(read_simple_block(body, base)?);
+                packets.push(read_simple_block(source, body, base)?);
             }
             id::BLOCK_GROUP => {
                 let base = base_ticks
                     .ok_or_else(|| Error::Demux("BlockGroup before Cluster Timestamp".into()))?;
-                packets.push(read_block_group(body, base)?);
+                packets.push(read_block_group(source, body, base)?);
             }
             _ => {}
         }
@@ -303,19 +408,27 @@ fn read_cluster(cluster: &[u8], scale_ns: u64, packets: &mut Vec<Packet>) -> Res
     Ok(())
 }
 
-fn read_simple_block(block: &[u8], base_ticks: u64) -> Result<Packet, Error> {
+fn read_simple_block(
+    source: &bytes::Bytes,
+    block: &[u8],
+    base_ticks: u64,
+) -> Result<RawPacket, Error> {
     let (track, ticks, flags, data) = parse_block_header(block, base_ticks, "SimpleBlock")?;
-    Ok(Packet {
-        track: TrackId(track),
-        pts: from_webm_ticks(ticks),
+    Ok(RawPacket {
+        track,
+        ticks,
         keyframe: flags & 0x80 != 0,
-        data: bytes::Bytes::from(data),
+        data: source.slice_ref(data),
     })
 }
 
 /// A `BlockGroup`: exactly one `Block`, whose keyframe flag comes from the
 /// absence of a `ReferenceBlock` rather than from the block header.
-fn read_block_group(group: &[u8], base_ticks: u64) -> Result<Packet, Error> {
+fn read_block_group(
+    source: &bytes::Bytes,
+    group: &[u8],
+    base_ticks: u64,
+) -> Result<RawPacket, Error> {
     let mut block: Option<&[u8]> = None;
     let mut has_reference = false;
     let mut pos = 0;
@@ -337,21 +450,21 @@ fn read_block_group(group: &[u8], base_ticks: u64) -> Result<Packet, Error> {
     }
     let block = block.ok_or_else(|| Error::Demux("BlockGroup has no Block".into()))?;
     let (track, ticks, _flags, data) = parse_block_header(block, base_ticks, "Block")?;
-    Ok(Packet {
-        track: TrackId(track),
-        pts: from_webm_ticks(ticks),
+    Ok(RawPacket {
+        track,
+        ticks,
         keyframe: !has_reference,
-        data: bytes::Bytes::from(data),
+        data: source.slice_ref(data),
     })
 }
 
 /// Parses the common `Block`/`SimpleBlock` header:
-/// `(track number, absolute ticks, flags, payload)`.
-fn parse_block_header(
-    block: &[u8],
+/// `(track number, absolute ticks as a signed number, flags, payload)`.
+fn parse_block_header<'a>(
+    block: &'a [u8],
     base_ticks: u64,
     what: &str,
-) -> Result<(u32, u64, u8, Vec<u8>), Error> {
+) -> Result<(u32, i64, u8, &'a [u8]), Error> {
     let (track, n) = read_vint_size(block, 0)
         .ok_or_else(|| Error::Demux(format!("{what}: truncated track number")))?;
     let rest = &block[n..];
@@ -363,8 +476,33 @@ fn parse_block_header(
     if flags & 0x06 != 0 {
         return Err(Error::Demux(format!("laced {what} is not supported")));
     }
-    let ticks = (base_ticks as i64 + rel_ts as i64).max(0) as u64;
-    Ok((track as u32, ticks, flags, rest[3..].to_vec()))
+    let base = i64::try_from(base_ticks)
+        .map_err(|_| Error::Demux(format!("{what}: timestamp overflow")))?;
+    let ticks = base
+        .checked_add(i64::from(rel_ts))
+        .ok_or_else(|| Error::Demux(format!("{what}: timestamp overflow")))?;
+    Ok((track as u32, ticks, flags, &rest[3..]))
+}
+
+/// Codec delay in ticks: `CodecDelay` rounded to the nearest whole
+/// millisecond, halves up.
+fn codec_delay_to_ticks(delay_ns: u64) -> Result<i64, Error> {
+    let ms = delay_ns
+        .checked_add(500_000)
+        .ok_or_else(|| Error::Demux("CodecDelay overflows".into()))?
+        / 1_000_000;
+    i64::try_from(ms).map_err(|_| Error::Demux("CodecDelay overflows".into()))
+}
+
+/// Convert non-negative WebM ticks to a job-timeline duration, checking
+/// the multiplication `from_webm_ticks` does without a check.
+fn webm_ticks_to_duration(ticks: i64) -> Result<Duration, Error> {
+    let ticks =
+        u64::try_from(ticks).map_err(|_| Error::Demux("timestamp overflow".into()))?;
+    if ticks.checked_mul(WEBM_TIMESTAMP_SCALE_NS).is_none() {
+        return Err(Error::Demux("timestamp overflow".into()));
+    }
+    Ok(from_webm_ticks(ticks))
 }
 
 fn codec_from_matroska_id(codec_id: &str) -> Result<Codec, Error> {
@@ -425,9 +563,14 @@ fn read_float(body: &[u8]) -> Result<f64, Error> {
 fn read_element(data: &[u8], pos: usize) -> Result<(u32, Option<usize>, usize), Error> {
     let (id, id_len) = read_vint_id(data, pos)
         .ok_or_else(|| Error::Demux(format!("truncated element ID at offset {pos}")))?;
-    let (size, size_len) = read_vint_size(data, pos + id_len)
+    let size_pos = pos
+        .checked_add(id_len)
+        .ok_or_else(|| Error::Demux(format!("element ID overflows at offset {pos}")))?;
+    let (size, size_len) = read_vint_size(data, size_pos)
         .ok_or_else(|| Error::Demux(format!("truncated element size at offset {pos}")))?;
-    let body_start = pos + id_len + size_len;
+    let body_start = size_pos
+        .checked_add(size_len)
+        .ok_or_else(|| Error::Demux(format!("element size overflows at offset {pos}")))?;
     let unknown = size == (1u64 << (7 * size_len)) - 1;
     Ok((
         id,
@@ -472,6 +615,42 @@ mod tests {
     use super::*;
     use crate::mux::MkvMuxer;
     use std::time::Duration;
+
+    const CODEC_DELAY_FIXTURE: &[u8] =
+        include_bytes!("../../tests/fixtures/x264-aac-352x288-codecdelay.mkv");
+
+    fn display_elements(
+        width: Option<u64>,
+        height: Option<u64>,
+        unit: Option<u64>,
+    ) -> Vec<u8> {
+        use crate::mux::ebml;
+        let mut out = Vec::new();
+        if let Some(width) = width {
+            ebml::write_uint(&mut out, id::DISPLAY_WIDTH, width);
+        }
+        if let Some(height) = height {
+            ebml::write_uint(&mut out, id::DISPLAY_HEIGHT, height);
+        }
+        if let Some(unit) = unit {
+            ebml::write_uint(&mut out, id::DISPLAY_UNIT, unit);
+        }
+        out
+    }
+
+    fn sps_private(aspect: Option<(u16, u16)>) -> Vec<u8> {
+        use crate::codec::h264::{annexb::test_sps::sps_stream_with_aspect, avcc};
+        use crate::mux::ebml;
+        let mut parameter_sets = sps_stream_with_aspect(
+            Some((false, Some((1, 1, 1)))),
+            aspect,
+        );
+        parameter_sets.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE]);
+        let record = avcc::parameter_set_record(&parameter_sets).unwrap();
+        let mut private = Vec::new();
+        ebml::write_bytes(&mut private, id::CODEC_PRIVATE, &record);
+        private
+    }
 
     fn h264_track() -> Track {
         Track {
@@ -908,5 +1087,150 @@ mod tests {
         assert_eq!(p1.track, TrackId(2));
         assert_eq!(&p1.data[..], &[9, 9]);
         assert!(demux.read_packet().unwrap().is_none());
+    }
+
+    #[test]
+    fn display_unit_and_dimensions_give_the_pixel_shape() {
+        // Stored 16x16, shown 16x9: 16*16 to 16*9 is 16:9.
+        let bytes = raw_mkv(&[], &[], &display_elements(Some(16), Some(9), Some(3)), &[]);
+        let demux = MkvDemuxer::new(&bytes).unwrap();
+        assert_eq!(
+            track_display(demux.tracks()).pixel_aspect,
+            PixelAspect::new(16, 9).unwrap()
+        );
+
+        // Unit 0 with 512 and 288 gives the same shape.
+        let bytes = raw_mkv(
+            &[],
+            &[],
+            &display_elements(Some(512), Some(288), Some(0)),
+            &[],
+        );
+        let demux = MkvDemuxer::new(&bytes).unwrap();
+        assert_eq!(
+            track_display(demux.tracks()).pixel_aspect,
+            PixelAspect::new(16, 9).unwrap()
+        );
+    }
+
+    #[test]
+    fn no_display_size_is_square_even_with_a_16_11_sps() {
+        let bytes = raw_mkv(&[], &sps_private(Some((16, 11))), &[], &[]);
+        let demux = MkvDemuxer::new(&bytes).unwrap();
+        assert_eq!(
+            track_display(demux.tracks()).pixel_aspect,
+            PixelAspect::SQUARE
+        );
+    }
+
+    #[test]
+    fn an_unknown_display_unit_falls_back_to_the_sps() {
+        let bytes = raw_mkv(
+            &[],
+            &sps_private(Some((16, 11))),
+            &display_elements(Some(512), Some(288), Some(4)),
+            &[],
+        );
+        let demux = MkvDemuxer::new(&bytes).unwrap();
+        assert_eq!(
+            track_display(demux.tracks()).pixel_aspect,
+            PixelAspect::new(16, 11).unwrap()
+        );
+    }
+
+    fn simple_block(rel_ts: i16, data: &[u8]) -> Vec<u8> {
+        use crate::mux::ebml;
+        let mut cluster = Vec::new();
+        ebml::write_uint(&mut cluster, id::TIMESTAMP, 100);
+        let block = block_body(rel_ts, 0x80, data);
+        ebml::write_bytes(&mut cluster, id::SIMPLE_BLOCK, &block);
+        cluster
+    }
+
+    fn codec_delay_extra(ns: u64) -> Vec<u8> {
+        use crate::mux::ebml;
+        let mut extra = Vec::new();
+        ebml::write_uint(&mut extra, id::CODEC_DELAY, ns);
+        extra
+    }
+
+    #[test]
+    fn codec_delay_fixture_matches_ffprobe_shifted_by_23_ms() {
+        let mut demux = MkvDemuxer::new(CODEC_DELAY_FIXTURE).unwrap();
+        let video_id = demux
+            .tracks()
+            .iter()
+            .find(|t| t.codec == Codec::H264)
+            .unwrap()
+            .id;
+        let audio_id = demux
+            .tracks()
+            .iter()
+            .find(|t| t.codec == Codec::Aac)
+            .unwrap()
+            .id;
+        let mut video = Vec::new();
+        let mut audio = Vec::new();
+        let mut video_count = 0;
+        let mut audio_count = 0;
+        while let Some(pkt) = demux.read_packet().unwrap() {
+            if pkt.track == video_id {
+                video_count += 1;
+                if video.len() < 5 {
+                    video.push(pkt.pts);
+                }
+            } else if pkt.track == audio_id {
+                audio_count += 1;
+                if audio.len() < 5 {
+                    audio.push(pkt.pts);
+                }
+            }
+        }
+        assert_eq!(video_count, 25);
+        assert_eq!(audio_count, 45);
+        // ffprobe: video 0, 120, 40, 80, 200 ms; audio -23, 0, 23, 46, 70 ms.
+        assert_eq!(
+            video,
+            [23, 143, 63, 103, 223].map(Duration::from_millis)
+        );
+        assert_eq!(audio, [0, 23, 46, 69, 93].map(Duration::from_millis));
+    }
+
+    #[test]
+    fn a_delay_that_makes_nothing_negative_moves_nothing() {
+        // Block time 100 ticks minus a 20 ms delay is 80 ms, not 0.
+        let cluster = simple_block(0, &[1, 2, 3]);
+        let bytes = raw_mkv(&[], &codec_delay_extra(20_000_000), &[], &cluster);
+        let mut demux = MkvDemuxer::new(&bytes).unwrap();
+        let pkt = demux.read_packet().unwrap().unwrap();
+        assert_eq!(pkt.pts, Duration::from_millis(80));
+    }
+
+    #[test]
+    fn codec_delay_rounds_halves_up_to_whole_milliseconds() {
+        // 6.5 ms rounds to 7: 100 - 7 = 93 ms.
+        let cluster = simple_block(0, &[1, 2, 3]);
+        let bytes = raw_mkv(&[], &codec_delay_extra(6_500_000), &[], &cluster);
+        let mut demux = MkvDemuxer::new(&bytes).unwrap();
+        let pkt = demux.read_packet().unwrap().unwrap();
+        assert_eq!(pkt.pts, Duration::from_millis(93));
+    }
+
+    #[test]
+    fn an_overflowing_codec_delay_is_an_error() {
+        let bytes = raw_mkv(&[], &codec_delay_extra(u64::MAX), &[], &[]);
+        assert!(MkvDemuxer::new(&bytes).is_err());
+    }
+
+    #[test]
+    fn from_bytes_slices_packet_data_out_of_the_input() {
+        let source = bytes::Bytes::from(CODEC_DELAY_FIXTURE.to_vec());
+        let start = source.as_ptr() as usize;
+        let end = start + source.len();
+        let mut demux = MkvDemuxer::from_bytes(source.clone()).unwrap();
+        let pkt = demux.read_packet().unwrap().unwrap();
+        let data_start = pkt.data.as_ptr() as usize;
+        assert!(data_start >= start);
+        assert!(data_start + pkt.data.len() <= end);
     }
 }

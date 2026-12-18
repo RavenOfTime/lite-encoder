@@ -1,20 +1,26 @@
 //! MP4 (ISOBMFF) demux: H.264 video and AAC audio, mirroring
 //! [`super::super::mux::Mp4Muxer`].
 //!
-//! Samples are addressed by absolute file offset (`stco`), so `mdat` never
-//! needs to be located explicitly — every sample slices straight out of the
-//! file regardless of which box notionally contains it. `co64` (64-bit chunk
-//! offsets, for files over 4 GiB) is rejected outright rather than silently
-//! mishandled. `ctts` and `edts/elst` are understood: samples travel in
-//! decode order with their presentation time derived from composition
-//! offsets and any edit list. Tracks this demuxer cannot carry are reported
-//! through [`Demuxer::skipped`] rather than rejected.
+//! Samples are addressed by absolute file offset (`stco` or `co64`), so
+//! `mdat` never needs to be located explicitly — every sample slices
+//! straight out of the file regardless of which box notionally contains it.
+//! `co64` (64-bit chunk offsets, for files over 4 GiB), 64-bit box sizes
+//! and size-0 boxes that run to the end of their parent are understood.
+//! `ctts` and `edts/elst` are understood: samples travel in decode order
+//! with their presentation time derived from composition offsets and any
+//! edit list. Tracks this demuxer cannot carry are reported through
+//! [`Demuxer::skipped`] rather than rejected.
 
 use crate::codec::aac::AudioSpecificConfig;
-use crate::media::{Codec, Colour, Display, Packet, Rotation, Track, TrackId, TrackKind};
+use crate::media::{
+    Codec, Colour, Display, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
+};
 use crate::Error;
 
-use super::{avcc_colour, Demuxer, SkippedKind, SkippedTrack};
+use super::{
+    avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, Demuxer,
+    SkippedKind, SkippedTrack,
+};
 
 pub struct Mp4Demuxer {
     tracks: Vec<Track>,
@@ -38,6 +44,12 @@ enum ReadTrak {
 
 impl Mp4Demuxer {
     pub fn new(data: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes(bytes::Bytes::copy_from_slice(data))
+    }
+
+    /// Read from `data`, with each packet's bytes a slice of the same buffer.
+    pub fn from_bytes(source: bytes::Bytes) -> Result<Self, Error> {
+        let data: &[u8] = &source;
         let (_, moov_body, moov_end) = find_box(data, 0, data.len(), b"moov")
             .ok_or_else(|| Error::Demux("no moov box".into()))?;
 
@@ -50,7 +62,7 @@ impl Mp4Demuxer {
         let mut skipped = Vec::new();
         let mut packets = Vec::new();
         for (_, trak_body, trak_end) in all_boxes(data, moov_body, moov_end, b"trak") {
-            match read_trak(data, trak_body, trak_end, movie_timescale)? {
+            match read_trak(&source, data, trak_body, trak_end, movie_timescale)? {
                 ReadTrak::Supported {
                     track,
                     packets: track_packets,
@@ -172,7 +184,9 @@ fn first_entry_fourcc(data: &[u8], stsd_body: usize, stsd_end: usize) -> Option<
     if start >= stsd_end {
         return None;
     }
-    read_box(data, start).ok().map(|(fourcc, _, _)| fourcc)
+    read_box(data, start, stsd_end)
+        .ok()
+        .map(|(fourcc, _, _)| fourcc)
 }
 
 fn skipped_format(data: &[u8], mdia_body: usize, mdia_end: usize) -> String {
@@ -191,6 +205,7 @@ fn skipped_format(data: &[u8], mdia_body: usize, mdia_end: usize) -> String {
 }
 
 fn read_trak(
+    source: &bytes::Bytes,
     data: &[u8],
     trak_body: usize,
     trak_end: usize,
@@ -235,18 +250,48 @@ fn read_trak(
     let entries_start = stsd_body
         .checked_add(8)
         .ok_or_else(|| Error::Demux("stsd box offset overflows".into()))?;
-    let wanted = if skipped_kind == SkippedKind::Video { b"avc1" } else { b"mp4a" };
-    let Some((_, entry_body, entry_end)) = find_box(data, entries_start, stsd_end, wanted) else {
-        let format = first_entry_fourcc(data, stsd_body, stsd_end)
+    let mut chosen: Option<([u8; 4], usize, usize)> = None;
+    let mut first_entry = None;
+    let mut pos = entries_start;
+    while pos < stsd_end {
+        let Ok((fourcc, body, end)) = read_box(data, pos, stsd_end) else {
+            break;
+        };
+        if first_entry.is_none() {
+            first_entry = Some(fourcc);
+        }
+        let wanted = if skipped_kind == SkippedKind::Video {
+            matches!(&fourcc, b"avc1" | b"hvc1" | b"hev1")
+        } else {
+            &fourcc == b"mp4a"
+        };
+        if wanted {
+            chosen = Some((fourcc, body, end));
+            break;
+        }
+        pos = end;
+    }
+    let Some((fourcc, entry_body, entry_end)) = chosen else {
+        let format = first_entry
+            .or_else(|| first_entry_fourcc(data, stsd_body, stsd_end))
             .ok_or_else(|| Error::Demux("stsd has no sample entries".into()))?;
         return skipped(skipped_kind, fourcc_string(format));
     };
-    let (codec, kind, extra_data) = if skipped_kind == SkippedKind::Video {
-        let (mut kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
-        if let TrackKind::Video { display, .. } = &mut kind {
-            display.rotation = read_tkhd_rotation(data, tkhd_body, tkhd_end)?;
+    let (codec, mut kind, extra_data) = if skipped_kind == SkippedKind::Video {
+        if &fourcc == b"avc1" {
+            let (kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
+            (Codec::H264, kind, extra_data)
+        } else {
+            let Some((kind, extra_data)) =
+                parse_hvc1(data, entry_body, entry_end, &fourcc)?
+            else {
+                return skipped(
+                    SkippedKind::Video,
+                    format!("{} (no hvcC)", fourcc_string(fourcc)),
+                );
+            };
+            (Codec::H265, kind, extra_data)
         }
-        (Codec::H264, kind, extra_data)
     } else {
         match parse_mp4a(data, entry_body, entry_end)? {
             Mp4a::Aac {
@@ -269,6 +314,9 @@ fn read_trak(
             }
         }
     };
+    if let TrackKind::Video { display, .. } = &mut kind {
+        display.rotation = read_tkhd_rotation(data, tkhd_body, tkhd_end)?;
+    }
 
     let (_, mdhd_body, _) = find_box(data, mdia_body, mdia_end, b"mdhd")
         .ok_or_else(|| Error::Demux("mdia missing mdhd".into()))?;
@@ -277,15 +325,10 @@ fn read_trak(
         return Err(Error::Demux("mdhd timescale is zero".into()));
     }
 
-    if find_box(data, stbl_body, stbl_end, b"co64").is_some() {
-        return Err(Error::Demux(
-            "64-bit chunk offsets (co64) are not supported".into(),
-        ));
-    }
-
     let sizes = read_stsz(data, stbl_body, stbl_end)?;
-    // Every sample is copied out of the file, so without this a small file
-    // whose samples all point at the same bytes could ask for any amount.
+    // Samples may share bytes, but a copy or a decode handles each one
+    // separately, so without this a small file whose samples all point at
+    // the same bytes could ask for any amount of work and output.
     if sizes.iter().map(|&size| u64::from(size)).sum::<u64>() > data.len() as u64 {
         return Err(Error::Demux("stsz sizes add up to more than the file".into()));
     }
@@ -343,7 +386,7 @@ fn read_trak(
         let end = offset
             .checked_add(size as usize)
             .ok_or_else(|| Error::Demux("sample offset+size overflows".into()))?;
-        let bytes = data
+        let sample = data
             .get(offset..end)
             .ok_or_else(|| Error::Demux(format!("sample {i} at 0x{offset:x} overruns the file")))?;
         packets.push(RawPacket {
@@ -353,7 +396,7 @@ fn read_trak(
                 track: TrackId(track_id),
                 pts: std::time::Duration::ZERO,
                 keyframe: sync[i],
-                data: bytes::Bytes::copy_from_slice(bytes),
+                data: source.slice_ref(sample),
             },
         });
     }
@@ -382,6 +425,63 @@ fn duration_from_ticks(ticks: u64, timescale: u64) -> Result<std::time::Duration
         .and_then(|n| n.checked_div(timescale as u128))
         .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
     Ok(std::time::Duration::from_nanos(ns as u64))
+}
+
+/// Parse an `hvc1` or `hev1` sample entry.
+///
+/// `None` when the entry has no `hvcC` box, so the caller can skip the
+/// track and say why. The record becomes `extra_data`; `colr` and `pasp`
+/// override the SPS inside it exactly as for `avc1`.
+fn parse_hvc1(
+    data: &[u8],
+    entry_body: usize,
+    entry_end: usize,
+    fourcc: &[u8; 4],
+) -> Result<Option<(TrackKind, Vec<u8>)>, Error> {
+    let width_pos = entry_body
+        .checked_add(24)
+        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
+    let height_pos = entry_body
+        .checked_add(26)
+        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
+    let width = u16_at(data, width_pos)? as u32;
+    let height = u16_at(data, height_pos)? as u32;
+
+    let child_start = entry_body
+        .checked_add(78)
+        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
+    let Some((_, hvcc_body, hvcc_end)) = find_box(data, child_start, entry_end, b"hvcC")
+    else {
+        return Ok(None);
+    };
+    let extra_data = data
+        .get(hvcc_body..hvcc_end)
+        .ok_or_else(|| Error::Demux("truncated hvcC box".into()))?
+        .to_vec();
+
+    let colour = all_boxes(data, child_start, entry_end, b"colr")
+        .into_iter()
+        .find_map(|(_, body, end)| parse_colr(data.get(body..end)?))
+        .unwrap_or_default()
+        .or(hvcc_colour(&extra_data));
+    let pixel_aspect = all_boxes(data, child_start, entry_end, b"pasp")
+        .into_iter()
+        .find_map(|(_, body, end)| parse_pasp(data.get(body..end)?))
+        .or_else(|| hvcc_pixel_aspect(&extra_data))
+        .unwrap_or_default();
+    let _ = fourcc;
+    Ok(Some((
+        TrackKind::Video {
+            width,
+            height,
+            display: Display {
+                rotation: Rotation::None,
+                colour,
+                pixel_aspect,
+            },
+        },
+        extra_data,
+    )))
 }
 
 fn parse_avc1(
@@ -414,6 +514,12 @@ fn parse_avc1(
         .find_map(|(_, body, end)| parse_colr(data.get(body..end)?))
         .unwrap_or_default()
         .or(avcc_colour(&extra_data));
+    // `pasp` overrides the SPS; without it the SPS supplies the shape.
+    let pixel_aspect = all_boxes(data, child_start, avc1_end, b"pasp")
+        .into_iter()
+        .find_map(|(_, body, end)| parse_pasp(data.get(body..end)?))
+        .or_else(|| avcc_pixel_aspect(&extra_data))
+        .unwrap_or_default();
     Ok((
         TrackKind::Video {
             width,
@@ -422,10 +528,19 @@ fn parse_avc1(
                 // Held by `tkhd`, which the caller reads.
                 rotation: Rotation::None,
                 colour,
+                pixel_aspect,
             },
         },
         extra_data,
     ))
+}
+
+/// Pixel shape from one `pasp` box body. A body shorter than 8 bytes, or a
+/// 0 in either spacing, states nothing.
+fn parse_pasp(body: &[u8]) -> Option<PixelAspect> {
+    let horizontal = u32::from_be_bytes(body.get(..4)?.try_into().ok()?);
+    let vertical = u32::from_be_bytes(body.get(4..8)?.try_into().ok()?);
+    PixelAspect::new(u64::from(horizontal), u64::from(vertical))
 }
 
 /// Colour from one `colr` box body, or `None` when it is of another type, such
@@ -915,22 +1030,42 @@ fn read_sample_offsets(
     sizes: &[u32],
 ) -> Result<Vec<usize>, Error> {
     let sample_count = sizes.len();
-    let (_, stco_body, stco_end) = find_box(data, stbl_body, stbl_end, b"stco")
-        .ok_or_else(|| Error::Demux("stbl missing stco".into()))?;
-    let stco_start = stco_body
+    let stco = find_box(data, stbl_body, stbl_end, b"stco");
+    let co64 = find_box(data, stbl_body, stbl_end, b"co64");
+    let (wide, table_body, table_end) = match (stco, co64) {
+        (Some(_), Some(_)) => {
+            return Err(Error::Demux("stbl has both stco and co64".into()));
+        }
+        (Some((_, body, end)), None) => (false, body, end),
+        (None, Some((_, body, end))) => (true, body, end),
+        (None, None) => {
+            return Err(Error::Demux("stbl missing stco or co64".into()));
+        }
+    };
+    let table_start = table_body
         .checked_add(8)
-        .ok_or_else(|| Error::Demux("stco box offset overflows".into()))?;
-    if stco_start > stco_end {
-        return Err(Error::Demux("truncated stco box".into()));
+        .ok_or_else(|| Error::Demux("chunk offset table offset overflows".into()))?;
+    if table_start > table_end {
+        return Err(Error::Demux("truncated chunk offset table".into()));
     }
-    let chunk_count = u32_at(data, stco_body + 4)? as usize;
-    if chunk_count > (stco_end - stco_start) / 4 {
-        return Err(Error::Demux("stco entry_count overruns its box".into()));
+    let chunk_count = u32_at(data, table_body + 4)? as usize;
+    let entry_size = if wide { 8 } else { 4 };
+    if chunk_count > (table_end - table_start) / entry_size {
+        return Err(Error::Demux(
+            "chunk offset table entry_count overruns its box".into(),
+        ));
     }
     let mut chunk_offsets = Vec::with_capacity(chunk_count);
     for i in 0..chunk_count {
-        let off = stco_start + i * 4;
-        chunk_offsets.push(u32_at(data, off)? as usize);
+        let off = table_start + i * entry_size;
+        let offset = if wide {
+            let offset = u64_at(data, off)?;
+            usize::try_from(offset)
+                .map_err(|_| Error::Demux("chunk offset does not fit usize".into()))?
+        } else {
+            u32_at(data, off)? as usize
+        };
+        chunk_offsets.push(offset);
     }
 
     let (_, stsc_body, stsc_end) = find_box(data, stbl_body, stbl_end, b"stsc")
@@ -1085,27 +1220,58 @@ fn u16_at(data: &[u8], pos: usize) -> Result<u16, Error> {
         .ok_or_else(|| Error::Demux(format!("truncated u16 at offset {pos}")))
 }
 
-/// One box at `pos`: `(fourcc, body_start, box_end)`.
-fn read_box(data: &[u8], pos: usize) -> Result<([u8; 4], usize, usize), Error> {
-    if pos + 8 > data.len() {
+/// One box at `pos` inside `[pos, end)`: `(fourcc, body_start, box_end)`.
+///
+/// A 32-bit size of 1 means the real size follows the four letters as a
+/// 64-bit number; a size of 0 means the box runs to `end`, the end of the
+/// box that holds it.
+fn read_box(data: &[u8], pos: usize, end: usize) -> Result<([u8; 4], usize, usize), Error> {
+    if pos.checked_add(8).is_none_or(|header_end| header_end > end) {
         return Err(Error::Demux(format!(
             "truncated box header at offset {pos}"
         )));
     }
-    let size = u32_at(data, pos)? as usize;
+    let declared = u32_at(data, pos)? as u64;
     let fourcc: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
-    if size < 8 {
-        return Err(Error::Demux(format!(
-            "box {fourcc:?} has impossible size {size}"
-        )));
-    }
-    let end = pos
-        .checked_add(size)
-        .ok_or_else(|| Error::Demux("box size overflows".into()))?;
-    if end > data.len() {
+    let (body, size) = match declared {
+        0 => (pos + 8, None),
+        1 => {
+            if pos.checked_add(16).is_none_or(|header_end| header_end > end) {
+                return Err(Error::Demux(format!(
+                    "truncated 64-bit box header at offset {pos}"
+                )));
+            }
+            let size = u64_at(data, pos + 8)?;
+            if size < 16 {
+                return Err(Error::Demux(format!(
+                    "box {fourcc:?} has impossible size {size}"
+                )));
+            }
+            (pos + 16, Some(size))
+        }
+        _ => {
+            if declared < 8 {
+                return Err(Error::Demux(format!(
+                    "box {fourcc:?} has impossible size {declared}"
+                )));
+            }
+            (pos + 8, Some(declared))
+        }
+    };
+    let box_end = match size {
+        Some(size) => {
+            let box_end = usize::try_from(size)
+                .ok()
+                .and_then(|size| pos.checked_add(size))
+                .ok_or_else(|| Error::Demux(format!("box {fourcc:?} size overflows")))?;
+            box_end
+        }
+        None => end,
+    };
+    if box_end > end {
         return Err(Error::Demux(format!("box {fourcc:?} overruns the buffer")));
     }
-    Ok((fourcc, pos + 8, end))
+    Ok((fourcc, body, box_end))
 }
 
 /// The first child box named `want` inside `[start, end)`: `(fourcc,
@@ -1119,7 +1285,7 @@ fn all_boxes(data: &[u8], start: usize, end: usize, want: &[u8; 4]) -> Vec<(u32,
     let mut pos = start;
     let mut out = Vec::new();
     while pos < end {
-        let Ok((fourcc, body, box_end)) = read_box(data, pos) else {
+        let Ok((fourcc, body, box_end)) = read_box(data, pos, end) else {
             break;
         };
         if &fourcc == want {
@@ -1138,6 +1304,49 @@ mod tests {
     use crate::mux::Mp4Muxer;
 
     const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/tapo-1080p-cabac-8x8.h264");
+    const AUDIO_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/x264-aac-352x288.mp4");
+    const SAR_FIXTURE: &[u8] =
+        include_bytes!("../../tests/fixtures/x264-aac-352x288-sar16x11.mp4");
+    const CO64_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/x264-aac-352x288-co64.mp4");
+    const BFRAME_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/x264-352x288-bframes.mp4");
+
+    fn find_bytes(data: &[u8], needle: &[u8]) -> usize {
+        data.windows(needle.len())
+            .position(|w| w == needle)
+            .expect("needle present")
+    }
+
+    fn video_pixel_aspect(bytes: &[u8]) -> PixelAspect {
+        let demux = Mp4Demuxer::new(bytes).unwrap();
+        match &demux.tracks()[0].kind {
+            TrackKind::Video { display, .. } => display.pixel_aspect,
+            TrackKind::Audio { .. } => panic!("expected video"),
+        }
+    }
+
+    fn assert_same_packets(a: &[u8], b: &[u8]) {
+        let mut left = Mp4Demuxer::new(a).unwrap();
+        let mut right = Mp4Demuxer::new(b).unwrap();
+        assert_eq!(left.tracks().len(), right.tracks().len());
+        let mut count = 0;
+        loop {
+            match (
+                left.read_packet().unwrap(),
+                right.read_packet().unwrap(),
+            ) {
+                (Some(one), Some(two)) => {
+                    assert_eq!(one.track, two.track, "packet {count} track");
+                    assert_eq!(one.pts, two.pts, "packet {count} pts");
+                    assert_eq!(one.keyframe, two.keyframe, "packet {count} keyframe");
+                    assert_eq!(one.data, two.data, "packet {count} bytes");
+                    count += 1;
+                }
+                (None, None) => break,
+                _ => panic!("packet counts differ at {count}"),
+            }
+        }
+        assert!(count > 0);
+    }
 
     /// `Mp4Muxer` only writes bytes inside `finalize`, which consumes the
     /// muxer — there is no `self` left afterward to hand a writer back from.
@@ -1645,7 +1854,11 @@ mod tests {
             Rotation::Half,
             Rotation::Clockwise270,
         ] {
-            let display = Display { rotation, colour };
+            let display = Display {
+                rotation,
+                colour,
+                pixel_aspect: PixelAspect::SQUARE,
+            };
             let mut demux = AnnexBDemuxer::new(FIXTURE, 22).unwrap();
             let buf = SharedBuf(std::rc::Rc::new(std::cell::RefCell::new(Vec::new())));
             let mut mp4 = Mp4Muxer::new(
@@ -1732,6 +1945,114 @@ mod tests {
         mp4.finalize().unwrap();
         let bytes = buf.0.borrow().clone();
         assert!(!bytes.windows(4).any(|w| w == b"colr"));
+    }
+
+    #[test]
+    fn container_pasp_wins_over_the_sps_and_a_zero_or_short_pasp_states_nothing() {
+        let mut bytes = SAR_FIXTURE.to_vec();
+        let pasp = find_bytes(&bytes, b"pasp");
+        bytes[pasp + 4..pasp + 8].copy_from_slice(&12u32.to_be_bytes());
+        assert_eq!(
+            video_pixel_aspect(&bytes),
+            PixelAspect::new(12, 11).unwrap()
+        );
+
+        // Renaming the pasp box leaves the SPS's 16:11.
+        let mut bytes = SAR_FIXTURE.to_vec();
+        let pasp = find_bytes(&bytes, b"pasp");
+        bytes[pasp..pasp + 4].copy_from_slice(b"free");
+        assert_eq!(
+            video_pixel_aspect(&bytes),
+            PixelAspect::new(16, 11).unwrap()
+        );
+
+        // A 0 in either spacing states nothing, so the SPS's 16:11 stays.
+        let mut bytes = SAR_FIXTURE.to_vec();
+        let pasp = find_bytes(&bytes, b"pasp");
+        bytes[pasp + 4..pasp + 8].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            video_pixel_aspect(&bytes),
+            PixelAspect::new(16, 11).unwrap()
+        );
+
+        assert_eq!(
+            parse_pasp(&[0, 0, 0, 16, 0, 0, 0, 11]),
+            PixelAspect::new(16, 11)
+        );
+        assert_eq!(parse_pasp(&[0; 7]), None);
+        assert_eq!(parse_pasp(&[0; 8]), None);
+    }
+
+    #[test]
+    fn co64_fixture_gives_the_same_packets_as_the_original() {
+        assert_same_packets(AUDIO_FIXTURE, CO64_FIXTURE);
+    }
+
+    #[test]
+    fn a_size_zero_box_runs_to_the_end_of_its_parent() {
+        // A direct read to the end of the range.
+        let mut boxed = vec![0u8; 16];
+        boxed[4..8].copy_from_slice(b"free");
+        let (_, body, end) = read_box(&boxed, 0, boxed.len()).unwrap();
+        assert_eq!((body, end), (8, boxed.len()));
+
+        // Inside a parent that ends before the file does, it stops at the
+        // parent's end, not the file's.
+        let (_, body, end) = read_box(&boxed, 0, 12).unwrap();
+        assert_eq!((body, end), (8, 12));
+
+        // `moov` is last in the audio fixture; a size of 0 means to EOF.
+        let mut bytes = AUDIO_FIXTURE.to_vec();
+        let moov = find_bytes(&bytes, b"moov");
+        bytes[moov - 4..moov].copy_from_slice(&0u32.to_be_bytes());
+        assert_same_packets(AUDIO_FIXTURE, &bytes);
+
+        // `mdat` is last in the B-frame fixture; a size of 0 means to EOF.
+        let mut bytes = BFRAME_FIXTURE.to_vec();
+        let mdat = find_bytes(&bytes, b"mdat");
+        bytes[mdat - 4..mdat].copy_from_slice(&0u32.to_be_bytes());
+        assert_same_packets(BFRAME_FIXTURE, &bytes);
+    }
+
+    #[test]
+    fn a_64_bit_box_size_below_16_is_an_error() {
+        let mut data = vec![0u8; 16];
+        data[0..4].copy_from_slice(&1u32.to_be_bytes());
+        data[4..8].copy_from_slice(b"mdat");
+        data[8..16].copy_from_slice(&15u64.to_be_bytes());
+        assert!(read_box(&data, 0, data.len()).is_err());
+
+        data[8..16].copy_from_slice(&16u64.to_be_bytes());
+        assert_eq!(read_box(&data, 0, data.len()).unwrap().2, 16);
+    }
+
+    #[test]
+    fn chunk_tables_need_exactly_one_of_stco_and_co64() {
+        let mut stbl = Vec::new();
+        assert!(read_sample_offsets(&stbl, 0, stbl.len(), &[]).is_err());
+
+        stbl.extend(mk_box(b"stco", &full_box(&0u32.to_be_bytes())));
+        stbl.extend(mk_box(b"stsc", &full_box(&0u32.to_be_bytes())));
+        assert!(read_sample_offsets(&stbl, 0, stbl.len(), &[])
+            .unwrap()
+            .is_empty());
+
+        stbl.extend(mk_box(b"co64", &full_box(&0u32.to_be_bytes())));
+        let error = read_sample_offsets(&stbl, 0, stbl.len(), &[])
+            .expect_err("both tables must be rejected");
+        assert!(error.to_string().contains("both"), "{error}");
+    }
+
+    #[test]
+    fn from_bytes_slices_packet_data_out_of_the_input() {
+        let source = bytes::Bytes::from(AUDIO_FIXTURE.to_vec());
+        let start = source.as_ptr() as usize;
+        let end = start + source.len();
+        let mut demux = Mp4Demuxer::from_bytes(source.clone()).unwrap();
+        let pkt = demux.read_packet().unwrap().unwrap();
+        let data_start = pkt.data.as_ptr() as usize;
+        assert!(data_start >= start);
+        assert!(data_start + pkt.data.len() <= end);
     }
 
     #[test]
