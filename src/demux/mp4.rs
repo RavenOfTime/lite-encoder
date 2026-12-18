@@ -17,7 +17,10 @@ use crate::media::{
 };
 use crate::Error;
 
-use super::{avcc_colour, avcc_pixel_aspect, Demuxer, SkippedKind, SkippedTrack};
+use super::{
+    avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, Demuxer,
+    SkippedKind, SkippedTrack,
+};
 
 pub struct Mp4Demuxer {
     tracks: Vec<Track>,
@@ -247,18 +250,48 @@ fn read_trak(
     let entries_start = stsd_body
         .checked_add(8)
         .ok_or_else(|| Error::Demux("stsd box offset overflows".into()))?;
-    let wanted = if skipped_kind == SkippedKind::Video { b"avc1" } else { b"mp4a" };
-    let Some((_, entry_body, entry_end)) = find_box(data, entries_start, stsd_end, wanted) else {
-        let format = first_entry_fourcc(data, stsd_body, stsd_end)
+    let mut chosen: Option<([u8; 4], usize, usize)> = None;
+    let mut first_entry = None;
+    let mut pos = entries_start;
+    while pos < stsd_end {
+        let Ok((fourcc, body, end)) = read_box(data, pos, stsd_end) else {
+            break;
+        };
+        if first_entry.is_none() {
+            first_entry = Some(fourcc);
+        }
+        let wanted = if skipped_kind == SkippedKind::Video {
+            matches!(&fourcc, b"avc1" | b"hvc1" | b"hev1")
+        } else {
+            &fourcc == b"mp4a"
+        };
+        if wanted {
+            chosen = Some((fourcc, body, end));
+            break;
+        }
+        pos = end;
+    }
+    let Some((fourcc, entry_body, entry_end)) = chosen else {
+        let format = first_entry
+            .or_else(|| first_entry_fourcc(data, stsd_body, stsd_end))
             .ok_or_else(|| Error::Demux("stsd has no sample entries".into()))?;
         return skipped(skipped_kind, fourcc_string(format));
     };
-    let (codec, kind, extra_data) = if skipped_kind == SkippedKind::Video {
-        let (mut kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
-        if let TrackKind::Video { display, .. } = &mut kind {
-            display.rotation = read_tkhd_rotation(data, tkhd_body, tkhd_end)?;
+    let (codec, mut kind, extra_data) = if skipped_kind == SkippedKind::Video {
+        if &fourcc == b"avc1" {
+            let (kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
+            (Codec::H264, kind, extra_data)
+        } else {
+            let Some((kind, extra_data)) =
+                parse_hvc1(data, entry_body, entry_end, &fourcc)?
+            else {
+                return skipped(
+                    SkippedKind::Video,
+                    format!("{} (no hvcC)", fourcc_string(fourcc)),
+                );
+            };
+            (Codec::H265, kind, extra_data)
         }
-        (Codec::H264, kind, extra_data)
     } else {
         match parse_mp4a(data, entry_body, entry_end)? {
             Mp4a::Aac {
@@ -281,6 +314,9 @@ fn read_trak(
             }
         }
     };
+    if let TrackKind::Video { display, .. } = &mut kind {
+        display.rotation = read_tkhd_rotation(data, tkhd_body, tkhd_end)?;
+    }
 
     let (_, mdhd_body, _) = find_box(data, mdia_body, mdia_end, b"mdhd")
         .ok_or_else(|| Error::Demux("mdia missing mdhd".into()))?;
@@ -389,6 +425,63 @@ fn duration_from_ticks(ticks: u64, timescale: u64) -> Result<std::time::Duration
         .and_then(|n| n.checked_div(timescale as u128))
         .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
     Ok(std::time::Duration::from_nanos(ns as u64))
+}
+
+/// Parse an `hvc1` or `hev1` sample entry.
+///
+/// `None` when the entry has no `hvcC` box, so the caller can skip the
+/// track and say why. The record becomes `extra_data`; `colr` and `pasp`
+/// override the SPS inside it exactly as for `avc1`.
+fn parse_hvc1(
+    data: &[u8],
+    entry_body: usize,
+    entry_end: usize,
+    fourcc: &[u8; 4],
+) -> Result<Option<(TrackKind, Vec<u8>)>, Error> {
+    let width_pos = entry_body
+        .checked_add(24)
+        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
+    let height_pos = entry_body
+        .checked_add(26)
+        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
+    let width = u16_at(data, width_pos)? as u32;
+    let height = u16_at(data, height_pos)? as u32;
+
+    let child_start = entry_body
+        .checked_add(78)
+        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
+    let Some((_, hvcc_body, hvcc_end)) = find_box(data, child_start, entry_end, b"hvcC")
+    else {
+        return Ok(None);
+    };
+    let extra_data = data
+        .get(hvcc_body..hvcc_end)
+        .ok_or_else(|| Error::Demux("truncated hvcC box".into()))?
+        .to_vec();
+
+    let colour = all_boxes(data, child_start, entry_end, b"colr")
+        .into_iter()
+        .find_map(|(_, body, end)| parse_colr(data.get(body..end)?))
+        .unwrap_or_default()
+        .or(hvcc_colour(&extra_data));
+    let pixel_aspect = all_boxes(data, child_start, entry_end, b"pasp")
+        .into_iter()
+        .find_map(|(_, body, end)| parse_pasp(data.get(body..end)?))
+        .or_else(|| hvcc_pixel_aspect(&extra_data))
+        .unwrap_or_default();
+    let _ = fourcc;
+    Ok(Some((
+        TrackKind::Video {
+            width,
+            height,
+            display: Display {
+                rotation: Rotation::None,
+                colour,
+                pixel_aspect,
+            },
+        },
+        extra_data,
+    )))
 }
 
 fn parse_avc1(

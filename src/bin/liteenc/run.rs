@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lite_encoder::codec::h264::{annexb, avcc};
+use lite_encoder::codec::h265::{annexb as hevc_annexb, hvcc as hevc_hvcc, info as hevc_info};
 use lite_encoder::demux::{
     AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, SkippedKind, TsDemuxer,
 };
@@ -204,6 +205,14 @@ impl StreamStats {
 }
 
 fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
+    let codec_label = if track.codec == Codec::H265 {
+        match hevc_info::from_extra_data(&track.extra_data) {
+            Some(info) => format!("hevc ({}, {})", info.profile, info.pixel_format),
+            None => track.codec.name().to_string(),
+        }
+    } else {
+        track.codec.name().to_string()
+    };
     let mut parts = vec![format!(
         "Stream #0:{index}(track {}): {}: {}",
         track.id.0,
@@ -211,7 +220,7 @@ fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
             TrackKind::Video { .. } => "Video",
             TrackKind::Audio { .. } => "Audio",
         },
-        track.codec.name(),
+        codec_label,
     )];
     match track.kind {
         TrackKind::Video {
@@ -348,6 +357,9 @@ enum Reframe {
     /// H.264 Annex B start codes to AVCC length prefixes, which is what both
     /// MP4 and Matroska's `V_MPEG4/ISO/AVC` require.
     ToAvcc,
+    /// H.265 Annex B start codes to length prefixes; whether the record is
+    /// complete decides if in-band parameter sets are dropped.
+    ToHvcc(bool),
 }
 
 fn copy(
@@ -402,12 +414,32 @@ fn apply(reframe: Reframe, pkt: Packet) -> Packet {
             data: avcc::access_unit_to_avcc(&pkt.data).into(),
             ..pkt
         },
+        Reframe::ToHvcc(complete) => Packet {
+            data: hevc_hvcc::reframe_access_unit(&pkt.data, complete).into(),
+            ..pkt
+        },
     }
 }
 
 /// Adapt a source track to what `out_container` needs, reporting the packet
 /// reframing that goes with it.
 fn retarget(mut track: Track, out_container: Container) -> Result<(Track, Reframe), Failure> {
+    if track.codec == Codec::H265 {
+        return match out_container {
+            Container::Mp4 | Container::Matroska | Container::WebM => {
+                if hevc_hvcc::is_record(&track.extra_data) {
+                    Ok((track, Reframe::None))
+                } else {
+                    let record =
+                        hevc_hvcc::parameter_set_record(&track.extra_data)?;
+                    let complete = hevc_hvcc::is_complete(&record)?;
+                    track.extra_data = record;
+                    Ok((track, Reframe::ToHvcc(complete)))
+                }
+            }
+            Container::AnnexB | Container::MpegTs => Ok((track, Reframe::None)),
+        };
+    }
     if track.codec != Codec::H264 {
         return Ok((track, Reframe::None));
     }
@@ -678,9 +710,14 @@ fn resolve_input_frame_rate(
 ) -> u32 {
     explicit
         .or_else(|| {
-            (container == Container::AnnexB)
-                .then(|| annexb::sps_frame_rate(data))
-                .flatten()
+            if container != Container::AnnexB {
+                return None;
+            }
+            if hevc_annexb::detect_codec(data) == Codec::H265 {
+                hevc_info::stream_frame_rate(data)
+            } else {
+                annexb::sps_frame_rate(data)
+            }
         })
         .unwrap_or(crate::args::DEFAULT_FRAME_RATE)
 }
@@ -755,7 +792,7 @@ fn check_skipped(demuxer: &dyn Demuxer, no_audio: bool) -> Result<(), Failure> {
             }
             SkippedKind::Video => {
                 return Err(Failure::unsupported(format!(
-                    "cannot read the {} video track; MP4 input has to be H.264",
+                    "cannot read the {} video track; MP4 input has to be H.264 or H.265",
                     track.format
                 )));
             }

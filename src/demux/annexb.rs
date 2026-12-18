@@ -11,6 +11,8 @@ use crate::codec::h264::annexb::{
     access_units, nal_units, parameter_sets, presentation_order, sps_colour, sps_dimensions,
     sps_pixel_aspect,
 };
+use crate::codec::h265::annexb as hevc_annexb;
+use crate::codec::h265::info as hevc_info;
 use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
 use crate::Error;
 
@@ -29,6 +31,9 @@ impl AnnexBDemuxer {
     pub fn new(data: &[u8], frame_rate: u32) -> Result<Self, Error> {
         if frame_rate == 0 {
             return Err(Error::Demux("frame rate must be nonzero".into()));
+        }
+        if hevc_annexb::detect_codec(data) == Codec::H265 {
+            return Self::new_h265(data, frame_rate);
         }
 
         let (width, height) = sps_dimensions(data)
@@ -63,6 +68,38 @@ impl AnnexBDemuxer {
     }
 }
 
+impl AnnexBDemuxer {
+    fn new_h265(data: &[u8], frame_rate: u32) -> Result<Self, Error> {
+        let extra_data = hevc_annexb::parameter_sets(data);
+        let info = hevc_info::from_extra_data(&extra_data)
+            .ok_or_else(|| Error::Demux("no SPS found in Annex B stream".into()))?;
+        let track = Track {
+            id: TRACK_ID,
+            codec: Codec::H265,
+            kind: TrackKind::Video {
+                width: info.width,
+                height: info.height,
+                display: Display {
+                    rotation: Rotation::None,
+                    colour: info.colour,
+                    pixel_aspect: info.pixel_aspect.unwrap_or_default(),
+                },
+            },
+            extra_data,
+        };
+        let units = hevc_annexb::access_units(data);
+        let refs: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+        let order = hevc_annexb::presentation_order(&refs)?;
+        Ok(AnnexBDemuxer {
+            track,
+            units: units.into_iter(),
+            frame_rate,
+            order,
+            index: 0,
+        })
+    }
+}
+
 impl Demuxer for AnnexBDemuxer {
     fn tracks(&self) -> &[Track] {
         std::slice::from_ref(&self.track)
@@ -72,7 +109,11 @@ impl Demuxer for AnnexBDemuxer {
         let Some(data) = self.units.next() else {
             return Ok(None);
         };
-        let keyframe = nal_units(&data).any(|nal| nal.first().is_some_and(|b| b & 0x1f == 5));
+        let keyframe = if self.track.codec == Codec::H265 {
+            hevc_annexb::is_keyframe(&data)
+        } else {
+            nal_units(&data).any(|nal| nal.first().is_some_and(|b| b & 0x1f == 5))
+        };
         let position = self.order[self.index];
         let pts = Duration::from_millis(position as u64 * 1000 / self.frame_rate as u64);
         self.index += 1;

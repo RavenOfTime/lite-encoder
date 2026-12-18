@@ -61,6 +61,73 @@ def read_vint(buf, pos, keep_marker):
     return value, length
 
 
+def check_hvcc_record(buf, start, end, path):
+    """Check a CodecPrivate hvcC record: version, arrays, and NAL units."""
+    length = end - start
+    if length < 23:
+        errors.append("%s: hvcC record is too short (%d bytes)" % (path, length))
+        return
+    if buf[start] != 1:
+        errors.append("%s: hvcC configurationVersion %d is not 1"
+                      % (path, buf[start]))
+        return
+    array_count = buf[start + 22]
+    pos = start + 23
+    for i in range(array_count):
+        if pos + 3 > end:
+            errors.append("%s: hvcC array %d header is truncated" % (path, i))
+            return
+        array_type = buf[pos] & 0x3f
+        nal_count = int.from_bytes(buf[pos + 1:pos + 3], "big")
+        pos += 3
+        for j in range(nal_count):
+            if pos + 2 > end:
+                errors.append("%s: hvcC array %d NAL %d length is truncated"
+                              % (path, i, j))
+                return
+            nal_length = int.from_bytes(buf[pos:pos + 2], "big")
+            pos += 2
+            if nal_length < 2:
+                errors.append("%s: hvcC array %d NAL %d is %d bytes, shorter than 2"
+                              % (path, i, j, nal_length))
+                return
+            if pos + nal_length > end:
+                errors.append("%s: hvcC array %d NAL %d overruns the record by %d bytes"
+                              % (path, i, j, pos + nal_length - end))
+                return
+            own_type = (buf[pos] >> 1) & 0x3f
+            if own_type != array_type:
+                errors.append("%s: hvcC array %d NAL %d has type %d, array says %d"
+                              % (path, i, j, own_type, array_type))
+            pos += nal_length
+    if pos != end:
+        errors.append("%s: hvcC arrays end at 0x%x, record ends at 0x%x"
+                      % (path, pos, end))
+
+
+def track_info(buf, start, end):
+    """Find a TrackEntry's CodecID and CodecPrivate ranges."""
+    codec = None
+    private = None
+    pos = start
+    while pos < end:
+        try:
+            eid, idlen = read_vint(buf, pos, True)
+            size, szlen = read_vint(buf, pos + idlen, False)
+        except ValueError:
+            break
+        body = pos + idlen + szlen
+        stop = end if size is None else body + size
+        if stop > end:
+            break
+        if eid == 0x86:
+            codec = buf[body:stop].rstrip(b"\x00")
+        elif eid == 0x63A2:
+            private = (body, stop)
+        pos = stop
+    return codec, private
+
+
 def walk(buf, start, end, depth, path):
     pos = start
     while pos < end:
@@ -96,6 +163,16 @@ def walk(buf, start, end, depth, path):
         if depth <= 2 and eid in MASTER:
             print("%s%s  size=%s @0x%x" % ("  " * depth, name,
                                            "unknown" if unknown else size, pos))
+
+        if eid == 0xAE:
+            codec, private = track_info(buf, body, stop)
+            if codec == b"V_MPEGH/ISO/HEVC":
+                if private is None:
+                    errors.append("%s/TrackEntry: V_MPEGH/ISO/HEVC has no CodecPrivate"
+                                  % path)
+                else:
+                    check_hvcc_record(buf, private[0], private[1],
+                                      path + "/TrackEntry")
 
         if eid in MASTER:
             walk(buf, body, stop, depth + 1, path + "/" + name)

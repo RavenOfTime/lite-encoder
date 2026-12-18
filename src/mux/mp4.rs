@@ -13,7 +13,8 @@
 //! [`crate::codec::aac::AudioSpecificConfig`]) and is written inside `esds`.
 
 use crate::codec::aac::AudioSpecificConfig;
-use crate::demux::avcc_pixel_aspect;
+use crate::codec::h265::hvcc;
+use crate::demux::{avcc_pixel_aspect, hvcc_pixel_aspect};
 use crate::media::{Codec, Colour, Packet, PixelAspect, Rotation, Track, TrackKind};
 use crate::Error;
 use std::io::Write;
@@ -46,6 +47,11 @@ struct TrackBuf {
     start: Option<Duration>,
     /// Last AAC time written, in track ticks, for the sample-grid snap.
     last_written_ticks: Option<u64>,
+    /// NAL length prefix size for an H.265 track; 0 for other codecs.
+    h265_length_size: usize,
+    /// Whether an H.265 sample held parameter sets or bad framing, which
+    /// makes the track `hev1` with completeness 0.
+    hev1: bool,
 }
 
 /// Decode and composition timing for one track, in its own timescale.
@@ -184,6 +190,7 @@ impl<W: Write> Mp4Muxer<W> {
         }
         let mut bufs = Vec::with_capacity(tracks.len());
         for track in tracks {
+            let mut h265_length_size = 0usize;
             let (aac, timescale) = match track.codec {
                 Codec::H264 => {
                     if !matches!(track.kind, TrackKind::Video { .. }) {
@@ -196,6 +203,23 @@ impl<W: Write> Mp4Muxer<W> {
                             "H.264 track requires an avcC record in extra_data".into(),
                         ));
                     }
+                    (None, VIDEO_TIMESCALE)
+                }
+                Codec::H265 => {
+                    if !matches!(track.kind, TrackKind::Video { .. }) {
+                        return Err(Error::Mux(
+                            "H.265 track must be a video track".into(),
+                        ));
+                    }
+                    if !hvcc::is_record(&track.extra_data) {
+                        return Err(Error::Mux(
+                            "H.265 track requires an hvcC record in extra_data".into(),
+                        ));
+                    }
+                    hvcc::parse_record(&track.extra_data).map_err(|e| {
+                        Error::Mux(format!("invalid H.265 hvcC record: {e}"))
+                    })?;
+                    h265_length_size = hvcc::nal_length_size(&track.extra_data)?;
                     (None, VIDEO_TIMESCALE)
                 }
                 Codec::Aac => {
@@ -213,7 +237,7 @@ impl<W: Write> Mp4Muxer<W> {
                 }
                 other => {
                     return Err(Error::Mux(format!(
-                        "{:?} is not carried by this MP4 muxer (H.264 video and AAC audio only)",
+                        "{:?} is not carried by this MP4 muxer (H.264 or H.265 video and AAC audio only)",
                         other
                     )));
                 }
@@ -225,6 +249,8 @@ impl<W: Write> Mp4Muxer<W> {
                 samples: Vec::new(),
                 start: None,
                 last_written_ticks: None,
+                h265_length_size,
+                hev1: false,
             });
         }
         Ok(Mp4Muxer {
@@ -252,6 +278,11 @@ impl<W: Write> Mp4Muxer<W> {
             ));
         }
         let buf = &mut self.tracks[index];
+        if buf.h265_length_size > 0
+            && hvcc::sample_has_parameter_sets(&pkt.data, buf.h265_length_size)
+        {
+            buf.hev1 = true;
+        }
         let pts_ticks = buf.ticks_for_pts(pkt.pts)?;
         let offset_in_mdat = self.mdat_len as u64;
         self.mdat_len += pkt.data.len();
@@ -629,6 +660,42 @@ fn stsd_body(t: &TrackBuf, timing: &TrackTiming) -> Result<Vec<u8>, Error> {
             }
             bx(b"avc1", &entry)
         }
+        Codec::H265 => {
+            let TrackKind::Video {
+                width,
+                height,
+                display,
+            } = t.track.kind
+            else {
+                unreachable!("Mp4Muxer::new rejects non-video H.265 tracks");
+            };
+            let complete = !t.hev1;
+            let record = hvcc::set_completeness(&t.track.extra_data, complete)?;
+            let hvcc_box = bx(b"hvcC", &record);
+            let mut entry = Vec::new();
+            entry.extend_from_slice(&[0u8; 6]); // reserved
+            entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+            entry.extend_from_slice(&[0u8; 2]); // pre_defined
+            entry.extend_from_slice(&[0u8; 2]); // reserved
+            entry.extend_from_slice(&[0u8; 12]); // pre_defined
+            entry.extend_from_slice(&(width as u16).to_be_bytes());
+            entry.extend_from_slice(&(height as u16).to_be_bytes());
+            entry.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // horizresolution = 72 dpi
+            entry.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // vertresolution = 72 dpi
+            entry.extend_from_slice(&[0u8; 4]); // reserved
+            entry.extend_from_slice(&1u16.to_be_bytes()); // frame_count
+            entry.extend_from_slice(&[0u8; 32]); // compressorname (empty, Pascal string)
+            entry.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
+            entry.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined = -1
+            entry.extend_from_slice(&hvcc_box);
+            if display.colour.is_known() {
+                entry.extend_from_slice(&colr_box(display.colour));
+            }
+            if writes_pixel_aspect(&t.track, display.pixel_aspect) {
+                entry.extend_from_slice(&pasp_box(display.pixel_aspect));
+            }
+            bx(if complete { b"hvc1" } else { b"hev1" }, &entry)
+        }
         Codec::Aac => {
             let TrackKind::Audio { channels, .. } = t.track.kind else {
                 unreachable!("Mp4Muxer::new rejects non-audio AAC tracks");
@@ -822,11 +889,20 @@ fn stss_body(samples: &[Sample]) -> Option<Vec<u8>> {
 }
 
 /// Whether the pixel shape has to be written: when it is not square, or when
-/// it is square but an H.264 track's SPS still states another shape.
+/// it is square but an H.264 or H.265 track's SPS still states another shape.
 fn writes_pixel_aspect(track: &Track, pixel_aspect: PixelAspect) -> bool {
-    !pixel_aspect.is_square()
-        || (track.codec == Codec::H264
-            && avcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square()))
+    if !pixel_aspect.is_square() {
+        return true;
+    }
+    match track.codec {
+        Codec::H264 => {
+            avcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square())
+        }
+        Codec::H265 => {
+            hvcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square())
+        }
+        _ => false,
+    }
 }
 
 /// A `pasp` box carrying `hSpacing` and `vSpacing`.

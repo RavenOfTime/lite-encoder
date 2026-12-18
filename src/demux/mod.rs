@@ -18,6 +18,7 @@ use crate::codec::h264::{
     annexb::{sps_colour, sps_pixel_aspect},
     avcc,
 };
+use crate::codec::h265;
 use crate::media::{Colour, Packet, PixelAspect, Track};
 use crate::Error;
 
@@ -57,6 +58,16 @@ pub(crate) fn avcc_pixel_aspect(avcc_record: &[u8]) -> Option<PixelAspect> {
     avcc::annexb_parameter_sets(avcc_record)
         .ok()
         .and_then(|sets| sps_pixel_aspect(&sets))
+}
+
+/// Colour labels from the SPS inside an `hvcC` record or Annex B extra data.
+pub(crate) fn hvcc_colour(record: &[u8]) -> Colour {
+    h265::info::colour_from_extra_data(record)
+}
+
+/// Pixel shape from the SPS inside an `hvcC` record or Annex B extra data.
+pub(crate) fn hvcc_pixel_aspect(record: &[u8]) -> Option<PixelAspect> {
+    h265::info::pixel_aspect_from_extra_data(record)
 }
 
 /// Read compressed packets out of a container or elementary stream.

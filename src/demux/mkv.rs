@@ -19,7 +19,7 @@ use crate::media::{
 use crate::mux::ebml::id;
 use crate::Error;
 
-use super::{avcc_colour, avcc_pixel_aspect, Demuxer};
+use super::{avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, Demuxer};
 
 pub struct MkvDemuxer {
     tracks: Vec<Track>,
@@ -214,9 +214,13 @@ fn read_track_entry(entry: &[u8]) -> Result<(Track, i64), Error> {
             display.pixel_aspect = pixel_aspect;
         } else if codec == Codec::H264 {
             display.pixel_aspect = avcc_pixel_aspect(&extra_data).unwrap_or_default();
+        } else if codec == Codec::H265 {
+            display.pixel_aspect = hvcc_pixel_aspect(&extra_data).unwrap_or_default();
         }
         if codec == Codec::H264 {
             display.colour = display.colour.or(avcc_colour(&extra_data));
+        } else if codec == Codec::H265 {
+            display.colour = display.colour.or(hvcc_colour(&extra_data));
         }
         TrackKind::Video {
             width,

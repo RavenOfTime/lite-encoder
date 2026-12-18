@@ -13,7 +13,7 @@
 //! last complete cluster.
 
 use super::ebml::{self, id};
-use crate::demux::avcc_pixel_aspect;
+use crate::demux::{avcc_pixel_aspect, hvcc_pixel_aspect};
 use crate::media::time::{self, webm_block_offset, webm_ticks, MAX_CLUSTER_SPAN};
 use crate::media::{Codec, Colour, Packet, PixelAspect, Rotation, Track, TrackKind};
 use crate::Error;
@@ -279,11 +279,20 @@ impl<W: Write> MatroskaMuxer<W> {
 }
 
 /// Whether the pixel shape has to be written: when it is not square, or when
-/// it is square but an H.264 track's SPS still states another shape.
+/// it is square but an H.264 or H.265 track's SPS still states another shape.
 fn writes_pixel_aspect(track: &Track, pixel_aspect: PixelAspect) -> bool {
-    !pixel_aspect.is_square()
-        || (track.codec == Codec::H264
-            && avcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square()))
+    if !pixel_aspect.is_square() {
+        return true;
+    }
+    match track.codec {
+        Codec::H264 => {
+            avcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square())
+        }
+        Codec::H265 => {
+            hvcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square())
+        }
+        _ => false,
+    }
 }
 
 /// WebM's display width in pixels: `width × pixel width ÷ pixel height`,
