@@ -9,6 +9,7 @@ use std::time::Duration;
 use super::Demuxer;
 use crate::codec::h264::annexb::{
     access_units, nal_units, parameter_sets, presentation_order, sps_colour, sps_dimensions,
+    sps_pixel_aspect,
 };
 use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
 use crate::Error;
@@ -42,6 +43,7 @@ impl AnnexBDemuxer {
                 display: Display {
                     rotation: Rotation::None,
                     colour: sps_colour(data),
+                    pixel_aspect: sps_pixel_aspect(data).unwrap_or_default(),
                 },
             },
             extra_data: parameter_sets(data),

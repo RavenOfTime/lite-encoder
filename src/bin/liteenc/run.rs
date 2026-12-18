@@ -220,6 +220,15 @@ fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
             display,
         } => {
             parts.push(format!("{width}x{height}"));
+            let pixel_aspect = display.pixel_aspect;
+            if !pixel_aspect.is_square() {
+                let (dar_width, dar_height) = pixel_aspect.picture_shape(width, height);
+                parts.push(format!(
+                    "SAR {}:{} DAR {dar_width}:{dar_height}",
+                    pixel_aspect.width(),
+                    pixel_aspect.height()
+                ));
+            }
             match display.rotation {
                 Rotation::Clockwise90 => parts.push("turned 90 degrees clockwise".into()),
                 Rotation::Half => parts.push("turned 180 degrees".into()),
@@ -518,6 +527,7 @@ fn transcode_to_av1(
             // The pictures themselves are turned, so players must not.
             display: Display {
                 rotation: Rotation::None,
+                pixel_aspect: display.pixel_aspect.turned(rotation),
                 ..display
             },
         },
@@ -677,14 +687,16 @@ fn resolve_input_frame_rate(
 
 fn open_demuxer(
     container: Container,
-    data: &[u8],
+    data: &bytes::Bytes,
     frame_rate: u32,
 ) -> Result<Box<dyn Demuxer>, Failure> {
     Ok(match container {
         Container::AnnexB => Box::new(AnnexBDemuxer::new(data, frame_rate)?),
         // WebM is a Matroska profile; the same element walk reads both.
-        Container::Matroska | Container::WebM => Box::new(MkvDemuxer::new(data)?),
-        Container::Mp4 => Box::new(Mp4Demuxer::new(data)?),
+        Container::Matroska | Container::WebM => {
+            Box::new(MkvDemuxer::from_bytes(data.clone())?)
+        }
+        Container::Mp4 => Box::new(Mp4Demuxer::from_bytes(data.clone())?),
         Container::MpegTs => Box::new(TsDemuxer::new(data)?),
     })
 }
@@ -775,10 +787,10 @@ fn check_writable(container: Container, codec: Codec) -> Result<(), Failure> {
     )))
 }
 
-fn read_input(path: &Path) -> Result<Vec<u8>, Failure> {
+fn read_input(path: &Path) -> Result<bytes::Bytes, Failure> {
     // Every demuxer here parses a whole buffer rather than streaming, so the
     // file is read in one go. Fine for the file-sized inputs this tool takes.
-    std::fs::read(path).map_err(|e| {
+    std::fs::read(path).map(bytes::Bytes::from).map_err(|e| {
         Failure::new(
             EXIT_ERROR,
             format!("cannot read '{}': {e}", path.display()),

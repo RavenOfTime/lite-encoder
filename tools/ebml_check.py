@@ -24,6 +24,7 @@ NAMES = {
     0x9C: "FlagLacing", 0x4286: "EBMLVersion", 0x42F7: "EBMLReadVersion",
     0x42F2: "EBMLMaxIDLength", 0x42F3: "EBMLMaxSizeLength",
     0x4287: "DocTypeVersion", 0x4285: "DocTypeReadVersion",
+    0x54B0: "DisplayWidth", 0x54BA: "DisplayHeight", 0x54B2: "DisplayUnit",
     0x55B1: "MatrixCoefficients", 0x55B9: "Range",
     0x55BA: "TransferCharacteristics", 0x55BB: "Primaries",
     0x7671: "ProjectionType", 0x7673: "ProjectionPoseYaw",
@@ -87,6 +88,10 @@ def walk(buf, start, end, depth, path):
             stats["blocks"] += 1
             if size is not None and size < 4:
                 errors.append("%s: SimpleBlock too short (%d)" % (path, size))
+        if eid == 0x54B2:
+            value = int.from_bytes(buf[body:stop], "big")
+            if value > 4:
+                errors.append("%s: DisplayUnit %d is not 0 to 4" % (path, value))
 
         if depth <= 2 and eid in MASTER:
             print("%s%s  size=%s @0x%x" % ("  " * depth, name,

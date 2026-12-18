@@ -137,6 +137,11 @@ def check_stsd(buf, stsd, handler):
             avc1_boxes = read_boxes(buf, entry.body + 78, entry.end)
             if find(avc1_boxes, b"avcC") is None:
                 errors.append("avc1 sample entry has no avcC box")
+            for pasp in [b for b in avc1_boxes if b.fourcc == b"pasp"]:
+                if pasp.end - pasp.body != 8:
+                    errors.append("pasp box is not 8 bytes")
+                elif u32(buf, pasp.body) == 0 or u32(buf, pasp.body + 4) == 0:
+                    errors.append("pasp box has a 0 spacing")
             for colr in [b for b in avc1_boxes if b.fourcc == b"colr"]:
                 if colr.body + 4 > colr.end:
                     errors.append("colr box is truncated")

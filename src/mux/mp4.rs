@@ -13,7 +13,8 @@
 //! [`crate::codec::aac::AudioSpecificConfig`]) and is written inside `esds`.
 
 use crate::codec::aac::AudioSpecificConfig;
-use crate::media::{Codec, Colour, Packet, Rotation, Track, TrackKind};
+use crate::demux::avcc_pixel_aspect;
+use crate::media::{Codec, Colour, Packet, PixelAspect, Rotation, Track, TrackKind};
 use crate::Error;
 use std::io::Write;
 use std::time::Duration;
@@ -169,7 +170,10 @@ impl TrackBuf {
 pub struct Mp4Muxer<W: Write> {
     out: W,
     tracks: Vec<TrackBuf>,
-    mdat: Vec<u8>,
+    /// Packet bytes in arrival order, kept as `Bytes` so cloning is cheap.
+    mdat: Vec<bytes::Bytes>,
+    /// Total sample bytes in `mdat`.
+    mdat_len: usize,
     finalized: bool,
 }
 
@@ -227,6 +231,7 @@ impl<W: Write> Mp4Muxer<W> {
             out,
             tracks: bufs,
             mdat: Vec::new(),
+            mdat_len: 0,
             finalized: false,
         })
     }
@@ -241,15 +246,16 @@ impl<W: Write> Mp4Muxer<W> {
             .iter()
             .position(|t| t.track.id == pkt.track)
             .ok_or_else(|| Error::Mux(format!("unknown track {:?}", pkt.track)))?;
-        if pkt.data.len() > MAX_MDAT_PAYLOAD.saturating_sub(self.mdat.len()) {
+        if pkt.data.len() > MAX_MDAT_PAYLOAD.saturating_sub(self.mdat_len) {
             return Err(Error::Mux(
                 "MP4 output over 4 GB is not supported; write to a .mkv file".into(),
             ));
         }
         let buf = &mut self.tracks[index];
         let pts_ticks = buf.ticks_for_pts(pkt.pts)?;
-        let offset_in_mdat = self.mdat.len() as u64;
-        self.mdat.extend_from_slice(&pkt.data);
+        let offset_in_mdat = self.mdat_len as u64;
+        self.mdat_len += pkt.data.len();
+        self.mdat.push(pkt.data.clone());
         buf.start = Some(match buf.start {
             Some(start) => start.min(pkt.pts),
             None => pkt.pts,
@@ -272,7 +278,6 @@ impl<W: Write> Mp4Muxer<W> {
     pub fn finalize(mut self) -> Result<u64, Error> {
         let ftyp = bx(b"ftyp", &ftyp_body());
         let mdat_payload_start = (ftyp.len() + 8) as u64;
-        let mdat = bx(b"mdat", &std::mem::take(&mut self.mdat));
         let timings = self
             .tracks
             .iter()
@@ -288,12 +293,18 @@ impl<W: Write> Mp4Muxer<W> {
             b"moov",
             &moov_body(&self.tracks, &timings, mdat_payload_start, file_start)?,
         );
+        let mdat_size = u32::try_from(self.mdat_len + 8)
+            .map_err(|_| Error::Mux("mdat header size overflows u32".into()))?;
 
         self.out.write_all(&ftyp)?;
-        self.out.write_all(&mdat)?;
+        self.out.write_all(&mdat_size.to_be_bytes())?;
+        self.out.write_all(b"mdat")?;
+        for data in &self.mdat {
+            self.out.write_all(data)?;
+        }
         self.out.write_all(&moov)?;
         self.finalized = true;
-        Ok((ftyp.len() + mdat.len() + moov.len()) as u64)
+        Ok((ftyp.len() + 8 + self.mdat_len + moov.len()) as u64)
     }
 }
 
@@ -613,6 +624,9 @@ fn stsd_body(t: &TrackBuf, timing: &TrackTiming) -> Result<Vec<u8>, Error> {
             if display.colour.is_known() {
                 entry.extend_from_slice(&colr_box(display.colour));
             }
+            if writes_pixel_aspect(&t.track, display.pixel_aspect) {
+                entry.extend_from_slice(&pasp_box(display.pixel_aspect));
+            }
             bx(b"avc1", &entry)
         }
         Codec::Aac => {
@@ -807,6 +821,22 @@ fn stss_body(samples: &[Sample]) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// Whether the pixel shape has to be written: when it is not square, or when
+/// it is square but an H.264 track's SPS still states another shape.
+fn writes_pixel_aspect(track: &Track, pixel_aspect: PixelAspect) -> bool {
+    !pixel_aspect.is_square()
+        || (track.codec == Codec::H264
+            && avcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square()))
+}
+
+/// A `pasp` box carrying `hSpacing` and `vSpacing`.
+fn pasp_box(pixel_aspect: PixelAspect) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8);
+    body.extend_from_slice(&pixel_aspect.width().to_be_bytes());
+    body.extend_from_slice(&pixel_aspect.height().to_be_bytes());
+    bx(b"pasp", &body)
+}
+
 /// An `nclx` `colr` box; unknown numbers are 2 and an unknown range is 0.
 fn colr_box(colour: Colour) -> Vec<u8> {
     let mut body = Vec::with_capacity(11);
@@ -863,6 +893,43 @@ mod tests {
             pts: Duration::from_millis(ms),
             keyframe: key,
             data: bytes::Bytes::copy_from_slice(data),
+        }
+    }
+
+    fn avcc_extra(aspect: Option<(u16, u16)>) -> Vec<u8> {
+        use crate::codec::h264::{annexb::test_sps::sps_stream_with_aspect, avcc};
+        let mut sets =
+            sps_stream_with_aspect(Some((false, Some((1, 1, 1)))), aspect);
+        sets.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE]);
+        avcc::parameter_set_record(&sets).unwrap()
+    }
+
+    fn video_track_with_aspect(
+        aspect: PixelAspect,
+        extra_data: Vec<u8>,
+    ) -> Track {
+        Track {
+            id: TrackId(1),
+            codec: Codec::H264,
+            kind: TrackKind::Video {
+                width: 352,
+                height: 288,
+                display: Display {
+                    rotation: Rotation::None,
+                    colour: Colour::default(),
+                    pixel_aspect: aspect,
+                },
+            },
+            extra_data,
+        }
+    }
+
+    fn demuxed_pixel_aspect(bytes: &[u8]) -> PixelAspect {
+        use crate::demux::{Demuxer, Mp4Demuxer};
+        let demux = Mp4Demuxer::new(bytes).unwrap();
+        match &demux.tracks()[0].kind {
+            TrackKind::Video { display, .. } => display.pixel_aspect,
+            TrackKind::Audio { .. } => panic!("expected video"),
         }
     }
 
@@ -935,5 +1002,53 @@ mod tests {
     #[test]
     fn tracks_are_required() {
         assert!(Mp4Muxer::new(Vec::new(), vec![]).is_err());
+    }
+
+    #[test]
+    fn mp4_round_trips_keep_16_11_and_40_33_pixel_aspects() {
+        for aspect in [
+            PixelAspect::new(16, 11).unwrap(),
+            PixelAspect::new(40, 33).unwrap(),
+        ] {
+            let track = video_track_with_aspect(aspect, h264_track().extra_data);
+            let out = m_bytes(vec![track], &[(0, true, &[1, 2, 3])]);
+            assert!(out.windows(4).any(|w| w == b"pasp"));
+            assert_eq!(demuxed_pixel_aspect(&out), aspect);
+        }
+    }
+
+    #[test]
+    fn a_square_track_with_a_non_square_sps_gets_pasp_1_1() {
+        let track = video_track_with_aspect(
+            PixelAspect::SQUARE,
+            avcc_extra(Some((16, 11))),
+        );
+        let out = m_bytes(vec![track], &[(0, true, &[1, 2, 3])]);
+        let pasp = out
+            .windows(4)
+            .position(|w| w == b"pasp")
+            .expect("pasp box present");
+        assert_eq!(
+            u32::from_be_bytes(out[pasp + 4..pasp + 8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_be_bytes(out[pasp + 8..pasp + 12].try_into().unwrap()),
+            1
+        );
+        assert_eq!(demuxed_pixel_aspect(&out), PixelAspect::SQUARE);
+    }
+
+    #[test]
+    fn a_square_track_with_a_square_or_silent_sps_gets_no_pasp() {
+        for aspect in [Some((1, 1)), None] {
+            let track =
+                video_track_with_aspect(PixelAspect::SQUARE, avcc_extra(aspect));
+            let out = m_bytes(vec![track], &[(0, true, &[1, 2, 3])]);
+            assert!(
+                !out.windows(4).any(|w| w == b"pasp"),
+                "unexpected pasp for {aspect:?} SPS"
+            );
+        }
     }
 }

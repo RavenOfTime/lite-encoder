@@ -17,7 +17,7 @@ use h264_reader::nal::{Nal, RefNal};
 use h264_reader::rbsp::BitRead;
 use h264_reader::Context;
 
-use crate::media::Colour;
+use crate::media::{Colour, PixelAspect};
 use crate::Error;
 
 use super::poc::{Poc, PocState};
@@ -119,6 +119,29 @@ pub fn sps_colour(stream: &[u8]) -> Colour {
             })
         })
         .unwrap_or_default()
+}
+
+/// Pixel shape from the first SPS whose VUI holds aspect ratio information,
+/// or `None` when none states one.
+///
+/// `AspectRatioInfo::get` is `None` for unspecified and reserved ids and
+/// for an extended ratio with a 0, which leave the shape unstated.
+pub fn sps_pixel_aspect(stream: &[u8]) -> Option<PixelAspect> {
+    for nal in nal_units(stream) {
+        if !nal.first().is_some_and(|b| b & 0x1f == 7) {
+            continue;
+        }
+        let rn = h264_reader::nal::RefNal::new(nal, &[], true);
+        let Ok(sps) = h264_reader::nal::sps::SeqParameterSet::from_bits(rn.rbsp_bits()) else {
+            continue;
+        };
+        let Some(info) = sps.vui_parameters.and_then(|vui| vui.aspect_ratio_info) else {
+            continue;
+        };
+        let (width, height) = info.get()?;
+        return PixelAspect::new(u64::from(width), u64::from(height));
+    }
+    None
 }
 
 /// The frame rate declared by the stream's first SPS VUI timing info, rounded
@@ -437,6 +460,15 @@ pub(crate) mod test_sps {
 
     /// An Annex B stream holding one baseline-profile SPS.
     pub(crate) fn sps_stream(signal: Signal) -> Vec<u8> {
+        sps_stream_with_aspect(signal, None)
+    }
+
+    /// An Annex B stream holding one baseline-profile SPS whose VUI states
+    /// `aspect` when given.
+    pub(crate) fn sps_stream_with_aspect(
+        signal: Signal,
+        aspect: Option<(u16, u16)>,
+    ) -> Vec<u8> {
         let mut b = Bits::new();
         b.u(66, 8); // baseline profile
         b.u(0, 8);
@@ -456,7 +488,23 @@ pub(crate) mod test_sps {
             None => b.u(0, 1),
             Some((full_range, colour)) => {
                 b.u(1, 1); // vui_parameters_present_flag
-                b.u(0, 1); // aspect_ratio_info_present_flag
+                match aspect {
+                    None => b.u(0, 1), // aspect_ratio_info_present_flag
+                    Some((width, height)) => {
+                        b.u(1, 1);
+                        match (width, height) {
+                            (1, 1) => b.u(1, 8),
+                            (12, 11) => b.u(2, 8),
+                            (16, 11) => b.u(4, 8),
+                            (40, 33) => b.u(5, 8),
+                            _ => {
+                                b.u(255, 8);
+                                b.u(u64::from(width), 16);
+                                b.u(u64::from(height), 16);
+                            }
+                        }
+                    }
+                }
                 b.u(0, 1); // overscan_info_present_flag
                 b.u(1, 1); // video_signal_type_present_flag
                 b.u(5, 3); // video_format
@@ -487,7 +535,7 @@ pub(crate) mod test_sps {
 
 #[cfg(test)]
 mod tests {
-    use super::test_sps::sps_stream;
+    use super::test_sps::{sps_stream, sps_stream_with_aspect};
     use super::*;
 
     /// Builds an Annex B stream from `(nal_type, four_byte_start_code)` pairs.
@@ -603,6 +651,45 @@ mod tests {
         let mut truncated = sps_stream(Some((true, Some((1, 1, 1)))));
         truncated.truncate(truncated.len() - 2);
         assert_eq!(sps_colour(&truncated), Colour::default());
+    }
+
+    #[test]
+    fn sps_pixel_aspect_reads_aspect_ratio_info_or_none() {
+        use crate::demux::Demuxer;
+        let signal = Some((false, Some((1, 1, 1))));
+        assert_eq!(sps_pixel_aspect(&[]), None);
+        assert_eq!(sps_pixel_aspect(&sps_stream(None)), None);
+        // A VUI whose aspect_ratio_info_present_flag is clear states nothing.
+        assert_eq!(sps_pixel_aspect(&sps_stream(signal)), None);
+        assert_eq!(
+            sps_pixel_aspect(&sps_stream_with_aspect(signal, Some((16, 11)))),
+            PixelAspect::new(16, 11)
+        );
+        assert_eq!(
+            sps_pixel_aspect(&sps_stream_with_aspect(signal, Some((1, 1)))),
+            Some(PixelAspect::SQUARE)
+        );
+        // An extended ratio is reduced through PixelAspect.
+        assert_eq!(
+            sps_pixel_aspect(&sps_stream_with_aspect(signal, Some((32, 22)))),
+            PixelAspect::new(16, 11)
+        );
+        // Unspecified, reserved and zero extended ratios state nothing.
+        assert_eq!(
+            sps_pixel_aspect(&sps_stream_with_aspect(signal, Some((0, 11)))),
+            None
+        );
+
+        // The 16:11 fixture's SPS, taken out of its avcC record.
+        let fixture = include_bytes!("../../../tests/fixtures/x264-aac-352x288-sar16x11.mp4");
+        let demux = crate::demux::Mp4Demuxer::new(fixture).unwrap();
+        let sets =
+            crate::codec::h264::avcc::annexb_parameter_sets(&demux.tracks()[0].extra_data)
+                .unwrap();
+        assert_eq!(
+            sps_pixel_aspect(&sets),
+            PixelAspect::new(16, 11)
+        );
     }
 
     #[test]

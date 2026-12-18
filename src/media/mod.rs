@@ -200,11 +200,92 @@ impl Colour {
     }
 }
 
+/// The shape of one stored pixel: `width` wide for every `height` high.
+/// Always in lowest terms, and neither is 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelAspect {
+    width: u32,
+    height: u32,
+}
+
+impl PixelAspect {
+    /// Square pixels, 1:1.
+    pub const SQUARE: PixelAspect = PixelAspect {
+        width: 1,
+        height: 1,
+    };
+
+    /// Reduce `width:height` to lowest terms, or `None` when either is 0 or
+    /// the reduced terms do not fit in `u32`.
+    pub fn new(width: u64, height: u64) -> Option<PixelAspect> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let divisor = gcd(u128::from(width), u128::from(height));
+        Some(PixelAspect {
+            width: u32::try_from(u128::from(width) / divisor).ok()?,
+            height: u32::try_from(u128::from(height) / divisor).ok()?,
+        })
+    }
+
+    pub fn width(self) -> u32 {
+        self.width
+    }
+
+    pub fn height(self) -> u32 {
+        self.height
+    }
+
+    pub fn is_square(self) -> bool {
+        self.width == self.height
+    }
+
+    /// The pixel shape after a clockwise turn of the picture.
+    pub fn turned(self, rotation: Rotation) -> PixelAspect {
+        match rotation {
+            Rotation::Clockwise90 | Rotation::Clockwise270 => PixelAspect {
+                width: self.height,
+                height: self.width,
+            },
+            Rotation::None | Rotation::Half | Rotation::Unsupported => self,
+        }
+    }
+
+    /// The shape of a whole `width` by `height` picture of these pixels,
+    /// `width × self.width` to `height × self.height`, in lowest terms.
+    /// This is what ffmpeg calls DAR.
+    pub fn picture_shape(self, width: u32, height: u32) -> (u64, u64) {
+        let wide = u128::from(width) * u128::from(self.width);
+        let high = u128::from(height) * u128::from(self.height);
+        let divisor = gcd(wide, high);
+        if divisor == 0 {
+            return (0, 0);
+        }
+        ((wide / divisor) as u64, (high / divisor) as u64)
+    }
+}
+
+impl Default for PixelAspect {
+    fn default() -> Self {
+        PixelAspect::SQUARE
+    }
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
+}
+
 /// What a player needs besides the pictures themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Display {
     pub rotation: Rotation,
     pub colour: Colour,
+    pub pixel_aspect: PixelAspect,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +472,51 @@ pub trait Encoder: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_aspect_reduces_terms_and_rejects_zero_and_overflow() {
+        let sixteen_eleven = PixelAspect::new(32, 22).unwrap();
+        assert_eq!(sixteen_eleven, PixelAspect::new(16, 11).unwrap());
+        assert_eq!((sixteen_eleven.width(), sixteen_eleven.height()), (16, 11));
+        assert!(!sixteen_eleven.is_square());
+        assert_eq!(
+            (PixelAspect::SQUARE.width(), PixelAspect::SQUARE.height()),
+            (1, 1)
+        );
+        assert!(PixelAspect::SQUARE.is_square());
+        assert_eq!(PixelAspect::default(), PixelAspect::SQUARE);
+        assert!(PixelAspect::new(0, 11).is_none());
+        assert!(PixelAspect::new(16, 0).is_none());
+        assert!(PixelAspect::new(0, 0).is_none());
+        // Reduced terms too big for u32 are rejected; terms that reduce to
+        // something that fits are not.
+        assert!(PixelAspect::new(u64::from(u32::MAX) + 1, 1).is_none());
+        assert!(PixelAspect::new(1, u64::from(u32::MAX) + 1).is_none());
+        assert_eq!(
+            PixelAspect::new(1 << 33, 1 << 32),
+            PixelAspect::new(2, 1)
+        );
+    }
+
+    #[test]
+    fn pixel_aspect_turns_and_gives_picture_shape() {
+        let aspect = PixelAspect::new(16, 11).unwrap();
+        let swapped = PixelAspect::new(11, 16).unwrap();
+        assert_eq!(aspect.turned(Rotation::None), aspect);
+        assert_eq!(aspect.turned(Rotation::Clockwise90), swapped);
+        assert_eq!(aspect.turned(Rotation::Half), aspect);
+        assert_eq!(aspect.turned(Rotation::Clockwise270), swapped);
+        assert_eq!(aspect.turned(Rotation::Unsupported), aspect);
+        assert_eq!(
+            PixelAspect::SQUARE.turned(Rotation::Clockwise90),
+            PixelAspect::SQUARE
+        );
+
+        assert_eq!(aspect.picture_shape(352, 288), (16, 9));
+        let forty_thirty_three = PixelAspect::new(40, 33).unwrap();
+        assert_eq!(forty_thirty_three.picture_shape(352, 288), (40, 27));
+        assert_eq!(PixelAspect::SQUARE.picture_shape(352, 288), (11, 9));
+    }
 
     #[test]
     fn colour_or_takes_each_field_from_the_first_when_specified() {

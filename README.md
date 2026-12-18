@@ -73,15 +73,15 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 |---|---|---|---|
 | Annex B (`.h264`) | **Y** | P | Elementary; today’s bench path. Files with B-frames get their display times from the picture order counts |
 | WebM | — | **Y** | AV1/VP8/VP9 + Vorbis/Opus only |
-| Matroska (`.mkv`) | **Y** | **Y** | Full codec list; SimpleBlock only, no lacing; rotation and colour information kept |
-| MP4 (flat) | **Y** | **Y** | H.264 video + AAC audio (copy only); `ctts` and `edts/elst` supported for B-frame decode order; rotation and colour information kept; skipped tracks reported; `co64` and fMP4/fragmented not attempted |
+| Matroska (`.mkv`) | **Y** | **Y** | Full codec list; SimpleBlock only, no lacing; rotation, colour and pixel shape information kept; the codec delay is honoured |
+| MP4 (flat) | **Y** | **Y** | H.264 video + AAC audio (copy only); `ctts` and `edts/elst` supported for B-frame decode order; rotation, colour and pixel shape information kept; input over 4 GB is read; skipped tracks reported; fMP4/fragmented not attempted |
 | MPEG-TS | **Y** | — | Single-program H.264 only; no audio yet |
 
 | Codec | Decode | Encode | Notes |
 |---|---|---|---|
 | H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC and CAVLC I/P/B subset with weighted P prediction, implicit B weights, direct prediction and I_PCM raw blocks; still missing interlaced video, explicit B weights, long-term references and lossless (`-qp 0`) video; muxes into MKV/MP4, not WebM |
 | H.265 | P | P | Next decoder |
-| AV1 | P | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour information is kept |
+| AV1 | P | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour and pixel shape information are kept |
 | VP9 / VP8 | P | P | WebM targets |
 | AAC | — | — | Copied only between MP4 and MKV; setup parsed from `AudioSpecificConfig` (`src/codec/aac.rs`) |
 | Opus / Vorbis | P | P | Audio long tail |

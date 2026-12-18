@@ -14,7 +14,9 @@
 //! payloads and `extra_data` follow the same convention as
 //! [`super::AnnexBDemuxer`].
 
-use crate::codec::h264::annexb::{nal_units, parameter_sets, sps_colour, sps_dimensions};
+use crate::codec::h264::annexb::{
+    nal_units, parameter_sets, sps_colour, sps_dimensions, sps_pixel_aspect,
+};
 use crate::media::time::mpegts_pts_to_duration;
 use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
 use crate::Error;
@@ -145,6 +147,7 @@ impl TsDemuxer {
                 display: Display {
                     rotation: Rotation::None,
                     colour: sps_colour(&es_concat),
+                    pixel_aspect: sps_pixel_aspect(&es_concat).unwrap_or_default(),
                 },
             },
             extra_data: parameter_sets(&es_concat),
