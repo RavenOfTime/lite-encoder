@@ -62,6 +62,11 @@ impl Bits {
         std::mem::take(&mut self.fields)
     }
 
+    /// Consume the reader and return its emulation-prevention-free bytes.
+    pub fn into_rbsp(self) -> Vec<u8> {
+        self.data
+    }
+
     fn format_name(name: &str, subs: &[usize]) -> String {
         let mut out = String::from(name);
         for &index in subs {

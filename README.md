@@ -48,10 +48,11 @@ cargo build --release
 | Layer | Status |
 |---|---|
 | **H.264 decode** | Pure Rust, differentially tested vs OpenH264 (`reference-decoder`) |
+| **H.265 decode** | Pure Rust I pictures only, 8-bit 4:2:0 (`codec::h265::decoder`, `examples/decode_hevc`): slice data, intra prediction, residual transforms, deblocking and SAO; checked against ffmpeg's picture CRCs; P/B pictures and conversion come next |
 | **AV1 encode** | rav1e, optional `--features av1`. `liteenc` encodes several 2-second segments at once: one per 4 cores by default, fewer when their decoded frames would pass 2 GB, or as many as `-jobs N` says. Four at once at 1080p30 peak at about 2.1 GB in total |
 | **WebM mux** | EBML/Matroska subset, structurally validated (`tools/ebml_check.py`) |
 | **Annex B read** | `demux::AnnexBDemuxer` — elementary H.264 or H.265, one video track |
-| **H.265 read/copy** | `codec::h265` — VPS/SPS/PPS, slice segment headers, POC/display order, `hvcC` record and Annex B reframing; reads Annex B, MPEG-TS, MP4 (`hvc1`/`hev1`) and MKV; writes MP4 (`hvc1`/`hev1`) and MKV; no decoding yet |
+| **H.265 read/copy** | `codec::h265` — VPS/SPS/PPS, slice segment headers, POC/display order, `hvcC` record and Annex B reframing; reads Annex B, MPEG-TS, MP4 (`hvc1`/`hev1`) and MKV; writes MP4 (`hvc1`/`hev1`) and MKV; I-picture decoding is the row above |
 | **MKV mux/demux** | `mux::MkvMuxer` + `demux::MkvDemuxer` — full Matroska codec list (H.264 and H.265 included); SimpleBlock only, 1 ms `TimestampScale` only |
 | **MP4 mux/demux** | `mux::Mp4Muxer` + `demux::Mp4Demuxer` — H.264 or H.265 video and AAC audio (copied), flat (non-fragmented); `ctts`, `edts/elst`, `avcC`/`hvcC` and `esds`/`AudioSpecificConfig` supported; skipped tracks reported; structurally validated (`tools/mp4_check.py`) |
 | **Annex B ⇄ AVCC/HVCC reframe** | `codec::h264::avcc` and `codec::h265::hvcc` — the bitstream filters MKV/MP4 remux needs (start codes ⇄ length-prefixed NALs + `avcC`/`hvcC`) |
@@ -82,7 +83,7 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 | Codec | Decode | Encode | Notes |
 |---|---|---|---|
 | H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC and CAVLC I/P/B subset with weighted P prediction, implicit B weights, direct prediction and I_PCM raw blocks; still missing interlaced video, explicit B weights, long-term references and lossless (`-qp 0`) video; muxes into MKV/MP4, not WebM |
-| H.265 | P | P | Reading, probing and copying work in Annex B, MP4, MKV and MPEG-TS (`codec::h265`, VPS/SPS/PPS, slice headers, POC/display order, `hvcC`); decoding comes next |
+| H.265 | **Y** (I only) | P | I pictures decode in 8-bit 4:2:0 (slice data, intra prediction, transforms, deblocking, SAO; `examples/decode_hevc`), verified against ffmpeg; reading, probing and copying work in Annex B, MP4, MKV and MPEG-TS; P/B pictures, other bit depths/chroma formats and converting H.265 come next |
 | AV1 | P | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour and pixel shape information are kept |
 | VP9 / VP8 | P | P | WebM targets |
 | AAC | — | — | Copied only between MP4 and MKV; setup parsed from `AudioSpecificConfig` (`src/codec/aac.rs`) |
@@ -136,6 +137,12 @@ H.264 decode (first frame to PGM):
 
 ```text
 cargo run --example decode_h264 -- input.h264 first-frame.pgm
+```
+
+H.265 I-picture decode (cropped pictures to raw YUV):
+
+```text
+cargo run --release --example decode_hevc -- input.hevc --yuv out.yuv
 ```
 
 Bit-exact check vs OpenH264 (dev only):

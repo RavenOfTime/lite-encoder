@@ -5,6 +5,7 @@
 //! can stand on them next. No decoding happens here.
 
 pub mod annexb;
+pub mod decoder;
 pub mod bits;
 pub mod hvcc;
 pub mod info;

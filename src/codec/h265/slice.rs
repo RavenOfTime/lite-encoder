@@ -25,6 +25,9 @@ pub struct SliceHeader {
     pub slice_pic_parameter_set_id: u8,
     pub dependent_slice_segment_flag: u8,
     pub slice_segment_address: u32,
+    /// The slice address (first CTB of the independent slice segment) used
+    /// for slice identity; a dependent segment inherits it.
+    pub slice_addr: u32,
     pub slice_reserved_flag: Vec<u8>,
     pub slice_type: u8,
     pub pic_output_flag: u8,
@@ -275,6 +278,20 @@ pub fn parse_slice_header(
     sets: &ParameterSets,
     trace: bool,
 ) -> Result<(SliceHeader, Vec<Field>), Error> {
+    let (header, fields, _, _) = parse_slice_header_with_data(nal, sets, trace)?;
+    Ok((header, fields))
+}
+
+/// Parse one slice segment header and return the slice data with it.
+///
+/// The last two values are the RBSP bytes and the byte offset of the slice
+/// data after the header's `byte_alignment()`, so the caller can hand the
+/// emulation-prevention-free slice data to the arithmetic decoder.
+pub fn parse_slice_header_with_data(
+    nal: &[u8],
+    sets: &ParameterSets,
+    trace: bool,
+) -> Result<(SliceHeader, Vec<Field>, Vec<u8>, usize), Error> {
     let mut bits = Bits::new(nal, trace);
     let header_nal = parse_nal_header(&mut bits, None)?;
     let mut header = SliceHeader {
@@ -342,6 +359,7 @@ pub fn parse_slice_header(
         header.dependent_slice_segment_flag = 0;
         header.slice_segment_address = 0;
     }
+    header.slice_addr = header.slice_segment_address;
 
     if header.dependent_slice_segment_flag == 0 {
         for i in 0..usize::from(pps.num_extra_slice_header_bits) {
@@ -814,5 +832,91 @@ pub fn parse_slice_header(
     }
 
     let fields = bits.take_trace();
-    Ok((header, fields))
+    let data_offset = bits.position() / 8;
+    let rbsp = bits.into_rbsp();
+    Ok((header, fields, rbsp, data_offset))
+}
+
+impl SliceHeader {
+    /// Fill the fields a dependent slice segment does not code from the
+    /// independent slice segment before it in the same picture (spec
+    /// 7.4.7.1). The dependent header's own header, address and entry
+    /// point fields stay as parsed.
+    pub fn inherit_dependent(&mut self, independent: &SliceHeader) {
+        self.slice_addr = independent.slice_addr;
+        self.slice_type = independent.slice_type;
+        self.pic_output_flag = independent.pic_output_flag;
+        self.colour_plane_id = independent.colour_plane_id;
+        self.slice_pic_order_cnt_lsb = independent.slice_pic_order_cnt_lsb;
+        self.short_term_ref_pic_set_sps_flag =
+            independent.short_term_ref_pic_set_sps_flag;
+        self.short_term_ref_pic_set = independent.short_term_ref_pic_set.clone();
+        self.short_term_ref_pic_set_idx = independent.short_term_ref_pic_set_idx;
+        self.num_long_term_sps = independent.num_long_term_sps;
+        self.num_long_term_pics = independent.num_long_term_pics;
+        self.lt_idx_sps = independent.lt_idx_sps.clone();
+        self.poc_lsb_lt = independent.poc_lsb_lt.clone();
+        self.used_by_curr_pic_lt_flag =
+            independent.used_by_curr_pic_lt_flag.clone();
+        self.delta_poc_msb_present_flag =
+            independent.delta_poc_msb_present_flag.clone();
+        self.delta_poc_msb_cycle_lt =
+            independent.delta_poc_msb_cycle_lt.clone();
+        self.slice_temporal_mvp_enabled_flag =
+            independent.slice_temporal_mvp_enabled_flag;
+        self.slice_sao_luma_flag = independent.slice_sao_luma_flag;
+        self.slice_sao_chroma_flag = independent.slice_sao_chroma_flag;
+        self.num_ref_idx_active_override_flag =
+            independent.num_ref_idx_active_override_flag;
+        self.num_ref_idx_l0_active_minus1 =
+            independent.num_ref_idx_l0_active_minus1;
+        self.num_ref_idx_l1_active_minus1 =
+            independent.num_ref_idx_l1_active_minus1;
+        self.ref_pic_list_modification_flag_l0 =
+            independent.ref_pic_list_modification_flag_l0;
+        self.list_entry_l0 = independent.list_entry_l0.clone();
+        self.ref_pic_list_modification_flag_l1 =
+            independent.ref_pic_list_modification_flag_l1;
+        self.list_entry_l1 = independent.list_entry_l1.clone();
+        self.mvd_l1_zero_flag = independent.mvd_l1_zero_flag;
+        self.cabac_init_flag = independent.cabac_init_flag;
+        self.collocated_from_l0_flag = independent.collocated_from_l0_flag;
+        self.collocated_ref_idx = independent.collocated_ref_idx;
+        self.luma_log2_weight_denom = independent.luma_log2_weight_denom;
+        self.delta_chroma_log2_weight_denom =
+            independent.delta_chroma_log2_weight_denom;
+        self.luma_weight_l0_flag = independent.luma_weight_l0_flag.clone();
+        self.chroma_weight_l0_flag = independent.chroma_weight_l0_flag.clone();
+        self.delta_luma_weight_l0 = independent.delta_luma_weight_l0.clone();
+        self.luma_offset_l0 = independent.luma_offset_l0.clone();
+        self.delta_chroma_weight_l0 =
+            independent.delta_chroma_weight_l0.clone();
+        self.chroma_offset_l0 = independent.chroma_offset_l0.clone();
+        self.luma_weight_l1_flag = independent.luma_weight_l1_flag.clone();
+        self.chroma_weight_l1_flag = independent.chroma_weight_l1_flag.clone();
+        self.delta_luma_weight_l1 = independent.delta_luma_weight_l1.clone();
+        self.luma_offset_l1 = independent.luma_offset_l1.clone();
+        self.delta_chroma_weight_l1 =
+            independent.delta_chroma_weight_l1.clone();
+        self.chroma_offset_l1 = independent.chroma_offset_l1.clone();
+        self.five_minus_max_num_merge_cand =
+            independent.five_minus_max_num_merge_cand;
+        self.use_integer_mv_flag = independent.use_integer_mv_flag;
+        self.slice_qp_delta = independent.slice_qp_delta;
+        self.slice_cb_qp_offset = independent.slice_cb_qp_offset;
+        self.slice_cr_qp_offset = independent.slice_cr_qp_offset;
+        self.slice_act_y_qp_offset = independent.slice_act_y_qp_offset;
+        self.slice_act_cb_qp_offset = independent.slice_act_cb_qp_offset;
+        self.slice_act_cr_qp_offset = independent.slice_act_cr_qp_offset;
+        self.cu_chroma_qp_offset_enabled_flag =
+            independent.cu_chroma_qp_offset_enabled_flag;
+        self.deblocking_filter_override_flag =
+            independent.deblocking_filter_override_flag;
+        self.slice_deblocking_filter_disabled_flag =
+            independent.slice_deblocking_filter_disabled_flag;
+        self.slice_beta_offset_div2 = independent.slice_beta_offset_div2;
+        self.slice_tc_offset_div2 = independent.slice_tc_offset_div2;
+        self.slice_loop_filter_across_slices_enabled_flag =
+            independent.slice_loop_filter_across_slices_enabled_flag;
+    }
 }
