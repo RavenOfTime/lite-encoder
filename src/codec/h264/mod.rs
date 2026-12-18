@@ -10,9 +10,10 @@
 //! half-implemented. Refusing them outright removes a large share of the
 //! spec's complexity, because interlacing in particular infects reference
 //! handling, deblocking and motion-vector prediction everywhere it is allowed.
-//! B slices are decoded, including coded motion, direct prediction and
-//! implicit weights. Still missing are interlaced video, CAVLC, explicit B
-//! weights, long-term references and I_PCM blocks.
+//! I, P and B slices are decoded with either CABAC or CAVLC, including coded
+//! motion, direct prediction, implicit weights and I_PCM raw blocks. Still
+//! missing are interlaced video, explicit B weights, long-term references and
+//! lossless video.
 //!
 //! # What we do not write ourselves
 //!
@@ -30,7 +31,8 @@
 //! - `transform` — inverse integer transforms and dequantisation (this file's
 //!   first sibling; pure arithmetic, fully testable against the spec alone)
 //! - `intra`     — intra prediction modes
-//! - `cavlc`     — Baseline entropy decode of the macroblock layer
+//! - `entropy`   — the seam between the macroblock loop and the two readers below
+//! - `cavlc`     — CAVLC entropy decode of the macroblock layer
 //! - `cabac`     — Main/High entropy decode; swaps in under the same mb layer
 //! - `inter`     — motion compensation, quarter-pel luma and eighth-pel chroma
 //! - `deblock`   — the in-loop deblocking filter
@@ -53,10 +55,13 @@ pub mod annexb;
 pub mod avcc;
 pub mod cabac;
 pub mod cabac_tables;
+pub mod cavlc;
+pub mod cavlc_tables;
 pub mod deblock;
 pub mod deblock_tables;
 pub mod decoder;
 pub mod direct;
+pub mod entropy;
 #[cfg(feature = "reference-decoder")]
 pub mod differential;
 pub mod inter;

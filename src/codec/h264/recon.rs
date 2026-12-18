@@ -350,6 +350,30 @@ pub fn reconstruct(
     Ok(())
 }
 
+/// Writes an `I_PCM` macroblock's raw samples into the picture.
+///
+/// The 384 bytes are 16 rows of 16 luma samples, then eight rows of eight
+/// Cb samples, then eight rows of eight Cr samples.
+pub fn write_pcm(picture: &mut Picture, state: &PictureState, addr: MbAddr, raw: &[u8; 384]) {
+    let (mb_x, mb_y) = state.neighbours.origin(addr);
+    let stride = picture.strides[0];
+    for row in 0..16 {
+        let dst = (mb_y + row) * stride + mb_x;
+        let src = row * 16;
+        picture.planes[0][dst..dst + 16].copy_from_slice(&raw[src..src + 16]);
+    }
+    let (cx, cy) = (mb_x / 2, mb_y / 2);
+    for comp in 0..2 {
+        let plane = comp + 1;
+        let stride = picture.strides[plane];
+        for row in 0..8 {
+            let dst = (cy + row) * stride + cx;
+            let src = 256 + comp * 64 + row * 8;
+            picture.planes[plane][dst..dst + 8].copy_from_slice(&raw[src..src + 8]);
+        }
+    }
+}
+
 // -- Intra luma -----------------------------------------------------------
 
 fn predict_intra_luma(
@@ -400,7 +424,7 @@ fn predict_intra_luma(
                 }
                 blit(picture, 0, mb_x + bx, mb_y + by, 8, 8, &pred);
 
-                if info.luma_8x8_coded(blk) {
+                if info.luma_cbf(blk * 4) {
                     let mut block = dezigzag_8x8(&residual.luma_8x8[blk as usize]);
                     transform::dequant_8x8(&mut block, info.qp, params.scaling.list_8x8(true));
                     transform::inverse_8x8(&mut block);
@@ -714,7 +738,7 @@ fn add_luma_residual(
 
     if info.transform_8x8 {
         for blk in 0..4u8 {
-            if !info.luma_8x8_coded(blk) {
+            if !info.luma_cbf(blk * 4) {
                 continue;
             }
             let (bx, by) = luma_8x8_origin(blk);

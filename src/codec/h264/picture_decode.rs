@@ -1,20 +1,22 @@
-//! Picture-level CABAC decode loop.
+//! Picture-level macroblock decode loop.
 //!
 //! This is the seam between parsed slice headers and reconstruction: the
 //! header's `PictureConfig` creates the three per-picture stores together,
-//! then every macroblock is made available only after its samples exist.
+//! then every macroblock is made available only after its samples exist. The
+//! macroblock loop is shared by CABAC and CAVLC through `Entropy`.
 
 use super::cabac::{ArithDecoder, ContextState, ContextVariant};
+use super::cavlc::Cavlc;
+use super::entropy::{Cabac, Entropy};
 use super::inter;
 use super::loopfilter::{self, FilterParams};
 use super::mb::{self, BSubMbType, Lists, MbType, Partitioning};
 use super::neighbour::MbAddr;
 use super::picture::{ColocatedMb, Cropping, Dpb, Picture, RefMarking};
 use super::recon::{self, ImplicitWeights, PredictionWeights, ReconParams, Residual};
-use super::residual::{self, BlockCat};
-use super::slice::{CabacSlice, Deblocking, PictureConfig, SliceInfo, SliceKind};
+use super::slice::{Deblocking, PictureConfig, Slice, SliceInfo, SliceKind};
 use super::state::{MbInfo, PictureState, DC_PRED_MODE, NO_REF};
-use super::syntax::{self, MbContext};
+use super::syntax::MbContext;
 use crate::media::Frame;
 use crate::Error;
 use std::time::Duration;
@@ -102,9 +104,9 @@ impl PictureDecoder {
         }
     }
 
-    /// Decodes one CABAC slice into this picture.  The caller supplies a
+    /// Decodes one slice into this picture.  The caller supplies a
     /// stable id for the slice; it is used by availability derivation.
-    pub fn decode_slice(&mut self, slice: &CabacSlice, slice_id: u32) -> Result<(), Error> {
+    pub fn decode_slice(&mut self, slice: &Slice, slice_id: u32) -> Result<(), Error> {
         if slice.info.picture != self.config {
             return Err(Error::Decode(
                 "slice picture configuration changed mid-picture".into(),
@@ -186,70 +188,50 @@ impl PictureDecoder {
             list0_ids,
             scales,
         };
-        let mut d = ArithDecoder::new_at_bit(&slice.data, slice.bit_offset as usize)
-            .ok_or_else(|| Error::Decode("truncated CABAC slice".into()))?;
-        let mut cx = ContextState::new(
-            match slice.info.kind {
-                SliceKind::I => ContextVariant::Intra,
-                SliceKind::P | SliceKind::B => ContextVariant::Inter {
-                    cabac_init_idc: slice.info.cabac_init_idc,
+        if slice.info.cabac {
+            let d = ArithDecoder::new_at_bit(&slice.data, slice.bit_offset as usize)
+                .ok_or_else(|| Error::Decode("truncated CABAC slice".into()))?;
+            let cx = ContextState::new(
+                match slice.info.kind {
+                    SliceKind::I => ContextVariant::Intra,
+                    SliceKind::P | SliceKind::B => ContextVariant::Inter {
+                        cabac_init_idc: slice.info.cabac_init_idc,
+                    },
                 },
-            },
-            i32::from(slice.info.slice_qp),
-        );
-        let mut qp = slice.info.slice_qp;
-        let total = self.config.width_mbs * self.config.height_mbs;
-        // One residual scratch for the whole slice: every coded block fills
-        // its own slice of it, and reconstruction ignores uncoded blocks, so
-        // clearing the whole struct for every macroblock is wasted work.
-        let mut residual = Residual::default();
-        let placeholder = MbInfo::skipped();
-        for addr in slice.info.first_mb..total {
-            self.state.begin_macroblock(addr, slice_id);
-            let mut info = self.decode_macroblock(
-                &mut d,
-                &mut cx,
-                addr,
-                qp,
-                &slice.info,
-                &mut residual,
-                &placeholder,
-                &direct_context,
-            )?;
-            qp = info.qp;
-            recon::reconstruct(
+                i32::from(slice.info.slice_qp),
+            );
+            let mut entropy = Cabac::new(d, cx);
+            decode_slice_macroblocks(
                 &mut self.picture,
-                &self.state,
-                [refs[0].as_slice(), refs[1].as_slice()],
-                addr,
-                &info,
-                &residual,
+                &mut self.state,
                 &self.params,
+                &mut entropy,
+                slice,
+                slice_id,
+                &refs,
+                &ref_pics,
+                &direct_context,
             )
-            .map_err(|error| Error::Decode(format!("macroblock {addr} {info:?}: {error}")))?;
-            for (list, positions) in ref_pics.iter().enumerate() {
-                for part in 0..4 {
-                    let ref_idx = info.ref_idx[list][part];
-                    info.ref_pic[list][part] = if ref_idx == NO_REF {
-                        NO_REF
-                    } else {
-                        *positions.get(ref_idx as usize).ok_or_else(|| {
-                            Error::Decode(format!(
-                                "macroblock {addr} references index {ref_idx}, which is not in list {list}"
-                            ))
-                        })?
-                    };
-                }
-            }
-            self.state.put(addr, slice_id, info);
-            if d.decode_terminate() == 1 {
-                break;
-            }
+        } else {
+            let bits = super::cavlc::Bits::new(&slice.data, slice.bit_offset)?;
+            let total = self.config.width_mbs * self.config.height_mbs;
+            let counts = self.state.take_counts(total);
+            let mut entropy = Cavlc::new(bits, counts);
+            let result = decode_slice_macroblocks(
+                &mut self.picture,
+                &mut self.state,
+                &self.params,
+                &mut entropy,
+                slice,
+                slice_id,
+                &refs,
+                &ref_pics,
+                &direct_context,
+            );
+            let counts = entropy.into_counts();
+            self.state.put_counts(counts);
+            result
         }
-        if d.overran() {
-            return Err(Error::Decode("truncated CABAC macroblock data".into()));
-        }
-        Ok(())
     }
 
     /// Deblocks this picture and hands out the displayable frame. Reference
@@ -299,245 +281,273 @@ impl PictureDecoder {
             recycled,
         })
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn decode_macroblock(
-        &self,
-        d: &mut ArithDecoder<'_>,
-        cx: &mut ContextState,
-        addr: MbAddr,
-        qp: u8,
-        slice: &SliceInfo,
-        residual: &mut Residual,
-        placeholder: &MbInfo,
-        direct_context: &DirectContext<'_>,
-    ) -> Result<MbInfo, Error> {
-        let SliceInfo {
-            kind,
-            transform_8x8_enabled: allow_8x8,
-            num_ref_idx_l0,
-            num_ref_idx_l1,
-            ..
-        } = *slice;
-        let skip = match kind {
-            SliceKind::P => syntax::decode_mb_skip_flag(
-                d,
-                cx,
-                &MbContext {
-                    state: &self.state,
-                    cur: placeholder,
-                    addr,
-                    constrained_intra: self.params.constrained_intra,
-                },
-            ),
-            SliceKind::B => {
-                let skipped = syntax::decode_b_mb_skip_flag(
-                    d,
-                    cx,
-                    &MbContext {
-                        state: &self.state,
-                        cur: placeholder,
-                        addr,
-                        constrained_intra: self.params.constrained_intra,
-                    },
-                );
-                if skipped {
-                    let mut info = MbInfo::new(MbType::BSkip, qp);
-                    apply_direct(
-                        &self.state,
-                        addr,
-                        &mut info,
-                        slice,
-                        direct_context,
-                        0x0f,
-                    )?;
-                    return Ok(info);
-                }
-                false
-            }
-            SliceKind::I => false,
-        };
-        if skip {
-            let mut info = MbInfo::skipped();
-            info.qp = qp;
-            let mv = skip_mv(&self.state, addr, placeholder);
-            info.fill_motion(0, 0, 0, 16, 16, [mv.0 as i16, mv.1 as i16]);
-            return Ok(info);
+/// Decodes the macroblocks of one slice in stream order.
+#[allow(clippy::too_many_arguments)]
+fn decode_slice_macroblocks<E: Entropy>(
+    picture: &mut Picture,
+    state: &mut PictureState,
+    params: &ReconParams,
+    entropy: &mut E,
+    slice: &Slice,
+    slice_id: u32,
+    refs: &[Vec<&Picture>; 2],
+    ref_pics: &[Vec<i8>; 2],
+    direct_context: &DirectContext<'_>,
+) -> Result<(), Error> {
+    let total = state.neighbours.len();
+    let mut qp = slice.info.slice_qp;
+    // One residual scratch for the whole slice: every coded block fills
+    // its own slice of it, and reconstruction ignores uncoded blocks, so
+    // clearing the whole struct for every macroblock is wasted work.
+    let mut residual = Residual::default();
+    let placeholder = MbInfo::skipped();
+    for addr in slice.info.first_mb..total {
+        state.begin_macroblock(addr, slice_id);
+        let mut info = decode_macroblock(
+            picture,
+            state,
+            params,
+            entropy,
+            addr,
+            qp,
+            &slice.info,
+            &mut residual,
+            &placeholder,
+            direct_context,
+        )?;
+        if info.mb_type != MbType::IPcm {
+            qp = info.qp;
         }
-        let ty = if kind == SliceKind::B {
-            syntax::decode_b_mb_type(
-                d,
-                cx,
-                &MbContext {
-                    state: &self.state,
-                    cur: placeholder,
-                    addr,
-                    constrained_intra: self.params.constrained_intra,
-                },
-            )
-            .ok_or_else(|| Error::Decode("invalid CABAC macroblock type".into()))?
-        } else {
-            let mb_kind = match kind {
-                SliceKind::I => mb::SliceKind::I,
-                SliceKind::P => mb::SliceKind::P,
-                SliceKind::B => unreachable!(),
-            };
-            syntax::decode_mb_type(
-                d,
-                cx,
-                &MbContext {
-                    state: &self.state,
-                    cur: placeholder,
-                    addr,
-                    constrained_intra: self.params.constrained_intra,
-                },
-                mb_kind,
-            )
-            .ok_or_else(|| Error::Decode("invalid CABAC macroblock type".into()))?
-        };
-        if ty == MbType::IPcm {
-            return Err(Error::Decode(
-                "I_PCM macroblocks are not supported by CABAC picture decode".into(),
-            ));
-        }
-        let mut info = MbInfo::new(ty, qp);
-        if ty == MbType::BDirect16x16 {
-            apply_direct(&self.state, addr, &mut info, slice, direct_context, 0x0f)?;
-        }
-        if let MbType::Intra16x16 {
-            cbp_luma,
-            cbp_chroma,
-            ..
-        } = ty
-        {
-            info.cbp_luma = cbp_luma;
-            info.cbp_chroma = cbp_chroma;
-        }
-        if info.is_intra() {
-            // For I_NxN, transform_size_8x8_flag precedes mb_pred in the
-            // bitstream. It selects whether mb_pred contains four 8x8 modes
-            // or sixteen 4x4 modes, so it must be read before decode_intra.
-            if allow_8x8 && ty == MbType::IntraNxN {
-                let c = MbContext {
-                    state: &self.state,
-                    cur: &info,
-                    addr,
-                    constrained_intra: self.params.constrained_intra,
+        recon::reconstruct(
+            picture,
+            state,
+            [refs[0].as_slice(), refs[1].as_slice()],
+            addr,
+            &info,
+            &residual,
+            params,
+        )
+        .map_err(|error| Error::Decode(format!("macroblock {addr} {info:?}: {error}")))?;
+        for (list, positions) in ref_pics.iter().enumerate() {
+            for part in 0..4 {
+                let ref_idx = info.ref_idx[list][part];
+                info.ref_pic[list][part] = if ref_idx == NO_REF {
+                    NO_REF
+                } else {
+                    *positions.get(ref_idx as usize).ok_or_else(|| {
+                        Error::Decode(format!(
+                            "macroblock {addr} references index {ref_idx}, which is not in list {list}"
+                        ))
+                    })?
                 };
-                info.transform_8x8 = syntax::decode_transform_size_8x8(d, cx, &c);
             }
-            let use_8x8 = info.transform_8x8;
-            decode_intra(
-                d,
-                cx,
-                &self.state,
+        }
+        state.put(addr, slice_id, info);
+        if entropy.slice_ends()? {
+            break;
+        }
+    }
+    entropy.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_macroblock<E: Entropy>(
+    picture: &mut Picture,
+    state: &PictureState,
+    params: &ReconParams,
+    entropy: &mut E,
+    addr: MbAddr,
+    qp: u8,
+    slice: &SliceInfo,
+    residual: &mut Residual,
+    placeholder: &MbInfo,
+    direct_context: &DirectContext<'_>,
+) -> Result<MbInfo, Error> {
+    let SliceInfo {
+        kind,
+        transform_8x8_enabled: allow_8x8,
+        num_ref_idx_l0,
+        num_ref_idx_l1,
+        ..
+    } = *slice;
+    let skip = match kind {
+        SliceKind::I => false,
+        SliceKind::P | SliceKind::B => {
+            let c = MbContext {
+                state,
+                cur: placeholder,
+                addr,
+                constrained_intra: params.constrained_intra,
+            };
+            entropy.skipped(&c, kind == SliceKind::B)?
+        }
+    };
+    if skip {
+        if kind == SliceKind::B {
+            let mut info = MbInfo::new(MbType::BSkip, qp);
+            apply_direct(
+                state,
                 addr,
                 &mut info,
-                self.params.constrained_intra,
-                use_8x8,
+                slice,
+                direct_context,
+                0x0f,
             )?;
+            return Ok(info);
         }
-        let mut sub_block_smaller_than_8x8 = false;
-        match ty {
-            MbType::Inter(shape) => {
-                sub_block_smaller_than_8x8 = decode_inter(
-                    d,
-                    cx,
-                    &self.state,
-                    addr,
-                    &mut info,
-                    shape,
-                    num_ref_idx_l0,
-                )?;
-            }
-            MbType::InterB { shape, lists } => {
-                sub_block_smaller_than_8x8 = decode_inter_b(
-                    d,
-                    cx,
-                    &self.state,
-                    addr,
-                    &mut info,
-                    shape,
-                    Some(lists),
-                    [num_ref_idx_l0, num_ref_idx_l1],
-                    slice,
-                    direct_context,
-                )?;
-            }
-            MbType::InterB8x8 => {
-                sub_block_smaller_than_8x8 = decode_inter_b(
-                    d,
-                    cx,
-                    &self.state,
-                    addr,
-                    &mut info,
-                    Partitioning::P8x8,
-                    None,
-                    [num_ref_idx_l0, num_ref_idx_l1],
-                    slice,
-                    direct_context,
-                )?;
-            }
-            _ => {}
-        }
-        if ty.has_coded_block_pattern() {
+        let mut info = MbInfo::skipped();
+        info.qp = qp;
+        let mv = skip_mv(state, addr, placeholder);
+        info.fill_motion(0, 0, 0, 16, 16, [mv.0 as i16, mv.1 as i16]);
+        return Ok(info);
+    }
+    let ty = {
+        let c = MbContext {
+            state,
+            cur: placeholder,
+            addr,
+            constrained_intra: params.constrained_intra,
+        };
+        entropy.mb_type(&c, kind)?
+    };
+    if ty == MbType::IPcm {
+        let raw = entropy.raw_block(addr)?;
+        recon::write_pcm(picture, state, addr, &raw);
+        return Ok(MbInfo::new(MbType::IPcm, 0));
+    }
+    let mut info = MbInfo::new(ty, qp);
+    if ty == MbType::BDirect16x16 {
+        apply_direct(state, addr, &mut info, slice, direct_context, 0x0f)?;
+    }
+    if let MbType::Intra16x16 {
+        cbp_luma,
+        cbp_chroma,
+        ..
+    } = ty
+    {
+        info.cbp_luma = cbp_luma;
+        info.cbp_chroma = cbp_chroma;
+    }
+    if info.is_intra() {
+        // For I_NxN, transform_size_8x8_flag precedes mb_pred in the
+        // bitstream. It selects whether mb_pred contains four 8x8 modes
+        // or sixteen 4x4 modes, so it must be read before decode_intra.
+        if allow_8x8 && ty == MbType::IntraNxN {
             let c = MbContext {
-                state: &self.state,
+                state,
                 cur: &info,
                 addr,
-                constrained_intra: self.params.constrained_intra,
+                constrained_intra: params.constrained_intra,
             };
-            let (l, ch) = syntax::decode_coded_block_pattern(d, cx, &c);
-            info.cbp_luma = l;
-            info.cbp_chroma = ch;
+            info.transform_8x8 = entropy.transform_size_8x8(&c)?;
         }
-        // Spec 7.3.5: `transform_size_8x8_flag` is absent whenever a
-        // sub-partition is smaller than 8x8.
-        let direct_stops_flag = !slice.direct_8x8_inference && info.direct != 0;
-        if allow_8x8
-            && matches!(
-                ty,
-                MbType::Inter(_)
-                    | MbType::InterB { .. }
-                    | MbType::InterB8x8
-                    | MbType::BDirect16x16
-            )
-            && info.cbp_luma != 0
-            && !sub_block_smaller_than_8x8
-            && !direct_stops_flag
-        {
-            let c = MbContext {
-                state: &self.state,
-                cur: &info,
-                addr,
-                constrained_intra: self.params.constrained_intra,
-            };
-            info.transform_8x8 = syntax::decode_transform_size_8x8(d, cx, &c);
-        }
-        if info.cbp_luma != 0 || info.cbp_chroma != 0 || matches!(ty, MbType::Intra16x16 { .. }) {
-            // `mb_qp_delta` changes context after a non-zero delta in the
-            // preceding macroblock of this slice. `available` also excludes
-            // the macroblock before `first_mb_in_slice`, whose inferred
-            // previous delta is zero.
-            let previous_was_nonzero = addr
-                .checked_sub(1)
-                .and_then(|prev| self.state.available(prev, addr))
-                .is_some_and(|prev| prev.qp_delta_nonzero);
-            let delta = syntax::decode_mb_qp_delta(d, cx, previous_was_nonzero);
-            info.qp = mb::next_qp(qp, delta);
-            info.qp_delta_nonzero = delta != 0;
-        }
-        decode_residual(
-            d,
-            cx,
-            &self.state,
+        let use_8x8 = info.transform_8x8;
+        decode_intra(
+            entropy,
+            state,
             addr,
             &mut info,
-            self.params.constrained_intra,
-            residual,
+            params.constrained_intra,
+            use_8x8,
         )?;
-        Ok(info)
     }
+    let mut sub_block_smaller_than_8x8 = false;
+    match ty {
+        MbType::Inter(shape) => {
+            sub_block_smaller_than_8x8 = decode_inter(
+                entropy,
+                state,
+                addr,
+                &mut info,
+                shape,
+                num_ref_idx_l0,
+            )?;
+        }
+        MbType::InterB { shape, lists } => {
+            sub_block_smaller_than_8x8 = decode_inter_b(
+                entropy,
+                state,
+                addr,
+                &mut info,
+                shape,
+                Some(lists),
+                [num_ref_idx_l0, num_ref_idx_l1],
+                slice,
+                direct_context,
+            )?;
+        }
+        MbType::InterB8x8 => {
+            sub_block_smaller_than_8x8 = decode_inter_b(
+                entropy,
+                state,
+                addr,
+                &mut info,
+                Partitioning::P8x8,
+                None,
+                [num_ref_idx_l0, num_ref_idx_l1],
+                slice,
+                direct_context,
+            )?;
+        }
+        _ => {}
+    }
+    if ty.has_coded_block_pattern() {
+        let c = MbContext {
+            state,
+            cur: &info,
+            addr,
+            constrained_intra: params.constrained_intra,
+        };
+        let (l, ch) = entropy.coded_block_pattern(&c)?;
+        info.cbp_luma = l;
+        info.cbp_chroma = ch;
+    }
+    // Spec 7.3.5: `transform_size_8x8_flag` is absent whenever a
+    // sub-partition is smaller than 8x8.
+    let direct_stops_flag = !slice.direct_8x8_inference && info.direct != 0;
+    if allow_8x8
+        && matches!(
+            ty,
+            MbType::Inter(_)
+                | MbType::InterB { .. }
+                | MbType::InterB8x8
+                | MbType::BDirect16x16
+        )
+        && info.cbp_luma != 0
+        && !sub_block_smaller_than_8x8
+        && !direct_stops_flag
+    {
+        let c = MbContext {
+            state,
+            cur: &info,
+            addr,
+            constrained_intra: params.constrained_intra,
+        };
+        info.transform_8x8 = entropy.transform_size_8x8(&c)?;
+    }
+    if info.cbp_luma != 0 || info.cbp_chroma != 0 || matches!(ty, MbType::Intra16x16 { .. }) {
+        // `mb_qp_delta` changes context after a non-zero delta in the
+        // preceding macroblock of this slice. `available` also excludes
+        // the macroblock before `first_mb_in_slice`, whose inferred
+        // previous delta is zero.
+        let previous_was_nonzero = addr
+            .checked_sub(1)
+            .and_then(|prev| state.available(prev, addr))
+            .is_some_and(|prev| prev.qp_delta_nonzero);
+        let delta = entropy.mb_qp_delta(previous_was_nonzero)?;
+        info.qp = mb::next_qp(qp, delta);
+        info.qp_delta_nonzero = delta != 0;
+    }
+    entropy.residual(
+        state,
+        addr,
+        &mut info,
+        params.constrained_intra,
+        residual,
+    )?;
+    Ok(info)
 }
 
 /// Records the motion direct prediction will read from this reference
@@ -690,9 +700,8 @@ fn partition_neighbours(
     )
 }
 
-fn decode_intra(
-    d: &mut ArithDecoder<'_>,
-    cx: &mut ContextState,
+fn decode_intra<E: Entropy>(
+    entropy: &mut E,
     state: &PictureState,
     addr: MbAddr,
     info: &mut MbInfo,
@@ -752,7 +761,7 @@ fn decode_intra(
                 (Some(left), Some(above)) => left.min(above),
                 _ => DC_PRED_MODE,
             };
-            let mode = syntax::decode_intra_pred_mode(d, cx, predicted);
+            let mode = entropy.intra_pred_mode(predicted)?;
             if use_8x8 {
                 // State is indexed as 4x4 blocks even when the syntax codes
                 // one mode per 8x8 block. Populate every 4x4 location so
@@ -769,13 +778,12 @@ fn decode_intra(
         addr,
         constrained_intra: constrained,
     };
-    info.chroma_mode = syntax::decode_intra_chroma_pred_mode(d, cx, &c);
+    info.chroma_mode = entropy.intra_chroma_pred_mode(&c)?;
     Ok(())
 }
 
-fn decode_inter(
-    d: &mut ArithDecoder<'_>,
-    cx: &mut ContextState,
+fn decode_inter<E: Entropy>(
+    entropy: &mut E,
     state: &PictureState,
     addr: MbAddr,
     info: &mut MbInfo,
@@ -792,13 +800,21 @@ fn decode_inter(
         let mut sub = [super::mb::SubMbType::S8x8; 4];
         let mut any_smaller_than_8x8 = false;
         for item in &mut sub {
-            *item = syntax::decode_sub_mb_type(d, cx)
-                .ok_or_else(|| Error::Decode("invalid CABAC sub macroblock type".into()))?;
+            *item = entropy.sub_mb_type()?;
             any_smaller_than_8x8 |= *item != super::mb::SubMbType::S8x8;
         }
         if codes_ref_idx {
             for part in shape.parts() {
-                let ref_idx = decode_ref_idx(d, cx, state, addr, info, 0, part.x, part.y);
+                let ref_idx = decode_ref_idx(
+                    entropy,
+                    state,
+                    addr,
+                    info,
+                    0,
+                    part.x,
+                    part.y,
+                    num_ref_idx_l0,
+                )?;
                 info.fill_ref_idx(0, part.x, part.y, part.width, part.height, ref_idx);
             }
         }
@@ -807,8 +823,7 @@ fn decode_inter(
                 let x = part.x + child.x;
                 let y = part.y + child.y;
                 decode_motion(
-                    d,
-                    cx,
+                    entropy,
                     state,
                     addr,
                     info,
@@ -818,7 +833,7 @@ fn decode_inter(
                     child.width,
                     child.height,
                     inter::Partition::Other,
-                );
+                )?;
             }
         }
         return Ok(any_smaller_than_8x8);
@@ -826,14 +841,22 @@ fn decode_inter(
 
     if codes_ref_idx {
         for part in shape.parts() {
-            let ref_idx = decode_ref_idx(d, cx, state, addr, info, 0, part.x, part.y);
+            let ref_idx = decode_ref_idx(
+                entropy,
+                state,
+                addr,
+                info,
+                0,
+                part.x,
+                part.y,
+                num_ref_idx_l0,
+            )?;
             info.fill_ref_idx(0, part.x, part.y, part.width, part.height, ref_idx);
         }
     }
     for (part_i, part) in shape.parts().iter().enumerate() {
         decode_motion(
-            d,
-            cx,
+            entropy,
             state,
             addr,
             info,
@@ -843,7 +866,7 @@ fn decode_inter(
             part.width,
             part.height,
             shape.mv_prediction(part_i),
-        );
+        )?;
     }
     Ok(false)
 }
@@ -853,9 +876,8 @@ fn decode_inter(
 /// `lists` is `Some` for `InterB` and `None` for `InterB8x8`, whose list
 /// usage comes from the four sub-partition types instead.
 #[allow(clippy::too_many_arguments)]
-fn decode_inter_b(
-    d: &mut ArithDecoder<'_>,
-    cx: &mut ContextState,
+fn decode_inter_b<E: Entropy>(
+    entropy: &mut E,
     state: &PictureState,
     addr: MbAddr,
     info: &mut MbInfo,
@@ -873,8 +895,7 @@ fn decode_inter_b(
         let mut any_smaller_than_8x8 = false;
         let mut direct = 0u8;
         for (part_i, item) in sub.iter_mut().enumerate() {
-            *item = syntax::decode_b_sub_mb_type(d, cx)
-                .ok_or_else(|| Error::Decode("invalid CABAC sub macroblock type".into()))?;
+            *item = entropy.b_sub_mb_type()?;
             match *item {
                 BSubMbType::Direct => direct |= 1 << part_i,
                 BSubMbType::Inter {
@@ -900,7 +921,16 @@ fn decode_inter_b(
                     continue;
                 }
                 let ref_idx = if codes_ref_idx {
-                    decode_ref_idx(d, cx, state, addr, info, list, part.x, part.y)
+                    decode_ref_idx(
+                        entropy,
+                        state,
+                        addr,
+                        info,
+                        list,
+                        part.x,
+                        part.y,
+                        num_active,
+                    )?
                 } else {
                     0
                 };
@@ -923,8 +953,7 @@ fn decode_inter_b(
                     let x = part.x + child.x;
                     let y = part.y + child.y;
                     decode_motion(
-                        d,
-                        cx,
+                        entropy,
                         state,
                         addr,
                         info,
@@ -934,7 +963,7 @@ fn decode_inter_b(
                         child.width,
                         child.height,
                         inter::Partition::Other,
-                    );
+                    )?;
                 }
             }
         }
@@ -956,7 +985,16 @@ fn decode_inter_b(
                 continue;
             }
             let ref_idx = if codes_ref_idx {
-                decode_ref_idx(d, cx, state, addr, info, list, part.x, part.y)
+                decode_ref_idx(
+                    entropy,
+                    state,
+                    addr,
+                    info,
+                    list,
+                    part.x,
+                    part.y,
+                    num_active,
+                )?
             } else {
                 0
             };
@@ -969,8 +1007,7 @@ fn decode_inter_b(
                 continue;
             }
             decode_motion(
-                d,
-                cx,
+                entropy,
                 state,
                 addr,
                 info,
@@ -980,7 +1017,7 @@ fn decode_inter_b(
                 part.width,
                 part.height,
                 shape.mv_prediction(part_i),
-            );
+            )?;
         }
     }
     Ok(false)
@@ -988,35 +1025,28 @@ fn decode_inter_b(
 
 /// `ref_idx` for the partition whose top-left corner is at (`x`, `y`).
 #[allow(clippy::too_many_arguments)]
-fn decode_ref_idx(
-    d: &mut ArithDecoder<'_>,
-    cx: &mut ContextState,
+fn decode_ref_idx<E: Entropy>(
+    entropy: &mut E,
     state: &PictureState,
     addr: MbAddr,
     info: &MbInfo,
     list: usize,
     x: usize,
     y: usize,
-) -> i8 {
+    active: usize,
+) -> Result<i8, Error> {
     let c = MbContext {
         state,
         cur: info,
         addr,
         constrained_intra: false,
     };
-    syntax::decode_ref_idx(
-        d,
-        cx,
-        &c,
-        list,
-        super::neighbour::luma_4x4_index(x, y),
-    ) as i8
+    entropy.ref_idx(&c, list, super::neighbour::luma_4x4_index(x, y), active)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_motion(
-    d: &mut ArithDecoder<'_>,
-    cx: &mut ContextState,
+fn decode_motion<E: Entropy>(
+    entropy: &mut E,
     state: &PictureState,
     addr: MbAddr,
     info: &mut MbInfo,
@@ -1026,7 +1056,7 @@ fn decode_motion(
     width: usize,
     height: usize,
     partition: inter::Partition,
-) {
+) -> Result<(), Error> {
     let blk = super::neighbour::luma_4x4_index(x, y);
     // Whatever `ref_idx` decoding left here, which is 0 when the syntax
     // element was absent.
@@ -1037,10 +1067,7 @@ fn decode_motion(
         addr,
         constrained_intra: false,
     };
-    let mvd = [
-        syntax::decode_mvd(d, cx, &c, list, blk, 0) as i16,
-        syntax::decode_mvd(d, cx, &c, list, blk, 1) as i16,
-    ];
+    let mvd = entropy.mvd(&c, list, blk)?;
     let (a, b, c_mv) = partition_neighbours(state, addr, info, list, x, y, width);
     let pred = inter::predict_mv(a, b, c_mv, ref_idx, partition);
     let mv = [
@@ -1049,148 +1076,7 @@ fn decode_motion(
     ];
     info.fill_mvd(list, x, y, width, height, mvd);
     info.fill_motion(list, x, y, width, height, mv);
-}
-
-fn decode_residual(
-    d: &mut ArithDecoder<'_>,
-    cx: &mut ContextState,
-    state: &PictureState,
-    addr: MbAddr,
-    info: &mut MbInfo,
-    constrained: bool,
-    out: &mut Residual,
-) -> Result<(), Error> {
-    let intra16 = matches!(info.mb_type, MbType::Intra16x16 { .. });
-    if intra16
-        && decode_cbf(
-            d,
-            cx,
-            state,
-            addr,
-            info,
-            constrained,
-            syntax::CbfBlock::LumaDc,
-        )
-    {
-        info.cbf_luma_dc = true;
-        residual::decode_coefficients(d, cx, BlockCat::Intra16x16Dc, &mut out.luma_dc);
-    }
-    if info.transform_8x8 {
-        for blk in 0..4u8 {
-            if info.luma_8x8_coded(blk) {
-                // In 4:2:0 the 8x8 residual path does not code four
-                // `coded_block_flag`s. Its coded-block-pattern bit instead
-                // implies non-zero state for the whole 8x8 region. Record
-                // that state per 4x4 block: the next macroblock's 4x4 CBF
-                // contexts read these boundary blocks even when it does not
-                // itself use an 8x8 transform.
-                for block in blk * 4..blk * 4 + 4 {
-                    info.set_luma_cbf(block, true);
-                }
-                residual::decode_coefficients(
-                    d,
-                    cx,
-                    BlockCat::Luma8x8,
-                    &mut out.luma_8x8[blk as usize],
-                );
-            }
-        }
-    } else {
-        for blk in 0..16u8 {
-            if info.cbp_luma >> (blk / 4) & 1 == 0 {
-                continue;
-            }
-            if decode_cbf(
-                d,
-                cx,
-                state,
-                addr,
-                info,
-                constrained,
-                syntax::CbfBlock::Luma(blk),
-            ) {
-                info.set_luma_cbf(blk, true);
-                let cat = if intra16 {
-                    BlockCat::Intra16x16Ac
-                } else {
-                    BlockCat::Luma4x4
-                };
-                let levels = &mut out.luma[blk as usize];
-                if intra16 {
-                    residual::decode_coefficients(d, cx, cat, &mut levels[1..]);
-                } else {
-                    residual::decode_coefficients(d, cx, cat, levels);
-                }
-            }
-        }
-    }
-    // Chroma DC for both components precedes every chroma AC block.  The
-    // order is part of the CABAC bitstream: decoding Cb AC before Cr DC
-    // changes the arithmetic state and corrupts the next macroblock.
-    if info.cbp_chroma != 0 {
-        for comp in 0..2 {
-            if decode_cbf(
-                d,
-                cx,
-                state,
-                addr,
-                info,
-                constrained,
-                syntax::CbfBlock::ChromaDc(comp),
-            ) {
-                info.cbf_chroma_dc[comp] = true;
-                residual::decode_coefficients(d, cx, BlockCat::ChromaDc, &mut out.chroma_dc[comp]);
-            }
-        }
-    }
-    if info.cbp_chroma == 2 {
-        for comp in 0..2 {
-            for blk in 0..4u8 {
-                if decode_cbf(
-                    d,
-                    cx,
-                    state,
-                    addr,
-                    info,
-                    constrained,
-                    syntax::CbfBlock::ChromaAc(comp, blk),
-                ) {
-                    info.set_chroma_cbf(comp, blk, true);
-                    residual::decode_coefficients(
-                        d,
-                        cx,
-                        BlockCat::ChromaAc,
-                        &mut out.chroma[comp][blk as usize][1..],
-                    );
-                }
-            }
-        }
-    }
     Ok(())
-}
-
-fn decode_cbf(
-    d: &mut ArithDecoder<'_>,
-    cx: &mut ContextState,
-    state: &PictureState,
-    addr: MbAddr,
-    info: &MbInfo,
-    constrained: bool,
-    block: syntax::CbfBlock,
-) -> bool {
-    let c = MbContext {
-        state,
-        cur: info,
-        addr,
-        constrained_intra: constrained,
-    };
-    let inc = syntax::coded_block_flag_ctx_inc(&c, block);
-    residual::decode_coded_block_flag(
-        d,
-        cx,
-        syntax::cbf_category(block, matches!(info.mb_type, MbType::Intra16x16 { .. })),
-        inc,
-    )
 }
 
 #[cfg(test)]

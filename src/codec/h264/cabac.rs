@@ -357,6 +357,21 @@ impl<'a> ArithDecoder<'a> {
     pub fn bits_read(&self) -> usize {
         self.bit_pos
     }
+
+    /// Reads the 384 raw samples of an `I_PCM` block, which begin at the
+    /// current bit position rounded up to a byte, and returns them with a
+    /// fresh arithmetic decoder positioned after them.
+    pub fn raw_block(&self) -> Option<([u8; 384], ArithDecoder<'a>)> {
+        let start = self.bit_pos.div_ceil(8);
+        let end = start + 384;
+        if end > self.data.len() {
+            return None;
+        }
+        let mut raw = [0u8; 384];
+        raw.copy_from_slice(&self.data[start..end]);
+        let next = Self::new_at_bit(self.data, end * 8)?;
+        Some((raw, next))
+    }
 }
 
 #[cfg(test)]

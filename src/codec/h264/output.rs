@@ -28,6 +28,9 @@ pub struct OutputDelay {
 /// frame and B pictures too, with counts 0, 3, 1, 2, 6, 4, 5, so one picture
 /// has to wait. Holding one picture and releasing it early when nothing can
 /// come before it covers both.
+///
+/// The Baseline profile gets no special treatment. It has no B pictures, but
+/// its P pictures can still be shown in another order than they are coded.
 pub fn output_delay(sps: &SeqParameterSet) -> OutputDelay {
     if let Some(restrictions) = sps
         .vui_parameters
@@ -39,9 +42,7 @@ pub fn output_delay(sps: &SeqParameterSet) -> OutputDelay {
             release_next: false,
         };
     }
-    if matches!(sps.pic_order_cnt, PicOrderCntType::TypeTwo)
-        || sps.profile().profile_idc() == 66
-    {
+    if matches!(sps.pic_order_cnt, PicOrderCntType::TypeTwo) {
         return OutputDelay {
             depth: 0,
             release_next: false,
@@ -366,22 +367,27 @@ mod tests {
     }
 
     #[test]
-    fn baseline_and_type_two_use_no_reordering() {
+    fn baseline_waits_like_any_other_profile() {
         let mut sps: SeqParameterSet = fixture_sps();
         sps.vui_parameters = None;
-        sps.profile_idc = h264_reader::nal::sps::ProfileIdc::from(66);
         sps.pic_order_cnt = PicOrderCntType::TypeZero {
             log2_max_pic_order_cnt_lsb_minus4: 4,
         };
-        assert_eq!(
-            output_delay(&sps),
-            OutputDelay {
-                depth: 0,
-                release_next: false,
-            }
-        );
+        for max_refs in [1, 4] {
+            sps.max_num_ref_frames = max_refs;
+            let [baseline, high] = [66, 100].map(|profile| {
+                sps.profile_idc = h264_reader::nal::sps::ProfileIdc::from(profile);
+                output_delay(&sps)
+            });
+            assert_eq!(baseline, high, "{max_refs} reference frames");
+            assert!(baseline.depth > 0, "{max_refs} reference frames");
+        }
+    }
 
-        sps.profile_idc = h264_reader::nal::sps::ProfileIdc::from(100);
+    #[test]
+    fn type_two_uses_no_reordering() {
+        let mut sps: SeqParameterSet = fixture_sps();
+        sps.vui_parameters = None;
         sps.pic_order_cnt = PicOrderCntType::TypeTwo;
         assert_eq!(
             output_delay(&sps),

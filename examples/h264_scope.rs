@@ -238,18 +238,18 @@ fn main() {
     println!(
         "  B-frames             {}",
         if b_slices > 0 {
-            "REQUIRED — direct-mode MV derivation must be implemented"
+            "present — coded motion, direct prediction and implicit weights supported"
         } else {
-            "absent — direct-mode MV derivation can be skipped"
+            "absent"
         }
     );
     if let Some(pps) = &scan.pps {
         println!(
-            "  entropy decoder      {}",
+            "  entropy decoder      {} — supported",
             if pps.entropy_coding_mode_flag {
-                "CABAC required (the expensive one)"
+                "CABAC"
             } else {
-                "CAVLC only — CABAC can wait"
+                "CAVLC"
             }
         );
         let t8 = pps

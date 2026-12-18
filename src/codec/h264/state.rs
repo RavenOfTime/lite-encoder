@@ -3,9 +3,9 @@
 //! Decoding a macroblock is not a function of the bitstream alone. Nearly
 //! every syntax element in it is coded against its neighbours: motion vectors
 //! against the predicted vector, intra modes against the modes above and to
-//! the left, and CABAC's context selection against a dozen different
-//! properties of the macroblocks already decoded. This module is what those
-//! lookups read.
+//! the left, CABAC's context selection against a dozen different properties
+//! of the macroblocks already decoded, and CAVLC's coefficient counts for
+//! the next block's nC. This module is what those lookups read.
 //!
 //! It stores only what a *later* macroblock, or the deblocking filter, will
 //! ask for. Reconstructed samples live in the picture buffer, not here, and
@@ -277,6 +277,9 @@ impl MbInfo {
 pub struct PictureState {
     pub neighbours: Neighbourhood,
     mbs: Vec<MbInfo>,
+    /// CAVLC coefficient counts per macroblock (16 luma, 4 Cb, 4 Cr),
+    /// kept between pictures and taken out for the length of a slice.
+    counts: Option<Vec<[u8; 24]>>,
 }
 
 impl PictureState {
@@ -284,6 +287,7 @@ impl PictureState {
         Self {
             neighbours: Neighbourhood::new(width_mbs, height_mbs),
             mbs: vec![MbInfo::skipped(); width_mbs * height_mbs],
+            counts: None,
         }
     }
 
@@ -305,6 +309,20 @@ impl PictureState {
     /// like it belongs to a different slice.
     pub fn begin_macroblock(&mut self, addr: MbAddr, slice_id: u32) {
         self.neighbours.begin_macroblock(addr, slice_id);
+    }
+
+    /// Takes the CAVLC coefficient counts out for the length of a slice,
+    /// allocating them on first use or if the picture size changed.
+    pub fn take_counts(&mut self, total: usize) -> Vec<[u8; 24]> {
+        match self.counts.take() {
+            Some(counts) if counts.len() == total => counts,
+            _ => vec![[0; 24]; total],
+        }
+    }
+
+    /// Puts the CAVLC coefficient counts back after a slice.
+    pub fn put_counts(&mut self, counts: Vec<[u8; 24]>) {
+        self.counts = Some(counts);
     }
 
     /// Records a decoded macroblock and marks it available.

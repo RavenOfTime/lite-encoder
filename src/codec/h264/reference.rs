@@ -134,7 +134,7 @@ pub fn synthesize_with_slices(
     synthesize_with_options(width, height, frames, keyframe_interval, slice_count, true)
 }
 
-/// Generates a CAVLC stream solely to verify the shipping decoder rejects it.
+/// Generates a CAVLC stream for differential tests.
 pub fn synthesize_cavlc(
     width: usize,
     height: usize,

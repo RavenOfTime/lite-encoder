@@ -79,7 +79,7 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 
 | Codec | Decode | Encode | Notes |
 |---|---|---|---|
-| H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC I/P/B subset with weighted P prediction, implicit B weights and direct prediction; still missing interlaced video, CAVLC, explicit B weights, long-term references and I_PCM blocks; muxes into MKV/MP4, not WebM |
+| H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC and CAVLC I/P/B subset with weighted P prediction, implicit B weights, direct prediction and I_PCM raw blocks; still missing interlaced video, explicit B weights, long-term references and lossless (`-qp 0`) video; muxes into MKV/MP4, not WebM |
 | H.265 | P | P | Next decoder |
 | AV1 | P | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour information is kept |
 | VP9 / VP8 | P | P | WebM targets |
