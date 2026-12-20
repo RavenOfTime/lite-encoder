@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use lite_encoder::codec::h264::{annexb, avcc};
+use lite_encoder::codec::h265::{annexb as hevc_annexb, hvcc as hevc_hvcc, info as hevc_info};
 use lite_encoder::demux::{
     AnnexBDemuxer, Demuxer, MkvDemuxer, Mp4Demuxer, SkippedKind, TsDemuxer,
 };
@@ -204,6 +205,14 @@ impl StreamStats {
 }
 
 fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
+    let codec_label = if track.codec == Codec::H265 {
+        match hevc_info::from_extra_data(&track.extra_data) {
+            Some(info) => format!("hevc ({}, {})", info.profile, info.pixel_format),
+            None => track.codec.name().to_string(),
+        }
+    } else {
+        track.codec.name().to_string()
+    };
     let mut parts = vec![format!(
         "Stream #0:{index}(track {}): {}: {}",
         track.id.0,
@@ -211,7 +220,7 @@ fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
             TrackKind::Video { .. } => "Video",
             TrackKind::Audio { .. } => "Audio",
         },
-        track.codec.name(),
+        codec_label,
     )];
     match track.kind {
         TrackKind::Video {
@@ -220,6 +229,15 @@ fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
             display,
         } => {
             parts.push(format!("{width}x{height}"));
+            let pixel_aspect = display.pixel_aspect;
+            if !pixel_aspect.is_square() {
+                let (dar_width, dar_height) = pixel_aspect.picture_shape(width, height);
+                parts.push(format!(
+                    "SAR {}:{} DAR {dar_width}:{dar_height}",
+                    pixel_aspect.width(),
+                    pixel_aspect.height()
+                ));
+            }
             match display.rotation {
                 Rotation::Clockwise90 => parts.push("turned 90 degrees clockwise".into()),
                 Rotation::Half => parts.push("turned 180 degrees".into()),
@@ -339,6 +357,9 @@ enum Reframe {
     /// H.264 Annex B start codes to AVCC length prefixes, which is what both
     /// MP4 and Matroska's `V_MPEG4/ISO/AVC` require.
     ToAvcc,
+    /// H.265 Annex B start codes to length prefixes; whether the record is
+    /// complete decides if in-band parameter sets are dropped.
+    ToHvcc(bool),
 }
 
 fn copy(
@@ -393,12 +414,32 @@ fn apply(reframe: Reframe, pkt: Packet) -> Packet {
             data: avcc::access_unit_to_avcc(&pkt.data).into(),
             ..pkt
         },
+        Reframe::ToHvcc(complete) => Packet {
+            data: hevc_hvcc::reframe_access_unit(&pkt.data, complete).into(),
+            ..pkt
+        },
     }
 }
 
 /// Adapt a source track to what `out_container` needs, reporting the packet
 /// reframing that goes with it.
 fn retarget(mut track: Track, out_container: Container) -> Result<(Track, Reframe), Failure> {
+    if track.codec == Codec::H265 {
+        return match out_container {
+            Container::Mp4 | Container::Matroska | Container::WebM => {
+                if hevc_hvcc::is_record(&track.extra_data) {
+                    Ok((track, Reframe::None))
+                } else {
+                    let record =
+                        hevc_hvcc::parameter_set_record(&track.extra_data)?;
+                    let complete = hevc_hvcc::is_complete(&record)?;
+                    track.extra_data = record;
+                    Ok((track, Reframe::ToHvcc(complete)))
+                }
+            }
+            Container::AnnexB | Container::MpegTs => Ok((track, Reframe::None)),
+        };
+    }
     if track.codec != Codec::H264 {
         return Ok((track, Reframe::None));
     }
@@ -518,6 +559,7 @@ fn transcode_to_av1(
             // The pictures themselves are turned, so players must not.
             display: Display {
                 rotation: Rotation::None,
+                pixel_aspect: display.pixel_aspect.turned(rotation),
                 ..display
             },
         },
@@ -668,23 +710,30 @@ fn resolve_input_frame_rate(
 ) -> u32 {
     explicit
         .or_else(|| {
-            (container == Container::AnnexB)
-                .then(|| annexb::sps_frame_rate(data))
-                .flatten()
+            if container != Container::AnnexB {
+                return None;
+            }
+            if hevc_annexb::detect_codec(data) == Codec::H265 {
+                hevc_info::stream_frame_rate(data)
+            } else {
+                annexb::sps_frame_rate(data)
+            }
         })
         .unwrap_or(crate::args::DEFAULT_FRAME_RATE)
 }
 
 fn open_demuxer(
     container: Container,
-    data: &[u8],
+    data: &bytes::Bytes,
     frame_rate: u32,
 ) -> Result<Box<dyn Demuxer>, Failure> {
     Ok(match container {
         Container::AnnexB => Box::new(AnnexBDemuxer::new(data, frame_rate)?),
         // WebM is a Matroska profile; the same element walk reads both.
-        Container::Matroska | Container::WebM => Box::new(MkvDemuxer::new(data)?),
-        Container::Mp4 => Box::new(Mp4Demuxer::new(data)?),
+        Container::Matroska | Container::WebM => {
+            Box::new(MkvDemuxer::from_bytes(data.clone())?)
+        }
+        Container::Mp4 => Box::new(Mp4Demuxer::from_bytes(data.clone())?),
         Container::MpegTs => Box::new(TsDemuxer::new(data)?),
     })
 }
@@ -743,7 +792,7 @@ fn check_skipped(demuxer: &dyn Demuxer, no_audio: bool) -> Result<(), Failure> {
             }
             SkippedKind::Video => {
                 return Err(Failure::unsupported(format!(
-                    "cannot read the {} video track; MP4 input has to be H.264",
+                    "cannot read the {} video track; MP4 input has to be H.264 or H.265",
                     track.format
                 )));
             }
@@ -775,10 +824,10 @@ fn check_writable(container: Container, codec: Codec) -> Result<(), Failure> {
     )))
 }
 
-fn read_input(path: &Path) -> Result<Vec<u8>, Failure> {
+fn read_input(path: &Path) -> Result<bytes::Bytes, Failure> {
     // Every demuxer here parses a whole buffer rather than streaming, so the
     // file is read in one go. Fine for the file-sized inputs this tool takes.
-    std::fs::read(path).map_err(|e| {
+    std::fs::read(path).map(bytes::Bytes::from).map_err(|e| {
         Failure::new(
             EXIT_ERROR,
             format!("cannot read '{}': {e}", path.display()),

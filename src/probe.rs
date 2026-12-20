@@ -11,7 +11,7 @@ use crate::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
-    /// Elementary H.264, Annex B start codes.
+    /// Elementary H.264 or H.265, Annex B start codes.
     AnnexB,
     WebM,
     Matroska,
@@ -129,7 +129,9 @@ fn sniff_extension(path: &Path) -> Option<Container> {
 
 fn sniff_extension_str(ext: &str) -> Option<Container> {
     match ext {
-        "h264" | "264" | "avc" | "annexb" => Some(Container::AnnexB),
+        "h264" | "264" | "avc" | "h265" | "265" | "hevc" | "annexb" => {
+            Some(Container::AnnexB)
+        }
         "webm" => Some(Container::WebM),
         "mkv" => Some(Container::Matroska),
         "mp4" | "m4v" | "mov" => Some(Container::Mp4),
@@ -193,6 +195,19 @@ mod tests {
         assert_eq!(Container::from_name("MP4"), Some(Container::Mp4));
         assert_eq!(Container::from_name("ts"), Some(Container::MpegTs));
         assert_eq!(Container::from_name("ogg"), None);
+    }
+
+    #[test]
+    fn h265_and_hevc_extensions_mean_annexb() {
+        for name in ["clip.h265", "clip.265", "clip.hevc"] {
+            assert_eq!(
+                probe(&[0xff; 16], Some(Path::new(name))).unwrap(),
+                Container::AnnexB
+            );
+        }
+        assert_eq!(Container::from_name("hevc"), Some(Container::AnnexB));
+        assert_eq!(Container::from_name("h265"), Some(Container::AnnexB));
+        assert_eq!(Container::from_name("265"), Some(Container::AnnexB));
     }
 
     #[test]

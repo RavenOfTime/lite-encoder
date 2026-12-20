@@ -1,9 +1,10 @@
 //! MPEG transport stream (`.ts`/`.m2ts`) demux.
 //!
 //! Scope matches the other container demuxers: read only what the format
-//! needs to hand back H.264 access units, reject anything else loudly rather
-//! than guess. Concretely: **single-program**, one H.264 (`stream_type`
-//! `0x1B`) elementary stream, no audio (same footnote as MKV/MP4's audio
+//! needs to hand back H.264 or H.265 access units, reject anything else
+//! loudly rather than guess. Concretely: **single-program**, one H.264
+//! (`stream_type` `0x1B`) or H.265 (`stream_type` `0x24`) elementary
+//! stream, no audio (same footnote as MKV/MP4's audio
 //! gap), no scrambling, and PAT/PMT sections that fit in a single 188-byte
 //! TS packet (real streams keep these tiny and repeat them periodically; a
 //! section spanning multiple packets is out of scope). The whole file is
@@ -14,7 +15,11 @@
 //! payloads and `extra_data` follow the same convention as
 //! [`super::AnnexBDemuxer`].
 
-use crate::codec::h264::annexb::{nal_units, parameter_sets, sps_colour, sps_dimensions};
+use crate::codec::h264::annexb::{
+    nal_units, parameter_sets, sps_colour, sps_dimensions, sps_pixel_aspect,
+};
+use crate::codec::h265::annexb as hevc_annexb;
+use crate::codec::h265::info as hevc_info;
 use crate::media::time::mpegts_pts_to_duration;
 use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
 use crate::Error;
@@ -27,6 +32,7 @@ const PACKET_LEN: usize = 188;
 const SYNC: u8 = 0x47;
 const PAT_PID: u16 = 0x0000;
 const H264_STREAM_TYPE: u8 = 0x1B;
+const H265_STREAM_TYPE: u8 = 0x24;
 
 pub struct TsDemuxer {
     track: Track,
@@ -42,6 +48,7 @@ impl TsDemuxer {
 
         let mut pmt_pid: Option<u16> = None;
         let mut video_pid: Option<u16> = None;
+        let mut video_stream_type: Option<u8> = None;
         let mut current_pes: Vec<u8> = Vec::new();
         let mut pes_packets: Vec<Vec<u8>> = Vec::new();
 
@@ -89,7 +96,9 @@ impl TsDemuxer {
                 }
             } else if Some(pid) == pmt_pid {
                 if video_pid.is_none() {
-                    video_pid = Some(parse_pmt(payload, pusi)?);
+                    let (pid, stream_type) = parse_pmt(payload, pusi)?;
+                    video_pid = Some(pid);
+                    video_stream_type = Some(stream_type);
                 }
             } else if Some(pid) == video_pid {
                 if !pusi && current_pes.is_empty() {
@@ -109,21 +118,27 @@ impl TsDemuxer {
 
         if video_pid.is_none() {
             return Err(Error::Demux(
-                "no H.264 (stream_type 0x1B) entry found in the PMT".into(),
+                "no H.264 (stream_type 0x1B) or H.265 (stream_type 0x24) entry found in the PMT"
+                    .into(),
             ));
         }
         if pes_packets.is_empty() {
             return Err(Error::Demux(
-                "no video PES packets found on the H.264 elementary stream PID".into(),
+                "no video PES packets found on the video elementary stream PID".into(),
             ));
         }
+        let is_h265 = video_stream_type == Some(H265_STREAM_TYPE);
 
         let mut packets = Vec::with_capacity(pes_packets.len());
         let mut es_concat = Vec::new();
         for pes in &pes_packets {
             let (pts, es) = parse_pes(pes)?;
             es_concat.extend_from_slice(es);
-            let keyframe = nal_units(es).any(|nal| nal.first().is_some_and(|b| b & 0x1f == 5));
+            let keyframe = if is_h265 {
+                hevc_annexb::is_keyframe(es)
+            } else {
+                nal_units(es).any(|nal| nal.first().is_some_and(|b| b & 0x1f == 5))
+            };
             packets.push(Packet {
                 track: TRACK_ID,
                 pts,
@@ -134,20 +149,41 @@ impl TsDemuxer {
         // File order is decode order: packets travel as stored, and their
         // `pts` values may go up and down.
 
-        let (width, height) = sps_dimensions(&es_concat)
-            .ok_or_else(|| Error::Demux("no SPS found in TS video stream".into()))?;
-        let track = Track {
-            id: TRACK_ID,
-            codec: Codec::H264,
-            kind: TrackKind::Video {
-                width,
-                height,
-                display: Display {
-                    rotation: Rotation::None,
-                    colour: sps_colour(&es_concat),
+        let track = if is_h265 {
+            let extra_data = hevc_annexb::parameter_sets(&es_concat);
+            let info = hevc_info::from_extra_data(&extra_data)
+                .ok_or_else(|| Error::Demux("no SPS found in TS video stream".into()))?;
+            Track {
+                id: TRACK_ID,
+                codec: Codec::H265,
+                kind: TrackKind::Video {
+                    width: info.width,
+                    height: info.height,
+                    display: Display {
+                        rotation: Rotation::None,
+                        colour: info.colour,
+                        pixel_aspect: info.pixel_aspect.unwrap_or_default(),
+                    },
                 },
-            },
-            extra_data: parameter_sets(&es_concat),
+                extra_data,
+            }
+        } else {
+            let (width, height) = sps_dimensions(&es_concat)
+                .ok_or_else(|| Error::Demux("no SPS found in TS video stream".into()))?;
+            Track {
+                id: TRACK_ID,
+                codec: Codec::H264,
+                kind: TrackKind::Video {
+                    width,
+                    height,
+                    display: Display {
+                        rotation: Rotation::None,
+                        colour: sps_colour(&es_concat),
+                        pixel_aspect: sps_pixel_aspect(&es_concat).unwrap_or_default(),
+                    },
+                },
+                extra_data: parameter_sets(&es_concat),
+            }
         };
 
         Ok(TsDemuxer {
@@ -208,9 +244,9 @@ fn parse_pat(payload: &[u8], pusi: bool) -> Result<u16, Error> {
     pmt_pid.ok_or_else(|| Error::Demux("PAT has no program entries".into()))
 }
 
-/// Parse a Program Map Table packet's payload, returning the H.264 elementary
-/// stream's PID.
-fn parse_pmt(payload: &[u8], pusi: bool) -> Result<u16, Error> {
+/// Parse a Program Map Table packet's payload, returning the video
+/// elementary stream's PID and `stream_type`.
+fn parse_pmt(payload: &[u8], pusi: bool) -> Result<(u16, u8), Error> {
     let section = psi_section(payload, pusi, "PMT")?;
     if section.len() < 12 {
         return Err(Error::Demux("PMT section shorter than its header".into()));
@@ -228,18 +264,22 @@ fn parse_pmt(payload: &[u8], pusi: bool) -> Result<u16, Error> {
 
     let program_info_length = (usize::from(section[10] & 0x0f) << 8) | usize::from(section[11]);
     let mut pos = 12 + program_info_length;
-    let mut video_pid = None;
+    let mut video = None;
     while pos + 5 <= programs_end {
         let stream_type = section[pos];
         let pid = (u16::from(section[pos + 1] & 0x1f) << 8) | u16::from(section[pos + 2]);
         let es_info_length =
             (usize::from(section[pos + 3] & 0x0f) << 8) | usize::from(section[pos + 4]);
-        if stream_type == H264_STREAM_TYPE {
-            video_pid.get_or_insert(pid);
+        if matches!(stream_type, H264_STREAM_TYPE | H265_STREAM_TYPE) {
+            video.get_or_insert((pid, stream_type));
         }
         pos += 5 + es_info_length;
     }
-    video_pid.ok_or_else(|| Error::Demux("PMT has no H.264 (stream_type 0x1B) entry".into()))
+    video.ok_or_else(|| {
+        Error::Demux(
+            "PMT has no H.264 (stream_type 0x1B) or H.265 (stream_type 0x24) entry".into(),
+        )
+    })
 }
 
 /// Strip a PSI packet's `pointer_field` and return the section bytes.

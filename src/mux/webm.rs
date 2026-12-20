@@ -55,7 +55,7 @@ impl<W: Write> WebmMuxer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{Display, Packet, TrackId, TrackKind};
+    use crate::media::{Display, Packet, PixelAspect, TrackId, TrackKind};
 
     const CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
 
@@ -173,5 +173,35 @@ mod tests {
         m.write_packet(&pkt(1000, false)).unwrap();
         assert_eq!(m.media_duration(), Duration::from_millis(1000));
         assert!(m.bytes_written() > 0);
+    }
+
+    #[test]
+    fn webm_writes_display_size_pixels_for_40_33_at_352x288() {
+        let mut track = video_track();
+        if let TrackKind::Video {
+            width,
+            height,
+            display,
+        } = &mut track.kind
+        {
+            *width = 352;
+            *height = 288;
+            display.pixel_aspect = PixelAspect::new(40, 33).unwrap();
+        }
+        let mut m = WebmMuxer::new(Vec::new(), vec![track]).unwrap();
+        m.write_packet(&pkt(0, true)).unwrap();
+        let out = drain(m);
+        // DisplayWidth 427 = 0x1AB, DisplayHeight 288 = 0x120.
+        for pattern in [
+            &[0x54, 0xB0, 0x82, 0x01, 0xAB][..],
+            &[0x54, 0xBA, 0x82, 0x01, 0x20][..],
+        ] {
+            assert!(
+                out.windows(pattern.len()).any(|w| w == pattern),
+                "missing {pattern:?}"
+            );
+        }
+        // WebM has no DisplayUnit.
+        assert!(!out.windows(2).any(|w| w == [0x54, 0xB2]));
     }
 }

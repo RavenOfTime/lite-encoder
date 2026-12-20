@@ -13,8 +13,9 @@
 //! last complete cluster.
 
 use super::ebml::{self, id};
+use crate::demux::{avcc_pixel_aspect, hvcc_pixel_aspect};
 use crate::media::time::{self, webm_block_offset, webm_ticks, MAX_CLUSTER_SPAN};
-use crate::media::{Codec, Colour, Packet, Rotation, Track, TrackKind};
+use crate::media::{Codec, Colour, Packet, PixelAspect, Rotation, Track, TrackKind};
 use crate::Error;
 use std::io::Write;
 use std::time::Duration;
@@ -51,7 +52,7 @@ impl<W: Write> MatroskaMuxer<W> {
         ebml::write_id(&mut head, id::SEGMENT);
         head.extend_from_slice(&ebml::UNKNOWN_SIZE);
         Self::write_info(&mut head);
-        Self::write_tracks(&mut head, &tracks, accept)?;
+        Self::write_tracks(&mut head, &tracks, accept, doctype == "webm")?;
 
         out.write_all(&head)?;
         let bytes_written = head.len() as u64;
@@ -100,6 +101,7 @@ impl<W: Write> MatroskaMuxer<W> {
         out: &mut Vec<u8>,
         tracks: &[Track],
         accept: &dyn Fn(Codec) -> bool,
+        webm: bool,
     ) -> Result<(), Error> {
         let mut all = Vec::new();
         for t in tracks {
@@ -130,6 +132,24 @@ impl<W: Write> MatroskaMuxer<W> {
                     let mut v = Vec::new();
                     ebml::write_uint(&mut v, id::PIXEL_WIDTH, *width as u64);
                     ebml::write_uint(&mut v, id::PIXEL_HEIGHT, *height as u64);
+                    if writes_pixel_aspect(t, display.pixel_aspect) {
+                        if webm {
+                            let display_width =
+                                webm_display_width(*width, display.pixel_aspect);
+                            ebml::write_uint(&mut v, id::DISPLAY_WIDTH, display_width);
+                            ebml::write_uint(
+                                &mut v,
+                                id::DISPLAY_HEIGHT,
+                                u64::from(*height),
+                            );
+                        } else {
+                            let (display_width, display_height) =
+                                display.pixel_aspect.picture_shape(*width, *height);
+                            ebml::write_uint(&mut v, id::DISPLAY_WIDTH, display_width);
+                            ebml::write_uint(&mut v, id::DISPLAY_HEIGHT, display_height);
+                            ebml::write_uint(&mut v, id::DISPLAY_UNIT, 3);
+                        }
+                    }
                     write_colour(&mut v, display.colour);
                     write_projection(&mut v, display.rotation);
                     ebml::write_master(&mut e, id::VIDEO, &v);
@@ -215,15 +235,19 @@ impl<W: Write> MatroskaMuxer<W> {
             return Ok(());
         }
 
-        let mut body = Vec::with_capacity(self.cluster.len() + 16);
-        ebml::write_uint(&mut body, id::TIMESTAMP, webm_ticks(base));
-        body.extend_from_slice(&self.cluster);
+        let mut timestamp = Vec::new();
+        ebml::write_uint(&mut timestamp, id::TIMESTAMP, webm_ticks(base));
+        let body_len = (timestamp.len() + self.cluster.len()) as u64;
+        let mut header = Vec::with_capacity(4 + 8 + timestamp.len());
+        ebml::write_id(&mut header, id::CLUSTER);
+        ebml::write_size(&mut header, body_len);
+        header.extend_from_slice(&timestamp);
 
-        let mut framed = Vec::with_capacity(body.len() + 16);
-        ebml::write_master(&mut framed, id::CLUSTER, &body);
-
-        self.out.write_all(&framed)?;
-        self.bytes_written += framed.len() as u64;
+        // Write the header and cluster payload straight out instead of
+        // copying the whole cluster twice to frame it.
+        self.out.write_all(&header)?;
+        self.out.write_all(&self.cluster)?;
+        self.bytes_written += (header.len() + self.cluster.len()) as u64;
         self.cluster.clear();
         Ok(())
     }
@@ -252,6 +276,31 @@ impl<W: Write> MatroskaMuxer<W> {
     pub(super) fn media_duration(&self) -> Duration {
         self.last_pts
     }
+}
+
+/// Whether the pixel shape has to be written: when it is not square, or when
+/// it is square but an H.264 or H.265 track's SPS still states another shape.
+fn writes_pixel_aspect(track: &Track, pixel_aspect: PixelAspect) -> bool {
+    if !pixel_aspect.is_square() {
+        return true;
+    }
+    match track.codec {
+        Codec::H264 => {
+            avcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square())
+        }
+        Codec::H265 => {
+            hvcc_pixel_aspect(&track.extra_data).is_some_and(|sps| !sps.is_square())
+        }
+        _ => false,
+    }
+}
+
+/// WebM's display width in pixels: `width × pixel width ÷ pixel height`,
+/// rounded to the nearest whole number, halves up.
+fn webm_display_width(width: u32, pixel_aspect: PixelAspect) -> u64 {
+    let wide = u128::from(width) * u128::from(pixel_aspect.width());
+    let high = u128::from(pixel_aspect.height());
+    ((wide + high / 2) / high) as u64
 }
 
 fn is_turn(rotation: Rotation) -> bool {

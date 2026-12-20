@@ -598,7 +598,7 @@ fn skips_tracks_of_each_kind_and_reports_them() {
             SkippedTrack {
                 id: 3,
                 kind: SkippedKind::Video,
-                format: "hvc1".into(),
+                format: "hvc1 (no hvcC)".into(),
             },
             SkippedTrack {
                 id: 4,

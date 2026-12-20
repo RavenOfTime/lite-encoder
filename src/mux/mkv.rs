@@ -57,7 +57,7 @@ impl<W: Write> MkvMuxer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{Colour, Display, Packet, Rotation, TrackId, TrackKind};
+    use crate::media::{Colour, Display, Packet, PixelAspect, Rotation, TrackId, TrackKind};
 
     fn h264_track() -> Track {
         Track {
@@ -84,6 +84,27 @@ mod tests {
     fn drain(mut m: MkvMuxer<Vec<u8>>) -> Vec<u8> {
         m.flush().unwrap();
         m.0.into_writer()
+    }
+
+    fn avcc_extra(aspect: Option<(u16, u16)>) -> Vec<u8> {
+        use crate::codec::h264::{annexb::test_sps::sps_stream_with_aspect, avcc};
+        let mut sets =
+            sps_stream_with_aspect(Some((false, Some((1, 1, 1)))), aspect);
+        sets.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE]);
+        avcc::parameter_set_record(&sets).unwrap()
+    }
+
+    fn track_with_extra(extra_data: Vec<u8>) -> Track {
+        Track {
+            id: TrackId(1),
+            codec: Codec::H264,
+            kind: TrackKind::Video {
+                width: 352,
+                height: 288,
+                display: Display::default(),
+            },
+            extra_data,
+        }
     }
 
     #[test]
@@ -131,6 +152,7 @@ mod tests {
                 *display = Display {
                     rotation,
                     colour: Colour::default(),
+                    pixel_aspect: PixelAspect::SQUARE,
                 };
             }
             let mut m = MkvMuxer::new(Vec::new(), vec![track]).unwrap();
@@ -161,5 +183,62 @@ mod tests {
             extra_data: vec![],
         };
         assert!(MkvMuxer::new(Vec::new(), vec![t]).is_err());
+    }
+
+    #[test]
+    fn matroska_round_trips_keep_16_11_and_40_33_pixel_aspects() {
+        use crate::demux::{Demuxer, MkvDemuxer};
+        for aspect in [
+            PixelAspect::new(16, 11).unwrap(),
+            PixelAspect::new(40, 33).unwrap(),
+        ] {
+            let mut track = h264_track();
+            if let TrackKind::Video { display, .. } = &mut track.kind {
+                display.pixel_aspect = aspect;
+            }
+            let mut m = MkvMuxer::new(Vec::new(), vec![track]).unwrap();
+            m.write_packet(&pkt(0, true)).unwrap();
+            let out = drain(m);
+            let demux = MkvDemuxer::new(&out).unwrap();
+            let got = match &demux.tracks()[0].kind {
+                TrackKind::Video { display, .. } => display.pixel_aspect,
+                TrackKind::Audio { .. } => panic!("expected video"),
+            };
+            assert_eq!(got, aspect);
+        }
+    }
+
+    #[test]
+    fn a_square_track_with_a_non_square_sps_gets_its_picture_shape() {
+        let track = track_with_extra(avcc_extra(Some((16, 11))));
+        let mut m = MkvMuxer::new(Vec::new(), vec![track]).unwrap();
+        m.write_packet(&pkt(0, true)).unwrap();
+        let out = drain(m);
+        for pattern in [
+            &[0x54, 0xB0, 0x81, 0x0B][..], // DisplayWidth 11
+            &[0x54, 0xBA, 0x81, 0x09][..], // DisplayHeight 9
+            &[0x54, 0xB2, 0x81, 0x03][..], // DisplayUnit 3
+        ] {
+            assert!(
+                out.windows(pattern.len()).any(|w| w == pattern),
+                "missing {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_square_track_with_a_square_or_silent_sps_writes_no_display_size() {
+        for aspect in [Some((1, 1)), None] {
+            let track = track_with_extra(avcc_extra(aspect));
+            let mut m = MkvMuxer::new(Vec::new(), vec![track]).unwrap();
+            m.write_packet(&pkt(0, true)).unwrap();
+            let out = drain(m);
+            for element in [[0x54, 0xB0], [0x54, 0xBA], [0x54, 0xB2]] {
+                assert!(
+                    !out.windows(2).any(|w| w == element),
+                    "unexpected {element:?} for {aspect:?} SPS"
+                );
+            }
+        }
     }
 }
