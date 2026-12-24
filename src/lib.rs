@@ -8,6 +8,7 @@
 //! Annex B elementary read for benches. Demuxers, remux/copy, and the CLI are
 //! on the roadmap.
 
+pub mod audio;
 pub mod codec;
 pub mod demux;
 pub mod filter;
