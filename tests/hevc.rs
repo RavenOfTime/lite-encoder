@@ -20,7 +20,7 @@ use lite_encoder::codec::h265::{
     params::{
         parse_sps, parse_st_ref_pic_set, parse_vps, ParameterSets, Sps,
     },
-    poc::{self, Picture},
+    poc::{self, OutputInfo, Picture},
     slice::parse_slice_header,
 };
 use lite_encoder::demux::{
@@ -894,10 +894,14 @@ fn order_count_wraps_when_the_lsb_falls_by_exactly_half_its_range() {
 }
 
 #[test]
-fn a_cra_after_an_end_of_sequence_hides_its_rasl_pictures() {
+fn a_cra_after_an_end_of_sequence_hides_its_rasl_pictures_and_waiting_pictures() {
     // An end of sequence NAL unit at the end of packet 10 makes the CRA at
     // packet 11 the first picture after it, so its NoRaslOutputFlag is 1 and
-    // its two RASL pictures are not output. Without it, every picture is.
+    // its two RASL pictures are not output. A CRA picture with
+    // NoRaslOutputFlag 1 also has NoOutputOfPriorPicsFlag 1 (spec C.5.2.2),
+    // so pictures 7 and 8, still waiting for output when it arrives, are
+    // dropped too; ffmpeg 8.1 outputs the same 21 pictures. Without the end
+    // of sequence, every picture is output.
     let units = hevc_annexb::access_units(FIXTURE_HEVC);
     let refs: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
     assert!(hevc_annexb::placements(&refs)
@@ -922,9 +926,76 @@ fn a_cra_after_an_end_of_sequence_hides_its_rasl_pictures() {
     assert_eq!(rasl, vec![11, 12]);
     let refs: Vec<&[u8]> = with_eos.iter().map(Vec::as_slice).collect();
     let placements = hevc_annexb::placements(&refs).unwrap();
+    let not_output = [7, 8, 11, 12];
     for (index, placement) in placements.iter().enumerate() {
-        assert_eq!(placement.output, !rasl.contains(&index), "unit {index}");
+        assert_eq!(placement.output, !not_output.contains(&index), "unit {index}");
     }
+}
+
+/// Pictures for the output process tests: an IDR, then trailing pictures
+/// with the given LSBs, then a second IDR; every picture refers to the one
+/// before it.
+fn output_process_case(
+    lsbs: &[u16],
+    no_output_of_prior_pics_flag: bool,
+    reorder: u32,
+    buffering: u32,
+) -> Vec<bool> {
+    let picture = |kind: u8, lsb: u16, first: bool| Picture {
+        nal_unit_type: kind,
+        temporal_id: 0,
+        slice_pic_order_cnt_lsb: lsb,
+        pic_output_flag: true,
+        first_after_eos: false,
+        log2_max_pic_order_cnt_lsb_minus4: 4,
+        first_in_stream: first,
+    };
+    let info = |deltas: Vec<i64>, flag: bool| OutputInfo {
+        no_output_of_prior_pics_flag: flag,
+        max_dec_pic_buffering: buffering,
+        max_num_reorder_pics: reorder,
+        short_term_deltas: deltas,
+        long_term: Vec::new(),
+    };
+    let mut pictures = vec![picture(19, 0, true)];
+    let mut infos = vec![info(Vec::new(), false)];
+    let mut previous = 0i64;
+    for &lsb in lsbs {
+        pictures.push(picture(1, lsb, false));
+        infos.push(info(vec![previous - i64::from(lsb)], false));
+        previous = i64::from(lsb);
+    }
+    pictures.push(picture(19, 0, false));
+    infos.push(info(Vec::new(), no_output_of_prior_pics_flag));
+    let mut placements = poc::display_order(&pictures).unwrap();
+    poc::apply_output_process(&pictures, &mut placements, &infos);
+    placements.iter().map(|p| p.output).collect()
+}
+
+#[test]
+fn an_idr_with_no_output_of_prior_pics_drops_only_the_waiting_pictures() {
+    // Decoding order 0, 4, 2, 1, 3 with one picture of reordering: after 3
+    // is decoded, 3 and 4 wait (two waiting pictures bump the smaller,
+    // which leaves 4), so only order count 4 is dropped by the IDR.
+    assert_eq!(
+        output_process_case(&[4, 2, 1, 3], true, 1, 6),
+        [true, false, true, true, true, true]
+    );
+    // With no_output_of_prior_pics_flag 0 every picture is output.
+    assert!(output_process_case(&[4, 2, 1, 3], false, 1, 6).iter().all(|&o| o));
+    // With no reordering every picture is output as soon as it is decoded.
+    assert!(output_process_case(&[1, 2, 3], true, 0, 6).iter().all(|&o| o));
+    // Reordering up to 4 pictures leaves 1 to 4 waiting at the IDR.
+    assert_eq!(
+        output_process_case(&[1, 2, 3, 4], true, 4, 6),
+        [true, false, false, false, false, true]
+    );
+    // A full buffer bumps too: with room for two pictures, 1 and 2 are
+    // output to make room, and only 3 and 4 are dropped.
+    assert_eq!(
+        output_process_case(&[1, 2, 3, 4], true, 4, 2),
+        [true, true, true, false, false, true]
+    );
 }
 
 // -------------------------------------------------------------------- hvcC --

@@ -1,213 +1,268 @@
-//! H.265 CABAC context tables and initialisation, spec 9.3.1 and 9.3.2.2.
+//! The context variables of slice data and their start values.
 //!
-//! The arithmetic engine and the [`Context`] state itself come from H.264's
-//! CABAC module unchanged. Only the context counts, the per-element context
-//! bases and the initialisation values (spec table 9-6, typed in from
-//! ffmpeg's `cabac.c` in our own layout) are H.265's own.
+//! Written from ITU-T H.265 (09/2023), clause 9.3.2.2 and tables 9-4 to
+//! 9-31. Elements that only the range extension or screen content coding
+//! use (tables 9-32 to 9-42, and entries 126 to 131 of table 9-29) are left
+//! out, because pictures with those tools are refused.
 
 use crate::codec::h264::cabac::Context;
+use crate::codec::h265::slice::{SLICE_B, SLICE_P};
 
-/// Width of the context arrays; the context bases use 0 to 178 and the rest
-/// match ffmpeg's array width and are never addressed.
-pub const NUM_CONTEXTS: usize = 199;
-
-/// ctxIdx base for `sao_merge_flag`.
-pub const SAO_MERGE_FLAG: usize = 0;
-/// ctxIdx base for `sao_type_idx`.
-pub const SAO_TYPE_IDX: usize = 1;
-/// ctxIdx base for `sao_eo_class`.
-pub const SAO_EO_CLASS: usize = 2;
-/// ctxIdx base for `sao_band_position`.
-pub const SAO_BAND_POSITION: usize = 2;
-/// ctxIdx base for `sao_offset_abs`.
-pub const SAO_OFFSET_ABS: usize = 2;
-/// ctxIdx base for `sao_offset_sign`.
-pub const SAO_OFFSET_SIGN: usize = 2;
-/// ctxIdx base for `end_of_slice_flag`.
-pub const END_OF_SLICE_FLAG: usize = 2;
-/// ctxIdx base for `split_coding_unit_flag`.
-pub const SPLIT_CODING_UNIT_FLAG: usize = 2;
-/// ctxIdx base for `cu_transquant_bypass_flag`.
-pub const CU_TRANSQUANT_BYPASS_FLAG: usize = 5;
-/// ctxIdx base for `skip_flag`.
-pub const SKIP_FLAG: usize = 6;
-/// ctxIdx base for `cu_qp_delta`.
-pub const CU_QP_DELTA: usize = 9;
-/// ctxIdx base for `pred_mode_flag`.
-pub const PRED_MODE_FLAG: usize = 12;
-/// ctxIdx base for `part_mode`.
-pub const PART_MODE: usize = 13;
-/// ctxIdx base for `pcm_flag`.
-pub const PCM_FLAG: usize = 17;
-/// ctxIdx base for `prev_intra_luma_pred_flag`.
-pub const PREV_INTRA_LUMA_PRED_FLAG: usize = 17;
-/// ctxIdx base for `mpm_idx`.
-pub const MPM_IDX: usize = 18;
-/// ctxIdx base for `rem_intra_luma_pred_mode`.
-pub const REM_INTRA_LUMA_PRED_MODE: usize = 18;
-/// ctxIdx base for `intra_chroma_pred_mode`.
-pub const INTRA_CHROMA_PRED_MODE: usize = 18;
-/// ctxIdx base for `merge_flag`.
-pub const MERGE_FLAG: usize = 20;
-/// ctxIdx base for `merge_idx`.
-pub const MERGE_IDX: usize = 21;
-/// ctxIdx base for `inter_pred_idc`.
-pub const INTER_PRED_IDC: usize = 22;
-/// ctxIdx base for `ref_idx_l0`.
-pub const REF_IDX_L0: usize = 27;
-/// ctxIdx base for `ref_idx_l1`.
-pub const REF_IDX_L1: usize = 29;
-/// ctxIdx base for `abs_mvd_greater0_flag`.
-pub const ABS_MVD_GREATER0_FLAG: usize = 31;
-/// ctxIdx base for `abs_mvd_greater1_flag`.
-pub const ABS_MVD_GREATER1_FLAG: usize = 33;
-/// ctxIdx base for `abs_mvd_minus2`.
-pub const ABS_MVD_MINUS2: usize = 35;
-/// ctxIdx base for `mvd_sign_flag`.
-pub const MVD_SIGN_FLAG: usize = 35;
-/// ctxIdx base for `mvp_lx_flag`.
-pub const MVP_LX_FLAG: usize = 35;
-/// ctxIdx base for `no_residual_data_flag`.
-pub const NO_RESIDUAL_DATA_FLAG: usize = 36;
-/// ctxIdx base for `split_transform_flag`.
-pub const SPLIT_TRANSFORM_FLAG: usize = 37;
-/// ctxIdx base for `cbf_luma`.
-pub const CBF_LUMA: usize = 40;
-/// ctxIdx base for `cbf_cb_cr`.
-pub const CBF_CB_CR: usize = 42;
-/// ctxIdx base for `transform_skip_flag`.
-pub const TRANSFORM_SKIP_FLAG: usize = 47;
-/// ctxIdx base for `explicit_rdpcm_flag`.
-pub const EXPLICIT_RDPCM_FLAG: usize = 49;
-/// ctxIdx base for `explicit_rdpcm_dir_flag`.
-pub const EXPLICIT_RDPCM_DIR_FLAG: usize = 51;
-/// ctxIdx base for `last_significant_coeff_x_prefix`.
-pub const LAST_SIGNIFICANT_COEFF_X_PREFIX: usize = 53;
-/// ctxIdx base for `last_significant_coeff_y_prefix`.
-pub const LAST_SIGNIFICANT_COEFF_Y_PREFIX: usize = 71;
-/// ctxIdx base for `last_significant_coeff_x_suffix`.
-pub const LAST_SIGNIFICANT_COEFF_X_SUFFIX: usize = 89;
-/// ctxIdx base for `last_significant_coeff_y_suffix`.
-pub const LAST_SIGNIFICANT_COEFF_Y_SUFFIX: usize = 89;
-/// ctxIdx base for `significant_coeff_group_flag`.
-pub const SIGNIFICANT_COEFF_GROUP_FLAG: usize = 89;
-/// ctxIdx base for `significant_coeff_flag`.
-pub const SIGNIFICANT_COEFF_FLAG: usize = 93;
-/// ctxIdx base for `coeff_abs_level_greater1_flag`.
-pub const COEFF_ABS_LEVEL_GREATER1_FLAG: usize = 137;
-/// ctxIdx base for `coeff_abs_level_greater2_flag`.
-pub const COEFF_ABS_LEVEL_GREATER2_FLAG: usize = 161;
-/// ctxIdx base for `coeff_abs_level_remaining`.
-pub const COEFF_ABS_LEVEL_REMAINING: usize = 167;
-/// ctxIdx base for `coeff_sign_flag`.
-pub const COEFF_SIGN_FLAG: usize = 167;
-/// ctxIdx base for `log2_res_scale_abs`.
-pub const LOG2_RES_SCALE_ABS: usize = 167;
-/// ctxIdx base for `res_scale_sign_flag`.
-pub const RES_SCALE_SIGN_FLAG: usize = 175;
-/// ctxIdx base for `cu_chroma_qp_offset_flag`.
-pub const CU_CHROMA_QP_OFFSET_FLAG: usize = 177;
-/// ctxIdx base for `cu_chroma_qp_offset_idx`.
-pub const CU_CHROMA_QP_OFFSET_IDX: usize = 178;
-/// Context initialisation values for I slices (`init_type` 0), spec table 9-6.
-const INIT_VALUES_INTRA: [u16; NUM_CONTEXTS] = [
-    153, 200, 139, 141, 157, 154, 154, 154, 154, 154, 154, 154, 154, 184, 154, 154,
-    154, 184, 63, 139, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154,
-    154, 154, 154, 154, 154, 153, 138, 138, 111, 141, 94, 138, 182, 154, 154, 139,
-    139, 139, 139, 139, 139, 110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111,
-    143, 127, 111, 79, 108, 123, 63, 110, 110, 124, 125, 140, 153, 125, 127, 140,
-    109, 111, 143, 127, 111, 79, 108, 123, 63, 91, 171, 134, 141, 111, 111, 125,
-    110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107, 125, 141, 179,
-    153, 125, 107, 125, 141, 179, 153, 125, 140, 139, 182, 182, 152, 136, 152, 136,
-    153, 136, 139, 111, 136, 139, 111, 141, 111, 140, 92, 137, 138, 140, 152, 138,
-    139, 153, 74, 149, 92, 139, 107, 122, 152, 140, 179, 166, 182, 140, 227, 122,
-    197, 138, 153, 136, 167, 152, 152, 154, 154, 154, 154, 154, 154, 154, 154, 154,
-    154, 154, 154, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0,
-];
-
-/// Context initialisation values for P slices (`init_type` 1).
-const INIT_VALUES_P: [u16; NUM_CONTEXTS] = [
-    153, 185, 107, 139, 126, 154, 197, 185, 201, 154, 154, 154, 149, 154, 139, 154,
-    154, 154, 152, 139, 110, 122, 95, 79, 63, 31, 31, 153, 153, 153, 153, 140,
-    198, 140, 198, 168, 79, 124, 138, 94, 153, 111, 149, 107, 167, 154, 154, 139,
-    139, 139, 139, 139, 139, 125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110,
-    111, 111, 95, 94, 108, 123, 108, 125, 110, 94, 110, 95, 79, 125, 111, 110,
-    78, 110, 111, 111, 95, 94, 108, 123, 108, 121, 140, 61, 154, 155, 154, 139,
-    153, 139, 123, 123, 63, 153, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136,
-    153, 154, 166, 183, 140, 136, 153, 154, 170, 153, 123, 123, 107, 121, 107, 121,
-    167, 151, 183, 140, 151, 183, 140, 140, 140, 154, 196, 196, 167, 154, 152, 167,
-    182, 182, 134, 149, 136, 153, 121, 136, 137, 169, 194, 166, 167, 154, 167, 137,
-    182, 107, 167, 91, 122, 107, 167, 154, 154, 154, 154, 154, 154, 154, 154, 154,
-    154, 154, 154, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0,
-];
-
-/// Context initialisation values for B slices (`init_type` 2).
-const INIT_VALUES_B: [u16; NUM_CONTEXTS] = [
-    153, 160, 107, 139, 126, 154, 197, 185, 201, 154, 154, 154, 134, 154, 139, 154,
-    154, 183, 152, 139, 154, 137, 95, 79, 63, 31, 31, 153, 153, 153, 153, 169,
-    198, 169, 198, 168, 79, 224, 167, 122, 153, 111, 149, 92, 167, 154, 154, 139,
-    139, 139, 139, 139, 139, 125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125,
-    126, 111, 111, 79, 108, 123, 93, 125, 110, 124, 110, 95, 94, 125, 111, 111,
-    79, 125, 126, 111, 111, 79, 108, 123, 93, 121, 140, 61, 154, 170, 154, 139,
-    153, 139, 123, 123, 63, 124, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136,
-    153, 154, 166, 183, 140, 136, 153, 154, 170, 153, 138, 138, 122, 121, 122, 121,
-    167, 151, 183, 140, 151, 183, 140, 140, 140, 154, 196, 167, 167, 154, 152, 167,
-    182, 182, 134, 149, 136, 153, 121, 136, 122, 169, 208, 166, 167, 154, 152, 167,
-    182, 107, 167, 91, 107, 107, 167, 154, 154, 154, 154, 154, 154, 154, 154, 154,
-    154, 154, 154, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0,
-];
-
-/// All adaptive context models for one slice segment.
-#[derive(Clone, Copy)]
-pub struct Contexts {
-    slots: [Context; NUM_CONTEXTS],
+/// `initType` (equation 9-7).
+pub fn init_type(slice_type: u8, cabac_init_flag: u8) -> usize {
+    match (slice_type, cabac_init_flag) {
+        (SLICE_P, 0) | (SLICE_B, 1..) => 1,
+        (SLICE_P, _) | (SLICE_B, _) => 2,
+        _ => 0,
+    }
 }
 
-impl Contexts {
-    /// Initialise every context for an I slice at `slice_qp`.
-    ///
-    /// Spec 9.3.2.2: each value packs `m` and `n` as
-    /// `((m + 45) / 5) << 4 | ((n + 16) >> 3)`. Unpack as ffmpeg's
-    /// `cabac_init_state` does, then convert to the same
-    /// `(pStateIdx, valMPS)` pair the H.264 initialiser produces.
-    pub fn new_intra(slice_qp: i32) -> Self {
-        Self::init(1, slice_qp)
+/// `pStateIdx` and `valMps` for an `initValue` (equations 9-4 to 9-6).
+fn start_state(init_value: u8, slice_qp_y: i32) -> Context {
+    let (slope_idx, offset_idx) = (i32::from(init_value >> 4), i32::from(init_value & 15));
+    let m = slope_idx * 5 - 45;
+    let n = (offset_idx << 3) - 16;
+    let pre_ctx_state = (((m * slice_qp_y.clamp(0, 51)) >> 4) + n).clamp(1, 126);
+    if pre_ctx_state <= 63 {
+        Context { state: (63 - pre_ctx_state) as u8, mps: 0 }
+    } else {
+        Context { state: (pre_ctx_state - 64) as u8, mps: 1 }
     }
+}
 
-    fn init(init_type: usize, slice_qp: i32) -> Self {
-        let table = match init_type {
-            0 => &INIT_VALUES_P,
-            2 => &INIT_VALUES_B,
-            _ => &INIT_VALUES_INTRA,
-        };
-        let qp = slice_qp.clamp(0, 51);
-        let mut slots = [Context { state: 0, mps: 0 }; NUM_CONTEXTS];
-        for (slot, &init_value) in slots.iter_mut().zip(table.iter()) {
-            let m = i32::from(init_value >> 4) * 5 - 45;
-            let n = (i32::from(init_value & 15) << 3) - 16;
-            let pre = (((m * qp) >> 4) + n).clamp(1, 126);
-            *slot = if pre <= 63 {
-                Context {
-                    state: (63 - pre) as u8,
-                    mps: 0,
-                }
-            } else {
-                Context {
-                    state: (pre - 64) as u8,
-                    mps: 1,
-                }
-            };
+/// Declares [`Contexts`]: for each syntax element its number of context
+/// variables per `initType`, and their `initValue`s for `initType` 0, 1
+/// and 2, split up as table 9-4 says.
+macro_rules! contexts {
+    ($($(#[$doc:meta])* $name:ident: $count:literal = [$($values:expr),* $(,)?];)*) => {
+        /// All context variables of a slice, one array per syntax element.
+        /// `ctxInc` indexes the array.
+        #[derive(Clone)]
+        pub struct Contexts {
+            $($(#[$doc])* pub $name: [Context; $count],)*
         }
-        Contexts { slots }
+
+        impl Contexts {
+            /// The start values for one `initType` and `SliceQpY`.
+            pub fn new(init_type: usize, slice_qp_y: i32) -> Contexts {
+                Contexts {
+                    $($name: {
+                        const VALUES: [[u8; $count]; 3] = [$($values),*];
+                        VALUES[init_type].map(|value| start_state(value, slice_qp_y))
+                    },)*
+                }
+            }
+
+            /// Name and `initValue`s of every element.
+            #[cfg(test)]
+            fn tables() -> Vec<(&'static str, [Vec<u8>; 3])> {
+                vec![$((stringify!($name), [$($values.to_vec()),*]),)*]
+            }
+        }
+    };
+}
+
+/// Stands where table 9-4 has no entry: the element does not occur in I
+/// slices.
+const NONE: u8 = 154;
+
+contexts! {
+    /// `sao_merge_left_flag` and `sao_merge_up_flag`, table 9-5.
+    sao_merge_flag: 1 = [[153], [153], [153]];
+    /// `sao_type_idx_luma` and `sao_type_idx_chroma`, table 9-6.
+    sao_type_idx: 1 = [[200], [185], [160]];
+    /// Table 9-7.
+    split_cu_flag: 3 = [[139, 141, 157], [107, 139, 126], [107, 139, 126]];
+    /// Table 9-8.
+    cu_transquant_bypass_flag: 1 = [[154], [154], [154]];
+    /// Table 9-9.
+    cu_skip_flag: 3 = [[NONE; 3], [197, 185, 201], [197, 185, 201]];
+    /// Table 9-10.
+    pred_mode_flag: 1 = [[NONE], [149], [134]];
+    /// Table 9-11. I slices have only the first.
+    part_mode: 4 = [[184, NONE, NONE, NONE], [154, 139, 154, 154], [154, 139, 154, 154]];
+    /// Table 9-12.
+    prev_intra_luma_pred_flag: 1 = [[184], [154], [183]];
+    /// Table 9-13.
+    intra_chroma_pred_mode: 1 = [[63], [152], [152]];
+    /// Table 9-14.
+    rqt_root_cbf: 1 = [[NONE], [79], [79]];
+    /// Table 9-15.
+    merge_flag: 1 = [[NONE], [110], [154]];
+    /// Table 9-16.
+    merge_idx: 1 = [[NONE], [122], [137]];
+    /// Table 9-17.
+    inter_pred_idc: 5 = [[NONE; 5], [95, 79, 63, 31, 31], [95, 79, 63, 31, 31]];
+    /// `ref_idx_l0` and `ref_idx_l1`, table 9-18.
+    ref_idx: 2 = [[NONE; 2], [153, 153], [153, 153]];
+    /// `mvp_l0_flag` and `mvp_l1_flag`, table 9-19.
+    mvp_flag: 1 = [[NONE], [168], [168]];
+    /// Table 9-20.
+    split_transform_flag: 3 = [[153, 138, 138], [124, 138, 94], [224, 167, 122]];
+    /// Table 9-21.
+    cbf_luma: 2 = [[111, 141], [153, 111], [153, 111]];
+    /// `cbf_cb` and `cbf_cr`, table 9-22: entries 0 to 11, and 12 to 14 as
+    /// the fifth of each type.
+    cbf_chroma: 5 = [[94, 138, 182, 154, 154], [149, 107, 167, 154, 154], [149, 92, 167, 154, 154]];
+    /// Table 9-23, entries 0 and 2.
+    abs_mvd_greater0_flag: 1 = [[NONE], [140], [169]];
+    /// Table 9-23, entries 1 and 3.
+    abs_mvd_greater1_flag: 1 = [[NONE], [198], [198]];
+    /// Table 9-24.
+    cu_qp_delta_abs: 2 = [[154, 154], [154, 154], [154, 154]];
+    /// Table 9-25: luma, then both chroma components.
+    transform_skip_flag: 2 = [[139, 139], [139, 139], [139, 139]];
+    /// Table 9-26: 15 for luma, then 3 for chroma.
+    last_sig_coeff_x_prefix: 18 = [LAST_PREFIX[0], LAST_PREFIX[1], LAST_PREFIX[2]];
+    /// Table 9-27, which has the same values as table 9-26.
+    last_sig_coeff_y_prefix: 18 = [LAST_PREFIX[0], LAST_PREFIX[1], LAST_PREFIX[2]];
+    /// Table 9-28: 2 for luma, then 2 for chroma.
+    coded_sub_block_flag: 4 = [[91, 171, 134, 141], [121, 140, 61, 154], [121, 140, 61, 154]];
+    /// Table 9-29: 27 for luma, then 15 for chroma.
+    sig_coeff_flag: 42 = [SIG_COEFF[0], SIG_COEFF[1], SIG_COEFF[2]];
+    /// Table 9-30: 16 for luma, then 8 for chroma.
+    coeff_abs_level_greater1_flag: 24 = [GREATER1[0], GREATER1[1], GREATER1[2]];
+    /// Table 9-31: 4 for luma, then 2 for chroma.
+    coeff_abs_level_greater2_flag: 6 = [
+        [138, 153, 136, 167, 152, 152],
+        [107, 167, 91, 122, 107, 167],
+        [107, 167, 91, 107, 107, 167],
+    ];
+}
+
+/// Tables 9-26 and 9-27.
+const LAST_PREFIX: [[u8; 18]; 3] = [
+    [110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63],
+    [125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108],
+    [125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123, 93],
+];
+
+/// Table 9-29, entries 0 to 125.
+const SIG_COEFF: [[u8; 42]; 3] = [
+    [
+        111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, //
+        125, 107, 125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 140, //
+        139, 182, 182, 152, 136, 152, 136, 153, 136, 139, 111, 136, 139, 111,
+    ],
+    [
+        155, 154, 139, 153, 139, 123, 123, 63, 153, 166, 183, 140, 136, 153, //
+        154, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 170, //
+        153, 123, 123, 107, 121, 107, 121, 167, 151, 183, 140, 151, 183, 140,
+    ],
+    [
+        170, 154, 139, 153, 139, 123, 123, 63, 124, 166, 183, 140, 136, 153, //
+        154, 166, 183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 170, //
+        153, 138, 138, 122, 121, 122, 121, 167, 151, 183, 140, 151, 183, 140,
+    ],
+];
+
+/// Table 9-30.
+const GREATER1: [[u8; 24]; 3] = [
+    [
+        140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92, //
+        139, 107, 122, 152, 140, 179, 166, 182, 140, 227, 122, 197,
+    ],
+    [
+        154, 196, 196, 167, 154, 152, 167, 182, 182, 134, 149, 136, //
+        153, 121, 136, 137, 169, 194, 166, 167, 154, 167, 137, 182,
+    ],
+    [
+        154, 196, 167, 167, 154, 152, 167, 182, 182, 134, 149, 136, //
+        153, 121, 136, 122, 169, 208, 166, 167, 154, 152, 167, 182,
+    ],
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::h265::slice::SLICE_I;
+
+    /// Puts the values back into the order of the standard's tables and
+    /// compares three figures per table: how many values, their sum, and
+    /// the sum of each value times its place (from 1). The figures were
+    /// worked out from the text of the standard, not from the constants,
+    /// so a wrong, missing or exchanged value shows.
+    #[test]
+    fn values_add_up_as_in_the_standard() {
+        let elements = Contexts::tables();
+        let of = |name: &str| -> [Vec<u8>; 3] {
+            elements.iter().find(|(n, _)| *n == name).unwrap().1.clone()
+        };
+        // The whole table: every type in turn, from type `first` on.
+        let whole = |name: &str, first: usize| of(name)[first..].concat();
+        let part_mode = [of("part_mode")[0][..1].to_vec(), whole("part_mode", 1)].concat();
+        let cbf_chroma = [0..4, 4..5]
+            .map(|range| of("cbf_chroma").map(|v| v[range.clone()].to_vec()).concat())
+            .concat();
+        let [greater0, greater1] = ["abs_mvd_greater0_flag", "abs_mvd_greater1_flag"].map(of);
+        let abs_mvd = [&greater0[1], &greater1[1], &greater0[2], &greater1[2]].map(|v| v[0]);
+        let transform_skip = [0, 1].map(|c| of("transform_skip_flag").map(|v| v[c])).concat();
+        // Entries 126 to 131 of table 9-29 are not in the element.
+        let sig_coeff = [whole("sig_coeff_flag", 0), vec![141, 111, 140, 140, 140, 140]].concat();
+        let expected = [
+            ("9-5", whole("sao_merge_flag", 0), 3, 459, 918),
+            ("9-6", whole("sao_type_idx", 0), 3, 545, 1050),
+            ("9-7", whole("split_cu_flag", 0), 9, 1181, 5766),
+            ("9-8", whole("cu_transquant_bypass_flag", 0), 3, 462, 924),
+            ("9-9", whole("cu_skip_flag", 1), 6, 1166, 4089),
+            ("9-10", whole("pred_mode_flag", 1), 2, 283, 417),
+            ("9-11", part_mode, 9, 1386, 6810),
+            ("9-12", whole("prev_intra_luma_pred_flag", 0), 3, 521, 1041),
+            ("9-13", whole("intra_chroma_pred_mode", 0), 3, 367, 823),
+            ("9-14", whole("rqt_root_cbf", 1), 2, 158, 237),
+            ("9-15", whole("merge_flag", 1), 2, 264, 418),
+            ("9-16", whole("merge_idx", 1), 2, 259, 396),
+            ("9-17", whole("inter_pred_idc", 1), 10, 598, 2937),
+            ("9-18", whole("ref_idx", 1), 4, 612, 1530),
+            ("9-19", whole("mvp_flag", 1), 2, 336, 504),
+            ("9-20", whole("split_transform_flag", 0), 9, 1298, 6595),
+            ("9-21", whole("cbf_luma", 0), 6, 780, 2727),
+            ("9-22", cbf_chroma, 15, 2169, 17734),
+            ("9-23", abs_mvd.to_vec(), 4, 705, 1835),
+            ("9-24", whole("cu_qp_delta_abs", 0), 6, 924, 3234),
+            ("9-25", transform_skip, 6, 834, 2919),
+            ("9-26", whole("last_sig_coeff_x_prefix", 0), 54, 5985, 160394),
+            ("9-27", whole("last_sig_coeff_y_prefix", 0), 54, 5985, 160394),
+            ("9-28", whole("coded_sub_block_flag", 0), 12, 1489, 9511),
+            ("9-29", sig_coeff, 132, 18785, 1275060),
+            ("9-30", whole("coeff_abs_level_greater1_flag", 0), 72, 11106, 417295),
+            ("9-31", whole("coeff_abs_level_greater2_flag", 0), 18, 2405, 22128),
+        ];
+        // Table 9-23 is two elements.
+        assert_eq!(expected.len() + 1, elements.len());
+        for (table, values, count, sum, weighted) in expected {
+            let values: Vec<usize> = values.into_iter().map(usize::from).collect();
+            assert_eq!(values.len(), count, "table {table}");
+            assert_eq!(values.iter().sum::<usize>(), sum, "table {table}");
+            let by_place = values.iter().enumerate().map(|(i, v)| (i + 1) * v).sum::<usize>();
+            assert_eq!(by_place, weighted, "table {table}");
+        }
     }
 
-    /// The context at `index`; callers pass a base offset plus its derived
-    /// increment.
-    #[inline]
-    pub fn ctx(&mut self, index: usize) -> &mut Context {
-        &mut self.slots[index.min(NUM_CONTEXTS - 1)]
+    #[test]
+    fn start_states_follow_the_equations() {
+        // initValue 154: slopeIdx 9 and offsetIdx 10, so m is 0, n is 64:
+        // the most uncertain state at every QP.
+        for qp in [-5, 0, 26, 51, 60] {
+            assert_eq!(start_state(154, qp), Context { state: 0, mps: 1 });
+        }
+        // initValue 63: m = 3 * 5 - 45 = -30, n = 15 * 8 - 16 = 104. At QP
+        // 32 that is 104 - 60 = 44, and at QP 51 104 - 96 = 8.
+        assert_eq!(start_state(63, 32), Context { state: 19, mps: 0 });
+        assert_eq!(start_state(63, 51), Context { state: 55, mps: 0 });
+        assert_eq!(start_state(63, 63), start_state(63, 51));
+        // initValue 227: m = 25, n = 8; at QP 0 that is 8, below 64.
+        assert_eq!(start_state(227, 0), Context { state: 55, mps: 0 });
+        assert_eq!(start_state(227, 51), Context { state: 23, mps: 1 });
+        // Clipped at 126: initValue 0xFF at QP 51 is 95 + 104.
+        assert_eq!(start_state(0xFF, 51), Context { state: 62, mps: 1 });
+    }
+
+    #[test]
+    fn cabac_init_flag_exchanges_the_p_and_b_tables() {
+        assert_eq!(init_type(SLICE_I, 0), 0);
+        assert_eq!(init_type(SLICE_I, 1), 0);
+        assert_eq!((init_type(SLICE_P, 0), init_type(SLICE_P, 1)), (1, 2));
+        assert_eq!((init_type(SLICE_B, 0), init_type(SLICE_B, 1)), (2, 1));
     }
 }

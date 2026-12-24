@@ -1,4 +1,4 @@
-//! H.265 I-picture decoding tests.
+//! H.265 picture decoding tests: I, P and B pictures.
 //!
 //! Fixtures are documented in `tests/fixtures/README.md`. Expected CRCs are
 //! ffmpeg 8.1's CRC-32 over each cropped picture, Y rows then Cb then Cr.
@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lite_encoder::Error;
 use lite_encoder::codec::h265::annexb;
-use lite_encoder::codec::h265::decoder::{
-    Outcome, PictureDecoder, INTER_NOT_DECODED,
-};
+use lite_encoder::codec::h265::decoder::{Outcome, PictureDecoder};
 use lite_encoder::codec::h265::hvcc;
-use lite_encoder::codec::h265::nal::NalHeader;
-use lite_encoder::demux::{Demuxer, MkvDemuxer};
+use lite_encoder::codec::h265::nal::{is_bla, is_idr, NalHeader};
+use lite_encoder::demux::{Demuxer, MkvDemuxer, Mp4Demuxer};
+#[cfg(feature = "av1")]
+use lite_encoder::media::Codec;
 use lite_encoder::media::Frame;
 
 const FIXTURE_174: &[u8] = include_bytes!("fixtures/x265-hevc-intra-174x142.hevc");
@@ -28,6 +28,12 @@ const FIXTURE_LOSSLESS: &[u8] =
 const FIXTURE_352: &[u8] = include_bytes!("fixtures/x265-hevc-352x288.hevc");
 const FIXTURE_MAIN10: &[u8] =
     include_bytes!("fixtures/x265-hevc-main10-sar16x11.mkv");
+const FIXTURE_MP4: &[u8] = include_bytes!("fixtures/x265-hevc-aac-352x288.mp4");
+const FIXTURE_PB: &[u8] = include_bytes!("fixtures/x265-hevc-pb-176x144.hevc");
+const FIXTURE_WEIGHTED: &[u8] = include_bytes!("fixtures/x265-hevc-weighted-176x144.hevc");
+const FIXTURE_AMP: &[u8] = include_bytes!("fixtures/kvazaar-hevc-pb-amp-176x144.hevc");
+const FIXTURE_CROP: &[u8] = include_bytes!("fixtures/x265-hevc-pb-crop-170x138.hevc");
+const FIXTURE_CRA: &[u8] = include_bytes!("fixtures/x265-hevc-cra-rasl-176x144.hevc");
 
 fn crc(frame: &Frame) -> u32 {
     let mut c = !0u32;
@@ -56,23 +62,43 @@ fn crc(frame: &Frame) -> u32 {
     !c
 }
 
+/// Collects the output pictures of a stream, then puts them in output
+/// order: by coded video sequence (a new one at each IDR or BLA picture,
+/// none of the fixtures has an end of sequence), then by order count.
+#[derive(Default)]
+struct OutputOrder {
+    sequence: u32,
+    pictures: Vec<(u32, i32, Frame)>,
+}
+
+impl OutputOrder {
+    fn add(&mut self, outcome: Outcome) {
+        if let Outcome::Picture(picture) = outcome {
+            if is_idr(picture.nal_unit_type) || is_bla(picture.nal_unit_type) {
+                self.sequence += 1;
+            }
+            if picture.pic_output_flag {
+                self.pictures.push((self.sequence, picture.pic_order_cnt, picture.frame));
+            }
+        }
+    }
+
+    fn frames(mut self) -> Vec<Frame> {
+        self.pictures.sort_by_key(|(sequence, poc, _)| (*sequence, *poc));
+        self.pictures.into_iter().map(|(_, _, frame)| frame).collect()
+    }
+}
+
 fn decode_stream(stream: &[u8], loop_filters: bool) -> Result<Vec<Frame>, Error> {
     let units = annexb::access_units(stream);
     let mut decoder = PictureDecoder::new();
     decoder.set_loop_filters(loop_filters);
-    let mut frames = Vec::new();
+    let mut order = OutputOrder::default();
     for unit in &units {
         let nals: Vec<&[u8]> = annexb::nal_units(unit).collect();
-        match decoder.decode(&nals)? {
-            Outcome::NoPicture | Outcome::SkippedRasl => {}
-            Outcome::Picture(picture) => {
-                if picture.pic_output_flag {
-                    frames.push(picture.frame);
-                }
-            }
-        }
+        order.add(decoder.decode(&nals)?);
     }
-    Ok(frames)
+    Ok(order.frames())
 }
 
 fn check_fixture(
@@ -163,37 +189,272 @@ fn x265_lossless_fixture_crc() {
     );
 }
 
+const CRCS_352: [u32; 25] = [
+    0xc5d7_88ed, 0x0c03_87bf, 0xe112_75b0, 0xacea_7215, 0x263c_623a, 0x3026_da37,
+    0x1359_009e, 0x81a0_6143, 0x193a_34a8, 0x06e3_4002, 0x7b55_cc1f, 0x2c36_5592,
+    0xd4e6_041f, 0x0f1a_7a49, 0xee20_a973, 0xdf44_236e, 0xd27c_5a43, 0x11b8_b3d9,
+    0x729b_09a3, 0xce2b_5924, 0x4f59_d8cd, 0xf241_1b2d, 0x08e1_3fa6, 0x5f5c_fe00,
+    0x9889_6abd,
+];
+
 #[test]
-fn existing_352x288_fixture_first_picture_then_p_slice_error_then_recovery() {
-    let units = annexb::access_units(FIXTURE_352);
-    assert!(units.len() >= 2, "fixture needs at least two access units");
-    let nals0: Vec<&[u8]> = annexb::nal_units(&units[0]).collect();
-    let nals1: Vec<&[u8]> = annexb::nal_units(&units[1]).collect();
+fn existing_352x288_fixture_all_pictures() {
+    check_fixture("x265-hevc-352x288", FIXTURE_352, (352, 288), true, &CRCS_352);
+}
+
+#[test]
+fn x265_pb_fixture_crcs_with_loop_filters() {
+    check_fixture(
+        "x265-hevc-pb-176x144",
+        FIXTURE_PB,
+        (176, 144),
+        true,
+        &[
+            0x389d_553f, 0x4a19_1a1c, 0x7332_d8b7, 0xcb8c_4713, 0x0b86_1844, 0xa2ac_ac05,
+            0x7fca_994b, 0x39f2_805e, 0xe101_f964, 0xd1c8_9352, 0x3162_6f95, 0x0e23_3ae6,
+        ],
+    );
+}
+
+#[test]
+fn x265_pb_fixture_crcs_without_loop_filters() {
+    check_fixture(
+        "x265-hevc-pb-176x144",
+        FIXTURE_PB,
+        (176, 144),
+        false,
+        &[
+            0x1b2c_978b, 0x42d1_ab66, 0x0273_2982, 0x1428_44a2, 0x2b8d_d201, 0x71ad_5963,
+            0x567b_9795, 0x2919_865f, 0xcadc_6831, 0x65d2_e748, 0xe427_eb89, 0xdddd_e8e9,
+        ],
+    );
+}
+
+#[test]
+fn x265_weighted_fixture_crcs() {
+    check_fixture(
+        "x265-hevc-weighted-176x144",
+        FIXTURE_WEIGHTED,
+        (176, 144),
+        true,
+        &[
+            0xc451_9db4, 0x19b7_a9d1, 0x2b27_250b, 0xc0bf_60d6, 0x57c7_e0cb, 0xe54a_2369,
+            0x6ea6_665d, 0x0d58_ca18, 0x4b92_1253, 0xf390_14c7, 0x6e0c_62dd, 0x3cf1_be71,
+        ],
+    );
+}
+
+#[test]
+fn kvazaar_amp_fixture_crcs() {
+    check_fixture(
+        "kvazaar-hevc-pb-amp-176x144",
+        FIXTURE_AMP,
+        (176, 144),
+        true,
+        &[
+            0x50f7_345f, 0x99b5_e307, 0x8109_1ee1, 0x7202_07dc, 0x81e9_4cd7, 0xf12e_c02b,
+            0xf813_c7b0, 0xf067_dced, 0x0838_5f9c, 0x6254_02a7,
+        ],
+    );
+}
+
+#[test]
+fn x265_crop_fixture_crcs() {
+    check_fixture(
+        "x265-hevc-pb-crop-170x138",
+        FIXTURE_CROP,
+        (170, 138),
+        true,
+        &[
+            0x0083_668f, 0x2650_7971, 0x5066_dcaf, 0x3782_df73, 0x7b32_b50b, 0x275a_a53f,
+            0xf7ac_49c4, 0xbc61_dd64, 0x9b83_3ab9, 0x82d1_a635,
+        ],
+    );
+}
+
+#[test]
+fn cra_fixture_skips_its_rasl_picture_and_orders_by_order_count() {
+    let units = annexb::access_units(FIXTURE_CRA);
     let mut decoder = PictureDecoder::new();
-
-    let first = match decoder.decode(&nals0).unwrap() {
-        Outcome::Picture(picture) => {
-            assert!(picture.pic_output_flag);
-            picture.frame
+    let mut skipped = 0;
+    let mut decoded: Vec<(i32, u8)> = Vec::new();
+    let mut order = OutputOrder::default();
+    for unit in &units {
+        let nals: Vec<&[u8]> = annexb::nal_units(unit).collect();
+        let outcome = decoder.decode(&nals).unwrap();
+        match &outcome {
+            Outcome::SkippedRasl => skipped += 1,
+            Outcome::Picture(picture) => {
+                decoded.push((picture.pic_order_cnt, picture.nal_unit_type));
+            }
+            Outcome::NoPicture => {}
         }
-        _ => panic!("first access unit must decode to a picture"),
-    };
-    assert_eq!((first.width, first.height), (352, 288));
-    assert_eq!(crc(&first), 0xc5d7_88ed);
-
-    match decoder.decode(&nals1) {
-        Err(Error::Decode(message)) => assert_eq!(message, INTER_NOT_DECODED),
-        Ok(Outcome::NoPicture) => panic!("second unit must be refused"),
-        Ok(Outcome::SkippedRasl) => panic!("second unit must be refused"),
-        Ok(Outcome::Picture(_)) => panic!("second unit must be refused"),
-        Err(other) => panic!("second unit: {other}"),
+        order.add(outcome);
     }
+    assert_eq!(skipped, 1);
+    // The CRA starts the coded video sequence, so its order count is its
+    // LSB, 16; the pictures after it follow in decoding order.
+    assert_eq!(decoded.first(), Some(&(16, 21)));
+    assert_eq!(decoded.len(), 4);
+    let frames = order.frames();
+    let crcs: Vec<u32> = frames.iter().map(crc).collect();
+    assert_eq!(crcs, [0x98de_f0fa, 0x2e57_46aa, 0x26f7_e5de, 0x3c4e_a483]);
+    let mut pocs: Vec<i32> = decoded.iter().map(|(poc, _)| *poc).collect();
+    pocs.sort_unstable();
+    assert_eq!(pocs[0], 16, "nothing before the CRA is output");
+}
 
-    let again = match decoder.decode(&nals0).unwrap() {
-        Outcome::Picture(picture) => picture.frame,
-        _ => panic!("recovery access unit must decode to a picture"),
+/// The first slice segment of an access unit, cut to half its length.
+fn cut_first_slice(unit: &[u8]) -> Vec<Vec<u8>> {
+    let mut nals: Vec<Vec<u8>> = annexb::nal_units(unit).map(<[u8]>::to_vec).collect();
+    let slice = vcl_indices(&nals)[0];
+    let half = (nals[slice].len() / 2).max(3);
+    nals[slice].truncate(half);
+    nals
+}
+
+#[test]
+fn a_damaged_p_picture_is_an_error_and_decoding_recovers_at_an_irap() {
+    let units = annexb::access_units(FIXTURE_352);
+    let mut decoder = PictureDecoder::new();
+    let first: Vec<&[u8]> = annexb::nal_units(&units[0]).collect();
+    let Outcome::Picture(picture) = decoder.decode(&first).unwrap() else {
+        panic!("first access unit must decode to a picture");
     };
-    assert_eq!(crc(&again), 0xc5d7_88ed);
+    assert_eq!(crc(&picture.frame), CRCS_352[0]);
+
+    // The second access unit holds a P or B slice; cut in half it is an
+    // error, and the picture is not kept.
+    let damaged = cut_first_slice(&units[1]);
+    let refs: Vec<&[u8]> = damaged.iter().map(Vec::as_slice).collect();
+    assert!(decoder.decode(&refs).is_err());
+
+    // The IDR decodes again to its checksum.
+    let Outcome::Picture(again) = decoder.decode(&first).unwrap() else {
+        panic!("recovery access unit must decode to a picture");
+    };
+    assert_eq!(crc(&again.frame), CRCS_352[0]);
+
+    // Damage a later picture before the CRA in the middle of the stream:
+    // the CRA and every trailing picture after it decode to the clean
+    // stream's checksums.
+    let clean = decode_with_order_counts(&units, None);
+    let damaged = decode_with_order_counts(&units, Some(3));
+    let cra = units
+        .iter()
+        .position(|unit| {
+            annexb::nal_units(unit).any(|nal| NalHeader::parse(nal).is_some_and(|h| h.nal_unit_type == 21))
+        })
+        .unwrap();
+    assert!(cra > 3);
+    let mut checked = 0;
+    for (index, (result, kind)) in damaged.iter().enumerate() {
+        if index == 3 {
+            assert!(result.is_none(), "the damaged picture is an error");
+            continue;
+        }
+        let rasl = *kind == 8 || *kind == 9;
+        if index >= cra && !rasl {
+            assert_eq!(result, &clean[index].0, "access unit {index}");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 10, "trailing pictures checked: {checked}");
+}
+
+/// Decode every access unit, cutting `damage`'s first slice in half; give
+/// each unit's (order count, CRC) or `None` on error, with its NAL type.
+fn decode_with_order_counts(units: &[Vec<u8>], damage: Option<usize>) -> Vec<(Option<(i32, u32)>, u8)> {
+    let mut decoder = PictureDecoder::new();
+    let mut out = Vec::new();
+    for (index, unit) in units.iter().enumerate() {
+        let nals = if Some(index) == damage {
+            cut_first_slice(unit)
+        } else {
+            annexb::nal_units(unit).map(<[u8]>::to_vec).collect()
+        };
+        let kind = nals
+            .iter()
+            .filter_map(|nal| NalHeader::parse(nal))
+            .find(|h| h.nal_unit_type <= 31)
+            .map_or(255, |h| h.nal_unit_type);
+        let refs: Vec<&[u8]> = nals.iter().map(Vec::as_slice).collect();
+        let result = match decoder.decode(&refs) {
+            Ok(Outcome::Picture(picture)) => Some((picture.pic_order_cnt, crc(&picture.frame))),
+            Ok(_) | Err(_) => None,
+        };
+        out.push((result, kind));
+    }
+    out
+}
+
+#[test]
+fn a_missing_reference_picture_is_replaced_without_an_error() {
+    // Decoding order of the fixture: order counts 0, 3, 2, 1, 8, 6, 4, 5,
+    // 7, 10, 9, 11. Access unit 4 is the P picture with order count 8,
+    // which later pictures refer to.
+    let units = annexb::access_units(FIXTURE_PB);
+    let clean = decode_with_order_counts(&units, None);
+    assert_eq!(clean[4].0.map(|(poc, _)| poc), Some(8));
+    let mut decoder = PictureDecoder::new();
+    let mut results = Vec::new();
+    for (index, unit) in units.iter().enumerate() {
+        if index == 4 {
+            continue;
+        }
+        let nals: Vec<&[u8]> = annexb::nal_units(unit).collect();
+        match decoder.decode(&nals).unwrap() {
+            Outcome::Picture(picture) => results.push((index, picture.pic_order_cnt, crc(&picture.frame))),
+            _ => panic!("access unit {index} must decode to a picture"),
+        }
+    }
+    assert_eq!(results.len(), units.len() - 1);
+    // The pictures before the gap keep their checksums.
+    for &(index, poc, value) in &results[..4] {
+        assert_eq!(Some((poc, value)), clean[index].0, "access unit {index}");
+    }
+}
+
+#[test]
+fn mp4_packets_decode_to_the_same_pictures() {
+    let mut demux = Mp4Demuxer::new(FIXTURE_MP4).unwrap();
+    let track = demux.tracks()[0].clone();
+    let record = hvcc::parse_record(&track.extra_data).unwrap();
+    let length_size = usize::from(record.length_size_minus_one) + 1;
+    let mut decoder = PictureDecoder::new();
+    let mut parameter_sets: Vec<&[u8]> = Vec::new();
+    for array in &record.arrays {
+        for nal in &array.nals {
+            parameter_sets.push(nal.as_slice());
+        }
+    }
+    assert!(matches!(decoder.decode(&parameter_sets).unwrap(), Outcome::NoPicture));
+    let mut order = OutputOrder::default();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        if packet.track != track.id {
+            continue;
+        }
+        let nals = split_length_prefixed(&packet.data, length_size);
+        order.add(decoder.decode(&nals).unwrap());
+    }
+    let crcs: Vec<u32> = order.frames().iter().map(crc).collect();
+    assert_eq!(crcs, CRCS_352);
+}
+
+/// The NAL units of an MP4 sample: each behind a big-endian length of
+/// `length_size` bytes.
+fn split_length_prefixed(data: &[u8], length_size: usize) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    while rest.len() >= length_size {
+        let (prefix, tail) = rest.split_at(length_size);
+        let len = prefix.iter().fold(0usize, |len, &byte| (len << 8) | usize::from(byte));
+        assert!(len <= tail.len(), "NAL unit length runs past the sample");
+        out.push(&tail[..len]);
+        rest = &tail[len..];
+    }
+    assert!(rest.is_empty(), "sample ends inside a length prefix");
+    out
 }
 
 fn split_sample_nals(data: &[u8], length_size: usize) -> Vec<&[u8]> {
@@ -500,7 +761,7 @@ fn removing_first_slice_is_an_error() {
 
 #[cfg(feature = "av1")]
 #[test]
-fn liteenc_still_refuses_to_transcode_hevc_to_av1() {
+fn liteenc_transcodes_hevc_to_av1() {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "liteenc-hevc-av1-{}-{}",
@@ -519,10 +780,14 @@ fn liteenc_still_refuses_to_transcode_hevc_to_av1() {
         .output()
         .expect("run liteenc");
     let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(!run.status.success());
-    assert!(
-        stderr.contains("cannot decode hevc; this build decodes h264 only"),
-        "stderr: {stderr}"
-    );
+    assert!(run.status.success(), "stderr: {stderr}");
+    let bytes = std::fs::read(&output).expect("read output");
+    let mut converted = MkvDemuxer::new(&bytes).expect("output MKV");
+    assert_eq!(converted.tracks()[0].codec, Codec::Av1);
+    let mut pictures = 0;
+    while converted.read_packet().expect("read packet").is_some() {
+        pictures += 1;
+    }
+    assert_eq!(pictures, 25);
     drop(std::fs::remove_dir_all(&dir));
 }

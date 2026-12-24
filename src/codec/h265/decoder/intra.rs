@@ -1,609 +1,864 @@
-//! H.265 intra prediction (spec 8.4.4), following ffmpeg's
-//! `pred_template.c`: reference sample substitution and filtering, planar,
-//! DC and angular prediction.
+//! Intra sample prediction (8.4.4.2).
+//!
+//! The neighbouring samples of a block are kept as one line that starts at
+//! the bottom of the left column, goes up to the corner, and on to the right
+//! end of the row above. Along it, putting in missing samples (8.4.4.2.2) is
+//! copying the sample before, and smoothing (8.4.4.2.3) is one filter. Seen
+//! from its other end, it turns the modes that predict from the left into
+//! those that predict from above.
+//!
+//! The predictions are made a row at a time, for a block size that is known
+//! when the code is compiled, so the compiler makes vector instructions of
+//! the loops. The tests hold the clauses as they are written, and compare.
 
-use super::picture::{PictureState, INTRA_DC, INTRA_PLANAR};
+/// `BitDepthY` and `BitDepthC`: 8 is all that is decoded so far.
+const BIT_DEPTH: u32 = 8;
 
-const INTRA_PRED_ANGLE: [i32; 33] = [
-    32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26,
-    -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
+/// The value of predictions that have nothing to go by (8.4.4.2.2).
+const MIDDLE: u8 = 1 << (BIT_DEPTH - 1);
+
+/// `INTRA_PLANAR`, `INTRA_DC`, and the two modes along the axes.
+const PLANAR: u8 = 0;
+const DC: u8 = 1;
+const HORIZONTAL: u8 = 10;
+const VERTICAL: u8 = 26;
+/// The first mode that predicts from the row above.
+const FIRST_FROM_ABOVE: u8 = 18;
+
+/// `intraPredAngle` of modes 2 to 34 (table 8-5).
+const ANGLE: [i8; 33] = [
+    32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, //
+    -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
 ];
 
-const INV_ANGLE: [i32; 15] = [
-    -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482,
-    -630, -910, -1638, -4096,
+/// `invAngle` of modes 11 to 25 (table 8-6).
+const INVERSE_ANGLE: [i16; 15] = [
+    -4096, -1638, -910, -630, -482, -390, -315, -256, //
+    -315, -390, -482, -630, -910, -1638, -4096,
 ];
 
-/// A sample array addressed by possibly negative indices.
-struct Samples {
-    data: Vec<i32>,
-    off: isize,
+/// One transform block to predict.
+#[derive(Clone, Copy, Debug)]
+pub struct IntraBlock {
+    /// 0 for luma, 1 and 2 for Cb and Cr.
+    pub component: usize,
+    /// Its top left sample in the component's plane.
+    pub x: usize,
+    pub y: usize,
+    pub log2_size: u32,
+    /// `predModeIntra`, 0 to 34.
+    pub mode: u8,
+    /// `strong_intra_smoothing_enabled_flag`.
+    pub strong_smoothing: bool,
+    /// `implicit_rdpcm_enabled_flag && cu_transquant_bypass_flag`, which is
+    /// `disableIntraBoundaryFilter` (always false without extensions).
+    pub no_boundary_filter: bool,
 }
 
-impl Samples {
-    fn new(min: isize, max: isize) -> Self {
-        let len = (max - min + 1) as usize;
-        Samples {
-            data: vec![0; len],
-            off: -min,
+/// Which of a block's neighbouring samples may be used, after the rules for
+/// availability (6.4.1) and constrained intra prediction.
+///
+/// A bit stands for a run of 4 luma samples, so 4 samples of a luma plane
+/// and 2 of a 4:2:0 chroma plane. Bit 0 is the run next to the corner.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Available {
+    /// The column to the left, from the block's first row down to twice its
+    /// height.
+    pub left: u32,
+    /// The row above, from the block's first column to twice its width.
+    pub above: u32,
+    /// The sample above and to the left.
+    pub corner: bool,
+}
+
+/// Predicts `block` into `plane` from the samples already around it.
+pub fn predict(plane: &mut [u8], stride: usize, block: &IntraBlock, available: Available) {
+    match block.log2_size {
+        2 => predict_size::<4>(plane, stride, block, available),
+        3 => predict_size::<8>(plane, stride, block, available),
+        4 => predict_size::<16>(plane, stride, block, available),
+        _ => predict_size::<32>(plane, stride, block, available),
+    }
+}
+
+/// The neighbouring samples `p` of an `N` by `N` block in one line:
+/// `p[-1][2 * N - 1]` is first, `p[-1][-1]` is at `2 * N`, and
+/// `p[2 * N - 1][-1]` is at `4 * N`. What follows is not used, but may be
+/// read.
+type Line = [u8; 4 * 32 + 2];
+
+/// 8.4.4.2.1 for blocks of `N` by `N` samples.
+fn predict_size<const N: usize>(
+    plane: &mut [u8],
+    stride: usize,
+    block: &IntraBlock,
+    available: Available,
+) {
+    // A damaged stream may ask for a block outside the plane, however far.
+    let last_row = block.y.saturating_add(N - 1).saturating_mul(stride);
+    let end = block.x.saturating_add(N);
+    if end > stride || last_row.saturating_add(end) > plane.len() {
+        return;
+    }
+    let at = block.y * stride + block.x;
+    let luma = block.component == 0;
+    let mut line = neighbours::<N>(plane, stride, block, available);
+    if luma && is_smoothed::<N>(block.mode) {
+        line = smooth::<N>(&line, block.strong_smoothing);
+    }
+    let edges = luma && N < 32;
+    let area = &mut plane[at..];
+    match block.mode {
+        PLANAR => planar::<N>(area, stride, &line),
+        DC => dc::<N>(area, stride, &line, edges),
+        HORIZONTAL => horizontal::<N>(area, stride, &line, edges && !block.no_boundary_filter),
+        VERTICAL => vertical::<N>(area, stride, &line, edges && !block.no_boundary_filter),
+        _ => angular::<N>(area, stride, &line, block.mode),
+    }
+}
+
+/// The rows of an `N` by `N` block that starts `area`.
+#[inline(always)]
+fn block_rows<const N: usize>(area: &mut [u8], stride: usize) -> impl Iterator<Item = &mut [u8; N]> {
+    let rows = area.chunks_mut(stride).take(N);
+    rows.map(|row| row.first_chunk_mut().expect("the block is inside the plane"))
+}
+
+/// Gathers the neighbouring samples, and puts in those that are missing
+/// (8.4.4.2.2).
+#[inline(always)]
+fn neighbours<const N: usize>(
+    plane: &[u8],
+    stride: usize,
+    block: &IntraBlock,
+    mut available: Available,
+) -> Line {
+    // Samples each bit of `available` stands for.
+    let run = if block.component == 0 { 4 } else { 2 };
+    let all = u32::MAX >> (32 - 2 * N / run);
+    // Nothing outside the plane is read, whatever `available` says.
+    if block.x == 0 {
+        (available.left, available.corner) = (0, false);
+    }
+    if block.y == 0 {
+        (available.above, available.corner) = (0, false);
+    }
+    let (left, above) = (available.left & all, available.above & all);
+
+    let mut line: Line = [0; 4 * 32 + 2];
+    let at = block.y * stride + block.x;
+    if left != 0 {
+        let count = (32 - left.leading_zeros()) as usize * run;
+        let column = plane[at - 1..].iter().step_by(stride);
+        for (to, from) in line[2 * N - count..2 * N].iter_mut().rev().zip(column) {
+            *to = *from;
         }
     }
-
-    #[inline]
-    fn get(&self, index: isize) -> i32 {
-        let pos = index + self.off;
-        if pos < 0 || pos as usize >= self.data.len() {
-            0
+    if available.corner {
+        line[2 * N] = plane[at - stride - 1];
+    }
+    if above != 0 {
+        let row = &plane[at - stride..];
+        if block.x + 2 * N <= stride {
+            line[2 * N + 1..][..2 * N].copy_from_slice(&row[..2 * N]);
         } else {
-            self.data[pos as usize]
+            let count = stride - block.x;
+            line[2 * N + 1..][..count].copy_from_slice(&row[..count]);
         }
     }
-
-    #[inline]
-    fn set(&mut self, index: isize, value: i32) {
-        let pos = index + self.off;
-        if pos >= 0 && (pos as usize) < self.data.len() {
-            self.data[pos as usize] = value;
-        }
+    if left == all && above == all && available.corner {
+        return line;
     }
 
-    fn fill(&mut self, start: isize, value: i32, len: usize) {
-        for i in 0..len as isize {
-            self.set(start + i, value);
-        }
+    // Two runs of samples that reach to the corner from both sides, or as far
+    // as they go, are what most blocks have.
+    let reaches = |runs: u32| runs & runs.wrapping_add(1) == 0;
+    if available.corner && reaches(left) && reaches(above) {
+        let first = 2 * N - left.trailing_ones() as usize * run;
+        let end = 2 * N + 1 + above.trailing_ones() as usize * run;
+        let (before, after) = (line[first], line[end - 1]);
+        line[..first].fill(before);
+        line[end..=4 * N].fill(after);
+        return line;
     }
-}
-
-#[inline]
-fn clip_pixel(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
-}
-
-fn plane_sample(
-    pic: &PictureState,
-    c_idx: usize,
-    x: isize,
-    y: isize,
-) -> i32 {
-    let shift_h = pic.hshift(c_idx) as usize;
-    let shift_v = pic.vshift(c_idx) as usize;
-    let w = (pic.width >> shift_h) as isize;
-    let h = (pic.height >> shift_v) as isize;
-    if x < 0 || y < 0 || x >= w || y >= h {
-        return 0;
-    }
-    i32::from(pic.planes[c_idx][y as usize * pic.strides[c_idx] + x as usize])
-}
-
-fn put_sample(
-    pic: &mut PictureState,
-    c_idx: usize,
-    x: isize,
-    y: isize,
-    value: i32,
-) {
-    let shift_h = pic.hshift(c_idx) as usize;
-    let shift_v = pic.vshift(c_idx) as usize;
-    let w = (pic.width >> shift_h) as isize;
-    let h = (pic.height >> shift_v) as isize;
-    if x < 0 || y < 0 || x >= w || y >= h {
-        return;
-    }
-    pic.planes[c_idx][y as usize * pic.strides[c_idx] + x as usize] =
-        clip_pixel(value);
-}
-
-/// Predict one block of `1 << log2_size` samples for plane `c_idx` at luma
-/// `(x0, y0)`, writing into the reconstructed picture.
-pub fn predict(
-    pic: &mut PictureState,
-    x0: usize,
-    y0: usize,
-    log2_size: u32,
-    c_idx: usize,
-) {
-    let hshift = pic.hshift(c_idx);
-    let vshift = pic.vshift(c_idx);
-    let size = 1usize << log2_size;
-    if size == 0 || size > 32 {
-        return;
-    }
-    let size_in_luma_h = size << hshift;
-    let size_in_luma_v = size << vshift;
-    let size_in_tbs_h = size_in_luma_h >> pic.log2_min_tb;
-    let size_in_tbs_v = size_in_luma_v >> pic.log2_min_tb;
-    let x = x0 >> hshift;
-    let y = y0 >> vshift;
-    let x_tb = (x0 >> pic.log2_min_tb) & pic.tb_mask;
-    let y_tb = (y0 >> pic.log2_min_tb) & pic.tb_mask;
-    let spin = c_idx != 0
-        && size_in_tbs_v == 0
-        && ((2 * y0) & (1usize << pic.log2_min_tb)) != 0;
-    let tb_mask = pic.tb_mask;
-    let cur_tb_addr =
-        pic.tiles
-            .min_tb_addr_zs(x_tb as isize, y_tb as isize);
-
-    let mut mode = if c_idx == 0 {
-        pic.tu.intra_pred_mode
+    // The first sample there is, going along the line.
+    let mut last = if left != 0 {
+        line[2 * N - (32 - left.leading_zeros()) as usize * run]
+    } else if available.corner {
+        line[2 * N]
+    } else if above != 0 {
+        line[2 * N + 1 + above.trailing_zeros() as usize * run]
     } else {
-        pic.tu.intra_pred_mode_c
+        MIDDLE
     };
-    if mode > 34 {
-        mode = INTRA_DC;
-    }
-
-    let na = pic.na;
-    let cand_bottom_left = na.cand_bottom_left
-        && cur_tb_addr
-            > pic.tiles.min_tb_addr_zs(
-                x_tb as isize - 1,
-                ((y_tb + size_in_tbs_v + usize::from(spin)) & tb_mask) as isize,
-            );
-    let mut cand_left = na.cand_left;
-    let mut cand_up_left = na.cand_up_left;
-    let mut cand_up = na.cand_up;
-    let cand_up_right = na.cand_up_right
-        && !spin
-        && cur_tb_addr
-            > pic.tiles.min_tb_addr_zs(
-                ((x_tb + size_in_tbs_h) & tb_mask) as isize,
-                y_tb as isize - 1,
-            );
-
-    let bottom_left_size = (y0
-        .saturating_add(2 * size_in_luma_v)
-        .min(pic.height)
-        .saturating_sub(y0 + size_in_luma_v))
-        >> vshift;
-    let top_right_size = (x0
-        .saturating_add(2 * size_in_luma_h)
-        .min(pic.width)
-        .saturating_sub(x0 + size_in_luma_h))
-        >> hshift;
-
-    let mut left = Samples::new(-1, 2 * size as isize);
-    let mut top = Samples::new(-1, 2 * size as isize);
-
-    let constrained = pic.pps.constrained_intra_pred_flag != 0;
-    if constrained {
-        for i in 0..2 * size {
-            left.set(i as isize, 128);
-            top.set(i as isize, 128);
+    let mut fill = |samples: &mut [u8], there: bool| {
+        if !there {
+            samples.fill(last);
         }
-        top.set(-1, 128);
+        last = samples[samples.len() - 1];
+    };
+    for (i, samples) in line[..2 * N].chunks_exact_mut(run).enumerate() {
+        fill(samples, left >> (2 * N / run - 1 - i) & 1 != 0);
     }
+    fill(&mut line[2 * N..=2 * N], available.corner);
+    for (i, samples) in line[2 * N + 1..=4 * N].chunks_exact_mut(run).enumerate() {
+        fill(samples, above >> i & 1 != 0);
+    }
+    line
+}
 
-    if cand_up_left {
-        let value = plane_sample(pic, c_idx, x as isize - 1, y as isize - 1);
-        left.set(-1, value);
-        top.set(-1, value);
-    }
-    if cand_up && y > 0 {
-        for i in 0..size {
-            let value = plane_sample(
-                pic,
-                c_idx,
-                x as isize + i as isize,
-                y as isize - 1,
-            );
-            top.set(i as isize, value);
+/// `filterFlag` (8.4.4.2.3) of a luma block.
+#[inline(always)]
+fn is_smoothed<const N: usize>(mode: u8) -> bool {
+    // `intraHorVerDistThres` (table 8-4).
+    let threshold = match N {
+        8 => 7,
+        16 => 1,
+        _ => 0,
+    };
+    let distance = mode.abs_diff(VERTICAL).min(mode.abs_diff(HORIZONTAL));
+    N != 4 && mode != DC && distance > threshold
+}
+
+/// The filtering of 8.4.4.2.3. The two ends stay as they are.
+#[inline(always)]
+fn smooth<const N: usize>(line: &Line, strong: bool) -> Line {
+    let mut out = *line;
+    let sample = |i: usize| i32::from(line[i]);
+    let (first, corner, last) = (sample(0), sample(2 * N), sample(4 * N));
+    // Nearly straight: the middle is close to the mean of the two ends.
+    let straight = |end: i32, middle: i32| (corner + end - 2 * middle).abs() < 1 << (BIT_DEPTH - 5);
+    if strong && N == 32 && straight(first, sample(N)) && straight(last, sample(3 * N)) {
+        // `biIntFlag`: a straight line from the corner to each end.
+        let (first, corner, last) = (first as u16, corner as u16, last as u16);
+        let (left, above) = out.split_at_mut(64);
+        for i in 0..64 {
+            left[i] = (((64 - i as u16) * first + i as u16 * corner + 32) >> 6) as u8;
+            above[i] = (((64 - i as u16) * corner + i as u16 * last + 32) >> 6) as u8;
+        }
+    } else {
+        let sides = line.windows(3).zip(&mut out[1..4 * N]);
+        for (from, to) in sides {
+            let [a, b, c] = [0, 1, 2].map(|i| u16::from(from[i]));
+            *to = ((a + 2 * b + c + 2) >> 2) as u8;
         }
     }
-    if cand_up_right && y > 0 {
-        for i in 0..size {
-            let value = plane_sample(
-                pic,
-                c_idx,
-                x as isize + size as isize + i as isize,
-                y as isize - 1,
-            );
-            top.set(size as isize + i as isize, value);
-        }
-        let start = size + top_right_size;
-        let value = plane_sample(
-            pic,
-            c_idx,
-            x as isize + start as isize - 1,
-            y as isize - 1,
-        );
-        top.fill(start as isize, value, size.saturating_sub(top_right_size));
-    }
-    if cand_left && x > 0 {
-        for i in 0..size {
-            let value = plane_sample(pic, c_idx, x as isize - 1, y as isize + i as isize);
-            left.set(i as isize, value);
-        }
-    }
-    if cand_bottom_left && x > 0 {
-        for i in 0..bottom_left_size {
-            let value = plane_sample(
-                pic,
-                c_idx,
-                x as isize - 1,
-                y as isize + size as isize + i as isize,
-            );
-            left.set(size as isize + i as isize, value);
-        }
-        let start = size + bottom_left_size;
-        let value = plane_sample(
-            pic,
-            c_idx,
-            x as isize - 1,
-            y as isize + start as isize - 1,
-        );
-        left.fill(start as isize, value, size.saturating_sub(bottom_left_size));
-    }
+    out
+}
 
-    // With constrained intra prediction on an all-intra picture every block
-    // is intra, so the conditional checks in ffmpeg's IS_INTRA look at
-    // decoded (intra) or still-zero (also PF_INTRA) entries and hold. The
-    // reference extensions that remain are the direct fills and the
-    // top-left substitution.
-    if constrained
-        && (cand_bottom_left || cand_left || cand_up_left || cand_up || cand_up_right)
-    {
-        let mut size_max_y = if y0 + ((2 * size) << vshift) < pic.height {
-            2 * size
+/// `INTRA_PLANAR` (8.4.4.2.4): the mean of a line from left to right and one
+/// from top to bottom.
+///
+/// (8-45) is a sum of four products. Seen from one sample to the next, the
+/// two for the line down only grow by a fixed step in each column, and the two
+/// for the line across are one product with the place in the row. The sums are
+/// at most `2 * N * 255 + N`, or 65504 for 10 bits. What is in between may go
+/// around the end of 16 bits and comes back.
+fn planar<const N: usize>(area: &mut [u8], stride: usize, line: &Line) {
+    /// Places in a row are counted from here, which the product then has too
+    /// much. With small factors the compiler would take a shift or an addition
+    /// here and there for the product, and no vector instruction for all.
+    const FIRST: u16 = 32;
+
+    let above: &[u8; N] = line[2 * N + 1..].first_chunk().expect("N samples above");
+    let above_right = u16::from(line[3 * N + 1]);
+    let below_left = u16::from(line[N - 1]);
+    let left = line[N..2 * N].iter().rev();
+    let shift = N.trailing_zeros() + 1;
+    let n = N as u16;
+    // `(nTbS - 1 - y) * p[x][-1] + (y + 1) * p[-1][nTbS] + nTbS` for the row
+    // before the first.
+    let mut down = [0; N];
+    let mut step = [0; N];
+    for x in 0..N {
+        down[x] = n * u16::from(above[x]) + n;
+        step[x] = below_left.wrapping_sub(u16::from(above[x]));
+    }
+    for (row, &left) in block_rows::<N>(area, stride).zip(left) {
+        let left = u16::from(left);
+        let across_step = above_right.wrapping_sub(left);
+        let across = (n * left).wrapping_sub(across_step.wrapping_mul(FIRST));
+        for x in 0..N {
+            down[x] = down[x].wrapping_add(step[x]);
+            let across = (x as u16 + 1 + FIRST).wrapping_mul(across_step).wrapping_add(across);
+            row[x] = (down[x].wrapping_add(across) >> shift) as u8;
+        }
+    }
+}
+
+/// `INTRA_DC` (8.4.4.2.5). With `edges`, the first row and column lean
+/// towards the samples next to them.
+fn dc<const N: usize>(area: &mut [u8], stride: usize, line: &Line, edges: bool) {
+    let above = &line[2 * N + 1..][..N];
+    let left = &line[N..2 * N];
+    let sum = |samples: &[u8]| samples.iter().map(|&sample| u32::from(sample)).sum::<u32>();
+    let value = (sum(above) + sum(left) + N as u32) >> (N.trailing_zeros() + 1);
+    for row in block_rows::<N>(area, stride) {
+        *row = [value as u8; N];
+    }
+    if edges {
+        for (to, &from) in area[..N].iter_mut().zip(above) {
+            *to = ((u32::from(from) + 3 * value + 2) >> 2) as u8;
+        }
+        for (row, &from) in area.chunks_mut(stride).zip(left.iter().rev()) {
+            row[0] = ((u32::from(from) + 3 * value + 2) >> 2) as u8;
+        }
+        let around = u32::from(left[N - 1]) + u32::from(above[0]);
+        area[0] = ((around + 2 * value + 2) >> 2) as u8;
+    }
+}
+
+/// A sample at the edge of a block predicted along an axis, which follows
+/// half of what the other neighbours do (8-60, 8-68).
+#[inline(always)]
+fn follow(sample: u8, neighbour: u8, corner: u8) -> u8 {
+    let step = (i16::from(neighbour) - i16::from(corner)) >> 1;
+    (i16::from(sample) + step).clamp(0, (1 << BIT_DEPTH) - 1) as u8
+}
+
+/// Mode 10 (8.4.4.2.6): `intraPredAngle` is 0, so each row is the sample to
+/// its left.
+fn horizontal<const N: usize>(area: &mut [u8], stride: usize, line: &Line, edge: bool) {
+    let left = line[N..2 * N].iter().rev();
+    for (row, &left) in block_rows::<N>(area, stride).zip(left) {
+        *row = [left; N];
+    }
+    if edge {
+        for (to, &above) in area[..N].iter_mut().zip(&line[2 * N + 1..]) {
+            *to = follow(line[2 * N - 1], above, line[2 * N]);
+        }
+    }
+}
+
+/// Mode 26 (8.4.4.2.6): each column is the sample above it.
+fn vertical<const N: usize>(area: &mut [u8], stride: usize, line: &Line, edge: bool) {
+    let above: &[u8; N] = line[2 * N + 1..].first_chunk().expect("N samples above");
+    for row in block_rows::<N>(area, stride) {
+        *row = *above;
+    }
+    if edge {
+        for (row, &left) in area.chunks_mut(stride).zip(line[N..2 * N].iter().rev()) {
+            row[0] = follow(above[0], left, line[2 * N]);
+        }
+    }
+}
+
+/// The other modes of 8.4.4.2.6.
+///
+/// Those below 18 are the same as those from 18 on with `x` and `y` changed
+/// over. So they are predicted from the line turned round, and the block is
+/// then turned on its side.
+fn angular<const N: usize>(area: &mut [u8], stride: usize, line: &Line, mode: u8) {
+    let mode = mode.min(34);
+    let angle = i32::from(ANGLE[usize::from(mode) - 2]);
+    let from_above = mode >= FIRST_FROM_ABOVE;
+    let turned;
+    let line = if from_above {
+        line
+    } else {
+        // Eight samples are one number, and turned round when read from the
+        // other end.
+        let mut other: Line = [0; 4 * 32 + 2];
+        let from = line[1..=4 * N].as_chunks::<8>().0.iter().rev();
+        for (to, from) in other[..4 * N].as_chunks_mut::<8>().0.iter_mut().zip(from) {
+            *to = u64::from_be_bytes(*from).to_le_bytes();
+        }
+        other[4 * N] = line[0];
+        turned = other;
+        &turned
+    };
+
+    // `ref`, whose entry 0 is at `2 * N`: the corner, and the samples after
+    // it as they are. For a negative angle, samples from before the corner go
+    // before it (8-54, 8-62).
+    let mut with_side;
+    let reference = if angle < 0 {
+        with_side = *line;
+        let inverse = i32::from(INVERSE_ANGLE[usize::from(mode) - 11]);
+        let count = -((N as i32 * angle) >> 5);
+        if count > 1 {
+            for i in 1..=count {
+                let distance = (i * -inverse + 128) >> 8;
+                with_side[2 * N - i as usize] = line[2 * N - distance as usize];
+            }
+        }
+        &with_side
+    } else {
+        line
+    };
+
+    if from_above {
+        slanted_rows::<N>(reference, angle, block_rows::<N>(area, stride));
+    } else {
+        let mut block = [[0; N]; N];
+        slanted_rows::<N>(reference, angle, block.iter_mut());
+        turn::<N>(&block, area, stride);
+    }
+}
+
+/// (8-56) to (8-59): each row is `ref` moved by `angle` 32nds of a sample
+/// more than the row before.
+#[inline(always)]
+fn slanted_rows<'a, const N: usize>(
+    reference: &Line,
+    angle: i32,
+    rows: impl Iterator<Item = &'a mut [u8; N]>,
+) {
+    for (y, row) in (1..).zip(rows) {
+        let (index, factor) = ((y * angle) >> 5, ((y * angle) & 31) as i16);
+        // From `ref[iIdx + 1]` on. `iIdx` is -N to N.
+        let from = &reference[(2 * N as i32 + index + 1) as usize..][..N + 1];
+        let near = from.first_chunk().expect("N of N + 1 samples");
+        if factor == 0 {
+            *row = *near;
         } else {
-            (pic.height - y0) >> vshift
-        };
-        if !cand_bottom_left {
-            size_max_y = if y0 + (size << vshift) < pic.height {
-                size
-            } else {
-                (pic.height - y0) >> vshift
+            between(near, from.last_chunk().expect("N of N + 1 samples"), factor, row);
+        }
+    }
+}
+
+/// A row of samples `factor` 32nds of the way from those of `near` to those of
+/// `far` (8-57).
+///
+/// The function is not put into the loops around it, where the compiler would
+/// find another way to do it than by vector instructions.
+#[inline(never)]
+fn between<const N: usize>(near: &[u8; N], far: &[u8; N], factor: i16, row: &mut [u8; N]) {
+    for x in 0..N {
+        // (32 - iFact) * a + iFact * b, between 32 * a and 32 * b.
+        let (a, b) = (i16::from(near[x]), i16::from(far[x]));
+        row[x] = ((32 * a + factor * (b - a) + 16) >> 5) as u8;
+    }
+}
+
+/// Shuffles 128 samples like two halves of a pack of cards. As the number of
+/// a place has seven bits, that moves its highest bit to the lowest place.
+#[inline(always)]
+pub(super) fn riffle(from: &[u8; 128]) -> [u8; 128] {
+    let mut to = [0; 128];
+    for i in 0..64 {
+        to[2 * i] = from[i];
+        to[2 * i + 1] = from[64 + i];
+    }
+    to
+}
+
+/// Writes `block` to `area` with rows and columns changed over.
+///
+/// This is done for 8 rows of 16 samples at a time, or as much as there is.
+/// The three bits of the row start above the four bits of the column, and
+/// three riffles put them below.
+#[inline(always)]
+fn turn<const N: usize>(block: &[[u8; N]; N], area: &mut [u8], stride: usize) {
+    const ROWS: usize = 8;
+    const COLUMNS: usize = 16;
+    for (top, block) in (0..).step_by(ROWS).zip(block.chunks(ROWS)) {
+        for left in (0..N).step_by(COLUMNS) {
+            let mut samples = [0; ROWS * COLUMNS];
+            for (to, from) in samples.as_chunks_mut::<COLUMNS>().0.iter_mut().zip(block) {
+                let count = N.min(COLUMNS);
+                to[..count].copy_from_slice(&from[left..][..count]);
+            }
+            let samples = riffle(&riffle(&riffle(&samples)));
+            let rows = block_rows::<N>(&mut area[left * stride..], stride);
+            for (to, from) in rows.zip(samples.as_chunks::<ROWS>().0).take(COLUMNS) {
+                let count = N.min(ROWS);
+                to[top..][..count].copy_from_slice(&from[..count]);
+            }
+        }
+    }
+}
+
+/// The clauses as they are written, and the fast versions against them.
+#[cfg(test)]
+mod tests {
+    use super::super::noise::Noise;
+    use super::*;
+
+    /// The samples `p[x][y]` of a block, where they are available. Only
+    /// places with `x` or `y` equal to -1 are used.
+    #[derive(Clone)]
+    struct Samples {
+        n_tbs: i32,
+        left: Vec<Option<i32>>,
+        above: Vec<Option<i32>>,
+    }
+
+    impl Samples {
+        fn new(n_tbs: i32) -> Samples {
+            let none = vec![None; 2 * n_tbs as usize + 1];
+            Samples { n_tbs, left: none.clone(), above: none }
+        }
+
+        fn at(&mut self, x: i32, y: i32) -> &mut Option<i32> {
+            if x == -1 { &mut self.left[(y + 1) as usize] } else { assert_eq!(y, -1); &mut self.above[x as usize] }
+        }
+
+        fn p(&self, x: i32, y: i32) -> i32 {
+            self.clone().at(x, y).expect("a value")
+        }
+
+        /// The places in the order of the search in 8.4.4.2.2.
+        fn places(&self) -> Vec<(i32, i32)> {
+            let n = self.n_tbs;
+            (-1..2 * n).rev().map(|y| (-1, y)).chain((0..2 * n).map(|x| (x, -1))).collect()
+        }
+
+        /// 8.4.4.2.2.
+        fn substitute(&mut self) {
+            let places = self.places();
+            let Some(first) = places.iter().find_map(|&(x, y)| *self.at(x, y)) else {
+                places.iter().for_each(|&(x, y)| *self.at(x, y) = Some(1 << (8 - 1)));
+                return;
             };
+            let n = self.n_tbs;
+            if self.at(-1, n * 2 - 1).is_none() {
+                *self.at(-1, n * 2 - 1) = Some(first);
+            }
+            for y in (-1..=n * 2 - 2).rev() {
+                if self.at(-1, y).is_none() {
+                    *self.at(-1, y) = *self.at(-1, y + 1);
+                }
+            }
+            for x in 0..n * 2 {
+                if self.at(x, -1).is_none() {
+                    *self.at(x, -1) = *self.at(x - 1, -1);
+                }
+            }
         }
-        if !(cand_bottom_left || cand_left || cand_up_left) {
-            left.set(-1, top.get(-1));
-        }
-        left.set(-1, top.get(-1));
-        if !cand_left {
-            let value = left.get(-1);
-            left.fill(0, value, size);
-        }
-        if !cand_bottom_left {
-            let value = left.get(size as isize - 1);
-            left.fill(size as isize, value, size);
-        }
-        if x0 == 0 {
-            left.fill(0, 0, size_max_y);
-        }
-        top.set(-1, left.get(-1));
-    }
 
-    // Infer the unavailable samples.
-    if !cand_bottom_left {
-        if cand_left {
-            let value = left.get(size as isize - 1);
-            left.fill(size as isize, value, size);
-        } else if cand_up_left {
-            let value = left.get(-1);
-            left.fill(0, value, 2 * size);
-            cand_left = true;
-        } else if cand_up {
-            let value = top.get(0);
-            left.set(-1, value);
-            left.fill(0, value, 2 * size);
-            cand_up_left = true;
-            cand_left = true;
-        } else if cand_up_right {
-            let value = top.get(size as isize);
-            top.fill(0, value, size);
-            left.set(-1, value);
-            left.fill(0, value, 2 * size);
-            cand_up = true;
-            cand_up_left = true;
-            cand_left = true;
-        } else {
-            left.set(-1, 128);
-            let value = left.get(-1);
-            top.fill(0, value, 2 * size);
-            left.fill(0, value, 2 * size);
-        }
-    }
-    if !cand_left {
-        let value = left.get(size as isize);
-        left.fill(0, value, size);
-    }
-    if !cand_up_left {
-        let value = left.get(0);
-        left.set(-1, value);
-    }
-    if !cand_up {
-        let value = left.get(-1);
-        top.fill(0, value, size);
-    }
-    if !cand_up_right {
-        let value = top.get(size as isize - 1);
-        top.fill(size as isize, value, size);
-    }
-    top.set(-1, left.get(-1));
-
-    // Filtering of the reference samples.
-    let mut top_ref = top;
-    let mut left_ref = left;
-    if pic.sps.intra_smoothing_disabled_flag == 0
-        && (c_idx == 0 || pic.sps.chroma_format_idc == 3)
-        && mode != INTRA_DC
-        && size != 4
-    {
-            let threshold = match log2_size {
-                0..=2 => 0,
-                3 => 7,
-                4 => 1,
+        /// 8.4.4.2.3.
+        fn filter(&mut self, block: &IntraBlock) {
+            let n = self.n_tbs;
+            let mode = i32::from(block.mode);
+            let threshold = match n {
+                4 => return,
+                8 => 7,
+                16 => 1,
                 _ => 0,
             };
-            let min_dist = (i32::from(mode) - 26)
-                .abs()
-                .min((i32::from(mode) - 10).abs());
-            if min_dist > threshold {
-                let bd_threshold = 1i32 << (8 - 5);
-                let strong = pic.sps.strong_intra_smoothing_enabled_flag != 0
-                    && c_idx == 0
-                    && log2_size == 5
-                    && (left_ref.get(-1) + top_ref.get(63) - 2 * top_ref.get(31))
-                        .abs()
-                        < bd_threshold
-                    && (left_ref.get(-1) + left_ref.get(63) - 2 * left_ref.get(31))
-                        .abs()
-                        < bd_threshold;
-                if strong {
-                    let mut filtered_top = Samples::new(-1, 2 * size as isize);
-                    filtered_top.set(-1, top_ref.get(-1));
-                    filtered_top.set(63, top_ref.get(63));
-                    for i in 0..63 {
-                        let value = ((64 - (i + 1)) * top_ref.get(-1)
-                            + (i + 1) * top_ref.get(63)
-                            + 32)
-                            >> 6;
-                        filtered_top.set(i as isize, value);
-                    }
-                    for i in 0..63 {
-                        let value = ((64 - (i + 1)) * left_ref.get(-1)
-                            + (i + 1) * left_ref.get(63)
-                            + 32)
-                            >> 6;
-                        left_ref.set(i as isize, value);
-                    }
-                    top_ref = filtered_top;
-                } else {
-                    let mut filtered_left = Samples::new(-1, 2 * size as isize);
-                    let mut filtered_top = Samples::new(-1, 2 * size as isize);
-                    let last = 2 * size as isize - 1;
-                    filtered_left.set(last, left_ref.get(last));
-                    filtered_top.set(last, top_ref.get(last));
-                    let mut i = last - 1;
-                    while i >= 0 {
-                        filtered_left.set(
-                            i,
-                            (left_ref.get(i + 1)
-                                + 2 * left_ref.get(i)
-                                + left_ref.get(i - 1)
-                                + 2)
-                                >> 2,
-                        );
-                        i -= 1;
-                    }
-                    let corner = (left_ref.get(0)
-                        + 2 * left_ref.get(-1)
-                        + top_ref.get(0)
-                        + 2)
-                        >> 2;
-                    filtered_left.set(-1, corner);
-                    filtered_top.set(-1, corner);
-                    let mut i = last - 1;
-                    while i >= 0 {
-                        filtered_top.set(
-                            i,
-                            (top_ref.get(i + 1)
-                                + 2 * top_ref.get(i)
-                                + top_ref.get(i - 1)
-                                + 2)
-                                >> 2,
-                        );
-                        i -= 1;
-                    }
-                    left_ref = filtered_left;
-                    top_ref = filtered_top;
-                }
+            if mode == 1 || (mode - 26).abs().min((mode - 10).abs()) <= threshold {
+                return;
             }
+            let p = self.clone();
+            let p = |x, y| p.p(x, y);
+            let bi_int = block.strong_smoothing
+                && n == 32
+                && (p(-1, -1) + p(n * 2 - 1, -1) - 2 * p(n - 1, -1)).abs() < 1 << (8 - 5)
+                && (p(-1, -1) + p(-1, n * 2 - 1) - 2 * p(-1, n - 1)).abs() < 1 << (8 - 5);
+            if bi_int {
+                for i in 0..=62 {
+                    *self.at(-1, i) = Some(((63 - i) * p(-1, -1) + (i + 1) * p(-1, 63) + 32) >> 6);
+                    *self.at(i, -1) = Some(((63 - i) * p(-1, -1) + (i + 1) * p(63, -1) + 32) >> 6);
+                }
+                return;
+            }
+            *self.at(-1, -1) = Some((p(-1, 0) + 2 * p(-1, -1) + p(0, -1) + 2) >> 2);
+            for i in 0..=n * 2 - 2 {
+                *self.at(-1, i) = Some((p(-1, i + 1) + 2 * p(-1, i) + p(-1, i - 1) + 2) >> 2);
+                *self.at(i, -1) = Some((p(i - 1, -1) + 2 * p(i, -1) + p(i + 1, -1) + 2) >> 2);
+            }
+        }
     }
 
-    match mode {
-        INTRA_PLANAR => {
-            let size_i = size as i32;
-            for row in 0..size {
-                for col in 0..size {
-                    let value = ((size_i - 1 - col as i32)
-                        * left_ref.get(row as isize)
-                        + (col as i32 + 1) * top_ref.get(size as isize)
-                        + (size_i - 1 - row as i32) * top_ref.get(col as isize)
-                        + (row as i32 + 1) * left_ref.get(size as isize)
-                        + size_i)
-                        >> (log2_size + 1);
-                    put_sample(
-                        pic,
-                        c_idx,
-                        x as isize + col as isize,
-                        y as isize + row as isize,
-                        value,
-                    );
+    /// Table 8-5 and table 8-6, column by column.
+    const INTRA_PRED_ANGLE: [i32; 35] = [
+        0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9,
+        -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
+    ];
+    const INV_ANGLE: [i32; 26] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482,
+        -630, -910, -1638, -4096,
+    ];
+
+    /// 8.4.4.2.4 to 8.4.4.2.6. The result is `predSamples[y][x]`.
+    fn plain_modes(p: &Samples, block: &IntraBlock) -> Vec<Vec<i32>> {
+        let n = p.n_tbs;
+        let log2 = n.ilog2();
+        let p = |x: i32, y: i32| p.p(x, y);
+        let clip1 = |x: i32| x.clamp(0, 255);
+        let luma = block.component == 0;
+        let mode = i32::from(block.mode);
+        let mut pred = vec![vec![0; n as usize]; n as usize];
+        let mut set = |x: i32, y: i32, value: i32| pred[y as usize][x as usize] = value;
+        let everywhere = || (0..n).flat_map(|y| (0..n).map(move |x| (x, y)));
+        if mode == 0 {
+            for (x, y) in everywhere() {
+                let sum = (n - 1 - x) * p(-1, y) + (x + 1) * p(n, -1) + (n - 1 - y) * p(x, -1)
+                    + (y + 1) * p(-1, n) + n;
+                set(x, y, sum >> (log2 + 1));
+            }
+        } else if mode == 1 {
+            let sum: i32 = (0..n).map(|i| p(i, -1) + p(-1, i)).sum();
+            let dc_val = (sum + n) >> (log2 + 1);
+            for (x, y) in everywhere() {
+                set(x, y, dc_val);
+            }
+            if luma && n < 32 {
+                set(0, 0, (p(-1, 0) + 2 * dc_val + p(0, -1) + 2) >> 2);
+                for i in 1..n {
+                    set(i, 0, (p(i, -1) + 3 * dc_val + 2) >> 2);
+                    set(0, i, (p(-1, i) + 3 * dc_val + 2) >> 2);
                 }
             }
-        }
-        INTRA_DC => {
-            let mut dc = size as i32;
-            for i in 0..size {
-                dc += left_ref.get(i as isize) + top_ref.get(i as isize);
+        } else {
+            let angle = INTRA_PRED_ANGLE[mode as usize];
+            let from_above = mode >= 18;
+            // The two branches of the clause differ only in what is x and
+            // what is y.
+            let p = |x, y| if from_above { p(x, y) } else { p(y, x) };
+            let mut set = |x, y, value| if from_above { set(x, y, value) } else { set(y, x, value) };
+            let mut reference = std::collections::HashMap::new();
+            for x in 0..=n {
+                reference.insert(x, p(-1 + x, -1));
             }
-            dc >>= log2_size + 1;
-            for row in 0..size {
-                for col in 0..size {
-                    put_sample(
-                        pic,
-                        c_idx,
-                        x as isize + col as isize,
-                        y as isize + row as isize,
-                        dc,
-                    );
-                }
-            }
-            if c_idx == 0 && size < 32 {
-                put_sample(
-                    pic,
-                    c_idx,
-                    x as isize,
-                    y as isize,
-                    (left_ref.get(0) + 2 * dc + top_ref.get(0) + 2) >> 2,
-                );
-                for col in 1..size {
-                    put_sample(
-                        pic,
-                        c_idx,
-                        x as isize + col as isize,
-                        y as isize,
-                        (top_ref.get(col as isize) + 3 * dc + 2) >> 2,
-                    );
-                }
-                for row in 1..size {
-                    put_sample(
-                        pic,
-                        c_idx,
-                        x as isize,
-                        y as isize + row as isize,
-                        (left_ref.get(row as isize) + 3 * dc + 2) >> 2,
-                    );
-                }
-            }
-        }
-        _ => {
-            let angle = INTRA_PRED_ANGLE
-                .get((mode - 2) as usize)
-                .copied()
-                .unwrap_or(0);
-            let last = (size as i32 * angle) >> 5;
-            let mut ref_tmp = Samples::new(-(size as isize) - 4, 2 * size as isize + 4);
-            let use_tmp;
-            if mode >= 18 {
-                let mut need_tmp = false;
-                if angle < 0 && last < -1 {
-                    for col in 0..=size {
-                        ref_tmp.set(col as isize, top_ref.get(col as isize - 1));
-                    }
-                    for col in last..=-1 {
-                        let inv = INV_ANGLE
-                            .get((mode - 11) as usize)
-                            .copied()
-                            .unwrap_or(0);
-                        let index = -1 + ((col * inv + 128) >> 8);
-                        ref_tmp.set(col as isize, left_ref.get(index as isize));
-                    }
-                    need_tmp = true;
-                }
-                use_tmp = need_tmp;
-                let ref_at = |k: isize| -> i32 {
-                    if use_tmp {
-                        ref_tmp.get(k)
-                    } else {
-                        top_ref.get(k - 1)
-                    }
-                };
-                for row in 0..size {
-                    let idx = ((row as i32 + 1) * angle) >> 5;
-                    let fact = ((row as i32 + 1) * angle) & 31;
-                    for col in 0..size {
-                        let value = if fact != 0 {
-                            ((32 - fact) * ref_at(col as isize + idx as isize + 1)
-                                + fact * ref_at(col as isize + idx as isize + 2)
-                                + 16)
-                                >> 5
-                        } else {
-                            ref_at(col as isize + idx as isize + 1)
-                        };
-                        put_sample(
-                            pic,
-                            c_idx,
-                            x as isize + col as isize,
-                            y as isize + row as isize,
-                            value,
-                        );
-                    }
-                }
-                if mode == 26 && c_idx == 0 && size < 32 {
-                    for row in 0..size {
-                        let value = top_ref.get(0)
-                            + ((left_ref.get(row as isize) - left_ref.get(-1)) >> 1);
-                        put_sample(
-                            pic,
-                            c_idx,
-                            x as isize,
-                            y as isize + row as isize,
-                            value,
-                        );
+            if angle < 0 {
+                if (n * angle) >> 5 < -1 {
+                    for x in (n * angle) >> 5..=-1 {
+                        reference.insert(x, p(-1, -1 + ((x * INV_ANGLE[mode as usize] + 128) >> 8)));
                     }
                 }
             } else {
-                let mut need_tmp = false;
-                if angle < 0 && last < -1 {
-                    for col in 0..=size {
-                        ref_tmp.set(col as isize, left_ref.get(col as isize - 1));
-                    }
-                    for col in last..=-1 {
-                        let inv = INV_ANGLE
-                            .get((mode - 11) as usize)
-                            .copied()
-                            .unwrap_or(0);
-                        let index = -1 + ((col * inv + 128) >> 8);
-                        ref_tmp.set(col as isize, top_ref.get(index as isize));
-                    }
-                    need_tmp = true;
+                for x in n + 1..=2 * n {
+                    reference.insert(x, p(-1 + x, -1));
                 }
-                use_tmp = need_tmp;
-                let ref_at = |k: isize| -> i32 {
-                    if use_tmp {
-                        ref_tmp.get(k)
-                    } else {
-                        left_ref.get(k - 1)
-                    }
+            }
+            for (x, y) in everywhere() {
+                let (index, factor) = (((y + 1) * angle) >> 5, ((y + 1) * angle) & 31);
+                let value = if factor != 0 {
+                    ((32 - factor) * reference[&(x + index + 1)] + factor * reference[&(x + index + 2)] + 16) >> 5
+                } else {
+                    reference[&(x + index + 1)]
                 };
-                for col in 0..size {
-                    let idx = ((col as i32 + 1) * angle) >> 5;
-                    let fact = ((col as i32 + 1) * angle) & 31;
-                    for row in 0..size {
-                        let value = if fact != 0 {
-                            ((32 - fact) * ref_at(row as isize + idx as isize + 1)
-                                + fact * ref_at(row as isize + idx as isize + 2)
-                                + 16)
-                                >> 5
-                        } else {
-                            ref_at(row as isize + idx as isize + 1)
-                        };
-                        put_sample(
-                            pic,
-                            c_idx,
-                            x as isize + col as isize,
-                            y as isize + row as isize,
-                            value,
-                        );
-                    }
+                set(x, y, value);
+            }
+            if (mode == 26 || mode == 10) && luma && n < 32 && !block.no_boundary_filter {
+                for y in 0..n {
+                    set(0, y, clip1(p(0, -1) + ((p(-1, y) - p(-1, -1)) >> 1)));
                 }
-                if mode == 10 && c_idx == 0 && size < 32 {
-                    for col in 0..size {
-                        let value = left_ref.get(0)
-                            + ((top_ref.get(col as isize) - top_ref.get(-1)) >> 1);
-                        put_sample(
-                            pic,
-                            c_idx,
-                            x as isize + col as isize,
-                            y as isize,
-                            value,
-                        );
-                    }
+            }
+        }
+        pred
+    }
+
+    /// 8.4.4.2.1, with each sample looked up by itself.
+    fn plain_predict(plane: &mut [u8], stride: usize, block: &IntraBlock, available: Available) {
+        let n = 1i32 << block.log2_size;
+        let run = if block.component == 0 { 4 } else { 2 };
+        let mut p = Samples::new(n);
+        for (x, y) in p.places() {
+            let there = match (x, y) {
+                (-1, -1) => available.corner,
+                (-1, _) => available.left >> (y / run) & 1 != 0,
+                _ => available.above >> (x / run) & 1 != 0,
+            };
+            if there {
+                let (x_nb, y_nb) = (block.x as i32 + x, block.y as i32 + y);
+                *p.at(x, y) = Some(i32::from(plane[y_nb as usize * stride + x_nb as usize]));
+            }
+        }
+        p.substitute();
+        if block.component == 0 {
+            p.filter(block);
+        }
+        for (y, row) in plain_modes(&p, block).into_iter().enumerate() {
+            for (x, value) in row.into_iter().enumerate() {
+                plane[(block.y + y) * stride + block.x + x] = u8::try_from(value).expect("a sample");
+            }
+        }
+    }
+
+    /// The angles are symmetric about each of the three main directions, and
+    /// each inverse angle is 256 * 32 over the angle, rounded.
+    #[test]
+    fn angle_tables_have_their_symmetries() {
+        for mode in 2..=34usize {
+            assert_eq!(i32::from(ANGLE[mode - 2]), INTRA_PRED_ANGLE[mode]);
+            assert_eq!(ANGLE[mode - 2], ANGLE[34 - mode], "mode {mode}");
+        }
+        for mode in 11..=25usize {
+            let inverse = i32::from(INVERSE_ANGLE[mode - 11]);
+            assert_eq!(inverse, INV_ANGLE[mode]);
+            let exact = 8192.0 / f64::from(ANGLE[mode - 2]);
+            assert_eq!(f64::from(inverse), exact.round(), "mode {mode}");
+        }
+    }
+
+    /// A 4x4 block with 10, 20, 30, 40, 50 ... above it, 100 at the corner
+    /// and 60, 70, 80, 90, 100 ... to the left of it.
+    fn small_block(mode: u8, component: usize) -> [[u8; 4]; 4] {
+        let (stride, mut plane) = (9, vec![0; 81]);
+        plane[0] = 100;
+        for i in 0..8 {
+            plane[1 + i] = 10 * (i as u8 + 1);
+            plane[(1 + i) * stride] = 60 + 10 * i as u8;
+        }
+        let block = IntraBlock {
+            component,
+            x: 1,
+            y: 1,
+            log2_size: 2,
+            mode,
+            strong_smoothing: false,
+            no_boundary_filter: false,
+        };
+        predict(&mut plane, stride, &block, Available { left: 15, above: 15, corner: true });
+        std::array::from_fn(|y| std::array::from_fn(|x| plane[(y + 1) * stride + 1 + x]))
+    }
+
+    /// Worked out by hand from the clauses.
+    #[test]
+    fn small_blocks_by_hand() {
+        // At (0, 0): (3 * 60 + 1 * 50 + 3 * 10 + 1 * 100 + 4) >> 3 = 45.
+        // At (3, 0): (0 + 4 * 50 + 3 * 40 + 100 + 4) >> 3 = 53.
+        // At (0, 3): (3 * 90 + 50 + 0 + 4 * 100 + 4) >> 3 = 90.
+        let planar = small_block(0, 0);
+        assert_eq!([planar[0][0], planar[0][3], planar[3][0]], [45, 53, 90]);
+
+        // (10 + 20 + 30 + 40 + 60 + 70 + 80 + 90 + 4) >> 3 = 50. The edges:
+        // (60 + 100 + 10 + 2) >> 2 = 43, (20 + 150 + 2) >> 2 = 43, 45, 48,
+        // and (70 + 152) >> 2 = 55, 58, 60. Chroma has none.
+        let dc = [[43, 43, 45, 48], [55, 50, 50, 50], [58, 50, 50, 50], [60, 50, 50, 50]];
+        assert_eq!(small_block(1, 0), dc);
+        assert_eq!(small_block(1, 1), [[50; 4]; 4]);
+
+        // The first row of mode 10 is 60 + ((10 - 100) >> 1) = 15 and so on,
+        // the first column of mode 26 10 + ((60 - 100) >> 1) = -10, so 0.
+        assert_eq!(small_block(10, 0), [[15, 20, 25, 30], [70; 4], [80; 4], [90; 4]]);
+        assert_eq!(small_block(26, 0), [[0, 20, 30, 40], [0, 20, 30, 40], [0, 20, 30, 40], [5, 20, 30, 40]]);
+
+        // Mode 34 goes down and to the left, one sample a row, mode 2 up and
+        // to the right, and mode 18 along the diagonal from the corner.
+        assert_eq!(small_block(34, 0)[0], [20, 30, 40, 50]);
+        assert_eq!(small_block(34, 0)[3], [50, 60, 70, 80]);
+        assert_eq!(small_block(2, 0)[0], [70, 80, 90, 100]);
+        assert_eq!(small_block(18, 0)[1], [60, 100, 10, 20]);
+        assert_eq!(small_block(18, 0)[3], [80, 70, 60, 100]);
+
+        // Mode 27 has angle 2: row 0 is (30 * 10 + 2 * 20 + 16) >> 5 = 11.
+        assert_eq!(small_block(27, 0)[0], [11, 21, 31, 41]);
+        // Mode 25 has angle -2, so `iIdx` is -1 and `iFact` 30 in row 0:
+        // (2 * 100 + 30 * 10 + 16) >> 5 = 16, (2 * 10 + 30 * 20 + 16) >> 5.
+        assert_eq!(small_block(25, 0)[0], [16, 19, 29, 39]);
+    }
+
+    fn check(noise: &mut Noise, component: usize, log2_size: u32, mode: u8, kind: usize) {
+        let size = 1usize << log2_size;
+        let run = if component == 0 { 4 } else { 2 };
+        let (x, y) = (noise.between(0, 3) as usize * 4, noise.between(0, 3) as usize * 4);
+        // Every second plane ends right after the block.
+        let (more_x, more_y) = (noise.between(0, 1) as usize * size, noise.between(0, 1) as usize * size);
+        let (stride, height) = (x + size + more_x, y + size + more_y);
+        let mut plane = match kind % 3 {
+            0 => noise.samples(stride * height, false),
+            1 => noise.samples(stride * height, true),
+            // Nearly flat, for the strong filter.
+            _ => (0..stride * height).map(|_| 100 + noise.between(0, 3) as u8).collect(),
+        };
+        let block = IntraBlock {
+            component,
+            x,
+            y,
+            log2_size,
+            mode,
+            strong_smoothing: noise.between(0, 2) != 0,
+            no_boundary_filter: noise.between(0, 3) == 0,
+        };
+        // What there can be, and then all of it, some runs of it, or any part.
+        let bits = |samples: usize| u32::MAX.checked_shr(32 - (samples / run) as u32).unwrap_or(0);
+        let mut available = Available {
+            left: if x == 0 { 0 } else { bits(size + more_y) },
+            above: if y == 0 { 0 } else { bits(size + more_x) },
+            corner: x != 0 && y != 0,
+        };
+        match noise.between(0, 3) {
+            0 => {}
+            1 => {
+                available.left &= bits(size);
+                available.above &= bits(noise.between(0, 2) as usize * size);
+            }
+            2 => {
+                available.left &= noise.next();
+                available.above &= noise.next();
+                available.corner &= noise.between(0, 1) == 0;
+            }
+            _ => {
+                available.left &= noise.next() & noise.next() & noise.next();
+                available.above &= noise.next() & noise.next() & noise.next();
+                available.corner &= noise.between(0, 3) == 0;
+            }
+        }
+        let mut expected = plane.clone();
+        plain_predict(&mut expected, stride, &block, available);
+        predict(&mut plane, stride, &block, available);
+        assert!(plane == expected, "{block:?} {available:?} in {stride} by {height}");
+    }
+
+    #[test]
+    fn predictions_match_the_plain_ones() {
+        let mut noise = Noise::new(1);
+        for round in 0..24 {
+            for mode in 0..=34 {
+                for log2_size in 2..=5 {
+                    check(&mut noise, 0, log2_size, mode, round);
+                    check(&mut noise, 1 + round % 2, log2_size, mode, round);
                 }
             }
         }
     }
 
+    /// The strong filter is for sides that are off a straight line by less than
+    /// `1 << (BitDepthY - 5)`, 8, at the middle. All samples are 100 but one,
+    /// which only the strong filter pays no attention to, and the two ends.
+    #[test]
+    fn strong_smoothing_starts_below_eight() {
+        for (below, right) in [(0i32, 0i32), (7, -7), (-7, 7), (8, 0), (0, 8), (-8, 0), (0, -8), (8, 8)] {
+            let stride = 65;
+            let mut plane = vec![100; stride * stride];
+            plane[10 * stride] = 200;
+            plane[64 * stride] = (100 + below) as u8;
+            plane[64] = (100 + right) as u8;
+            let block = IntraBlock {
+                component: 0,
+                x: 1,
+                y: 1,
+                log2_size: 5,
+                mode: PLANAR,
+                strong_smoothing: true,
+                no_boundary_filter: false,
+            };
+            let available = Available { left: 0xffff, above: 0xffff, corner: true };
+            let mut expected = plane.clone();
+            plain_predict(&mut expected, stride, &block, available);
+            predict(&mut plane, stride, &block, available);
+            assert!(plane == expected, "{below} below and {right} to the right");
+            let is_strong = plane[10 * stride + 1] < 110;
+            assert_eq!(is_strong, below.abs().max(right.abs()) < 8, "{below} below and {right} to the right");
+        }
+    }
+
+    /// A damaged stream must not get past the end of the plane.
+    #[test]
+    fn impossible_blocks_do_no_harm() {
+        let everything = Available { left: u32::MAX, above: u32::MAX, corner: true };
+        for component in [0, 1] {
+            for log2_size in 2..=5 {
+                for mode in [0, 1, 2, 10, 11, 18, 25, 26, 34, 35, 255] {
+                    for (x, y) in [(0, 0), (0, 40), (40, 0), (40, 40), (60, 60), (64, 0), (0, 64), (500, 500), (usize::MAX, 0), (0, usize::MAX)] {
+                        let block = IntraBlock {
+                            component,
+                            x,
+                            y,
+                            log2_size,
+                            mode,
+                            strong_smoothing: true,
+                            no_boundary_filter: false,
+                        };
+                        predict(&mut [7; 64 * 64], 64, &block, everything);
+                        predict(&mut [7; 64 * 64], 64, &block, Available::default());
+                    }
+                }
+            }
+        }
+    }
 }
