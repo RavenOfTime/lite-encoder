@@ -5,11 +5,19 @@
 //! Integer samples come out as [`PcmBlock`]s (8-bit, unsigned in the file,
 //! is made signed by subtracting 128). Float samples come out as
 //! [`FloatBlock`]s, widened to `f64` so 32- and 64-bit files share one type.
+//!
+//! [`WavDemuxer`] gives the same samples as packets, in the file's own bytes.
 
 use std::io::{self, Read};
+use std::time::Duration;
 
+use crate::audio::format::SampleFormat;
+use crate::audio::SampleClock;
 pub use crate::codec::flac::PcmBlock;
+use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
 use crate::Error;
+
+use super::{no_usable_track, Demuxer, SkippedKind, SkippedTrack};
 
 /// `fmt ` format tags.
 pub const FORMAT_PCM: u16 = 1;
@@ -68,6 +76,35 @@ impl WavFormat {
     /// Bytes one sample frame (a sample of every channel) takes.
     pub fn block_align(&self) -> usize {
         usize::from(self.channels) * usize::from(self.bits_per_sample / 8)
+    }
+
+    /// How the samples are stored.
+    pub fn sample_format(&self) -> SampleFormat {
+        match (self.float, self.bits_per_sample) {
+            (false, 8) => SampleFormat::U8,
+            (false, 16) => SampleFormat::S16,
+            (false, 24) => SampleFormat::S24,
+            (false, _) => SampleFormat::S32,
+            (true, 32) => SampleFormat::F32,
+            (true, _) => SampleFormat::F64,
+        }
+    }
+
+    /// Sample frames in a block.
+    fn block_frames(&self) -> usize {
+        (MAX_BLOCK_BYTES / self.block_align()).clamp(1, MAX_BLOCK_FRAMES)
+    }
+}
+
+/// ffmpeg's name for a format tag, for the formats that turn up most.
+fn format_name(tag: u16) -> String {
+    match tag {
+        0x02 => "adpcm_ms".into(),
+        0x06 => "pcm_alaw".into(),
+        0x07 => "pcm_mulaw".into(),
+        0x11 => "adpcm_ima_wav".into(),
+        0x55 => "mp3".into(),
+        _ => format!("format {tag:#06x}"),
     }
 }
 
@@ -166,9 +203,11 @@ fn parse_format(body: &[u8], chunk_len: u32) -> Result<(WavFormat, bool), Error>
             true
         }
         other => {
-            return Err(bad(format!(
-                "WAV format tag {other:#06x} is not supported (only PCM and float)"
-            )))
+            return Err(no_usable_track(&[SkippedTrack {
+                id: 1,
+                kind: SkippedKind::Audio,
+                format: format_name(other),
+            }]))
         }
     };
     if channels == 0 {
@@ -277,7 +316,7 @@ impl<R: Read> WavReader<R> {
     /// the data.
     pub fn read_block(&mut self) -> Result<Option<WavBlock>, Error> {
         let align = self.format.block_align();
-        let mut frames = (MAX_BLOCK_BYTES / align).clamp(1, MAX_BLOCK_FRAMES);
+        let mut frames = self.format.block_frames();
         if let Some(left) = self.data_left {
             frames = frames.min(usize::try_from(left / align as u64).unwrap_or(usize::MAX));
             if frames == 0 {
@@ -340,6 +379,83 @@ impl<R: Read> WavReader<R> {
             sample_rate: format.sample_rate,
             bits_per_sample: format.bits_per_sample as u8,
         })
+    }
+}
+
+/// Reads a WAV file's samples as packets of up to 4096 for every channel.
+///
+/// The track's codec says how they are stored, and its extra data is the
+/// speaker mask as four bytes, little-endian, when the file has one.
+pub struct WavDemuxer {
+    /// The samples, without the headers.
+    data: bytes::Bytes,
+    tracks: Vec<Track>,
+    clock: SampleClock,
+    block_align: usize,
+    packet_bytes: usize,
+}
+
+impl WavDemuxer {
+    pub fn new(data: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes(bytes::Bytes::copy_from_slice(data))
+    }
+
+    /// Read from `data`, with each packet's bytes a slice of the same buffer.
+    pub fn from_bytes(data: bytes::Bytes) -> Result<Self, Error> {
+        let reader = WavReader::new(io::Cursor::new(&data[..]))?;
+        let start = reader.input.position() as usize;
+        let left = data.len() - start;
+        let length = match reader.data_left {
+            None => left,
+            Some(stated) => usize::try_from(stated)
+                .ok()
+                .filter(|&stated| stated <= left)
+                .ok_or_else(|| bad("WAV data chunk is cut short"))?,
+        };
+        let format = reader.format;
+        let channels = u8::try_from(format.channels)
+            .map_err(|_| bad(format!("{} channels are not supported", format.channels)))?;
+        if !length.is_multiple_of(format.block_align()) {
+            return Err(bad("WAV data ends inside a sample frame"));
+        }
+        Ok(WavDemuxer {
+            data: data.slice(start..start + length),
+            tracks: vec![Track {
+                id: TrackId(1),
+                codec: Codec::Pcm(format.sample_format()),
+                kind: TrackKind::Audio {
+                    sample_rate: format.sample_rate,
+                    channels,
+                },
+                extra_data: format
+                    .channel_mask
+                    .map_or(Vec::new(), |mask| mask.to_le_bytes().to_vec()),
+            }],
+            clock: SampleClock::new(format.sample_rate, Duration::ZERO),
+            block_align: format.block_align(),
+            packet_bytes: format.block_frames() * format.block_align(),
+        })
+    }
+}
+
+impl Demuxer for WavDemuxer {
+    fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
+        if self.data.is_empty() {
+            return Ok(None);
+        }
+        let data = self.data.split_to(self.packet_bytes.min(self.data.len()));
+        let pts = self.clock.time(self.clock.count());
+        self.clock.advance((data.len() / self.block_align) as u64);
+        Ok(Some(Packet {
+            track: self.tracks[0].id,
+            pts,
+            keyframe: true,
+            data,
+        }))
     }
 }
 
@@ -428,5 +544,54 @@ mod tests {
         assert!(WavReader::new(&file[..]).is_err());
         let file = wav(FORMAT_PCM, 1, 16, &[], &[]);
         assert!(WavReader::new(&file[..file.len() - 8]).is_err());
+    }
+    #[test]
+    fn packets_are_the_files_own_bytes() {
+        // 5000 stereo samples: a packet of 4096 and one of 904.
+        let samples: Vec<u8> = (0..20_000u32).map(|n| (n * 7) as u8).collect();
+        let file = wav(FORMAT_PCM, 2, 16, &[], &samples);
+        let mut demuxer = WavDemuxer::new(&file).unwrap();
+        let track = demuxer.tracks()[0].clone();
+        assert_eq!(track.codec, Codec::Pcm(SampleFormat::S16));
+        assert!(matches!(track.kind, TrackKind::Audio { sample_rate: 8000, channels: 2 }));
+        assert!(track.extra_data.is_empty());
+        let first = demuxer.read_packet().unwrap().unwrap();
+        let second = demuxer.read_packet().unwrap().unwrap();
+        assert!(demuxer.read_packet().unwrap().is_none());
+        assert_eq!((first.data.len(), first.pts), (16_384, Duration::ZERO));
+        assert_eq!((second.data.len(), second.pts), (3_616, Duration::from_millis(512)));
+        assert_eq!([&first.data[..], &second.data[..]].concat(), samples);
+    }
+
+    #[test]
+    fn the_demuxer_knows_every_sample_format_and_the_speaker_mask() {
+        let codec = |tag, bits: u16| {
+            let file = wav(tag, 1, bits, &[], &vec![0; usize::from(bits)]);
+            let demuxer = WavDemuxer::new(&file).unwrap();
+            demuxer.tracks()[0].codec
+        };
+        assert_eq!(codec(FORMAT_PCM, 8), Codec::Pcm(SampleFormat::U8));
+        assert_eq!(codec(FORMAT_PCM, 24), Codec::Pcm(SampleFormat::S24));
+        assert_eq!(codec(FORMAT_PCM, 32), Codec::Pcm(SampleFormat::S32));
+        assert_eq!(codec(FORMAT_IEEE_FLOAT, 32), Codec::Pcm(SampleFormat::F32));
+        assert_eq!(codec(FORMAT_IEEE_FLOAT, 64), Codec::Pcm(SampleFormat::F64));
+
+        let file = include_bytes!("../../tests/fixtures/wav-s24-ext-stereo.wav");
+        let demuxer = WavDemuxer::new(file).unwrap();
+        assert_eq!(demuxer.tracks()[0].codec, Codec::Pcm(SampleFormat::S24));
+        // Front left and front right.
+        assert_eq!(demuxer.tracks()[0].extra_data, [3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_demuxer_names_what_it_cannot_read() {
+        let error = |file: &[u8]| WavDemuxer::new(file).err().unwrap().to_string();
+        let mu_law = wav(7, 1, 8, &[], &[0; 4]);
+        assert!(error(&mu_law).contains("no usable track (found pcm_mulaw audio)"));
+        let mut cut = wav(FORMAT_PCM, 1, 16, &[], &[0; 8]);
+        cut.truncate(cut.len() - 2);
+        assert!(error(&cut).contains("cut short"));
+        let odd = wav(FORMAT_PCM, 2, 16, &[], &[0; 6]);
+        assert!(error(&odd).contains("inside a sample frame"));
     }
 }

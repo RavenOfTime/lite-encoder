@@ -1136,3 +1136,96 @@ done
 `-request_sample_fmt flt` matters: without it, ffmpeg asks libopus for 16-bit
 samples. ffmpeg can't read `.bit` files. For the switching stream, its packets
 were first copied into a Matroska file.
+
+# AV1 decoder fixtures
+
+Six short IVF files of key frames, made with ffmpeg 8.1 from its own test
+patterns. All are 4:2:0.
+
+| File | Contents | Frames | Size |
+|---|---|---|---|
+| `av1-default-176x144.ivf` | libaom's defaults, 8 bits | 3 | 7 451 |
+| `av1-10bit-272x176.ivf` | 10 bits, 128x128 superblocks, delta Q and delta LF, two to four CDEF strengths | 2 | 5 849 |
+| `av1-grain-176x144.ivf` | Film grain (libaom's test 16), two tiles, Wiener filter | 2 | 4 918 |
+| `av1-lossless-77x59.ivf` | Lossless, an odd size | 2 | 6 923 |
+| `av1-screen-208x144.ivf` | Palettes, intra block copy, quantizer matrices | 1 | 1 104 |
+| `av1-superres-240x136.ivf` | SVT-AV1: super-resolution by 13/8, both restoration filters | 2 | 4 554 |
+
+The expected MD5 of each picture (visible rows of Y, U and V, with 10-bit
+samples as 16-bit little-endian) is that of libdav1d. The grain file has a
+second set without film grain, from libdav1d's `-export_side_data
+film_grain`. The tests also use the AV1 track of `mp4-av1-opus.mp4`.
+
+Regression coverage (`tests/av1_decode.rs`): every picture of the six files,
+the configuration of an MP4 track, the error for the first inter frame,
+damaged and cut units, OBUs to skip, spatial layers and operating points, and
+the size limit. The unit tests in `src/codec/av1_decode/` change the headers
+of the default and the grain file for what no encoder here writes: hidden key
+frames that are shown later, and the choice of the tile whose CDFs are kept.
+
+Make the files again with:
+
+```console
+key="-c:v libaom-av1 -g 1 -b:v 0 -threads 1"
+cd tests/fixtures
+ffmpeg -f lavfi -i mandelbrot=s=176x144:r=25 -frames:v 3 -pix_fmt yuv420p \
+  $key -cpu-used 2 -crf 30 av1-default-176x144.ivf
+ffmpeg -f lavfi -i mandelbrot=s=272x176:r=25 -frames:v 2 -pix_fmt yuv420p10le \
+  $key -cpu-used 2 -crf 32 \
+  -aom-params sb-size=128:deltaq-mode=3:enable-tpl-model=1:delta-lf-mode=1 \
+  av1-10bit-272x176.ivf
+ffmpeg -f lavfi -i mandelbrot=s=176x144:r=25 -frames:v 2 -pix_fmt yuv420p \
+  $key -cpu-used 3 -crf 32 -tiles 2x1 -aom-params film-grain-test=16 \
+  av1-grain-176x144.ivf
+ffmpeg -f lavfi -i mandelbrot=s=77x59:r=25 -frames:v 2 -pix_fmt yuv420p \
+  $key -cpu-used 2 -aom-params lossless=1 av1-lossless-77x59.ivf
+ffmpeg -f lavfi -i "color=white:s=208x144:r=25,\
+drawgrid=w=16:h=12:t=1:c=black,drawbox=x=40:y=40:w=30:h=20:c=blue:t=fill,\
+drawgrid=x=5:y=3:w=22:h=36:t=2:c=red,drawbox=x=100:y=60:w=60:h=50:c=yellow@0.6:t=5" \
+  -frames:v 1 -pix_fmt yuv420p $key -cpu-used 1 -crf 25 -aom-params \
+  tune-content=screen:enable-intrabc=1:enable-palette=1:enable-qm=1:qm-min=4:qm-max=10 \
+  av1-screen-208x144.ivf
+ffmpeg -f lavfi -i mandelbrot=s=240x136:r=25 -frames:v 2 -pix_fmt yuv420p \
+  -c:v libsvtav1 -g 1 -preset 3 -crf 40 -svtav1-params \
+  superres-mode=1:superres-denom=13:superres-kf-denom=13:lp=1 \
+  av1-superres-240x136.ivf
+```
+
+and the MD5s with `ffmpeg -c:v libdav1d -i FILE -f framemd5 -`.
+
+# Sound conversion fixtures
+
+Four files for reading sound out of containers, made with ffmpeg 8.1.
+
+| File | Contents | Packets | Heard | Size |
+|---|---|---|---|---|
+| `mp4-mp3-44k.mp4` | `mp3-stereo-44k.mp3` in MP4, its delay in the edit list | 28 | 31 151 samples, from 1105 | 9 607 |
+| `mkv-mp3-44k.mka` | Half a second of a rising tone, `CodecDelay` and `DiscardPadding` | 21 | 22 050 of 24 192 samples | 3 944 |
+| `mp4-flac-32k.mp4` | Half a second of FLAC, 32 kHz stereo | 7 | 16 000 samples | 11 430 |
+| `x264-flac-late-64x48.mkv` | One second of H.264, and FLAC that starts at 0.4 s | 25 and 9 | 38 400 samples | 14 399 |
+
+The first keeps 281 samples of padding, which are in the MP3's LAME tag but not
+in the edit list that ffmpeg wrote.
+
+Regression coverage (`tests/audio_convert.rs`): every test there runs the
+`liteenc` program on these files, on the MP3, MP2, Opus, AAC, FLAC and WAV
+fixtures above, and on files that the test builds with this crate's own muxers:
+gaps, overlaps, unusual speakers, damaged packets, two sound tracks. Lossy
+sound is compared with the expected samples of the decoder tests, moved by the
+delay that the container states. The unit tests in `src/demux/mp4/`
+use the two MP4 files as well.
+
+Make the files again with:
+
+```console
+cd tests/fixtures
+ffmpeg -i mp3-stereo-44k.mp3 -c copy -fflags +bitexact mp4-mp3-44k.mp4
+ffmpeg -f lavfi -i "aevalsrc=0.4*sin(500*t+800*t*t):s=44100:d=0.5" \
+  -c:a libmp3lame -b:a 48k -fflags +bitexact mkv-mp3-44k.mka
+ffmpeg -f lavfi -i "aevalsrc=0.4*sin(500*t+800*t*t)|0.3*sin(3000*t):s=32000:d=0.5" \
+  -af aformat=sample_fmts=s16 -c:a flac -fflags +bitexact mp4-flac-32k.mp4
+ffmpeg -f lavfi -i testsrc2=s=64x48:r=25:d=1 -itsoffset 0.4 \
+  -f lavfi -i "aevalsrc=0.4*sin(500*t+800*t*t):s=48000:d=0.8" \
+  -af aformat=sample_fmts=s16 -c:v libx264 -preset veryslow -crf 40 -bf 2 \
+  -x264-params keyint=10 -c:a flac -fflags +bitexact x264-flac-late-64x48.mkv
+```

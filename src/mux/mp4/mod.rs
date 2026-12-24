@@ -1,4 +1,5 @@
-//! MP4 (ISOBMFF) muxers: H.264, H.265, AV1 and VP9 video, AAC and Opus audio.
+//! MP4 (ISOBMFF) muxers: H.264, H.265, AV1 and VP9 video, AAC, Opus and FLAC
+//! audio.
 //!
 //! [`Mp4Muxer`] writes a plain file: `ftyp`, the samples in `mdat`, then
 //! `moov` at [`Mp4Muxer::finalize`] — the sample table (`stts`/`stsz`/`stco`/
@@ -15,7 +16,8 @@
 //! [`crate::codec::h264::avcc`]), H.265 an `hvcC` record and AV1 an `av1C`
 //! record. VP9 needs none. AAC's `extra_data` must be an `AudioSpecificConfig`
 //! (see [`crate::codec::aac::AudioSpecificConfig`]) and is written inside
-//! `esds`; Opus's must be an `OpusHead`, written as `dOps`.
+//! `esds`; Opus's must be an `OpusHead`, written as `dOps`, and FLAC's the
+//! start of a FLAC file up to its first frame, written as `dfLa`.
 
 pub(crate) mod av1;
 mod boxes;
@@ -26,7 +28,8 @@ pub(crate) mod vp9;
 
 pub use fragment::{FragmentOptions, FragmentedMp4Muxer};
 
-use crate::media::{Packet, Track};
+use super::Trim;
+use crate::media::{Packet, Track, TrackId};
 use crate::Error;
 use boxes::{bx, Edit, SampleSummary, TrakHeader, MOVIE_TIMESCALE};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -87,7 +90,10 @@ impl TrackBuf {
         // A sound packet's length is known; a picture repeats the one before.
         if let Some(last) = self.samples.last() {
             deltas.push(if self.writer.is_audio() {
-                last.length
+                // The edit list can only say it in milliseconds, so padding
+                // shorter than the packet is taken off here as well.
+                let padding = self.writer.trim.end;
+                last.length - if padding < last.length { padding } else { 0 }
             } else {
                 deltas.last().copied().unwrap_or(0)
             });
@@ -255,6 +261,28 @@ impl<W: Write> Mp4Muxer<W> {
         Ok(())
     }
 
+    /// Say how much at the ends of a sound track is not meant to be heard.
+    /// For an Opus track this replaces the pre-skip in its header.
+    pub fn set_trim(&mut self, track: TrackId, trim: Trim) -> Result<(), Error> {
+        let writer = self.sound_writer(track)?;
+        writer.trim = trim;
+        Ok(())
+    }
+
+    /// Replace a sound track's setup data, when its encoder only knows all of
+    /// it at the end.
+    pub fn set_extra_data(&mut self, track: TrackId, extra_data: Vec<u8>) -> Result<(), Error> {
+        self.sound_writer(track)?.set_extra_data(extra_data)
+    }
+
+    fn sound_writer(&mut self, track: TrackId) -> Result<&mut TrackWriter, Error> {
+        self.tracks
+            .iter_mut()
+            .map(|t| &mut t.writer)
+            .find(|writer| writer.track.id == track && writer.is_audio())
+            .ok_or_else(|| Error::Mux(format!("no sound track {track:?}")))
+    }
+
     fn write_mdat_header(&mut self, size: u32) -> Result<(), Error> {
         self.out.write_all(&size.to_be_bytes())?;
         self.out.write_all(b"mdat")?;
@@ -317,7 +345,10 @@ impl<W: Write> Mp4Muxer<W> {
             let timing = t.timing()?;
             let empty = empty_edit_ms(t.audible_start(), file_start)?;
             let pre_skip = t.writer.pre_skip();
-            let played = playing_time(&timing, pre_skip, t.writer.timescale)?;
+            // Padding that no sample's duration could be cut short by.
+            let last = t.samples.last().map_or(0, |last| last.length);
+            let padding = if t.writer.trim.end < last { 0 } else { t.writer.trim.end };
+            let played = playing_time(&timing, pre_skip, padding, t.writer.timescale)?;
             let total = empty
                 .checked_add(played)
                 .ok_or_else(|| Error::Mux("track duration overflows".into()))?;
@@ -340,7 +371,8 @@ impl<W: Write> Mp4Muxer<W> {
                 });
             }
             let is_opus = matches!(t.writer.setup, Setup::Opus(_));
-            if empty > 0 || timing.has_composition_offsets() || media_time != 0 || is_opus {
+            let is_trimmed = is_opus || t.writer.trim != Trim::default();
+            if empty > 0 || timing.has_composition_offsets() || media_time != 0 || is_trimmed {
                 edits.push(Edit {
                     duration: played,
                     media_time,
@@ -366,11 +398,18 @@ impl<W: Write> Mp4Muxer<W> {
     }
 }
 
-/// How long the track plays after its first `pre_skip` ticks, in the movie
-/// timescale. Rounded to the nearest, or up when there is a `pre_skip`: then
-/// the edit list always applies, and must not end before the last sample.
-fn playing_time(timing: &TrackTiming, pre_skip: u32, timescale: u32) -> Result<u64, Error> {
-    let ticks = timing.stts_duration.saturating_sub(u64::from(pre_skip));
+/// How long the track plays between its first `pre_skip` and its last
+/// `padding` ticks, in the movie timescale. Rounded to the nearest, or up when
+/// there is a `pre_skip`: then the edit list always applies, and must not end
+/// before the last sample.
+fn playing_time(
+    timing: &TrackTiming,
+    pre_skip: u32,
+    padding: u32,
+    timescale: u32,
+) -> Result<u64, Error> {
+    let hidden = u64::from(pre_skip) + u64::from(padding);
+    let ticks = timing.stts_duration.saturating_sub(hidden);
     let scaled = u128::from(ticks) * u128::from(MOVIE_TIMESCALE);
     let timescale = u128::from(timescale);
     let movie = if pre_skip > 0 {
@@ -722,5 +761,101 @@ mod tests {
                 "unexpected pasp for {aspect:?} SPS"
             );
         }
+    }
+
+    /// Read a file with one sound track back: the track, its packets, and
+    /// the first and last sample that are heard.
+    fn read_sound(file: &[u8]) -> (Track, Vec<Packet>, (i64, Option<i64>)) {
+        use crate::audio::{decoded_rate, SampleClock};
+        use crate::demux::{Demuxer, Mp4Demuxer};
+        let mut demuxer = Mp4Demuxer::new(file).unwrap();
+        let track = demuxer.tracks()[0].clone();
+        let packets: Vec<Packet> =
+            std::iter::from_fn(|| demuxer.read_packet().unwrap()).collect();
+        let clock = SampleClock::new(decoded_rate(&track), packets[0].pts);
+        let audible = demuxer.audible(track.id);
+        let heard = (
+            clock.sample_at(audible.from),
+            audible.to.map(|to| clock.sample_at(to)),
+        );
+        (track, packets, heard)
+    }
+
+    #[test]
+    fn trims_come_back_as_what_is_heard() {
+        let track = Track {
+            id: TrackId(1),
+            codec: Codec::Aac,
+            kind: TrackKind::Audio {
+                sample_rate: 44_100,
+                channels: 2,
+            },
+            extra_data: vec![0x12, 0x10],
+        };
+        for end in [0, 1, 500, 1023, 1024, 3000] {
+            let trim = Trim { start: 1024, end };
+            let mut file = Vec::new();
+            let mut muxer = Mp4Muxer::new(&mut file, vec![track.clone()]).unwrap();
+            for n in 0..10 {
+                let pts = crate::audio::frames_to_time(n * 1024, 44_100);
+                muxer.write_packet(&Packet { pts, ..pkt(0, true, &[0x21; 9]) }).unwrap();
+            }
+            muxer.set_trim(TrackId(1), trim).unwrap();
+            muxer.finalize().unwrap();
+            let (_, packets, heard) = read_sound(&file);
+            assert_eq!(packets.len(), 10);
+            assert_eq!(heard.0, 1024, "{end}");
+            let error = heard.1.unwrap_or(10 * 1024) - (10 * 1024 - i64::from(end));
+            // Whole packets of padding are only in the edit list, which counts
+            // milliseconds.
+            let limit = if end < 1024 { 0 } else { 44 };
+            assert!((0..=limit).contains(&error), "{end}: {error} more");
+        }
+    }
+
+    #[test]
+    fn flac_goes_in_and_comes_out() {
+        use crate::codec::flac::metadata;
+        use crate::demux::{flac, Demuxer, FlacDemuxer};
+        const FLAC: &[u8] = include_bytes!("../../../tests/fixtures/flac-s16-stereo-c8.flac");
+        let mut source = FlacDemuxer::new(FLAC).unwrap();
+        let whole = source.tracks()[0].clone();
+        let info = metadata::read(&whole.extra_data).unwrap().stream_info;
+        // As an encoder starts: it doesn't know the length and the MD5 yet.
+        let mut unknown = info.clone();
+        unknown.total_samples = 0;
+        unknown.md5 = [0; 16];
+        let track = Track {
+            extra_data: flac::setup_data(&unknown, Some(0x3)),
+            ..whole
+        };
+
+        let mut file = Vec::new();
+        let mut muxer = Mp4Muxer::new(&mut file, vec![track]).unwrap();
+        let mut packets = Vec::new();
+        while let Some(packet) = source.read_packet().unwrap() {
+            muxer.write_packet(&packet).unwrap();
+            packets.push(packet);
+        }
+        let last = flac::setup_data(&info, Some(0x3));
+        muxer.set_extra_data(TrackId(1), last.clone()).unwrap();
+        muxer.finalize().unwrap();
+
+        let (track, copies, heard) = read_sound(&file);
+        assert_eq!((track.codec, track.extra_data), (Codec::Flac, last));
+        assert_eq!(copies.len(), packets.len());
+        for (copy, packet) in copies.iter().zip(&packets) {
+            assert!(copy.data == packet.data, "{:?}", packet.pts);
+            assert!(copy.pts.abs_diff(packet.pts) <= Duration::from_nanos(1));
+        }
+        assert_eq!(heard, (0, None));
+    }
+
+    #[test]
+    fn only_sound_has_trims_and_late_setup_data() {
+        let mut muxer = Mp4Muxer::new(Vec::new(), vec![h264_track()]).unwrap();
+        assert!(muxer.set_trim(TrackId(1), Trim { start: 1, end: 0 }).is_err());
+        assert!(muxer.set_extra_data(TrackId(1), Vec::new()).is_err());
+        assert!(muxer.set_trim(TrackId(2), Trim::default()).is_err());
     }
 }

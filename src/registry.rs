@@ -31,15 +31,16 @@ pub fn support(container: Container, codec: Codec) -> Support {
             write: codec.webm_legal(),
         },
         // Full Matroska: any codec with a Matroska CodecID, both directions.
+        // Raw samples are only read.
         Container::Matroska => Support {
-            read: codec.matroska_id().is_some(),
+            read: codec.matroska_id().is_some() || matches!(codec, Codec::Pcm(_)),
             write: codec.matroska_id().is_some(),
         },
-        // H.264, H.265, AV1 or VP9 video and AAC or Opus audio, both
-        // directions; see
-        // `mux::Mp4Muxer` / `demux::Mp4Demuxer`.
+        // H.264, H.265, AV1 or VP9 video and AAC, Opus or FLAC audio, both
+        // directions, and MP3 and MP2 for reading; see `mux::Mp4Muxer` and
+        // `demux::Mp4Demuxer`.
         Container::Mp4 => Support {
-            read: is_in_mp4(codec),
+            read: is_in_mp4(codec) || matches!(codec, Codec::Mp3 | Codec::Mp2),
             write: is_in_mp4(codec),
         },
         // H.264 or H.265 read only; see `demux::TsDemuxer`. TS write is
@@ -51,6 +52,22 @@ pub fn support(container: Container, codec: Codec) -> Support {
         // Raw pictures only, which are not a `Codec`; see
         // `writes_raw_video`.
         Container::Y4m => Support::default(),
+        // One sound track, both directions.
+        Container::Wav => both(matches!(codec, Codec::Pcm(_))),
+        Container::Flac => both(codec == Codec::Flac),
+        Container::Adts => both(codec == Codec::Aac),
+        // MP2 has frames of the same kind, but its files are only read.
+        Container::Mp3 => Support {
+            read: matches!(codec, Codec::Mp3 | Codec::Mp2),
+            write: codec == Codec::Mp3,
+        },
+    }
+}
+
+fn both(supported: bool) -> Support {
+    Support {
+        read: supported,
+        write: supported,
     }
 }
 
@@ -71,13 +88,20 @@ pub fn can_write(container: Container, codec: Codec) -> bool {
 fn is_in_mp4(codec: Codec) -> bool {
     matches!(
         codec,
-        Codec::H264 | Codec::H265 | Codec::Av1 | Codec::Vp9 | Codec::Aac | Codec::Opus
+        Codec::H264
+            | Codec::H265
+            | Codec::Av1
+            | Codec::Vp9
+            | Codec::Aac
+            | Codec::Opus
+            | Codec::Flac
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::format::SampleFormat;
 
     #[test]
     fn annexb_reads_h264_and_h265() {
@@ -128,6 +152,37 @@ mod tests {
         for container in Container::ALL {
             assert_eq!(writes_raw_video(*container), *container == Container::Y4m);
         }
+    }
+
+    #[test]
+    fn sound_files_hold_one_codec_each() {
+        let pcm = Codec::Pcm(SampleFormat::S24);
+        for (container, codec) in [
+            (Container::Wav, pcm),
+            (Container::Flac, Codec::Flac),
+            (Container::Mp3, Codec::Mp3),
+            (Container::Adts, Codec::Aac),
+        ] {
+            assert!(can_read(container, codec) && can_write(container, codec));
+            assert!(!can_write(container, Codec::H264));
+            assert!(!can_write(container, Codec::Opus));
+        }
+        assert!(can_read(Container::Mp3, Codec::Mp2));
+        assert!(!can_write(Container::Mp3, Codec::Mp2));
+    }
+
+    #[test]
+    fn some_sound_is_only_read() {
+        let pcm = Codec::Pcm(SampleFormat::S16);
+        assert!(can_read(Container::Matroska, pcm));
+        assert!(!can_write(Container::Matroska, pcm));
+        for codec in [Codec::Mp3, Codec::Mp2] {
+            assert!(can_read(Container::Mp4, codec));
+            assert!(!can_write(Container::Mp4, codec));
+            assert!(can_write(Container::Matroska, codec));
+        }
+        assert!(can_write(Container::Mp4, Codec::Flac));
+        assert!(!can_read(Container::WebM, Codec::Flac));
     }
 
     #[test]

@@ -7,6 +7,8 @@ pub mod time;
 
 use std::time::Duration;
 
+use crate::audio::format::SampleFormat;
+
 /// Codecs we can carry. Narrow by design.
 ///
 /// `Webm*` variants are the only ones a WebM muxer will accept; everything
@@ -29,6 +31,16 @@ pub enum Codec {
     // WebM-legal audio.
     Opus,
     Vorbis,
+    /// `extra_data` is the `fLaC` marker and the metadata blocks, STREAMINFO
+    /// first, which is also what Matroska keeps. A packet is one frame.
+    Flac,
+    /// MPEG audio Layer III. A packet is one frame, header included.
+    Mp3,
+    /// MPEG audio Layers I and II.
+    Mp2,
+    /// Samples as they are, little-endian and interleaved. `extra_data` is
+    /// empty, or a WAV speaker mask in four bytes, little-endian.
+    Pcm(SampleFormat),
 }
 
 impl Codec {
@@ -65,6 +77,15 @@ impl Codec {
         Codec::Pcma,
         Codec::Opus,
         Codec::Vorbis,
+        Codec::Flac,
+        Codec::Mp3,
+        Codec::Mp2,
+        Codec::Pcm(SampleFormat::U8),
+        Codec::Pcm(SampleFormat::S16),
+        Codec::Pcm(SampleFormat::S24),
+        Codec::Pcm(SampleFormat::S32),
+        Codec::Pcm(SampleFormat::F32),
+        Codec::Pcm(SampleFormat::F64),
     ];
 
     /// The CLI's name for this codec. ffmpeg's spelling wherever one exists,
@@ -81,6 +102,15 @@ impl Codec {
             Codec::Pcma => "pcm_alaw",
             Codec::Opus => "opus",
             Codec::Vorbis => "vorbis",
+            Codec::Flac => "flac",
+            Codec::Mp3 => "mp3",
+            Codec::Mp2 => "mp2",
+            Codec::Pcm(SampleFormat::U8) => "pcm_u8",
+            Codec::Pcm(SampleFormat::S16) => "pcm_s16le",
+            Codec::Pcm(SampleFormat::S24) => "pcm_s24le",
+            Codec::Pcm(SampleFormat::S32) => "pcm_s32le",
+            Codec::Pcm(SampleFormat::F32) => "pcm_f32le",
+            Codec::Pcm(SampleFormat::F64) => "pcm_f64le",
         }
     }
 
@@ -116,9 +146,14 @@ impl Codec {
             Codec::Aac => "A_AAC",
             Codec::Opus => "A_OPUS",
             Codec::Vorbis => "A_VORBIS",
+            Codec::Flac => "A_FLAC",
+            Codec::Mp3 => "A_MPEG/L3",
+            Codec::Mp2 => "A_MPEG/L2",
             // No plain Matroska CodecID for G.711; it rides inside an ACM
             // wrapper we do not build. Out of scope until something needs it.
             Codec::Pcmu | Codec::Pcma => return None,
+            // Read, but not written: see `demux::mkv`.
+            Codec::Pcm(_) => return None,
         })
     }
 }
@@ -472,6 +507,19 @@ pub trait Encoder: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_codec_is_found_by_its_name() {
+        for codec in Codec::ALL {
+            assert_eq!(Codec::from_name(codec.name()), Some(*codec));
+        }
+        for format in SampleFormat::ALL {
+            assert!(Codec::ALL.contains(&Codec::Pcm(format)), "{format:?}");
+        }
+        assert_eq!(Codec::from_name("PCM_S16LE"), Some(Codec::Pcm(SampleFormat::S16)));
+        assert_eq!(Codec::from_name("pcm_s16be"), None);
+        assert!(!Codec::Flac.is_video() && !Codec::Flac.webm_legal());
+    }
 
     #[test]
     fn pixel_aspect_reduces_terms_and_rejects_zero_and_overflow() {

@@ -43,8 +43,17 @@ transcode options:
   -c SPEC      codec for every stream; `-c copy` remuxes without decoding
   -c:v SPEC    video codec: `copy`, `rawvideo` for decoded pictures in a
                .y4m file, or `av1` on a build with --features av1
-  -c:a SPEC    audio codec: `copy`
+  -c:a SPEC    audio codec: `copy`, `flac`, or for a .wav file `pcm_u8`,
+               `pcm_s16le`, `pcm_s24le`, `pcm_s32le`, `pcm_f32le` or
+               `pcm_f64le`
   -an          leave out every sound track
+  -vn          leave out every video track
+  -ar RATE     sample rate of converted sound, in Hz (default: the input's)
+  -ac N        channels of converted sound, 1 to 8 (default: the input's)
+  -sample_fmt s16|s32
+               how fine FLAC samples are: `s16` for 16 bits, `s32` for 24.
+               Default: 16 for a source of up to 16 bits, 24 for all others,
+               compressed ones included
   -b:v RATE    target video bitrate, e.g. `1M`, `800k` (default 1M)
   -jobs N      how many 2-second AV1 segments to encode at once. More is
                faster but takes more memory: 4 at 1080p30 use about 2.1 GB.
@@ -58,8 +67,9 @@ transcode options:
   -v           log to stderr
 
 Streams are copied unless a codec is named, so `-i in.mp4 out.mkv` and
-`-i in.mp4 -c copy out.mkv` do the same thing. `liteenc formats` lists what
-this build can read and write.
+`-i in.mp4 -c copy out.mkv` do the same thing. Sound that a .wav or .flac
+file cannot hold as it is becomes `pcm_s16le` or `flac`. `liteenc formats`
+lists what this build can read and write.
 
 exit codes:
   0  success
@@ -74,6 +84,10 @@ examples:
   liteenc -i clip.mp4 -c:v av1 -jobs 2 clip.webm
   liteenc -i clip.mp4 -c:v av1 -an clip.webm
   liteenc -i clip.mp4 -an -c:v rawvideo clip.y4m
+  liteenc -i clip.mp4 -vn sound.wav
+  liteenc -i clip.mp4 -vn -c:a copy sound.m4a
+  liteenc -i clip.mp4 -c:v copy -c:a flac clip.mkv
+  liteenc -i song.mp3 -ar 48000 -ac 1 song.wav
   liteenc probe clip.mkv";
 
 /// What the user asked for.
@@ -103,6 +117,15 @@ pub enum CodecSpec {
     RawVideo,
 }
 
+/// `-sample_fmt`: how fine the samples of a FLAC track are. ffmpeg's names,
+/// where `s32` means 24 bits, because that is what its FLAC encoder makes of
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleSize {
+    S16,
+    S32,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct TranscodeArgs {
     pub input: PathBuf,
@@ -110,7 +133,9 @@ pub struct TranscodeArgs {
     pub input_format: Option<Container>,
     pub output_format: Option<Container>,
     pub video: CodecSpec,
-    pub audio: CodecSpec,
+    /// `None` when no codec was named for the sound: then it depends on what
+    /// the output can hold.
+    pub audio: Option<CodecSpec>,
     /// Explicit `-r` before `-i`, overriding the Annex B SPS VUI timing and
     /// the fallback rate for streams that carry none.
     pub input_frame_rate: Option<u32>,
@@ -122,6 +147,13 @@ pub struct TranscodeArgs {
     pub jobs: Option<NonZeroUsize>,
     /// `-an`: leave out every sound track.
     pub no_audio: bool,
+    /// `-vn`: leave out every video track.
+    pub no_video: bool,
+    /// `-ar`, in Hz.
+    pub sample_rate: Option<u32>,
+    /// `-ac`.
+    pub channels: Option<u8>,
+    pub sample_size: Option<SampleSize>,
     /// `-movflags frag_keyframe`: write a fragmented MP4.
     pub fragmented: bool,
     pub overwrite: bool,
@@ -136,6 +168,17 @@ impl TranscodeArgs {
     #[cfg_attr(not(feature = "av1"), allow(dead_code))]
     pub fn encoder_frame_rate(&self, input_frame_rate: u32) -> u32 {
         self.output_frame_rate.unwrap_or(input_frame_rate)
+    }
+
+    /// The first option given that only converted sound can follow.
+    pub fn sound_change(&self) -> Option<&'static str> {
+        [
+            (self.sample_rate.is_some(), "-ar"),
+            (self.channels.is_some(), "-ac"),
+            (self.sample_size.is_some(), "-sample_fmt"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
     }
 }
 
@@ -215,6 +258,11 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
     let mut no_audio = false;
     let mut fragmented = false;
     let mut audio_flag = false;
+    let mut no_video = false;
+    let mut video_flag = None;
+    let mut sample_rate = None;
+    let mut channels = None;
+    let mut sample_size = None;
     let mut overwrite = false;
     let mut verbose = false;
 
@@ -249,22 +297,56 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
                 } = Some(fps);
             }
             "-c" | "-codec" => {
-                let spec = video_codec_spec(value(&mut it, arg)?)?;
+                let name = value(&mut it, arg)?;
+                let spec = video_codec_spec(name)?;
+                match spec {
+                    CodecSpec::Copy => audio = Some(spec),
+                    // Raw video says nothing about the sound, which is
+                    // refused later unless -an leaves it out.
+                    CodecSpec::RawVideo => audio = None,
+                    // No codec is for both.
+                    CodecSpec::To(codec) => {
+                        let flag = if codec.is_video() { "-c:v" } else { "-c:a" };
+                        return err(format!("`-c` is for every stream; use `{flag} {name}`"));
+                    }
+                }
                 video = Some(spec);
-                // Raw video says nothing about the sound, which stays as it
-                // is and is refused later unless -an leaves it out.
-                audio = Some(if spec == CodecSpec::RawVideo {
-                    CodecSpec::Copy
-                } else {
-                    spec
-                });
             }
-            "-c:v" | "-vcodec" => video = Some(video_codec_spec(value(&mut it, arg)?)?),
+            "-c:v" | "-vcodec" => {
+                let name = value(&mut it, arg)?;
+                let spec = video_codec_spec(name)?;
+                if matches!(spec, CodecSpec::To(codec) if !codec.is_video()) {
+                    return err(format!("`{name}` is an audio codec; use `-c:a {name}`"));
+                }
+                video = Some(spec);
+                video_flag = Some(arg);
+            }
             "-c:a" | "-acodec" => {
-                audio = Some(codec_spec(value(&mut it, arg)?)?);
+                let name = value(&mut it, arg)?;
+                let spec = codec_spec(name)?;
+                if matches!(spec, CodecSpec::To(codec) if codec.is_video()) {
+                    return err(format!("`{name}` is a video codec; use `-c:v {name}`"));
+                }
+                audio = Some(spec);
                 audio_flag = true;
             }
             "-an" => no_audio = true,
+            "-vn" => no_video = true,
+            "-ar" => {
+                sample_rate = Some(positive(value(&mut it, "-ar")?, "-ar", "sample rate in Hz")?);
+            }
+            "-ac" => {
+                channels = Some(positive(value(&mut it, "-ac")?, "-ac", "number of channels")?);
+            }
+            "-sample_fmt" => {
+                sample_size = Some(match value(&mut it, "-sample_fmt")? {
+                    "s16" => SampleSize::S16,
+                    "s32" => SampleSize::S32,
+                    other => {
+                        return err(format!("`-sample_fmt` is s16 or s32, not `{other}`"));
+                    }
+                });
+            }
             "-movflags" => match value(&mut it, "-movflags")? {
                 "frag_keyframe" | "+frag_keyframe" => fragmented = true,
                 other => {
@@ -293,8 +375,14 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
     if no_audio && audio_flag {
         return err("`-an` cannot be combined with `-c:a`");
     }
+    if no_audio && no_video {
+        return err("`-an` and `-vn` together leave nothing to write");
+    }
+    if let (true, Some(flag)) = (no_video, video_flag) {
+        return err(format!("`-vn` cannot be combined with `{flag}`"));
+    }
 
-    Ok(TranscodeArgs {
+    let args = TranscodeArgs {
         input,
         output,
         input_format,
@@ -302,16 +390,36 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         // Copying is the default: it is the one thing every supported
         // container pair can do, and it never silently spends CPU.
         video: video.unwrap_or(CodecSpec::Copy),
-        audio: audio.unwrap_or(CodecSpec::Copy),
+        audio,
         input_frame_rate,
         output_frame_rate,
         video_bitrate,
         jobs,
         no_audio,
+        no_video,
+        sample_rate,
+        channels,
+        sample_size,
         fragmented,
         overwrite,
         verbose,
-    })
+    };
+    if let Some(flag) = args.sound_change() {
+        if no_audio {
+            return err(format!("`-an` cannot be combined with `{flag}`"));
+        }
+        if args.audio == Some(CodecSpec::Copy) {
+            return err(format!(
+                "`{flag}` changes the sound, which `copy` leaves as it is; name a codec with -c:a"
+            ));
+        }
+    }
+    if args.sample_size.is_some()
+        && !matches!(args.audio, None | Some(CodecSpec::To(Codec::Flac)))
+    {
+        return err("`-sample_fmt` is for FLAC; a pcm_ codec has its sample size in its name");
+    }
+    Ok(args)
 }
 
 fn set_output(slot: &mut Option<PathBuf>, path: &str) -> Result<(), UsageError> {
@@ -365,6 +473,18 @@ fn frame_rate(value: &str) -> Result<u32, UsageError> {
     match value.parse::<u32>() {
         Ok(fps) if fps > 0 => Ok(fps),
         _ => err(format!("`-r` needs a positive whole frame rate, got `{value}`")),
+    }
+}
+
+/// A whole number from 1 up.
+fn positive<T: std::str::FromStr + Default + PartialOrd>(
+    value: &str,
+    flag: &str,
+    what: &str,
+) -> Result<T, UsageError> {
+    match value.parse::<T>() {
+        Ok(number) if number > T::default() => Ok(number),
+        _ => err(format!("`{flag}` needs a {what}, got `{value}`")),
     }
 }
 
@@ -422,14 +542,15 @@ mod tests {
     fn streams_are_copied_when_no_codec_is_named() {
         let t = transcode(&["-i", "in.h264", "out.mkv"]);
         assert_eq!(t.video, CodecSpec::Copy);
-        assert_eq!(t.audio, CodecSpec::Copy);
+        // Which depends on the output.
+        assert_eq!(t.audio, None);
     }
 
     #[test]
     fn dash_c_sets_both_streams_and_per_stream_flags_override_it() {
         let t = transcode(&["-i", "in.mp4", "-c", "copy", "-c:v", "av1", "out.webm"]);
         assert_eq!(t.video, CodecSpec::To(Codec::Av1));
-        assert_eq!(t.audio, CodecSpec::Copy);
+        assert_eq!(t.audio, Some(CodecSpec::Copy));
     }
 
     #[test]
@@ -437,7 +558,7 @@ mod tests {
         for flags in [["-c:v", "rawvideo"], ["-vcodec", "RawVideo"], ["-c", "rawvideo"]] {
             let t = transcode(&["-i", "in.mp4", flags[0], flags[1], "out.y4m"]);
             assert_eq!(t.video, CodecSpec::RawVideo, "{flags:?}");
-            assert_eq!(t.audio, CodecSpec::Copy, "{flags:?}");
+            assert_eq!(t.audio, None, "{flags:?}");
         }
         assert!(parse_args(&["-i", "in.mp4", "-c:a", "rawvideo", "out.y4m"]).is_err());
     }
@@ -505,9 +626,73 @@ mod tests {
     fn dash_an_leaves_out_sound_and_conflicts_with_c_a() {
         let t = transcode(&["-i", "in.mp4", "-c:v", "av1", "-an", "out.webm"]);
         assert!(t.no_audio);
-        assert_eq!(t.audio, CodecSpec::Copy);
+        assert_eq!(t.audio, None);
         assert!(parse_args(&["-i", "in.mp4", "-an", "-c:a", "copy", "out.mkv"]).is_err());
         assert!(parse_args(&["-i", "in.mp4", "-c:a", "copy", "-an", "out.mkv"]).is_err());
+    }
+
+    fn usage_error(args: &[&str]) -> String {
+        let all = [&["-i", "in.mp4"][..], args].concat();
+        parse_args(&all).unwrap_err().0
+    }
+
+    #[test]
+    fn sound_options_are_read() {
+        let t = transcode(&[
+            "-i", "in.mp4", "-vn", "-c:a", "flac", "-ar", "48000", "-ac", "1", "-sample_fmt",
+            "s32", "out.flac",
+        ]);
+        assert!(t.no_video);
+        assert_eq!(t.audio, Some(CodecSpec::To(Codec::Flac)));
+        assert_eq!(t.sample_rate, Some(48_000));
+        assert_eq!(t.channels, Some(1));
+        assert_eq!(t.sample_size, Some(SampleSize::S32));
+        // They do without a codec, which the output's name may give.
+        let t = transcode(&["-i", "in.mp3", "-ar", "48000", "-sample_fmt", "s16", "out.flac"]);
+        assert_eq!(t.audio, None);
+        assert_eq!(t.sound_change(), Some("-ar"));
+        assert_eq!(t.sample_size, Some(SampleSize::S16));
+        for (flag, bad) in [
+            ("-ar", "0"),
+            ("-ar", "44.1k"),
+            ("-ac", "0"),
+            ("-ac", "-2"),
+            ("-ac", "stereo"),
+            ("-sample_fmt", "s24"),
+        ] {
+            assert!(usage_error(&[flag, bad, "out.wav"]).contains(flag), "{flag} {bad}");
+        }
+    }
+
+    #[test]
+    fn copied_sound_cannot_be_changed() {
+        for change in [["-ar", "48000"], ["-ac", "1"], ["-sample_fmt", "s16"]] {
+            for copy in ["-c", "-c:a"] {
+                let error = usage_error(&[copy, "copy", change[0], change[1], "out.mkv"]);
+                assert!(error.contains(change[0]) && error.contains("copy"), "{error}");
+            }
+            assert!(usage_error(&["-an", change[0], change[1], "out.mkv"]).contains("-an"));
+        }
+        assert!(usage_error(&["-c:a", "pcm_s16le", "-sample_fmt", "s32", "out.wav"])
+            .contains("-sample_fmt"));
+    }
+
+    #[test]
+    fn dash_vn_leaves_out_pictures_and_conflicts_with_an_and_c_v() {
+        assert!(transcode(&["-i", "in.mp4", "-vn", "out.wav"]).no_video);
+        assert!(transcode(&["-i", "in.mp4", "-vn", "-c", "copy", "out.mka"]).no_video);
+        assert!(usage_error(&["-vn", "-an", "out.mkv"]).contains("-an"));
+        assert!(usage_error(&["-vn", "-c:v", "av1", "out.mkv"]).contains("-c:v"));
+        assert!(usage_error(&["-vcodec", "copy", "-vn", "out.mkv"]).contains("-vcodec"));
+    }
+
+    #[test]
+    fn a_codec_has_to_suit_its_flag() {
+        assert!(usage_error(&["-c:v", "flac", "out.mkv"]).contains("-c:a flac"));
+        assert!(usage_error(&["-c:a", "av1", "out.mkv"]).contains("-c:v av1"));
+        assert!(usage_error(&["-c", "flac", "out.flac"]).contains("-c:a flac"));
+        assert!(usage_error(&["-c", "av1", "out.mkv"]).contains("-c:v av1"));
+        assert!(usage_error(&["-c:a", "pcm_s20le", "out.wav"]).contains("unknown codec"));
     }
 
     #[test]

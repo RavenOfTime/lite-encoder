@@ -32,6 +32,7 @@ CLI (`liteenc --help` lists every option and exit code):
 ./liteenc -i input.mp4 -c:v av1 -b:v 800k output.mkv    # needs --features av1; keeps sound
 ./liteenc -i input.mp4 -c:v av1 -an output.webm         # leaves sound out; WebM cannot hold AAC
 ./liteenc -i input.mp4 -an -c:v rawvideo output.y4m      # decoded pictures
+./liteenc -i input.mp4 -vn output.flac                  # sound only; also .wav, -ar 48000, -ac 2
 ./liteenc -i input.mp4 -c copy -movflags frag_keyframe output.mp4   # fragmented MP4
 ./liteenc -i input.mp4 -c:v av1 -jobs 2 output.mkv      # fewer segments at once, less memory
 ./liteenc probe input.mkv
@@ -52,12 +53,15 @@ cargo build --release
 | **H.264 decode** | Pure Rust, 8-bit 4:2:0 progressive, CABAC and CAVLC; checked against ffmpeg on every supported stream of the FATE conformance set and against OpenH264 (`reference-decoder`) |
 | **H.265 decode** | Pure Rust, written from ITU-T H.265: I, P and B pictures, 8-bit 4:2:0 (`codec::h265::decoder`, `examples/decode_hevc`): intra and inter prediction (merge, AMVP, temporal vectors, weighted prediction), reference picture sets, transforms, deblocking and SAO; all 133 8-bit ITU conformance streams match their official MD5s; `liteenc` converts it to AV1 or raw video |
 | **VP9 decode** | Pure Rust, profile 0 (8-bit 4:2:0): key, intra-only and inter frames, compound prediction, scaled references, segmentation, loop filter, backward adaptation, superframes (`codec::vp9`, `examples/decode_vp9`, from IVF or WebM); all 303 libvpx profile 0 test vectors match libvpx's MD5s; profiles 1 to 3 are refused; not in `liteenc` yet |
-| **AAC decode** | Pure Rust AAC-LC (`codec::aac::AacDecoder`, `codec::aac::adts`, `examples/decode_aac`), 1 to 8 channels: M/S, intensity, PNS, TNS, sine and KBD windows; within 3e-7 of ffmpeg's float decoder; HE-AAC, Main and LTP refused by name; not yet in `liteenc` |
-| **MP3, MP2, MP1 decode** | Pure Rust (`codec::mp3`, `examples/decode_mp3`): Layers I, II and III, MPEG-1, 2 and 2.5, mono, stereo, joint and intensity stereo, free format, gapless trimming; not yet in `liteenc` |
-| **Opus decode** | SILK, CELT, hybrid and multistream up to 255 channels, 48 kHz float output, loss concealment (`codec::opus`, `examples/decode_opus`); passes all 12 RFC 8251 test vectors; not yet in `liteenc` |
-| **FLAC, WAV** | Pure Rust FLAC decode and encode (`codec::flac`, `examples/decode_flac`, `examples/encode_flac`), 8 to 24-bit, 1 to 8 channels, sample-exact with ffmpeg; the encoder's files are 0.83 to 0.98 of ffmpeg's default size. WAV read and write (`demux::wav`, `mux::wav`): PCM, float, EXTENSIBLE, RF64. Not yet in `liteenc`, MKV or MP4 |
+| **AAC decode** | Pure Rust AAC-LC (`codec::aac::AacDecoder`, `codec::aac::adts`, `examples/decode_aac`), 1 to 8 channels: M/S, intensity, PNS, TNS, sine and KBD windows; within 3e-7 of ffmpeg's float decoder; HE-AAC, Main and LTP refused by name; `liteenc` converts it to FLAC or PCM |
+| **MP3, MP2, MP1 decode** | Pure Rust (`codec::mp3`, `examples/decode_mp3`): Layers I, II and III, MPEG-1, 2 and 2.5, mono, stereo, joint and intensity stereo, free format, gapless trimming; `liteenc` converts MP3 and MP2 to FLAC or PCM |
+| **Opus decode** | SILK, CELT, hybrid and multistream up to 255 channels, 48 kHz float output, loss concealment (`codec::opus`, `examples/decode_opus`); passes all 12 RFC 8251 test vectors; `liteenc` converts it to FLAC or PCM |
+| **FLAC, WAV** | Pure Rust FLAC decode and encode (`codec::flac`, `examples/decode_flac`, `examples/encode_flac`), 8 to 24-bit, 1 to 8 channels, sample-exact with ffmpeg; the encoder's files are 0.83 to 0.98 of ffmpeg's default size. WAV read and write (`demux::wav`, `mux::wav`): PCM, float, EXTENSIBLE, RF64. `liteenc` reads and writes both, and FLAC in MKV and MP4 |
+| **Sound conversion** | `liteenc` `-c:a flac` or `pcm_*`, `-ar`, `-ac`, `-sample_fmt`, `-vn`: trims encoder delay and padding, fills gaps, and replaces damaged packets with silence |
+| **H.264 encode** | Pure Rust, written from the standard: Constrained Baseline I and P pictures, CAVLC, fixed quantizer, three efforts (`codec::h264_encode`, `examples/encode_h264`); on real clips 3 to 11% smaller than x264 `veryfast` limited to the same tools; not in `liteenc` yet |
+| **AV1 decode** | Pure Rust, written from the AV1 specification (`codec::av1_decode`, `examples/decode_av1`): key and inter frames, 8, 10 and 12-bit, film grain, no large scale tile lists; all 239 test clips match libdav1d. New: not yet tried on damaged files, and not in `liteenc` |
 | **AV1 encode** | rav1e, optional `--features av1`. `liteenc` encodes several 2-second segments at once: one per 4 cores by default, fewer when their decoded frames would pass 2 GB, or as many as `-jobs N` says. Four at once at 1080p30 peak at about 2.1 GB in total |
-| **Audio resampling, channel mixing, sample formats** | Pure Rust (`audio`, `examples/resample`, `examples/mix_audio`): 1 to 768 kHz at over 120 dB, mono to 7.1, u8 to f64 with optional dither; not yet in `liteenc` |
+| **Audio resampling, channel mixing, sample formats** | Pure Rust (`audio`, `examples/resample`, `examples/mix_audio`): 1 to 768 kHz at over 120 dB, mono to 7.1, u8 to f64 with optional dither |
 | **Scaling, pixel formats** | Pure Rust (`filter::Scaler`, `examples/scale_frame`): point, bilinear, bicubic, Lanczos and Spline36; yuv420p/422p/444p, NV12, grey, RGB24, RGBA, BGRA and 10-bit 4:2:0; BT.601/709/2020, limited and full range; within 1 code value of zscale; not yet in `liteenc` |
 | **Raw video** | `mux::Y4mWriter`: `-an -c:v rawvideo output.y4m` writes decoded H.264 or H.265 as YUV4MPEG2 |
 | **WebM mux** | EBML/Matroska subset, structurally validated (`tools/ebml_check.py`) |
@@ -86,18 +90,21 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 |---|---|---|---|
 | Annex B (`.h264`, `.hevc`) | **Y** | P | Elementary H.264 or H.265; today’s bench path. Files with B-frames get their display times from the picture order counts |
 | WebM | — | **Y** | AV1/VP8/VP9 + Vorbis/Opus only |
-| Matroska (`.mkv`) | **Y** | **Y** | Full codec list (H.264 and H.265 included); no lacing; rotation, colour and pixel shape information kept; the codec delay is honoured |
-| MP4 | **Y** | **Y** | H.264, H.265, AV1 or VP9 video + AAC or Opus audio (copied); plain and fragmented (`-movflags frag_keyframe`); rotation, colour and pixel shape information kept; files over 4 GB; skipped tracks reported |
+| Matroska (`.mkv`) | **Y** | **Y** | Full codec list (H.264 and H.265 included), FLAC, MP3 and MP2; reads PCM; no lacing; rotation, colour and pixel shape information kept; the codec delay is honoured |
+| MP4 | **Y** | **Y** | H.264, H.265, AV1 or VP9 video + AAC, Opus or FLAC audio; reads MP3 and MP2; plain and fragmented (`-movflags frag_keyframe`); rotation, colour and pixel shape information kept; files over 4 GB; skipped tracks reported |
 | MPEG-TS | **Y** | — | Single-program H.264 or H.265 (`stream_type 0x1B` or `0x24`) only; no audio yet |
 | IVF | **Y** | — | VP9 (`demux::ivf`); library and examples only |
-| WAV | **Y** | **Y** | PCM, float, EXTENSIBLE, RF64; library and examples only |
+| WAV | **Y** | **Y** | PCM, float, EXTENSIBLE, RF64 |
+| FLAC (`.flac`) | **Y** | **Y** | Length and MD5 filled in |
+| MP3 (`.mp3`) | **Y** | **Y** | Reads MP3 and MP2, writes copied MP3 with a LAME tag |
+| ADTS (`.aac`) | **Y** | **Y** | AAC-LC, copied; cannot state the encoder delay |
 | YUV4MPEG2 (`.y4m`) | — | **Y** | 8-bit 4:2:0 |
 
 | Codec | Decode | Encode | Notes |
 |---|---|---|---|
-| H.264 | **Y** (Rust) | P | 8-bit 4:2:0 CABAC and CAVLC I/P/B subset with weighted P prediction, implicit B weights, direct prediction and I_PCM raw blocks; still missing interlaced video, explicit B weights, long-term references and lossless (`-qp 0`) video; muxes into MKV/MP4, not WebM |
+| H.264 | **Y** (Rust) | **Y** (Rust) | 8-bit 4:2:0 CABAC and CAVLC I/P/B subset with weighted P prediction, implicit B weights, direct prediction and I_PCM raw blocks; still missing interlaced video, explicit B weights, long-term references and lossless (`-qp 0`) video; muxes into MKV/MP4, not WebM |
 | H.265 | **Y** (Rust) | P | Main profile: I, P and B pictures in 8-bit 4:2:0; reading, probing and copying work in Annex B, MP4, MKV and MPEG-TS; other bit depths and chroma formats come next |
-| AV1 | P | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour and pixel shape information are kept |
+| AV1 | **Y** (Rust) | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour and pixel shape information are kept |
 | VP9 | **Y** (Rust) | P | Profile 0; copied in WebM, MKV and MP4 |
 | VP8 | P | P | WebM target |
 | AAC | **Y** (Rust) | P | AAC-LC; `liteenc` copies it between MP4 and MKV |

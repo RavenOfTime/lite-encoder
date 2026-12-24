@@ -7,6 +7,9 @@
 
 use std::path::Path;
 
+use crate::codec::aac::adts::AdtsHeader;
+use crate::codec::mp3::FrameHeader;
+use crate::demux::id3v2_length;
 use crate::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +22,14 @@ pub enum Container {
     MpegTs,
     /// YUV4MPEG2: raw pictures behind a one-line text header. Write only.
     Y4m,
+    /// Uncompressed sound, in RIFF or RF64.
+    Wav,
+    /// FLAC's own file format.
+    Flac,
+    /// MPEG audio frames without a container: MP3, and MP2 for reading.
+    Mp3,
+    /// AAC frames, each behind an ADTS header.
+    Adts,
 }
 
 impl Container {
@@ -30,6 +41,10 @@ impl Container {
         Container::Mp4,
         Container::MpegTs,
         Container::Y4m,
+        Container::Wav,
+        Container::Flac,
+        Container::Mp3,
+        Container::Adts,
     ];
 
     /// The CLI's name for this container, as accepted by `liteenc -f`.
@@ -41,7 +56,19 @@ impl Container {
             Container::Mp4 => "mp4",
             Container::MpegTs => "mpegts",
             Container::Y4m => "y4m",
+            Container::Wav => "wav",
+            Container::Flac => "flac",
+            Container::Mp3 => "mp3",
+            Container::Adts => "adts",
         }
+    }
+
+    /// Whether a file of this kind holds one sound track and nothing else.
+    pub fn is_sound_only(self) -> bool {
+        matches!(
+            self,
+            Container::Wav | Container::Flac | Container::Mp3 | Container::Adts
+        )
     }
 
     /// Parse a `-f` format name, accepting the file extensions as aliases so
@@ -107,7 +134,28 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
     if starts_with_annexb_code(data) {
         return Some(Container::AnnexB);
     }
-    None
+    // An ID3v2 tag may stand in front of any of these.
+    sniff_sound(&data[id3v2_length(data)..])
+}
+
+fn sniff_sound(data: &[u8]) -> Option<Container> {
+    let is_riff = [&b"RIFF"[..], b"RF64", b"BW64"].iter().any(|id| data.starts_with(id));
+    if is_riff && data.get(8..12) == Some(b"WAVE") {
+        return Some(Container::Wav);
+    }
+    if data.starts_with(b"fLaC") {
+        return Some(Container::Flac);
+    }
+    // Both start with a sync word that other data may start with too, so
+    // there have to be two frames, one right after the other.
+    let is_adts = |data: &[u8]| data.get(1).is_some_and(|byte| byte & 0x06 == 0);
+    if let Some(header) = AdtsHeader::parse(data).ok().filter(|_| is_adts(data)) {
+        let next = data.get(header.frame_length..)?;
+        return (is_adts(next) && AdtsHeader::parse(next).is_ok()).then_some(Container::Adts);
+    }
+    let header = FrameHeader::parse(data)?;
+    let next = FrameHeader::parse(data.get(header.frame_length()?..)?)?;
+    header.same_stream(&next).then_some(Container::Mp3)
 }
 
 /// MPEG-TS packets are a fixed 188 bytes, each starting with sync byte 0x47.
@@ -140,10 +188,14 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
             Some(Container::AnnexB)
         }
         "webm" => Some(Container::WebM),
-        "mkv" => Some(Container::Matroska),
-        "mp4" | "m4v" | "mov" => Some(Container::Mp4),
+        "mkv" | "mka" => Some(Container::Matroska),
+        "mp4" | "m4v" | "m4a" | "mov" => Some(Container::Mp4),
         "ts" | "m2ts" => Some(Container::MpegTs),
         "y4m" => Some(Container::Y4m),
+        "wav" => Some(Container::Wav),
+        "flac" => Some(Container::Flac),
+        "mp3" | "mp2" | "mp1" | "mpga" => Some(Container::Mp3),
+        "aac" | "adts" => Some(Container::Adts),
         _ => None,
     }
 }
@@ -196,6 +248,40 @@ mod tests {
             Some(Container::Y4m)
         );
         assert_eq!(Container::from_name("y4m"), Some(Container::Y4m));
+    }
+
+    #[test]
+    fn sniffs_bare_sound_files_by_their_first_bytes() {
+        for (data, container) in [
+            (&include_bytes!("../tests/fixtures/wav-f32-mono.wav")[..], Container::Wav),
+            (include_bytes!("../tests/fixtures/flac-s24-51.flac"), Container::Flac),
+            (include_bytes!("../tests/fixtures/mp3-stereo-44k.mp3"), Container::Mp3),
+            (include_bytes!("../tests/fixtures/mp2-stereo-48k.mp2"), Container::Mp3),
+            (include_bytes!("../tests/fixtures/aac-stereo-48k.aac"), Container::Adts),
+        ] {
+            assert_eq!(probe(data, None).unwrap(), container);
+            // A tag in front changes nothing.
+            let tagged = [b"ID3\x04\x00\x00\x00\x00\x00\x02ab", data].concat();
+            assert_eq!(probe(&tagged, None).unwrap(), container);
+            // Not enough to tell, but for the ones with a proper signature.
+            let known = matches!(container, Container::Wav | Container::Flac);
+            assert_eq!(probe(&data[..20], None).is_ok(), known);
+        }
+    }
+
+    #[test]
+    fn sound_extensions_are_known() {
+        for (name, container) in [
+            ("a.wav", Container::Wav),
+            ("a.FLAC", Container::Flac),
+            ("a.mp3", Container::Mp3),
+            ("a.mp2", Container::Mp3),
+            ("a.aac", Container::Adts),
+            ("a.mka", Container::Matroska),
+            ("a.m4a", Container::Mp4),
+        ] {
+            assert_eq!(container_from_path(Path::new(name)), Some(container), "{name}");
+        }
     }
 
     #[test]

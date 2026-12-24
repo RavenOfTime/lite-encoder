@@ -5,24 +5,37 @@
 //! (our muxers never know the final size up front, so the reader has to
 //! accept that shape too). ffmpeg writes a packet into a `BlockGroup` when it
 //! has something to add to it, such as a `BlockDuration`, so ignoring those
-//! loses real packets. Laced blocks and non-default `TimestampScale` are out of
+//! loses real packets. Tracks whose CodecID is not known here are reported through
+//! [`Demuxer::skipped`]. Laced blocks and non-default `TimestampScale` are out of
 //! scope — the whole file is parsed into memory rather than streamed, which
 //! matches the "cheap remux" scope this reader exists for.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::audio::format::SampleFormat;
+use crate::audio::{frames_to_time, PacketCounter};
 use crate::media::time::{from_webm_ticks, WEBM_TIMESTAMP_SCALE_NS};
 use crate::media::{
     Codec, Colour, Display, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
 };
 use crate::mux::ebml::id;
+use crate::mux::matroska::DISCARD_PADDING;
+use crate::mux::mp4::opus::{self, OpusConfig};
 use crate::Error;
 
-use super::{avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, Demuxer};
+use super::{
+    avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, no_usable_track, Audible,
+    Demuxer, SkippedKind, SkippedTrack,
+};
+
+/// Bits in an uncompressed sample. A child of `Audio`.
+const BIT_DEPTH: u32 = 0x6264;
 
 pub struct MkvDemuxer {
     tracks: Vec<Track>,
+    skipped: Vec<SkippedTrack>,
+    audible: HashMap<TrackId, Audible>,
     packets: std::vec::IntoIter<Packet>,
 }
 
@@ -30,7 +43,16 @@ struct RawPacket {
     track: u32,
     ticks: i64,
     keyframe: bool,
+    /// Nanoseconds of padding at the end of what the block decodes to.
+    discard_ns: i64,
     data: bytes::Bytes,
+}
+
+/// What a `TrackEntry` describes.
+enum Entry {
+    /// A track, and its `CodecDelay` in nanoseconds.
+    Usable(Track, u64),
+    Skipped(SkippedTrack),
 }
 
 impl MkvDemuxer {
@@ -68,8 +90,7 @@ impl MkvDemuxer {
             return Err(Error::Demux("Segment size overruns the file".into()));
         }
 
-        let mut tracks = Vec::new();
-        let mut delays: HashMap<u32, i64> = HashMap::new();
+        let mut entries = Vec::new();
         let mut scale_ns = WEBM_TIMESTAMP_SCALE_NS;
         let mut raw_packets = Vec::new();
 
@@ -78,11 +99,7 @@ impl MkvDemuxer {
             let (eid, body, next) = read_child(data, pos, seg_end, "Segment")?;
             match eid {
                 id::INFO => scale_ns = read_timestamp_scale(body)?,
-                id::TRACKS => {
-                    let (read, track_delays) = read_tracks(body)?;
-                    tracks = read;
-                    delays = track_delays;
-                }
+                id::TRACKS => entries = read_tracks(body)?,
                 id::CLUSTER => read_cluster(&source, body, scale_ns, &mut raw_packets)?,
                 // Cues, Attachments, Tags, Chapters, SeekHead: not needed to
                 // recover packets, so skipped rather than rejected.
@@ -91,16 +108,35 @@ impl MkvDemuxer {
             pos = next;
         }
 
-        if tracks.is_empty() {
+        if entries.is_empty() {
             return Err(Error::Demux("no Tracks element found".into()));
         }
+        let mut tracks = Vec::new();
+        let mut skipped = Vec::new();
+        // In ticks for the packets, and exact for the samples.
+        let mut delay_ticks: HashMap<u32, i64> = HashMap::new();
+        let mut delays: HashMap<u32, u64> = HashMap::new();
+        for entry in entries {
+            match entry {
+                Entry::Usable(track, delay) => {
+                    delay_ticks.insert(track.id.0, codec_delay_to_ticks(delay)?);
+                    delays.insert(track.id.0, delay);
+                    tracks.push(track);
+                }
+                Entry::Skipped(track) => skipped.push(track),
+            }
+        }
+        if tracks.is_empty() {
+            return Err(no_usable_track(&skipped));
+        }
+        raw_packets.retain(|raw| !skipped.iter().any(|track| track.id == raw.track));
         // File order is decode order: packets travel as stored, and their
         // `pts` values may go up and down. Each track's delay is taken off
         // its packets now, once every Tracks element (wherever it sits) has
         // been read, and time below zero moves every track up together.
         let mut delayed = Vec::with_capacity(raw_packets.len());
         for raw in raw_packets {
-            let delay = delays.get(&raw.track).copied().unwrap_or(0);
+            let delay = delay_ticks.get(&raw.track).copied().unwrap_or(0);
             let ticks = raw
                 .ticks
                 .checked_sub(delay)
@@ -116,7 +152,10 @@ impl MkvDemuxer {
             0
         };
         let mut packets = Vec::with_capacity(delayed.len());
+        // Padding only counts at the end, so the last block has the last say.
+        let mut discards = HashMap::new();
         for raw in delayed {
+            discards.insert(raw.track, raw.discard_ns);
             let ticks = raw
                 .ticks
                 .checked_add(shift)
@@ -130,10 +169,61 @@ impl MkvDemuxer {
         }
 
         Ok(MkvDemuxer {
+            audible: find_audible(&tracks, &delays, &discards, &packets),
             tracks,
+            skipped,
             packets: packets.into_iter(),
         })
     }
+}
+
+/// What each sound track's `CodecDelay` and its last `DiscardPadding` leave
+/// to be heard.
+fn find_audible(
+    tracks: &[Track],
+    delays: &HashMap<u32, u64>,
+    discards: &HashMap<u32, i64>,
+    packets: &[Packet],
+) -> HashMap<TrackId, Audible> {
+    let of_sound: HashMap<TrackId, &Track> = tracks
+        .iter()
+        .filter(|track| !track.codec.is_video())
+        .map(|track| (track.id, track))
+        .collect();
+    let mut counters: HashMap<TrackId, PacketCounter> = HashMap::new();
+    for packet in packets {
+        let Some(track) = of_sound.get(&packet.track) else {
+            continue;
+        };
+        counters
+            .entry(packet.track)
+            .and_modify(|counter| counter.add(track, packet))
+            .or_insert_with(|| PacketCounter::new(track, packet));
+    }
+    counters
+        .into_iter()
+        .map(|(id, counter)| {
+            let clock = counter.clock();
+            let mut delay = Duration::from_nanos(delays.get(&id.0).copied().unwrap_or(0));
+            // Files from before Matroska had `CodecDelay` say it in the
+            // Opus header only.
+            if let (Codec::Opus, true) = (of_sound[&id].codec, delay.is_zero()) {
+                let head = OpusConfig::from_head(&of_sound[&id].extra_data);
+                let pre_skip = head.map_or(0, |head| u64::from(head.pre_skip));
+                delay = frames_to_time(pre_skip, opus::RATE);
+            }
+            let from = if delay.is_zero() {
+                Duration::ZERO
+            } else {
+                clock.time(0).saturating_add(delay)
+            };
+            let discard = discards.get(&id.0).copied().unwrap_or(0);
+            let to = u64::try_from(discard).ok().filter(|&discard| discard > 0).map(|discard| {
+                clock.time(clock.count()).saturating_sub(Duration::from_nanos(discard))
+            });
+            (id, Audible { from, to })
+        })
+        .collect()
 }
 
 impl Demuxer for MkvDemuxer {
@@ -143,6 +233,14 @@ impl Demuxer for MkvDemuxer {
 
     fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
         Ok(self.packets.next())
+    }
+
+    fn skipped(&self) -> &[SkippedTrack] {
+        &self.skipped
+    }
+
+    fn audible(&self, track: TrackId) -> Audible {
+        self.audible.get(&track).copied().unwrap_or(Audible::ALL)
     }
 }
 
@@ -158,28 +256,25 @@ fn read_timestamp_scale(info: &[u8]) -> Result<u64, Error> {
     Ok(WEBM_TIMESTAMP_SCALE_NS)
 }
 
-fn read_tracks(tracks_body: &[u8]) -> Result<(Vec<Track>, HashMap<u32, i64>), Error> {
+fn read_tracks(tracks_body: &[u8]) -> Result<Vec<Entry>, Error> {
     let mut out = Vec::new();
-    let mut delays = HashMap::new();
     let mut pos = 0;
     while pos < tracks_body.len() {
         let (eid, body, next) = read_child(tracks_body, pos, tracks_body.len(), "Tracks")?;
         if eid == id::TRACK_ENTRY {
-            let (track, delay) = read_track_entry(body)?;
-            delays.insert(track.id.0, delay);
-            out.push(track);
+            out.push(read_track_entry(body)?);
         }
         pos = next;
     }
-    Ok((out, delays))
+    Ok(out)
 }
 
-fn read_track_entry(entry: &[u8]) -> Result<(Track, i64), Error> {
+fn read_track_entry(entry: &[u8]) -> Result<Entry, Error> {
     let mut number: Option<u32> = None;
     let mut codec_id: Option<String> = None;
     let mut extra_data = Vec::new();
     let mut video: Option<(u32, u32, Display, Option<PixelAspect>)> = None;
-    let mut audio: Option<(u32, u8)> = None;
+    let mut audio: Option<Audio> = None;
     let mut codec_delay: Option<u64> = None;
 
     let mut pos = 0;
@@ -206,8 +301,19 @@ fn read_track_entry(entry: &[u8]) -> Result<(Track, i64), Error> {
 
     let number = number.ok_or_else(|| Error::Demux("TrackEntry missing TrackNumber".into()))?;
     let codec_id = codec_id.ok_or_else(|| Error::Demux("TrackEntry missing CodecID".into()))?;
-    let codec = codec_from_matroska_id(&codec_id)?;
-    let delay = codec_delay_to_ticks(codec_delay.unwrap_or(0))?;
+    let bit_depth = audio.as_ref().and_then(|audio| audio.bit_depth);
+    let Some(codec) = codec_from_matroska_id(&codec_id, bit_depth) else {
+        let kind = match (&video, &audio) {
+            (Some(_), _) => SkippedKind::Video,
+            (None, Some(_)) => SkippedKind::Audio,
+            (None, None) => SkippedKind::Other,
+        };
+        return Ok(Entry::Skipped(SkippedTrack {
+            id: number,
+            kind,
+            format: codec_id,
+        }));
+    };
 
     let kind = if let Some((width, height, mut display, stated_aspect)) = video {
         if let Some(pixel_aspect) = stated_aspect {
@@ -227,10 +333,10 @@ fn read_track_entry(entry: &[u8]) -> Result<(Track, i64), Error> {
             height,
             display,
         }
-    } else if let Some((sample_rate, channels)) = audio {
+    } else if let Some(audio) = audio {
         TrackKind::Audio {
-            sample_rate,
-            channels,
+            sample_rate: audio.sample_rate,
+            channels: audio.channels,
         }
     } else {
         return Err(Error::Demux(format!(
@@ -238,15 +344,13 @@ fn read_track_entry(entry: &[u8]) -> Result<(Track, i64), Error> {
         )));
     };
 
-    Ok((
-        Track {
-            id: TrackId(number),
-            codec,
-            kind,
-            extra_data,
-        },
-        delay,
-    ))
+    let track = Track {
+        id: TrackId(number),
+        codec,
+        kind,
+        extra_data,
+    };
+    Ok(Entry::Usable(track, codec_delay.unwrap_or(0)))
 }
 
 fn read_video(body: &[u8]) -> Result<(u32, u32, Display, Option<PixelAspect>), Error> {
@@ -351,21 +455,33 @@ fn read_projection(body: &[u8]) -> Result<Rotation, Error> {
     })
 }
 
-fn read_audio(body: &[u8]) -> Result<(u32, u8), Error> {
+struct Audio {
+    sample_rate: u32,
+    channels: u8,
+    bit_depth: Option<u64>,
+}
+
+fn read_audio(body: &[u8]) -> Result<Audio, Error> {
     let mut sample_rate = None;
     let mut channels = None;
+    let mut bit_depth = None;
     let mut pos = 0;
     while pos < body.len() {
         let (eid, child, next) = read_child(body, pos, body.len(), "Audio")?;
         match eid {
             id::SAMPLING_FREQUENCY => sample_rate = Some(read_float(child)? as u32),
             id::CHANNELS => channels = Some(read_uint(child) as u8),
+            BIT_DEPTH => bit_depth = Some(read_uint(child)),
             _ => {}
         }
         pos = next;
     }
     match (sample_rate, channels) {
-        (Some(r), Some(c)) => Ok((r, c)),
+        (Some(sample_rate), Some(channels)) => Ok(Audio {
+            sample_rate,
+            channels,
+            bit_depth,
+        }),
         _ => Err(Error::Demux(
             "Audio element missing sample rate or channels".into(),
         )),
@@ -418,6 +534,7 @@ fn read_simple_block(
         track,
         ticks,
         keyframe: flags & 0x80 != 0,
+        discard_ns: 0,
         data: source.slice_ref(data),
     })
 }
@@ -431,6 +548,7 @@ fn read_block_group(
 ) -> Result<RawPacket, Error> {
     let mut block: Option<&[u8]> = None;
     let mut has_reference = false;
+    let mut discard_ns = 0;
     let mut pos = 0;
     while pos < group.len() {
         let (eid, body, next) = read_child(group, pos, group.len(), "BlockGroup")?;
@@ -442,6 +560,7 @@ fn read_block_group(
                 block = Some(body);
             }
             id::REFERENCE_BLOCK => has_reference = true,
+            DISCARD_PADDING => discard_ns = read_int(body),
             // BlockDuration, ReferencePriority and codec state do not affect
             // packet bytes or timestamps here; PTS suffices for remux.
             _ => {}
@@ -454,6 +573,7 @@ fn read_block_group(
         track,
         ticks,
         keyframe: !has_reference,
+        discard_ns,
         data: source.slice_ref(data),
     })
 }
@@ -505,8 +625,10 @@ fn webm_ticks_to_duration(ticks: i64) -> Result<Duration, Error> {
     Ok(from_webm_ticks(ticks))
 }
 
-fn codec_from_matroska_id(codec_id: &str) -> Result<Codec, Error> {
-    Ok(match codec_id {
+/// The codec behind a CodecID, or `None` for one this crate does not know.
+/// For raw samples the ID leaves the width open, and `bit_depth` says it.
+fn codec_from_matroska_id(codec_id: &str, bit_depth: Option<u64>) -> Option<Codec> {
+    Some(match codec_id {
         "V_MPEG4/ISO/AVC" => Codec::H264,
         "V_MPEGH/ISO/HEVC" => Codec::H265,
         "V_AV1" => Codec::Av1,
@@ -515,7 +637,22 @@ fn codec_from_matroska_id(codec_id: &str) -> Result<Codec, Error> {
         "A_AAC" => Codec::Aac,
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
-        other => return Err(Error::Demux(format!("unsupported CodecID {other:?}"))),
+        "A_FLAC" => Codec::Flac,
+        "A_MPEG/L3" => Codec::Mp3,
+        "A_MPEG/L2" | "A_MPEG/L1" => Codec::Mp2,
+        "A_PCM/INT/LIT" => Codec::Pcm(match bit_depth? {
+            8 => SampleFormat::U8,
+            16 => SampleFormat::S16,
+            24 => SampleFormat::S24,
+            32 => SampleFormat::S32,
+            _ => return None,
+        }),
+        "A_PCM/FLOAT/IEEE" => Codec::Pcm(match bit_depth? {
+            32 => SampleFormat::F32,
+            64 => SampleFormat::F64,
+            _ => return None,
+        }),
+        _ => return None,
     })
 }
 
@@ -526,6 +663,14 @@ fn read_uint(body: &[u8]) -> u64 {
     body[start..]
         .iter()
         .fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+}
+
+/// A signed integer, whose first bit is its sign.
+fn read_int(body: &[u8]) -> i64 {
+    let unused = 64 - 8 * body.len().min(8) as u32;
+    // Shifting by all 64 bits, for an empty body, gives 0.
+    let top = read_uint(body).checked_shl(unused).unwrap_or(0) as i64;
+    top.checked_shr(unused).unwrap_or(0)
 }
 
 /// One child element at `pos`: `(id, body, offset just past it)`.
@@ -1232,5 +1377,174 @@ mod tests {
         let data_start = pkt.data.as_ptr() as usize;
         assert!(data_start >= start);
         assert!(data_start + pkt.data.len() <= end);
+    }
+    /// A file with one sound track of `codec_id`, whose `Audio` element and
+    /// `TrackEntry` get more children.
+    fn sound_mkv(
+        codec_id: &str,
+        audio_extra: &[u8],
+        entry_extra: &[u8],
+        cluster: &[u8],
+    ) -> Vec<u8> {
+        use crate::mux::ebml;
+        let mut out = Vec::new();
+        let mut header = Vec::new();
+        ebml::write_string(&mut header, id::DOC_TYPE, "matroska");
+        ebml::write_master(&mut out, id::EBML, &header);
+        let mut entry = Vec::new();
+        ebml::write_uint(&mut entry, id::TRACK_NUMBER, 1);
+        ebml::write_string(&mut entry, id::CODEC_ID, codec_id);
+        entry.extend_from_slice(entry_extra);
+        let mut audio = Vec::new();
+        ebml::write_float(&mut audio, id::SAMPLING_FREQUENCY, 48_000.0);
+        ebml::write_uint(&mut audio, id::CHANNELS, 2);
+        audio.extend_from_slice(audio_extra);
+        ebml::write_master(&mut entry, id::AUDIO, &audio);
+        let mut tracks = Vec::new();
+        ebml::write_master(&mut tracks, id::TRACK_ENTRY, &entry);
+        let mut segment = Vec::new();
+        ebml::write_master(&mut segment, id::TRACKS, &tracks);
+        ebml::write_master(&mut segment, id::CLUSTER, cluster);
+        ebml::write_master(&mut out, id::SEGMENT, &segment);
+        out
+    }
+
+    #[test]
+    fn sound_codecs_are_known_by_their_id_and_bit_depth() {
+        use crate::mux::ebml;
+        let codec = |codec_id: &str, bits: Option<u64>| {
+            let mut extra = Vec::new();
+            if let Some(bits) = bits {
+                ebml::write_uint(&mut extra, BIT_DEPTH, bits);
+            }
+            MkvDemuxer::new(&sound_mkv(codec_id, &extra, &[], &[]))
+                .map(|demuxer| demuxer.tracks()[0].codec)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(codec("A_FLAC", Some(16)), Ok(Codec::Flac));
+        assert_eq!(codec("A_MPEG/L3", None), Ok(Codec::Mp3));
+        assert_eq!(codec("A_MPEG/L2", None), Ok(Codec::Mp2));
+        let int = "A_PCM/INT/LIT";
+        assert_eq!(codec(int, Some(8)), Ok(Codec::Pcm(SampleFormat::U8)));
+        assert_eq!(codec(int, Some(16)), Ok(Codec::Pcm(SampleFormat::S16)));
+        assert_eq!(codec(int, Some(24)), Ok(Codec::Pcm(SampleFormat::S24)));
+        assert_eq!(codec(int, Some(32)), Ok(Codec::Pcm(SampleFormat::S32)));
+        let float = "A_PCM/FLOAT/IEEE";
+        assert_eq!(codec(float, Some(32)), Ok(Codec::Pcm(SampleFormat::F32)));
+        assert_eq!(codec(float, Some(64)), Ok(Codec::Pcm(SampleFormat::F64)));
+        for (codec_id, bits) in [
+            (int, Some(20)),
+            (int, None),
+            ("A_PCM/INT/BIG", Some(16)),
+            ("A_AC3", None),
+        ] {
+            let error = codec(codec_id, bits).unwrap_err();
+            let expected = format!("no usable track (found {codec_id} audio)");
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_track_of_an_unknown_codec_is_skipped_with_its_packets() {
+        use crate::mux::ebml;
+        // A subtitle track with a block at 0 that would shift the picture.
+        let mut entry = Vec::new();
+        ebml::write_uint(&mut entry, id::TRACK_NUMBER, 2);
+        ebml::write_string(&mut entry, id::CODEC_ID, "S_TEXT/UTF8");
+        let mut second = Vec::new();
+        ebml::write_master(&mut second, id::TRACK_ENTRY, &entry);
+
+        let mut cluster = simple_block(0, &[1, 2, 3]);
+        let mut subtitle = block_body(-100, 0x80, b"text");
+        subtitle[0] = 0x82;
+        ebml::write_bytes(&mut cluster, id::SIMPLE_BLOCK, &subtitle);
+        let plain = raw_mkv(&[], &[], &[], &cluster);
+        // Put the second entry behind the first one: Tracks and Segment are
+        // written again around it.
+        let find = |data: &[u8], id: &[u8]| data.windows(id.len()).position(|w| w == id).unwrap();
+        let tracks_at = find(&plain, &[0x16, 0x54, 0xAE, 0x6B]);
+        let (_, size, body) = read_element(&plain, tracks_at).unwrap();
+        let tracks_end = body + size.unwrap();
+        let mut tracks = Vec::new();
+        ebml::write_master(&mut tracks, id::TRACKS, &[&plain[body..tracks_end], &second].concat());
+        let segment_at = find(&plain, &[0x18, 0x53, 0x80, 0x67]);
+        let (.., segment_body) = read_element(&plain, segment_at).unwrap();
+        let mut out = plain[..segment_at].to_vec();
+        let segment = [&plain[segment_body..tracks_at], &tracks, &plain[tracks_end..]].concat();
+        ebml::write_master(&mut out, id::SEGMENT, &segment);
+
+        let mut demuxer = MkvDemuxer::new(&out).unwrap();
+        assert_eq!(demuxer.tracks().len(), 1);
+        let skipped = SkippedTrack {
+            id: 2,
+            kind: SkippedKind::Other,
+            format: "S_TEXT/UTF8".into(),
+        };
+        assert_eq!(demuxer.skipped(), [skipped]);
+        let packet = demuxer.read_packet().unwrap().unwrap();
+        assert_eq!(packet.pts, Duration::from_millis(100));
+        assert!(demuxer.read_packet().unwrap().is_none());
+    }
+
+    /// Ten Opus packets of 20 ms, the last with `DiscardPadding`.
+    fn opus_cluster(discard_ns: i64) -> Vec<u8> {
+        use crate::mux::ebml;
+        let mut cluster = Vec::new();
+        ebml::write_uint(&mut cluster, id::TIMESTAMP, 0);
+        for n in 0..10 {
+            let block = block_body(n * 20, 0x80, &[0xfc, 0]);
+            if n < 9 {
+                ebml::write_bytes(&mut cluster, id::SIMPLE_BLOCK, &block);
+                continue;
+            }
+            let mut group = Vec::new();
+            ebml::write_bytes(&mut group, id::BLOCK, &block);
+            ebml::write_bytes(&mut group, DISCARD_PADDING, &discard_ns.to_be_bytes());
+            ebml::write_master(&mut cluster, id::BLOCK_GROUP, &group);
+        }
+        cluster
+    }
+
+    #[test]
+    fn codec_delay_and_discard_padding_say_what_is_heard() {
+        // 312 samples of delay, and 648 of padding.
+        let delay = codec_delay_extra(6_500_000);
+        let bytes = sound_mkv("A_OPUS", &[], &delay, &opus_cluster(13_500_000));
+        let mut demuxer = MkvDemuxer::new(&bytes).unwrap();
+        let audible = demuxer.audible(TrackId(1));
+        let first = demuxer.read_packet().unwrap().unwrap().pts;
+        // The delay moved the packet to -7 ms and then up to 0.
+        assert_eq!(first, Duration::ZERO);
+        assert_eq!(audible.from, Duration::from_nanos(6_500_000));
+        assert_eq!(audible.to, Some(Duration::from_nanos(200_000_000 - 13_500_000)));
+        // Padding of the negative kind, at the start, is not known here.
+        let bytes = sound_mkv("A_OPUS", &[], &[], &opus_cluster(-1));
+        assert_eq!(MkvDemuxer::new(&bytes).unwrap().audible(TrackId(1)), Audible::ALL);
+    }
+
+    #[test]
+    fn the_opus_header_gives_the_delay_when_nothing_else_does() {
+        use crate::mux::ebml;
+        let mut head = b"OpusHead\x01\x02".to_vec();
+        head.extend_from_slice(&312u16.to_le_bytes());
+        head.extend_from_slice(&[0x80, 0xbb, 0, 0, 0, 0, 0]);
+        let mut private = Vec::new();
+        ebml::write_bytes(&mut private, id::CODEC_PRIVATE, &head);
+        let audible = |entry: &[u8]| {
+            let bytes = sound_mkv("A_OPUS", &[], entry, &opus_cluster(0));
+            MkvDemuxer::new(&bytes).unwrap().audible(TrackId(1))
+        };
+        assert_eq!(audible(&private).from, Duration::from_nanos(6_500_000));
+        assert_eq!(audible(&private).to, None);
+        private.extend(codec_delay_extra(2_000_000));
+        assert_eq!(audible(&private).from, Duration::from_nanos(2_000_000));
+    }
+
+    #[test]
+    fn signed_integers_take_their_sign_from_the_first_bit() {
+        assert_eq!(read_int(&[]), 0);
+        assert_eq!(read_int(&[0xff]), -1);
+        assert_eq!(read_int(&[0x00, 0xff]), 255);
+        assert_eq!(read_int(&[0x80, 0, 0, 0, 0, 0, 0, 0]), i64::MIN);
     }
 }
