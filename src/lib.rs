@@ -10,6 +10,7 @@
 
 pub mod codec;
 pub mod demux;
+pub mod filter;
 pub mod media;
 pub mod mux;
 pub mod probe;
