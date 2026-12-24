@@ -9,6 +9,8 @@
 //! clipping the index; that padding is dropped here and the index is clipped
 //! explicitly, which is what the spec actually says.
 //!
+//! openh264's licence is in `THIRD-PARTY-NOTICES.md`.
+//!
 //! Do not edit by hand.
 
 /// `alpha` thresholds, spec table 8-16, indexed by `indexA` (0..=51).

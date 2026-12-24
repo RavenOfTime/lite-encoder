@@ -178,38 +178,56 @@ pub fn decode_coefficients(
     d: &mut ArithDecoder<'_>,
     contexts: &mut ContextState,
     cat: BlockCat,
-    out: &mut [i32],
+    out: &mut [i16],
+) {
+    // One copy of the loops per way of picking contexts, so the choice is not
+    // made again for every coefficient.
+    match cat {
+        BlockCat::Luma8x8 => decode_block(d, contexts, BlockCat::Luma8x8, out),
+        BlockCat::ChromaDc => decode_block(d, contexts, BlockCat::ChromaDc, out),
+        _ => decode_block(d, contexts, cat, out),
+    }
+}
+
+#[inline(always)]
+fn decode_block(
+    d: &mut ArithDecoder<'_>,
+    contexts: &mut ContextState,
+    cat: BlockCat,
+    out: &mut [i16],
 ) {
     let max = cat.max_coeffs();
     debug_assert_eq!(out.len(), max);
     out.fill(0);
 
-    // Pass one: the significance map. `significant` is dense rather than a
-    // list of positions because pass two walks it backwards.
-    let mut significant = [false; 64];
-    let mut num_coeff = max;
-    let mut i = 0;
+    // Pass one: the significance map, as the list of non-zero positions.
+    //
+    // Neither pass checks for the end of the data: a damaged slice makes them
+    // read zeroes for at most one block, and the macroblock layer looks at
+    // [`ArithDecoder::overran`] after every macroblock.
+    let mut positions = [0u8; 64];
+    let mut count = 0usize;
     let sig_base = cat.significant_base();
     let last_base = cat.last_significant_base();
+    let mut ended = false;
     // Go through `sig_inc` and `last_inc`, the same lookups the context
     // tests check, so the tests cannot pass on a copy that never runs.
-    while i < num_coeff - 1 {
-        let sig = d.decode_decision(&mut contexts[sig_base + sig_inc(cat, i)]) == 1;
-        significant[i] = sig;
-        if sig && d.decode_decision(&mut contexts[last_base + last_inc(cat, i)]) == 1 {
-            num_coeff = i + 1;
-            break;
-        }
-        i += 1;
-        if d.overran() {
-            return;
+    for i in 0..max - 1 {
+        if d.decode_decision(&mut contexts[sig_base + sig_inc(cat, i)]) == 1 {
+            positions[count & 63] = i as u8;
+            count += 1;
+            if d.decode_decision(&mut contexts[last_base + last_inc(cat, i)]) == 1 {
+                ended = true;
+                break;
+            }
         }
     }
     // Falling out of the loop without a "last" flag means the final position
     // is non-zero by inference: had it been zero, the previous coefficient
     // would have been signalled as last.
-    if i == num_coeff - 1 {
-        significant[i] = true;
+    if !ended {
+        positions[count & 63] = (max - 1) as u8;
+        count += 1;
     }
 
     // Pass two: levels, in reverse scan order.
@@ -222,62 +240,42 @@ pub fn decode_coefficients(
     let mut num_eq1 = 0u32;
     let mut num_gt1 = 0u32;
     let base = cat.level_base();
-    let chroma_dc = cat == BlockCat::ChromaDc;
-    for pos in (0..num_coeff).rev() {
-        if !significant[pos] {
-            continue;
-        }
+    // Spec 9.3.3.1.3: chroma DC has one context fewer in this bank.
+    let most_gt1 = 4 - u32::from(cat == BlockCat::ChromaDc);
+    for &pos in positions[..count].iter().rev() {
+        let first_inc = if num_gt1 != 0 { 0 } else { 4.min(1 + num_eq1) };
 
-        let first_inc = if num_gt1 != 0 {
-            0
+        // Truncated unary: the first bin uses first_inc, every later bin the
+        // other context. Most levels are 0 or 1.
+        let magnitude = if d.decode_decision(&mut contexts[base + first_inc as usize]) == 0 {
+            num_eq1 += 1;
+            1
         } else {
-            4.min(1 + num_eq1) as usize
-        };
-        // Spec 9.3.3.1.3: chroma DC has one context fewer in this bank.
-        let rest_inc = 5 + (4 - usize::from(chroma_dc)).min(num_gt1 as usize);
-
-        // Inlined truncated unary: the first bin uses first_inc, every later
-        // bin uses rest_inc. Most levels are 0 or 1, so avoiding a closure
-        // call per bin matters more than the loop's brevity.
-        let prefix = if d.decode_decision(&mut contexts[base + first_inc]) == 0 {
-            0
-        } else {
+            let rest = &mut contexts[base + 5 + most_gt1.min(num_gt1) as usize];
+            num_gt1 += 1;
             let mut value = 1u32;
-            while value < 14 {
-                if d.decode_decision(&mut contexts[base + rest_inc]) == 0 {
-                    break;
-                }
+            while value < 14 && d.decode_decision(rest) == 1 {
                 value += 1;
             }
-            value
+            if value == 14 {
+                // The prefix saturated, so an Exp-Golomb suffix carries the
+                // rest.
+                value += d.decode_exp_golomb_bypass(0);
+            }
+            value as i32 + 1
         };
-        let magnitude = if prefix == 14 {
-            // The prefix saturated, so an Exp-Golomb suffix carries the rest.
-            14 + d.decode_exp_golomb_bypass(0)
-        } else {
-            prefix
-        } + 1;
-
-        if magnitude == 1 {
-            num_eq1 += 1;
-        } else {
-            num_gt1 += 1;
-        }
-
-        out[pos] = if d.decode_bypass() == 1 {
-            -(magnitude as i32)
-        } else {
-            magnitude as i32
-        };
-
-        if d.overran() {
-            return;
-        }
+        // All ones for a negative level: flips the bits and adds one.
+        let sign = -i32::from(d.decode_bypass());
+        let level = (magnitude ^ sign) - sign;
+        // Whatever the input, the binarisation bounds a level. One past 16
+        // bits is not allowed (8.5.12.1), so nothing valid is cut off.
+        debug_assert!(level.abs() < 1 << 20, "{cat:?} decoded level {level}");
+        out[usize::from(pos)] = level as i16;
     }
 }
 
 /// `ctxIdxInc` for `significant_coeff_flag` at scan position `i`.
-#[inline]
+#[inline(always)]
 fn sig_inc(cat: BlockCat, i: usize) -> usize {
     match cat {
         BlockCat::Luma8x8 => SIG_8X8[i] as usize,
@@ -290,7 +288,7 @@ fn sig_inc(cat: BlockCat, i: usize) -> usize {
 }
 
 /// `ctxIdxInc` for `last_significant_coeff_flag` at scan position `i`.
-#[inline]
+#[inline(always)]
 fn last_inc(cat: BlockCat, i: usize) -> usize {
     match cat {
         BlockCat::Luma8x8 => LAST_8X8[i] as usize,
@@ -479,10 +477,9 @@ mod tests {
                 let mut out = vec![0; cat.max_coeffs()];
                 decode_coefficients(&mut d, &mut contexts, cat, &mut out);
                 // Levels are bounded by the binarisation, not by the input: a
-                // wild value here would mean the Exp-Golomb escape ran away.
-                for &level in &out {
-                    assert!(level.abs() < 1 << 20, "{cat:?} decoded level {level}");
-                }
+                // wild value would mean the Exp-Golomb escape ran away. The
+                // decoder asserts that itself, before it stores 16 bits.
+                assert!(out.iter().any(|&level| level != 0), "{cat:?} decoded nothing");
             }
         }
     }

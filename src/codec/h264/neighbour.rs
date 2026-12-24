@@ -65,6 +65,9 @@ pub struct Neighbourhood {
     /// needs both and they can never disagree: a macroblock acquires a slice
     /// exactly when decoding of it begins.
     slice: Vec<Option<u32>>,
+    /// Column and row of every macroblock. Every neighbour query needs them,
+    /// and a table is much cheaper than a division.
+    position: Vec<(u16, u16)>,
 }
 
 impl Neighbourhood {
@@ -75,6 +78,9 @@ impl Neighbourhood {
             width,
             height,
             slice: vec![None; width * height],
+            position: (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x as u16, y as u16)))
+                .collect(),
         }
     }
 
@@ -128,18 +134,19 @@ impl Neighbourhood {
 
     /// Column of `addr`, spec `mbAddrX % PicWidthInMbs`.
     pub fn mb_x(&self, addr: MbAddr) -> usize {
-        addr % self.width
+        usize::from(self.position[addr].0)
     }
 
     /// Row of `addr`.
     pub fn mb_y(&self, addr: MbAddr) -> usize {
-        addr / self.width
+        usize::from(self.position[addr].1)
     }
 
     /// Spec 6.4.1: the luma sample coordinates of a macroblock's top-left
     /// corner within the picture.
     pub fn origin(&self, addr: MbAddr) -> (usize, usize) {
-        (self.mb_x(addr) * 16, self.mb_y(addr) * 16)
+        let (x, y) = self.position[addr];
+        (usize::from(x) * 16, usize::from(y) * 16)
     }
 
     /// Spec 6.4.11.1 `mbAddrA`: the macroblock to the left.
@@ -181,16 +188,18 @@ impl Neighbourhood {
     /// macroblock actually contains that sample, with the position rewritten
     /// into *its* coordinates.
     pub fn luma_location(&self, curr: MbAddr, x: i32, y: i32) -> Option<SampleRef> {
-        self.location(curr, x, y, 16)
+        self.location::<16>(curr, x, y)
     }
 
     /// Spec 6.4.12 for chroma. 4:2:0 only, so the macroblock is 8x8 chroma
     /// samples and the table is otherwise identical.
     pub fn chroma_location(&self, curr: MbAddr, x: i32, y: i32) -> Option<SampleRef> {
-        self.location(curr, x, y, 8)
+        self.location::<8>(curr, x, y)
     }
 
-    fn location(&self, curr: MbAddr, x: i32, y: i32, size: i32) -> Option<SampleRef> {
+    #[inline(always)]
+    fn location<const SIZE: usize>(&self, curr: MbAddr, x: i32, y: i32) -> Option<SampleRef> {
+        let size = SIZE as i32;
         let mb = match (x < 0, x >= size, y < 0, y >= size) {
             // Below the macroblock, or right of it on the same rows: those
             // samples are not yet decoded, whichever macroblock holds them.
@@ -205,8 +214,8 @@ impl Neighbourhood {
             mb,
             // Wraps a one-macroblock overshoot in either direction back into
             // range; the match above has already rejected anything further.
-            x: (x + size) as usize % size as usize,
-            y: (y + size) as usize % size as usize,
+            x: (x + size) as usize % SIZE,
+            y: (y + size) as usize % SIZE,
         })
     }
 

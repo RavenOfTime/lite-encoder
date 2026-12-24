@@ -24,7 +24,7 @@
 //! spec's structure closely enough to audit, and optimise once real streams
 //! decode correctly.
 
-use super::inter::WeightTable;
+use super::inter::{Weight, WeightTable};
 use super::intra::{self, Intra16x16Mode, IntraChromaMode, IntraNxNMode, Neighbours};
 use super::mb::{self, MbType};
 use super::neighbour::{luma_4x4_index, luma_4x4_origin, luma_8x8_origin, MbAddr};
@@ -286,16 +286,16 @@ pub struct ReconParams {
 #[derive(Debug, Clone)]
 pub struct Residual {
     /// The `I_16x16` luma DC block, in scan order.
-    pub luma_dc: [i32; 16],
+    pub luma_dc: [i16; 16],
     /// Per 4x4 luma block, in scan order. For `I_16x16` these are AC only and
     /// position 0 is unused.
-    pub luma: [[i32; 16]; 16],
+    pub luma: [[i16; 16]; 16],
     /// Per 8x8 luma block, when `transform_size_8x8_flag` is set.
-    pub luma_8x8: [[i32; 64]; 4],
+    pub luma_8x8: [[i16; 64]; 4],
     /// Per component, the four chroma DC coefficients.
-    pub chroma_dc: [[i32; 4]; 2],
+    pub chroma_dc: [[i16; 4]; 2],
     /// Per component, per 4x4 chroma block: AC coefficients only.
-    pub chroma: [[[i32; 16]; 4]; 2],
+    pub chroma: [[[i16; 16]; 4]; 2],
 }
 
 impl Default for Residual {
@@ -323,31 +323,13 @@ pub fn reconstruct(
     residual: &Residual,
     params: &ReconParams,
 ) -> Result<(), Error> {
-    // The luma and chroma predictions cover the same motion rectangles, so
-    // the grid is merged once for the whole macroblock.
-    let inter_rects = (!info.is_intra()).then(|| {
-        let grid = motion_grid(info);
-        merge_motion(&grid)
-    });
     if info.is_intra() {
         predict_intra_luma(picture, state, addr, info, residual, params)?;
     } else {
-        let (rects, count) = inter_rects.as_ref().expect("inter macroblock");
-        predict_inter(
-            picture,
-            refs,
-            state,
-            addr,
-            &rects[..*count],
-            &params.weights,
-        )?;
+        predict_inter(picture, refs, state, addr, info, &params.weights)?;
         add_luma_residual(picture, state, addr, info, residual, params);
     }
-    let rects = inter_rects
-        .as_ref()
-        .map_or(&[][..], |(rects, count)| &rects[..*count]);
-    reconstruct_chroma(picture, state, refs, addr, info, rects, residual, params)?;
-    Ok(())
+    reconstruct_chroma(picture, state, addr, info, residual, params)
 }
 
 /// Writes an `I_PCM` macroblock's raw samples into the picture.
@@ -494,7 +476,7 @@ fn add_intra_16x16_residual(
 
     // The DC stage runs once for the whole macroblock; its outputs become
     // position 0 of each 4x4 block.
-    let mut dc = [0i32; 16];
+    let mut dc = [0i16; 16];
     if info.cbf_luma_dc {
         for (scan, &level) in residual.luma_dc.iter().enumerate() {
             dc[ZIGZAG_4X4[scan]] = level;
@@ -511,7 +493,7 @@ fn add_intra_16x16_residual(
         let mut block = if coded {
             dezigzag_4x4(&residual.luma[blk as usize])
         } else {
-            [0i32; 16]
+            [0i16; 16]
         };
         if coded {
             transform::dequant_4x4(&mut block, info.qp, weights, true);
@@ -572,6 +554,36 @@ struct MotionRect {
     motion: BlockMotion,
 }
 
+/// The rectangles of equal motion that make up an inter macroblock, and how
+/// many there are.
+fn motion_rects(info: &MbInfo) -> ([MotionRect; 16], usize) {
+    // Most macroblocks move as one piece, which is quicker to see than to
+    // find by merging blocks.
+    if info.moves_as_one() {
+        let whole = MotionRect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+            motion: block_motion(info, 0),
+        };
+        return ([whole; 16], 1);
+    }
+    merge_motion(&motion_grid(info))
+}
+
+/// The motion of one 4x4 block.
+fn block_motion(info: &MbInfo, blk: u8) -> BlockMotion {
+    let mv = |list: usize| {
+        let [x, y] = info.mv[list][usize::from(blk)];
+        (x, y)
+    };
+    BlockMotion {
+        ref_idx: [0, 1].map(|list| info.ref_idx_of_block(list, blk)),
+        mv: [mv(0), mv(1)],
+    }
+}
+
 /// The 4x4 motion grid of an inter macroblock, in raster block order.
 fn motion_grid(info: &MbInfo) -> [BlockMotion; 16] {
     let mut grid = [BlockMotion {
@@ -580,17 +592,7 @@ fn motion_grid(info: &MbInfo) -> [BlockMotion; 16] {
     }; 16];
     for ry in 0..4 {
         for rx in 0..4 {
-            let blk = luma_4x4_index(rx * 4, ry * 4);
-            grid[ry * 4 + rx] = BlockMotion {
-                ref_idx: [
-                    info.ref_idx_of_block(0, blk),
-                    info.ref_idx_of_block(1, blk),
-                ],
-                mv: [
-                    (info.mv[0][blk as usize][0], info.mv[0][blk as usize][1]),
-                    (info.mv[1][blk as usize][0], info.mv[1][blk as usize][1]),
-                ],
-            };
+            grid[ry * 4 + rx] = block_motion(info, luma_4x4_index(rx * 4, ry * 4));
         }
     }
     grid
@@ -661,68 +663,145 @@ fn merge_motion(grid: &[BlockMotion; 16]) -> ([MotionRect; 16], usize) {
     (rects, count)
 }
 
+/// Predicts an inter macroblock in all three planes.
 fn predict_inter(
     picture: &mut Picture,
     refs: [&[&Picture]; 2],
     state: &PictureState,
     addr: MbAddr,
-    rects: &[MotionRect],
+    info: &MbInfo,
     weights: &PredictionWeights,
 ) -> Result<(), Error> {
-    let (mb_x, mb_y) = state.neighbours.origin(addr);
-
-    for rect in rects {
-        let motion = rect.motion;
-        let (bw, bh) = (rect.width, rect.height);
-        let first = motion.first_list(addr)?;
-        let predict = |list: usize, out: &mut [u8]| -> Result<(), Error> {
-            let ref_idx = motion.ref_idx[list];
-            let reference = refs[list]
-                .get(ref_idx.max(0) as usize)
-                .copied()
-                .ok_or_else(|| {
-                    Error::Decode(format!(
-                        "macroblock {addr} references picture {ref_idx}, which is not in the buffer"
-                    ))
-                })?;
-            super::inter::predict_luma(
-                &reference.luma(),
-                (mb_x + rect.x) as i32,
-                (mb_y + rect.y) as i32,
-                (i32::from(motion.mv[list].0), i32::from(motion.mv[list].1)),
-                bw,
-                bh,
-                out,
-            );
-            Ok(())
-        };
-        let mut pred = [0u8; 256];
-        predict(first, &mut pred[..bw * bh])?;
-        if motion.uses_both() {
-            let mut other = [0u8; 256];
-            predict(1, &mut other[..bw * bh])?;
-            match weights {
-                PredictionWeights::Implicit(table) => {
-                    let (w0, w1) =
-                        table.pair(motion.ref_idx[0], motion.ref_idx[1]).ok_or_else(|| {
-                            Error::Decode(format!(
-                                "macroblock {addr} has no implicit weights for references ({}, {})",
-                                motion.ref_idx[0], motion.ref_idx[1]
-                            ))
-                        })?;
-                    super::inter::implicit_average(&mut pred[..bw * bh], &other[..bw * bh], w0, w1);
-                }
-                _ => super::inter::average(&mut pred[..bw * bh], &other[..bw * bh]),
-            }
-        } else if let PredictionWeights::Explicit(table) = weights {
-            if let Some(weight) = table.luma(motion.ref_idx[first]) {
-                // Only P slices carry explicit weights, so this is list 0.
-                super::inter::apply_weight(&mut pred[..bw * bh], weight);
-            }
+    let origin = state.neighbours.origin(addr);
+    let (rects, count) = motion_rects(info);
+    for rect in &rects[..count] {
+        let inputs = PredictionInputs::new(refs, addr, &rect.motion, weights)?;
+        // The width picks the code, so that every loop over a row knows its
+        // length. Chroma uses the same rectangles at half position and size:
+        // each 4x4 luma block's vector moves its own 2x2 chroma block, spec
+        // 8.4.1.4.
+        match rect.width {
+            16 => predict_rect::<16, 8>(picture, origin, rect, &inputs),
+            12 => predict_rect::<12, 6>(picture, origin, rect, &inputs),
+            8 => predict_rect::<8, 4>(picture, origin, rect, &inputs),
+            _ => predict_rect::<4, 2>(picture, origin, rect, &inputs),
         }
-        blit(picture, 0, mb_x + rect.x, mb_y + rect.y, bw, bh, &pred);
     }
     Ok(())
+}
+
+/// A picture to predict from, and the vector into it.
+type Source<'a> = (&'a Picture, (i32, i32));
+
+/// What a rectangle is predicted from, looked up once for all three planes.
+struct PredictionInputs<'a> {
+    first: Source<'a>,
+    /// The second prediction, and the weights of both unless they are plainly
+    /// averaged.
+    second: Option<(Source<'a>, Option<(i32, i32)>)>,
+    /// Explicit weights per plane, for a single prediction.
+    explicit: [Option<Weight>; 3],
+}
+
+impl<'a> PredictionInputs<'a> {
+    fn new(
+        refs: [&[&'a Picture]; 2],
+        addr: MbAddr,
+        motion: &BlockMotion,
+        weights: &PredictionWeights,
+    ) -> Result<Self, Error> {
+        let first = motion.first_list(addr)?;
+        let source = |list: usize| -> Result<Source<'a>, Error> {
+            let ref_idx = motion.ref_idx[list];
+            let reference = refs[list].get(ref_idx.max(0) as usize).copied().ok_or_else(|| {
+                Error::Decode(format!(
+                    "macroblock {addr} references picture {ref_idx}, which is not in the buffer"
+                ))
+            })?;
+            let (x, y) = motion.mv[list];
+            Ok((reference, (i32::from(x), i32::from(y))))
+        };
+        let mut inputs = Self {
+            first: source(first)?,
+            second: None,
+            explicit: [None; 3],
+        };
+        if motion.uses_both() {
+            let pair = match weights {
+                PredictionWeights::Implicit(table) => {
+                    let [l0, l1] = motion.ref_idx;
+                    let pair = table.pair(l0, l1).ok_or_else(|| {
+                        Error::Decode(format!(
+                            "macroblock {addr} has no implicit weights for references ({l0}, {l1})"
+                        ))
+                    })?;
+                    // Even weights are the plain average.
+                    (pair != (32, 32)).then_some(pair)
+                }
+                _ => None,
+            };
+            inputs.second = Some((source(1)?, pair));
+        } else if let PredictionWeights::Explicit(table) = weights {
+            // Only P slices carry explicit weights, so this is list 0.
+            let ref_idx = motion.ref_idx[first];
+            inputs.explicit =
+                [table.luma(ref_idx), table.chroma(ref_idx, 0), table.chroma(ref_idx, 1)];
+        }
+        Ok(inputs)
+    }
+
+    /// Predicts one block of plane `plane` into the picture. `predict` does
+    /// one motion-compensated prediction.
+    #[inline(always)]
+    fn block<const W: usize>(
+        &self,
+        picture: &mut Picture,
+        plane: usize,
+        (x, y): (usize, usize),
+        height: usize,
+        predict: impl Fn(&Picture, (i32, i32), &mut [[u8; W]]),
+    ) {
+        let mut block = [[0u8; W]; 16];
+        let block = &mut block[..height];
+        predict(self.first.0, self.first.1, block);
+        if let Some(((reference, mv), pair)) = self.second {
+            let mut other = [[0u8; W]; 16];
+            let other = &mut other[..height];
+            predict(reference, mv, other);
+            let (block, other) = (block.as_flattened_mut(), other.as_flattened());
+            match pair {
+                Some((w0, w1)) => super::inter::implicit_average(block, other, w0, w1),
+                None => super::inter::average(block, other),
+            }
+        } else if let Some(weight) = self.explicit[plane] {
+            super::inter::apply_weight(block.as_flattened_mut(), weight);
+        }
+        let stride = picture.strides[plane];
+        let start = y * stride + x;
+        let lines = picture.planes[plane][start..].chunks_mut(stride);
+        for (line, row) in lines.zip(block.iter()) {
+            line[..W].copy_from_slice(row);
+        }
+    }
+}
+
+/// Predicts one rectangle, `L` luma and `C` chroma samples wide.
+fn predict_rect<const L: usize, const C: usize>(
+    picture: &mut Picture,
+    origin: (usize, usize),
+    rect: &MotionRect,
+    inputs: &PredictionInputs<'_>,
+) {
+    let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
+    inputs.block::<L>(picture, 0, (x, y), rect.height, |reference, mv, out| {
+        super::inter::luma_block(&reference.luma(), x as i32, y as i32, mv, out);
+    });
+    let (x, y) = (x / 2, y / 2);
+    for comp in 0..2 {
+        inputs.block::<C>(picture, 1 + comp, (x, y), rect.height / 2, |reference, mv, out| {
+            super::inter::chroma_block(&reference.chroma(comp), x as i32, y as i32, mv, out);
+        });
+    }
 }
 
 fn add_luma_residual(
@@ -783,10 +862,8 @@ fn add_luma_residual(
 fn reconstruct_chroma(
     picture: &mut Picture,
     state: &PictureState,
-    refs: [&[&Picture]; 2],
     addr: MbAddr,
     info: &MbInfo,
-    inter_rects: &[MotionRect],
     residual: &Residual,
     params: &ReconParams,
 ) -> Result<(), Error> {
@@ -814,66 +891,6 @@ fn reconstruct_chroma(
                 )));
             }
             blit(picture, plane, cx0, cy0, 8, 8, &pred);
-        } else {
-            // The same luma rectangles as predict_inter, at half position
-            // and size: each 4x4 luma block's vector moves its own 2x2
-            // chroma block, spec 8.4.1.4.
-            for rect in inter_rects {
-                let motion = rect.motion;
-                let (bw, bh) = (rect.width / 2, rect.height / 2);
-                let first = motion.first_list(addr)?;
-                let predict = |list: usize, out: &mut [u8]| -> Result<(), Error> {
-                    let ref_idx = motion.ref_idx[list];
-                    let reference = refs[list]
-                        .get(ref_idx.max(0) as usize)
-                        .copied()
-                        .ok_or_else(|| {
-                            Error::Decode(format!("macroblock {addr} references picture {ref_idx}"))
-                        })?;
-                    super::inter::predict_chroma(
-                        &reference.chroma(comp),
-                        (cx0 + rect.x / 2) as i32,
-                        (cy0 + rect.y / 2) as i32,
-                        (i32::from(motion.mv[list].0), i32::from(motion.mv[list].1)),
-                        bw,
-                        bh,
-                        out,
-                    );
-                    Ok(())
-                };
-                let mut pred = [0u8; 64];
-                predict(first, &mut pred[..bw * bh])?;
-                if motion.uses_both() {
-                    let mut other = [0u8; 64];
-                    predict(1, &mut other[..bw * bh])?;
-                    match &params.weights {
-                        PredictionWeights::Implicit(table) => {
-                            let (w0, w1) = table
-                                .pair(motion.ref_idx[0], motion.ref_idx[1])
-                                .ok_or_else(|| {
-                                    Error::Decode(format!(
-                                        "macroblock {addr} has no implicit weights for references ({}, {})",
-                                        motion.ref_idx[0], motion.ref_idx[1]
-                                    ))
-                                })?;
-                            super::inter::implicit_average(
-                                &mut pred[..bw * bh],
-                                &other[..bw * bh],
-                                w0,
-                                w1,
-                            );
-                        }
-                        _ => {
-                            super::inter::average(&mut pred[..bw * bh], &other[..bw * bh]);
-                        }
-                    }
-                } else if let PredictionWeights::Explicit(table) = &params.weights {
-                    if let Some(weight) = table.chroma(motion.ref_idx[first], comp) {
-                        super::inter::apply_weight(&mut pred[..bw * bh], weight);
-                    }
-                }
-                blit(picture, plane, cx0 + rect.x / 2, cy0 + rect.y / 2, bw, bh, &pred);
-            }
         }
 
         if info.cbp_chroma == 0 {
@@ -1146,18 +1163,25 @@ fn blit(picture: &mut Picture, plane: usize, x: usize, y: usize, w: usize, h: us
 /// position further along the scan, which turns a horizontal frequency into a
 /// vertical one — invisible on symmetric content, and badly wrong on a
 /// vertical edge.
-fn dezigzag_4x4(levels: &[i32; 16]) -> [i32; 16] {
-    let mut block = [0i32; 16];
+fn dezigzag_4x4(levels: &[i16; 16]) -> [i16; 16] {
+    let mut block = [0i16; 16];
     for (scan, &level) in levels.iter().enumerate() {
         block[ZIGZAG_4X4[scan]] = level;
     }
     block
 }
 
-fn dezigzag_8x8(levels: &[i32; 64]) -> [i32; 64] {
-    let mut block = [0i32; 64];
-    for (scan, &level) in levels.iter().enumerate() {
-        block[ZIGZAG_8X8[scan]] = level;
+fn dezigzag_8x8(levels: &[i16; 64]) -> [i16; 64] {
+    let mut block = [0i16; 64];
+    // Most blocks have nothing but zeros in the later part of the scan, so
+    // look at eight levels at a time first.
+    let positions = ZIGZAG_8X8.as_chunks::<8>().0;
+    for (levels, positions) in levels.as_chunks::<8>().0.iter().zip(positions) {
+        if levels.iter().fold(0, |any, &level| any | level) != 0 {
+            for (&level, &position) in levels.iter().zip(positions) {
+                block[position] = level;
+            }
+        }
     }
     block
 }
@@ -1269,7 +1293,7 @@ mod tests {
     /// with its AC coefficients shifted along by one.
     #[test]
     fn dezigzagging_places_every_level_at_its_scan_position() {
-        let levels: [i32; 16] = std::array::from_fn(|i| i as i32 + 1);
+        let levels: [i16; 16] = std::array::from_fn(|i| i as i16 + 1);
         let block = dezigzag_4x4(&levels);
         assert_eq!(block.iter().filter(|&&v| v != 0).count(), 16);
         assert_eq!(block[0], 1);
@@ -1283,7 +1307,7 @@ mod tests {
         // Landing on raster index 4 instead would make it a vertical one.
         assert_eq!(ac[1], 2);
 
-        let levels: [i32; 64] = std::array::from_fn(|i| i as i32 + 1);
+        let levels: [i16; 64] = std::array::from_fn(|i| i as i16 + 1);
         assert_eq!(
             dezigzag_8x8(&levels).iter().filter(|&&v| v != 0).count(),
             64

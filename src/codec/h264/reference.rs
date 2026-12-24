@@ -172,8 +172,8 @@ fn synthesize_with_options(
 /// The openh264 encoder driven through its raw C interface.
 ///
 /// The safe wrapper is used everywhere else in this module, but it cannot
-/// produce a fixture this decoder can read: `iEntropyCodingModeFlag` is the
-/// one parameter it never sets, openh264 defaults it to CAVLC, and the flag
+/// produce a CABAC stream: `iEntropyCodingModeFlag` is the one parameter it
+/// never sets, openh264 defaults it to CAVLC, and the flag
 /// is rejected once `InitializeExt` has run — verified, not assumed, by
 /// setting it through `SetOption` on a live encoder and reading back a PPS
 /// that still said CAVLC. Since it can only be set at initialisation, and the

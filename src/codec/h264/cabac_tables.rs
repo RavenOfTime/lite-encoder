@@ -7,6 +7,8 @@
 //! tables rather than any implementation's invention, but the provenance is
 //! recorded here because the transcription came from that file.
 //!
+//! openh264's licence is in `THIRD-PARTY-NOTICES.md`.
+//!
 //! Do not edit by hand. The structural invariants in `super::cabac`'s tests
 //! guard against corruption.
 

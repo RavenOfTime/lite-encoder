@@ -15,7 +15,7 @@
 //!    modes either side (8.7.2.1).
 //! 2. [`Thresholds`] — the `alpha`/`beta`/`tC0` values for an edge, from the
 //!    average QP and the slice's filter offsets (8.7.2.2).
-//! 3. [`filter_luma_edge`] and [`filter_chroma_edge`] — the sample filters
+//! 3. [`filter_luma_edge`] and [`filter_chroma_edges`] — the sample filters
 //!    themselves (8.7.2.3 and 8.7.2.4).
 //!
 //! # What the caller owes us
@@ -336,26 +336,289 @@ fn filter_horizontal_edge<F: Fn(&mut [u8; 8], u8, &Thresholds)>(
     }
 }
 
+/// All ones where `condition` holds, for selecting without branching.
+#[inline(always)]
+fn mask(condition: bool) -> i16 {
+    -i16::from(condition)
+}
+
+/// Filters `N` luma lines at once with strengths below 4, spec 8.7.2.3.
+///
+/// `s` holds the samples `p2 p1 p0 q0 q1 q2`, each as one row with a sample
+/// per line. `tc0` is per line, negative where the line is not filtered.
+/// Returns whether any line changed. The arithmetic is that of
+/// [`filter_luma_window`], with every choice made by a mask so that all lines
+/// take the same path.
+#[inline(always)]
+fn normal_luma_lines<const N: usize>(s: &mut [[u8; N]; 6], tc0: &[i16; N], t: &Thresholds) -> bool {
+    let (alpha, beta) = (t.alpha as i16, t.beta as i16);
+    let mut on = [0i16; N];
+    let mut any = 0i16;
+    for i in 0..N {
+        let [_, p1, p0, q0, q1, _] = s.each_ref().map(|row| i16::from(row[i]));
+        on[i] = mask((p0 - q0).abs() < alpha)
+            & mask((p1 - p0).abs() < beta)
+            & mask((q1 - q0).abs() < beta)
+            & mask(tc0[i] >= 0);
+        any |= on[i];
+    }
+    if any == 0 {
+        return false;
+    }
+    let [p2, p1, p0, q0, q1, q2] = s;
+    for i in 0..N {
+        let (a2, a1, a0) = (i16::from(p2[i]), i16::from(p1[i]), i16::from(p0[i]));
+        let (b0, b1, b2) = (i16::from(q0[i]), i16::from(q1[i]), i16::from(q2[i]));
+        // Where the line is not filtered, `tc0` and `tc` become zero, which
+        // turns every step below into "no change".
+        let near_p = mask((a2 - a0).abs() < beta) & on[i];
+        let near_q = mask((b2 - b0).abs() < beta) & on[i];
+        let limit = tc0[i] & on[i];
+        // A mask is -1 where it holds, so subtracting it adds one.
+        let tc = limit - near_p - near_q;
+        let delta = (((b0 - a0) * 4 + (a1 - b1) + 4) >> 3).max(-tc).min(tc);
+        let middle = (a0 + b0 + 1) >> 1;
+        let dp = ((a2 + middle - 2 * a1) >> 1).max(-limit).min(limit) & near_p;
+        let dq = ((b2 + middle - 2 * b1) >> 1).max(-limit).min(limit) & near_q;
+        p0[i] = (a0 + delta).clamp(0, 255) as u8;
+        q0[i] = (b0 - delta).clamp(0, 255) as u8;
+        p1[i] = (a1 + dp).clamp(0, 255) as u8;
+        q1[i] = (b1 + dq).clamp(0, 255) as u8;
+    }
+    true
+}
+
+/// Filters eight Cb lines and then eight Cr lines at once with strengths
+/// below 4, spec 8.7.2.3. As [`normal_luma_lines`], with only `p1 p0 q0 q1`.
+///
+/// Both planes go together because sixteen lines fill the vector registers
+/// and eight do not. Their thresholds can differ, so those are per line too.
+#[inline(always)]
+fn normal_chroma_lines(s: &mut [[u8; 16]; 4], tc0: &[i16; 16], t: [&Thresholds; 2]) -> bool {
+    let per_line = |values: [i32; 2]| -> [i16; 16] {
+        std::array::from_fn(|i| values[i / 8] as i16)
+    };
+    let alpha = per_line(t.map(|t| t.alpha));
+    let beta = per_line(t.map(|t| t.beta));
+    let mut on = [0i16; 16];
+    let mut any = 0i16;
+    let [p1, p0, q0, q1] = s;
+    for i in 0..16 {
+        let (a1, a0) = (i16::from(p1[i]), i16::from(p0[i]));
+        let (b0, b1) = (i16::from(q0[i]), i16::from(q1[i]));
+        on[i] = mask((a0 - b0).abs() < alpha[i])
+            & mask((a1 - a0).abs() < beta[i])
+            & mask((b1 - b0).abs() < beta[i])
+            & mask(tc0[i] >= 0);
+        any |= on[i];
+    }
+    if any == 0 {
+        return false;
+    }
+    for i in 0..16 {
+        let (a1, a0) = (i16::from(p1[i]), i16::from(p0[i]));
+        let (b0, b1) = (i16::from(q0[i]), i16::from(q1[i]));
+        // Chroma always gets the +1 that luma earns conditionally.
+        let tc = (tc0[i] + 1) & on[i];
+        let delta = (((b0 - a0) * 4 + (a1 - b1) + 4) >> 3).max(-tc).min(tc);
+        p0[i] = (a0 + delta).clamp(0, 255) as u8;
+        q0[i] = (b0 - delta).clamp(0, 255) as u8;
+    }
+    true
+}
+
+/// The `tC0` of each of `N` lines, `N / 4` lines per strength; -1 where the
+/// strength is 0.
+#[inline(always)]
+fn tc0_lines<const N: usize>(bs: [u8; 4], t: &Thresholds) -> [i16; N] {
+    let groups = bs.map(|strength| match strength {
+        0 => -1,
+        _ => t.tc0(strength) as i16,
+    });
+    std::array::from_fn(|i| groups[i * 4 / N])
+}
+
+/// Swaps the high half of every `2 * bits` wide field of `a` with the low half
+/// of the same field of `b`: one step of turning a block of samples on its
+/// side with whole registers. `low` marks the low halves.
+#[inline(always)]
+fn exchange(a: &mut u64, b: &mut u64, bits: u32, low: u64) {
+    let t = (*a >> bits ^ *b) & low;
+    *b ^= t;
+    *a ^= t << bits;
+}
+
+const LOW_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+const LOW_PAIRS: u64 = 0x0000_ffff_0000_ffff;
+const LOW_WORDS: u64 = 0x0000_0000_ffff_ffff;
+
+/// Turns eight lines of eight samples into eight columns, or back. The first
+/// sample is the lowest byte.
+#[inline(always)]
+fn turn_8x8(mut r: [u64; 8]) -> [u64; 8] {
+    let [a, b, c, d, e, f, g, h] = &mut r;
+    for (x, y) in [(&mut *a, &mut *e), (&mut *b, &mut *f), (&mut *c, &mut *g), (&mut *d, &mut *h)] {
+        exchange(x, y, 32, LOW_WORDS);
+    }
+    for (x, y) in [(&mut *a, &mut *c), (&mut *b, &mut *d), (&mut *e, &mut *g), (&mut *f, &mut *h)] {
+        exchange(x, y, 16, LOW_PAIRS);
+    }
+    for (x, y) in [(a, b), (c, d), (e, f), (g, h)] {
+        exchange(x, y, 8, LOW_BYTES);
+    }
+    r
+}
+
+/// Turns two stacked blocks of four lines of four samples at once, or back.
+/// Entry `i` holds line `i` of the first block in its low half and of the
+/// second in its high half.
+#[inline(always)]
+fn turn_4x4_twice(mut r: [u64; 4]) -> [u64; 4] {
+    let [a, b, c, d] = &mut r;
+    exchange(a, c, 16, LOW_PAIRS);
+    exchange(b, d, 16, LOW_PAIRS);
+    exchange(a, b, 8, LOW_BYTES);
+    exchange(c, d, 8, LOW_BYTES);
+    r
+}
+
+/// Reads eight lines of four samples from `first` on. Entry `k` of the result
+/// holds sample `k` of every line, the first line in the lowest byte.
+#[inline(always)]
+fn read_4_columns(plane: &[u8], stride: usize, first: usize) -> [u64; 4] {
+    let area = &plane[first..first + 7 * stride + 4];
+    let line = |i: usize| -> u64 {
+        let samples = area[i * stride..].first_chunk::<4>().expect("the area holds eight lines");
+        u64::from(u32::from_le_bytes(*samples))
+    };
+    turn_4x4_twice(std::array::from_fn(|i| line(i) | line(i + 4) << 32))
+}
+
+/// Writes back what [`read_4_columns`] read.
+#[inline(always)]
+fn write_4_columns(plane: &mut [u8], stride: usize, first: usize, columns: [u64; 4]) {
+    let area = &mut plane[first..first + 7 * stride + 4];
+    for (i, lines) in turn_4x4_twice(columns).into_iter().enumerate() {
+        area[i * stride..][..4].copy_from_slice(&(lines as u32).to_le_bytes());
+        area[(i + 4) * stride..][..4].copy_from_slice(&((lines >> 32) as u32).to_le_bytes());
+    }
+}
+
+/// Eight samples of `row` from `at` on, as one number.
+#[inline(always)]
+fn eight(row: &[u8; 16], at: usize) -> u64 {
+    u64::from_le_bytes(*row[at..].first_chunk().expect("eight samples from 0 or 8"))
+}
+
+/// The strengths of an edge whose lines can all be filtered together: a full
+/// macroblock edge of `length` lines in four groups, none of them strong.
+#[inline(always)]
+fn together(edge: &Edge<'_>, length: usize) -> Option<[u8; 4]> {
+    let bs: [u8; 4] = edge.bs.try_into().ok()?;
+    (edge.length == length && bs.iter().all(|&strength| strength < 4)).then_some(bs)
+}
+
 /// Filter a luma edge. Spec 8.7.2.3 and 8.7.2.4.
 pub fn filter_luma_edge(plane: &mut [u8], stride: usize, edge: &Edge<'_>, t: &Thresholds) {
-    match edge.kind {
-        EdgeKind::Vertical => {
+    let q0 = edge.y * stride + edge.x;
+    let mut s = [[0u8; 16]; 6];
+    match (edge.kind, together(edge, 16)) {
+        (EdgeKind::Vertical, Some(bs)) => {
+            for at in [0, 8] {
+                let area = &plane[q0 - 4 + at * stride..][..7 * stride + 8];
+                let columns = turn_8x8(std::array::from_fn(|i| {
+                    let line = area[i * stride..].first_chunk().expect("the area holds eight lines");
+                    u64::from_le_bytes(*line)
+                }));
+                // The outermost columns, `p3` and `q3`, play no part.
+                for (row, column) in s.iter_mut().zip(&columns[1..]) {
+                    row[at..at + 8].copy_from_slice(&column.to_le_bytes());
+                }
+            }
+            if normal_luma_lines(&mut s, &tc0_lines(bs, t), t) {
+                // `p2` and `q2` never change.
+                for at in [0, 8] {
+                    let columns = std::array::from_fn(|k| eight(&s[1 + k], at));
+                    write_4_columns(plane, stride, q0 - 2 + at * stride, columns);
+                }
+            }
+        }
+        (EdgeKind::Horizontal, Some(bs)) => {
+            let p2 = q0 - 3 * stride;
+            for (r, row) in s.iter_mut().enumerate() {
+                row.copy_from_slice(&plane[p2 + r * stride..][..16]);
+            }
+            if normal_luma_lines(&mut s, &tc0_lines(bs, t), t) {
+                // The outermost samples never change.
+                for r in 1..5 {
+                    plane[p2 + r * stride..][..16].copy_from_slice(&s[r]);
+                }
+            }
+        }
+        (EdgeKind::Vertical, None) => {
             filter_vertical_edge(plane, stride, edge, t, filter_luma_window)
         }
-        EdgeKind::Horizontal => {
+        (EdgeKind::Horizontal, None) => {
             filter_horizontal_edge(plane, stride, edge, t, filter_luma_window)
         }
     }
 }
 
-/// Filter a chroma edge. Spec 8.7.2.3 and 8.7.2.4.
-pub fn filter_chroma_edge(plane: &mut [u8], stride: usize, edge: &Edge<'_>, t: &Thresholds) {
+/// Filter the same edge of both chroma planes, each with its own thresholds.
+/// Spec 8.7.2.3 and 8.7.2.4.
+pub fn filter_chroma_edges(
+    planes: [&mut [u8]; 2],
+    stride: usize,
+    edge: &Edge<'_>,
+    t: [&Thresholds; 2],
+) {
+    let q0 = edge.y * stride + edge.x;
+    let Some(bs) = together(edge, 8) else {
+        for (plane, t) in planes.into_iter().zip(t) {
+            match edge.kind {
+                EdgeKind::Vertical => {
+                    filter_vertical_edge(plane, stride, edge, t, filter_chroma_window)
+                }
+                EdgeKind::Horizontal => {
+                    filter_horizontal_edge(plane, stride, edge, t, filter_chroma_window)
+                }
+            }
+        }
+        return;
+    };
+    let mut tc0 = [0i16; 16];
+    tc0[..8].copy_from_slice(&tc0_lines::<8>(bs, t[0]));
+    tc0[8..].copy_from_slice(&tc0_lines::<8>(bs, t[1]));
+    let mut s = [[0u8; 16]; 4];
     match edge.kind {
         EdgeKind::Vertical => {
-            filter_vertical_edge(plane, stride, edge, t, filter_chroma_window)
+            for (plane, at) in planes.iter().zip([0, 8]) {
+                let columns = read_4_columns(plane, stride, q0 - 2);
+                for (row, column) in s.iter_mut().zip(&columns) {
+                    row[at..at + 8].copy_from_slice(&column.to_le_bytes());
+                }
+            }
+            if normal_chroma_lines(&mut s, &tc0, t) {
+                for (plane, at) in planes.into_iter().zip([0, 8]) {
+                    let columns = std::array::from_fn(|k| eight(&s[k], at));
+                    write_4_columns(plane, stride, q0 - 2, columns);
+                }
+            }
         }
         EdgeKind::Horizontal => {
-            filter_horizontal_edge(plane, stride, edge, t, filter_chroma_window)
+            let p1 = q0 - 2 * stride;
+            for (which, plane) in planes.iter().enumerate() {
+                for (r, row) in s.iter_mut().enumerate() {
+                    row[which * 8..][..8].copy_from_slice(&plane[p1 + r * stride..][..8]);
+                }
+            }
+            if normal_chroma_lines(&mut s, &tc0, t) {
+                for (which, plane) in planes.into_iter().enumerate() {
+                    for r in 1..3 {
+                        plane[p1 + r * stride..][..8].copy_from_slice(&s[r][which * 8..][..8]);
+                    }
+                }
+            }
         }
     }
 }
@@ -363,6 +626,13 @@ pub fn filter_chroma_edge(plane: &mut [u8], stride: usize, edge: &Edge<'_>, t: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One chroma plane at a time, as most tests here want it.
+    fn filter_chroma_edge(plane: &mut [u8], stride: usize, edge: &Edge<'_>, t: &Thresholds) {
+        let mut other = plane.to_vec();
+        filter_chroma_edges([plane, &mut other], stride, edge, [t, t]);
+        assert_eq!(plane, other, "both planes had the same input");
+    }
 
     // -- Tables -----------------------------------------------------------
 
@@ -842,5 +1112,84 @@ mod tests {
             &t,
         );
         assert_eq!(plane, before);
+    }
+
+    #[test]
+    fn turning_blocks_swaps_lines_and_columns() {
+        let lines: [u64; 8] =
+            std::array::from_fn(|i| u64::from_le_bytes(std::array::from_fn(|k| (i * 8 + k) as u8)));
+        for (k, column) in turn_8x8(lines).into_iter().enumerate() {
+            let want: [u8; 8] = std::array::from_fn(|i| (i * 8 + k) as u8);
+            assert_eq!(column.to_le_bytes(), want, "column {k}");
+        }
+        assert_eq!(turn_8x8(turn_8x8(lines)), lines);
+
+        let plane: Vec<u8> = (0..80).collect();
+        let columns = read_4_columns(&plane, 9, 2);
+        for (k, column) in columns.into_iter().enumerate() {
+            let want: [u8; 8] = std::array::from_fn(|i| (2 + i * 9 + k) as u8);
+            assert_eq!(column.to_le_bytes(), want, "column {k}");
+        }
+        let mut copy = vec![0; 80];
+        write_4_columns(&mut copy, 9, 2, columns);
+        for (at, &sample) in copy.iter().enumerate() {
+            let inside = at >= 2 && (at - 2) % 9 < 4 && (at - 2) / 9 < 8;
+            assert_eq!(sample, if inside { plane[at] } else { 0 }, "sample {at}");
+        }
+    }
+
+    /// Filtering a whole edge at once must give what filtering it line by
+    /// line gives, for both planes, both directions and every strength.
+    ///
+    /// Samples are noise around a level, so that some lines pass each
+    /// threshold and some do not. An edge written with sixteen (or eight)
+    /// strengths, one per line, takes the line-by-line path.
+    #[test]
+    fn whole_edges_match_line_by_line_filtering() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as u32
+        };
+        const STRIDE: usize = 24;
+        let mut changed = [0u32; 2];
+        for round in 0..20_000 {
+            let spread = 1 + next() % 40;
+            let level = next() % 256;
+            let mut plane = [0u8; STRIDE * 24];
+            for sample in &mut plane {
+                *sample = (level + next() % spread).saturating_sub(spread / 2).min(255) as u8;
+            }
+            let bs: [u8; 4] = std::array::from_fn(|_| (next() % 4) as u8);
+            let t = Thresholds::new((next() % 52) as i32, 0, (next() % 13) as i32 - 6);
+            let kind = [EdgeKind::Vertical, EdgeKind::Horizontal][round % 2];
+            let per_line: Vec<u8> = bs.iter().flat_map(|&strength| [strength; 4]).collect();
+            let edge = Edge { kind, x: 4, y: 4, length: 16, bs: &bs };
+            let mut together = plane;
+            filter_luma_edge(&mut together, STRIDE, &edge, &t);
+            let mut apart = plane;
+            filter_luma_edge(&mut apart, STRIDE, &Edge { bs: &per_line, ..edge }, &t);
+            assert_eq!(together, apart, "round {round} luma {kind:?} bs {bs:?} {t:?}");
+            changed[0] += u32::from(apart != plane);
+
+            // The second plane is another picture with other thresholds.
+            let mut second = plane;
+            second.reverse();
+            let t2 = Thresholds::new((next() % 52) as i32, 0, 0);
+            let edge = Edge { length: 8, ..edge };
+            let mut together = [plane, second];
+            let [a, b] = &mut together;
+            filter_chroma_edges([a, b], STRIDE, &edge, [&t, &t2]);
+            let mut apart = [plane, second];
+            let [a, b] = &mut apart;
+            let per_line: Vec<u8> = bs.iter().flat_map(|&strength| [strength; 2]).collect();
+            filter_chroma_edges([a, b], STRIDE, &Edge { bs: &per_line, ..edge }, [&t, &t2]);
+            assert_eq!(together, apart, "round {round} chroma {kind:?} bs {bs:?} {t:?} {t2:?}");
+            changed[1] += u32::from(apart != [plane, second]);
+        }
+        // The comparison means nothing if the filters rarely ran.
+        assert!(changed.iter().all(|&n| n > 5_000), "filtered {changed:?} of 20000");
     }
 }

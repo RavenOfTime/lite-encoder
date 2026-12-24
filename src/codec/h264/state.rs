@@ -174,6 +174,13 @@ impl MbInfo {
         self.ref_pic[list][blk as usize / 4]
     }
 
+    /// Whether every block of this macroblock has the same reference indices
+    /// and vectors.
+    pub fn moves_as_one(&self) -> bool {
+        self.ref_idx.iter().all(|list| *list == [list[0]; 4])
+            && self.mv.iter().all(|list| *list == [list[0]; 16])
+    }
+
     /// `coded_block_flag` for a 4x4 luma block.
     pub fn luma_cbf(&self, blk: u8) -> bool {
         self.cbf_luma >> blk & 1 == 1
@@ -387,13 +394,8 @@ impl PictureState {
         if info.is_intra() || info.ref_idx_of_block(list, block.blk) == NO_REF {
             return super::inter::Neighbour::INTRA;
         }
-        super::inter::Neighbour {
-            mv: (
-                info.mv[list][block.blk as usize][0] as i32,
-                info.mv[list][block.blk as usize][1] as i32,
-            ),
-            ref_idx: info.ref_idx_of_block(list, block.blk),
-        }
+        let [x, y] = info.mv[list][block.blk as usize].map(i32::from);
+        super::inter::Neighbour::moving((x, y), info.ref_idx_of_block(list, block.blk))
     }
 
     /// The intra prediction mode of a neighbouring 4x4 block, as spec 8.3.1.1
