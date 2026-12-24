@@ -2,6 +2,7 @@ pub mod ebml;
 mod matroska;
 pub mod mkv;
 pub mod mp4;
+pub mod wav;
 pub mod webm;
 
 pub use mkv::MkvMuxer;

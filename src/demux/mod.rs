@@ -9,6 +9,7 @@ pub mod ivf;
 pub mod mkv;
 pub mod mp4;
 pub mod ts;
+pub mod wav;
 
 pub use annexb::AnnexBDemuxer;
 pub use mkv::MkvDemuxer;
