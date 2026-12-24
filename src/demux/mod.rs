@@ -5,6 +5,7 @@
 //! [`ts::TsDemuxer`] for single-program H.264-over-MPEG-TS.
 
 pub mod annexb;
+pub mod ivf;
 pub mod mkv;
 pub mod mp4;
 pub mod ts;
