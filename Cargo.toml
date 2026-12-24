@@ -3,6 +3,7 @@ name = "lite-encoder"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.98"
+license = "MIT"
 description = "Rust-native ffmpeg alternative: demux, decode, encode, mux — formats added by priority behind one pipeline."
 
 [[bin]]
@@ -77,8 +78,7 @@ optional = true
 
 # The raw bindings, for the one encoder parameter the safe wrapper does not
 # expose: `iEntropyCodingModeFlag`. Without it every synthetic fixture is
-# CAVLC, which this decoder does not implement, so the fixtures would exercise
-# nothing. Same feature gate, same test-only status.
+# CAVLC and none would test CABAC. Same feature gate, same test-only status.
 [dependencies.openh264-sys2]
 version = "0.9"
 optional = true
