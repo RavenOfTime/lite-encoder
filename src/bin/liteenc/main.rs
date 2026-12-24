@@ -2,12 +2,15 @@
 //!
 //! ffmpeg-shaped on purpose — `-i`, `-c:v`, `-c copy`, and a `probe`
 //! subcommand — because that is the muscle memory anyone reaching for this
-//! already has. Argument parsing lives in [`args`], the work in [`run`].
+//! already has. Argument parsing lives in [`args`], the work in [`run`], with
+//! decoding in [`video`] and raw video output in [`raw`].
 //!
 //! Exit codes are part of the interface; see [`args::USAGE`].
 
 mod args;
+mod raw;
 mod run;
+mod video;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();

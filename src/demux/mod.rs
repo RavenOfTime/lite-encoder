@@ -1,8 +1,9 @@
 //! Demux: read compressed [`Packet`]s and their [`Track`] layout from an input.
 //!
-//! Implementations: [`annexb::AnnexBDemuxer`] for elementary H.264,
-//! [`mkv::MkvDemuxer`] and [`mp4::Mp4Demuxer`] for their containers, and
-//! [`ts::TsDemuxer`] for single-program H.264-over-MPEG-TS.
+//! Implementations: [`annexb::AnnexBDemuxer`] for elementary H.264 and H.265,
+//! [`mkv::MkvDemuxer`] (also for WebM) and [`mp4::Mp4Demuxer`] for their
+//! containers, [`ts::TsDemuxer`] for H.264 and H.265 in an MPEG transport
+//! stream with one program, and [`ivf`] and [`wav`] for those two formats.
 
 pub mod annexb;
 pub mod ivf;

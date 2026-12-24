@@ -4,8 +4,8 @@
 //! needs to hand back H.264 or H.265 access units, reject anything else
 //! loudly rather than guess. Concretely: **single-program**, one H.264
 //! (`stream_type` `0x1B`) or H.265 (`stream_type` `0x24`) elementary
-//! stream, no audio (same footnote as MKV/MP4's audio
-//! gap), no scrambling, and PAT/PMT sections that fit in a single 188-byte
+//! stream, no audio, no scrambling, and PAT/PMT sections that fit in a single
+//! 188-byte
 //! TS packet (real streams keep these tiny and repeat them periodically; a
 //! section spanning multiple packets is out of scope). The whole file is
 //! parsed into memory up front, same as `MkvDemuxer`/`Mp4Demuxer`.

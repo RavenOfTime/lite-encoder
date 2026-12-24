@@ -1,20 +1,31 @@
-//! MP4 (ISOBMFF) demux: H.264 video and AAC audio, mirroring
-//! [`super::super::mux::Mp4Muxer`].
+//! MP4 (ISOBMFF) demux: H.264, H.265, AV1 and VP9 video, AAC and Opus audio,
+//! mirroring [`super::super::mux::Mp4Muxer`].
 //!
-//! Samples are addressed by absolute file offset (`stco` or `co64`), so
-//! `mdat` never needs to be located explicitly — every sample slices
-//! straight out of the file regardless of which box notionally contains it.
-//! `co64` (64-bit chunk offsets, for files over 4 GiB), 64-bit box sizes
-//! and size-0 boxes that run to the end of their parent are understood.
-//! `ctts` and `edts/elst` are understood: samples travel in decode order
-//! with their presentation time derived from composition offsets and any
+//! Samples are addressed by absolute file offset (`stco`, `co64` or a
+//! fragment's `trun`), so `mdat` never needs to be located explicitly — every
+//! sample slices straight out of the file regardless of which box notionally
+//! contains it. `co64` (64-bit chunk offsets, for files over 4 GiB), 64-bit
+//! box sizes and size-0 boxes that run to the end of their parent are
+//! understood. `ctts` and `edts/elst` are understood: samples travel in decode
+//! order with their presentation time derived from composition offsets and any
 //! edit list. Tracks this demuxer cannot carry are reported through
 //! [`Demuxer::skipped`] rather than rejected.
+//!
+//! A fragmented file keeps some or all of its samples in `moof` boxes after
+//! `moov`; [`fragments`] reads those onto the end of each track.
+//!
+//! Packets of all tracks come out sorted by decode time, on the timeline that
+//! the edit lists give. Packets of one track keep the order the file lists
+//! them in, and at equal times the track whose `trak` comes first goes first.
+
+mod fragments;
+mod in_band;
 
 use crate::codec::aac::AudioSpecificConfig;
 use crate::media::{
     Codec, Colour, Display, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
 };
+use crate::mux::mp4::{av1, opus, vp9};
 use crate::Error;
 
 use super::{
@@ -34,12 +45,101 @@ struct RawPacket {
     packet: Packet,
 }
 
+/// One sample, as `moov`'s tables or a fragment's `trun` describe it.
+struct Sample {
+    /// Where its bytes start in the file.
+    offset: usize,
+    size: u32,
+    /// Decode time, in track ticks.
+    decode: u64,
+    /// Presentation time minus decode time, in track ticks.
+    composition: i64,
+    keyframe: bool,
+}
+
+/// A track this demuxer can carry, while its samples are being collected.
+struct TrackReader {
+    track: Track,
+    /// Where the body of its sample entry is.
+    entry: (usize, usize),
+    timescale: u64,
+    /// The edit list's delay, in nanoseconds.
+    delay_ns: i128,
+    /// The point in the track that plays first, from the edit list, in track
+    /// ticks.
+    media_time: i64,
+    samples: Vec<Sample>,
+    /// Sum of the samples' sizes.
+    total_size: u64,
+    /// Where decode time has got to: the end of the last sample.
+    next_decode: u64,
+}
+
 enum ReadTrak {
-    Supported {
-        track: Track,
-        packets: Vec<RawPacket>,
-    },
+    Supported(TrackReader),
     Skipped(SkippedTrack),
+}
+
+impl TrackReader {
+    /// Turn the samples into packets, each a slice of `source`.
+    ///
+    /// Subtract the edit list's `media_time` (the point in the track that
+    /// plays first) and add the edit list's delay, all in signed nanoseconds.
+    /// The file-wide zero point is chosen once every track has been read.
+    fn add_packets(
+        self,
+        source: &bytes::Bytes,
+        packets: &mut Vec<RawPacket>,
+    ) -> Result<(), Error> {
+        let overflow = || Error::Demux("timestamp overflow".into());
+        // Fragments may overlap in time. Holding the key at the largest so
+        // far keeps this track's packets in the order the file lists them.
+        let mut last_key = i128::MIN;
+        packets.reserve(self.samples.len());
+        for (i, sample) in self.samples.iter().enumerate() {
+            let decode = i128::from(sample.decode)
+                .checked_sub(i128::from(self.media_time))
+                .ok_or_else(overflow)?;
+            let composed = decode
+                .checked_add(i128::from(sample.composition))
+                .ok_or_else(overflow)?;
+            let pts_ns = ticks_to_ns(composed, self.timescale)?
+                .checked_add(self.delay_ns)
+                .ok_or_else(overflow)?;
+            let sort_key = ticks_to_ns(decode, self.timescale)?
+                .checked_add(self.delay_ns)
+                .ok_or_else(overflow)?
+                .max(last_key);
+            last_key = sort_key;
+            packets.push(RawPacket {
+                sort_key,
+                pts_ns,
+                packet: Packet {
+                    track: self.track.id,
+                    pts: std::time::Duration::ZERO,
+                    keyframe: sample.keyframe,
+                    data: source.slice_ref(sample.bytes(source, i)?),
+                },
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Sample {
+    /// This sample's bytes. `index` only names it in the error.
+    fn bytes<'a>(&self, data: &'a [u8], index: usize) -> Result<&'a [u8], Error> {
+        let end = self
+            .offset
+            .checked_add(self.size as usize)
+            .ok_or_else(|| Error::Demux("sample offset+size overflows".into()))?;
+        data.get(self.offset..end).ok_or_else(|| {
+            Error::Demux(format!(
+                "sample {index} at 0x{:x} overruns the file",
+                self.offset
+            ))
+        })
+    }
 }
 
 impl Mp4Demuxer {
@@ -58,22 +158,15 @@ impl Mp4Demuxer {
             None => None,
         };
 
-        let mut tracks = Vec::new();
+        let mut readers = Vec::new();
         let mut skipped = Vec::new();
-        let mut packets = Vec::new();
         for (_, trak_body, trak_end) in all_boxes(data, moov_body, moov_end, b"trak") {
-            match read_trak(&source, data, trak_body, trak_end, movie_timescale)? {
-                ReadTrak::Supported {
-                    track,
-                    packets: track_packets,
-                } => {
-                    tracks.push(track);
-                    packets.extend(track_packets);
-                }
+            match read_trak(data, trak_body, trak_end, movie_timescale)? {
+                ReadTrak::Supported(reader) => readers.push(reader),
                 ReadTrak::Skipped(track) => skipped.push(track),
             }
         }
-        if tracks.is_empty() {
+        if readers.is_empty() {
             if skipped.is_empty() {
                 return Err(Error::Demux("moov has no trak".into()));
             }
@@ -92,6 +185,21 @@ impl Mp4Demuxer {
                 "no usable track (found {})",
                 found.join(", ")
             )));
+        }
+
+        let damage = fragments::read(data, (moov_body, moov_end), &mut readers, &skipped)?;
+        if readers.iter().all(|reader| reader.samples.is_empty()) {
+            let reason = damage.map_or(String::new(), |reason| format!(" ({reason})"));
+            return Err(Error::Demux(format!(
+                "the file has no samples: its tracks are empty, in moov and in any fragments{reason}"
+            )));
+        }
+        let mut tracks = Vec::with_capacity(readers.len());
+        let mut packets = Vec::new();
+        for mut reader in readers {
+            in_band::complete_extra_data(data, &mut reader)?;
+            tracks.push(reader.track.clone());
+            reader.add_packets(&source, &mut packets)?;
         }
 
         // Every track's samples share one zero point: the earliest packet in
@@ -205,7 +313,6 @@ fn skipped_format(data: &[u8], mdia_body: usize, mdia_end: usize) -> String {
 }
 
 fn read_trak(
-    source: &bytes::Bytes,
     data: &[u8],
     trak_body: usize,
     trak_end: usize,
@@ -257,17 +364,24 @@ fn read_trak(
         let Ok((fourcc, body, end)) = read_box(data, pos, stsd_end) else {
             break;
         };
+        if is_encrypted(data, skipped_kind, &fourcc, body, end) {
+            return Err(Error::Demux(format!(
+                "track {track_id} is encrypted, and reading encrypted tracks is not supported"
+            )));
+        }
         if first_entry.is_none() {
             first_entry = Some(fourcc);
         }
         let wanted = if skipped_kind == SkippedKind::Video {
-            matches!(&fourcc, b"avc1" | b"hvc1" | b"hev1")
+            matches!(
+                &fourcc,
+                b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09"
+            )
         } else {
-            &fourcc == b"mp4a"
+            matches!(&fourcc, b"mp4a" | b"Opus")
         };
-        if wanted {
+        if wanted && chosen.is_none() {
             chosen = Some((fourcc, body, end));
-            break;
         }
         pos = end;
     }
@@ -277,23 +391,29 @@ fn read_trak(
             .ok_or_else(|| Error::Demux("stsd has no sample entries".into()))?;
         return skipped(skipped_kind, fourcc_string(format));
     };
-    let (codec, mut kind, extra_data) = if skipped_kind == SkippedKind::Video {
-        if &fourcc == b"avc1" {
+    let without = |child: &str| format!("{} (no {child})", fourcc_string(fourcc));
+    let (codec, mut kind, extra_data) = match &fourcc {
+        b"avc1" | b"avc3" => {
             let (kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
             (Codec::H264, kind, extra_data)
-        } else {
-            let Some((kind, extra_data)) =
-                parse_hvc1(data, entry_body, entry_end, &fourcc)?
-            else {
-                return skipped(
-                    SkippedKind::Video,
-                    format!("{} (no hvcC)", fourcc_string(fourcc)),
-                );
-            };
-            (Codec::H265, kind, extra_data)
         }
-    } else {
-        match parse_mp4a(data, entry_body, entry_end)? {
+        b"hvc1" | b"hev1" => match parse_hvc1(data, entry_body, entry_end)? {
+            Some((kind, extra_data)) => (Codec::H265, kind, extra_data),
+            None => return skipped(skipped_kind, without("hvcC")),
+        },
+        b"av01" => match parse_av01(data, entry_body, entry_end)? {
+            Some((kind, extra_data)) => (Codec::Av1, kind, extra_data),
+            None => return skipped(skipped_kind, without("av1C")),
+        },
+        b"vp09" => match parse_vp09(data, entry_body, entry_end)? {
+            Some((kind, extra_data)) => (Codec::Vp9, kind, extra_data),
+            None => return skipped(skipped_kind, without("vpcC")),
+        },
+        b"Opus" => match parse_opus(data, entry_body, entry_end)? {
+            Some((kind, extra_data)) => (Codec::Opus, kind, extra_data),
+            None => return skipped(skipped_kind, without("dOps")),
+        },
+        _ => match parse_mp4a(data, entry_body, entry_end)? {
             Mp4a::Aac {
                 config,
                 channels,
@@ -312,7 +432,7 @@ fn read_trak(
                 };
                 return skipped(skipped_kind, format);
             }
-        }
+        },
     };
     if let TrackKind::Video { display, .. } = &mut kind {
         display.rotation = read_tkhd_rotation(data, tkhd_body, tkhd_end)?;
@@ -329,7 +449,8 @@ fn read_trak(
     // Samples may share bytes, but a copy or a decode handles each one
     // separately, so without this a small file whose samples all point at
     // the same bytes could ask for any amount of work and output.
-    if sizes.iter().map(|&size| u64::from(size)).sum::<u64>() > data.len() as u64 {
+    let total_size = sizes.iter().map(|&size| u64::from(size)).sum::<u64>();
+    if total_size > data.len() as u64 {
         return Err(Error::Demux("stsz sizes add up to more than the file".into()));
     }
     let deltas = read_stts(data, stbl_body, stbl_end, sizes.len())?;
@@ -343,73 +464,68 @@ fn read_trak(
     let offsets = read_sample_offsets(data, stbl_body, stbl_end, &sizes)?;
     let sync = read_stss(data, stbl_body, stbl_end, sizes.len())?;
     let composition_offsets = read_ctts(data, stbl_body, stbl_end, sizes.len())?;
-    let (delay, media_time) = read_edit_list(data, trak_body, trak_end, movie_timescale)?;
+    let (delay, media_time) =
+        read_edit_list(data, trak_body, trak_end, movie_timescale, timescale)?;
     let delay_ns = i128::try_from(delay.as_nanos())
         .map_err(|_| Error::Demux("timestamp overflow".into()))?;
 
-    // Decode time is the sum of earlier `stts` deltas; composition time
-    // adds this sample's `ctts` offset. Subtract the edit list's
-    // `media_time` (the point in the track that plays first) and add the
-    // edit list's delay, all in signed nanoseconds. The file-wide zero
-    // point is chosen once every track has been read.
-    let mut decode_ticks = 0u64;
-    let mut decode_times = Vec::with_capacity(sizes.len());
-    let mut composition = Vec::with_capacity(sizes.len());
+    // Decode time is the sum of earlier `stts` deltas.
+    let mut decode = 0u64;
+    let mut samples = Vec::with_capacity(sizes.len());
     for (i, &delta) in deltas.iter().enumerate() {
-        decode_times.push(decode_ticks);
-        let composed = i128::from(decode_ticks)
-            .checked_add(i128::from(composition_offsets[i]))
-            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
-        composition.push(composed);
-        decode_ticks = decode_ticks
+        samples.push(Sample {
+            offset: offsets[i],
+            size: sizes[i],
+            decode,
+            composition: composition_offsets[i],
+            keyframe: sync[i],
+        });
+        decode = decode
             .checked_add(delta)
             .ok_or_else(|| Error::Demux("stts decode time overflows".into()))?;
     }
 
-    let mut packets = Vec::with_capacity(sizes.len());
-    for i in 0..sizes.len() {
-        let relative_ticks = composition[i]
-            .checked_sub(i128::from(media_time))
-            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
-        let relative_ns = ticks_to_ns(relative_ticks, timescale)?;
-        let pts_ns = relative_ns
-            .checked_add(delay_ns)
-            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
-        let decode_ticks_relative = i128::from(decode_times[i])
-            .checked_sub(i128::from(media_time))
-            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
-        let sort_key = ticks_to_ns(decode_ticks_relative, timescale)?
-            .checked_add(delay_ns)
-            .ok_or_else(|| Error::Demux("timestamp overflow".into()))?;
-
-        let (offset, size) = (offsets[i], sizes[i]);
-        let end = offset
-            .checked_add(size as usize)
-            .ok_or_else(|| Error::Demux("sample offset+size overflows".into()))?;
-        let sample = data
-            .get(offset..end)
-            .ok_or_else(|| Error::Demux(format!("sample {i} at 0x{offset:x} overruns the file")))?;
-        packets.push(RawPacket {
-            sort_key,
-            pts_ns,
-            packet: Packet {
-                track: TrackId(track_id),
-                pts: std::time::Duration::ZERO,
-                keyframe: sync[i],
-                data: source.slice_ref(sample),
-            },
-        });
-    }
-
-    Ok(ReadTrak::Supported {
+    Ok(ReadTrak::Supported(TrackReader {
         track: Track {
             id: TrackId(track_id),
             codec,
             kind,
             extra_data,
         },
-        packets,
-    })
+        entry: (entry_body, entry_end),
+        timescale,
+        delay_ns,
+        media_time,
+        samples,
+        total_size,
+        next_decode: decode,
+    }))
+}
+
+/// Whether a sample entry's track is encrypted: its name says so, or it
+/// holds a `sinf` box, which says how it is protected.
+fn is_encrypted(
+    data: &[u8],
+    kind: SkippedKind,
+    fourcc: &[u8; 4],
+    body: usize,
+    end: usize,
+) -> bool {
+    if matches!(fourcc, b"encv" | b"enca") {
+        return true;
+    }
+    // The fixed fields before the first child box. A QuickTime sound entry
+    // has more of them in versions 1 and 2.
+    let fixed = match kind {
+        SkippedKind::Video => 78,
+        _ => match body.checked_add(8).map(|pos| u16_at(data, pos)) {
+            Some(Ok(1)) => 44,
+            Some(Ok(2)) => 64,
+            _ => 28,
+        },
+    };
+    body.checked_add(fixed)
+        .is_some_and(|children| find_box(data, children, end, b"sinf").is_some())
 }
 
 fn ticks_to_ns(ticks: i128, timescale: u64) -> Result<i128, Error> {
@@ -427,6 +543,63 @@ fn duration_from_ticks(ticks: u64, timescale: u64) -> Result<std::time::Duration
     Ok(std::time::Duration::from_nanos(ns as u64))
 }
 
+/// The fixed fields of a video sample entry: `(width, height, children)`,
+/// where `children` is the start of the boxes inside it.
+fn video_entry(
+    data: &[u8],
+    entry_body: usize,
+    name: &str,
+) -> Result<(u32, u32, usize), Error> {
+    let field = |offset: usize| {
+        entry_body
+            .checked_add(offset)
+            .ok_or_else(|| Error::Demux(format!("{name} box offset overflows")))
+    };
+    let width = u16_at(data, field(24)?)? as u32;
+    let height = u16_at(data, field(26)?)? as u32;
+    Ok((width, height, field(78)?))
+}
+
+/// The body of the first `want` box in a sample entry, if there is one.
+fn entry_child<'a>(
+    data: &'a [u8],
+    children: usize,
+    entry_end: usize,
+    want: &[u8; 4],
+) -> Option<&'a [u8]> {
+    let (_, body, end) = find_box(data, children, entry_end, want)?;
+    data.get(body..end)
+}
+
+/// How to show the pictures of a video sample entry.
+///
+/// `colr` overrides the colour that the stream's own setup data gives, field
+/// by field, and `pasp` overrides its pixel shape. The turn is held by
+/// `tkhd`, which the caller reads.
+fn video_display(
+    data: &[u8],
+    children: usize,
+    entry_end: usize,
+    stream_colour: Colour,
+    stream_aspect: Option<PixelAspect>,
+) -> Display {
+    let colour = all_boxes(data, children, entry_end, b"colr")
+        .into_iter()
+        .find_map(|(_, body, end)| parse_colr(data.get(body..end)?))
+        .unwrap_or_default()
+        .or(stream_colour);
+    let pixel_aspect = all_boxes(data, children, entry_end, b"pasp")
+        .into_iter()
+        .find_map(|(_, body, end)| parse_pasp(data.get(body..end)?))
+        .or(stream_aspect)
+        .unwrap_or_default();
+    Display {
+        rotation: Rotation::None,
+        colour,
+        pixel_aspect,
+    }
+}
+
 /// Parse an `hvc1` or `hev1` sample entry.
 ///
 /// `None` when the entry has no `hvcC` box, so the caller can skip the
@@ -436,52 +609,24 @@ fn parse_hvc1(
     data: &[u8],
     entry_body: usize,
     entry_end: usize,
-    fourcc: &[u8; 4],
 ) -> Result<Option<(TrackKind, Vec<u8>)>, Error> {
-    let width_pos = entry_body
-        .checked_add(24)
-        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
-    let height_pos = entry_body
-        .checked_add(26)
-        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
-    let width = u16_at(data, width_pos)? as u32;
-    let height = u16_at(data, height_pos)? as u32;
-
-    let child_start = entry_body
-        .checked_add(78)
-        .ok_or_else(|| Error::Demux("hvc1 box offset overflows".into()))?;
-    let Some((_, hvcc_body, hvcc_end)) = find_box(data, child_start, entry_end, b"hvcC")
-    else {
+    let (width, height, children) = video_entry(data, entry_body, "hvc1")?;
+    let Some(record) = entry_child(data, children, entry_end, b"hvcC") else {
         return Ok(None);
     };
-    let extra_data = data
-        .get(hvcc_body..hvcc_end)
-        .ok_or_else(|| Error::Demux("truncated hvcC box".into()))?
-        .to_vec();
-
-    let colour = all_boxes(data, child_start, entry_end, b"colr")
-        .into_iter()
-        .find_map(|(_, body, end)| parse_colr(data.get(body..end)?))
-        .unwrap_or_default()
-        .or(hvcc_colour(&extra_data));
-    let pixel_aspect = all_boxes(data, child_start, entry_end, b"pasp")
-        .into_iter()
-        .find_map(|(_, body, end)| parse_pasp(data.get(body..end)?))
-        .or_else(|| hvcc_pixel_aspect(&extra_data))
-        .unwrap_or_default();
-    let _ = fourcc;
-    Ok(Some((
-        TrackKind::Video {
-            width,
-            height,
-            display: Display {
-                rotation: Rotation::None,
-                colour,
-                pixel_aspect,
-            },
-        },
-        extra_data,
-    )))
+    let display = video_display(
+        data,
+        children,
+        entry_end,
+        hvcc_colour(record),
+        hvcc_pixel_aspect(record),
+    );
+    let kind = TrackKind::Video {
+        width,
+        height,
+        display,
+    };
+    Ok(Some((kind, record.to_vec())))
 }
 
 fn parse_avc1(
@@ -489,50 +634,90 @@ fn parse_avc1(
     avc1_body: usize,
     avc1_end: usize,
 ) -> Result<(TrackKind, Vec<u8>), Error> {
-    let width_pos = avc1_body
-        .checked_add(24)
-        .ok_or_else(|| Error::Demux("avc1 box offset overflows".into()))?;
-    let height_pos = avc1_body
-        .checked_add(26)
-        .ok_or_else(|| Error::Demux("avc1 box offset overflows".into()))?;
-    let width = u16_at(data, width_pos)? as u32;
-    let height = u16_at(data, height_pos)? as u32;
-
-    let child_start = avc1_body
-        .checked_add(78)
-        .ok_or_else(|| Error::Demux("avc1 box offset overflows".into()))?;
-    let (_, avcc_body, avcc_end) = find_box(data, child_start, avc1_end, b"avcC")
+    let (width, height, children) = video_entry(data, avc1_body, "avc1")?;
+    let record = entry_child(data, children, avc1_end, b"avcC")
         .ok_or_else(|| Error::Demux("avc1 sample entry has no avcC box".into()))?;
-    let extra_data = data
-        .get(avcc_body..avcc_end)
-        .ok_or_else(|| Error::Demux("truncated avcC box".into()))?
-        .to_vec();
+    let display = video_display(
+        data,
+        children,
+        avc1_end,
+        avcc_colour(record),
+        avcc_pixel_aspect(record),
+    );
+    let kind = TrackKind::Video {
+        width,
+        height,
+        display,
+    };
+    Ok((kind, record.to_vec()))
+}
 
-    // `colr` overrides the SPS, field by field.
-    let colour = all_boxes(data, child_start, avc1_end, b"colr")
-        .into_iter()
-        .find_map(|(_, body, end)| parse_colr(data.get(body..end)?))
-        .unwrap_or_default()
-        .or(avcc_colour(&extra_data));
-    // `pasp` overrides the SPS; without it the SPS supplies the shape.
-    let pixel_aspect = all_boxes(data, child_start, avc1_end, b"pasp")
-        .into_iter()
-        .find_map(|(_, body, end)| parse_pasp(data.get(body..end)?))
-        .or_else(|| avcc_pixel_aspect(&extra_data))
-        .unwrap_or_default();
-    Ok((
-        TrackKind::Video {
-            width,
-            height,
-            display: Display {
-                // Held by `tkhd`, which the caller reads.
-                rotation: Rotation::None,
-                colour,
-                pixel_aspect,
-            },
-        },
-        extra_data,
-    ))
+/// Parse an `av01` sample entry. `None` when it has no `av1C` box, whose
+/// record becomes `extra_data`.
+fn parse_av01(
+    data: &[u8],
+    entry_body: usize,
+    entry_end: usize,
+) -> Result<Option<(TrackKind, Vec<u8>)>, Error> {
+    let (width, height, children) = video_entry(data, entry_body, "av01")?;
+    let Some(record) = entry_child(data, children, entry_end, b"av1C") else {
+        return Ok(None);
+    };
+    if !av1::is_record(record) {
+        return Err(Error::Demux("av1C box holds no AV1 setup record".into()));
+    }
+    let display = video_display(data, children, entry_end, Colour::default(), None);
+    let kind = TrackKind::Video {
+        width,
+        height,
+        display,
+    };
+    Ok(Some((kind, record.to_vec())))
+}
+
+/// Parse a `vp09` sample entry. `None` when it has no `vpcC` box we can read.
+///
+/// What `vpcC` says becomes `extra_data` in the form Matroska keeps it, and
+/// its colour fills in what `colr` leaves open.
+fn parse_vp09(
+    data: &[u8],
+    entry_body: usize,
+    entry_end: usize,
+) -> Result<Option<(TrackKind, Vec<u8>)>, Error> {
+    let (width, height, children) = video_entry(data, entry_body, "vp09")?;
+    let Some((features, colour)) =
+        entry_child(data, children, entry_end, b"vpcC").and_then(vp9::read_vpcc)
+    else {
+        return Ok(None);
+    };
+    let display = video_display(data, children, entry_end, colour, None);
+    let kind = TrackKind::Video {
+        width,
+        height,
+        display,
+    };
+    Ok(Some((kind, features)))
+}
+
+/// Parse an `Opus` sample entry. `None` when it has no `dOps` box, which
+/// becomes an `OpusHead` in `extra_data`.
+fn parse_opus(
+    data: &[u8],
+    entry_body: usize,
+    entry_end: usize,
+) -> Result<Option<(TrackKind, Vec<u8>)>, Error> {
+    let children = entry_body
+        .checked_add(28)
+        .ok_or_else(|| Error::Demux("Opus box offset overflows".into()))?;
+    let Some(dops) = entry_child(data, children, entry_end, b"dOps") else {
+        return Ok(None);
+    };
+    let config = opus::OpusConfig::from_dops(dops)?;
+    let kind = TrackKind::Audio {
+        sample_rate: opus::RATE,
+        channels: config.channels,
+    };
+    Ok(Some((kind, config.to_head())))
 }
 
 /// Pixel shape from one `pasp` box body. A body shorter than 8 bytes, or a
@@ -860,12 +1045,21 @@ fn read_ctts(
 /// A first entry with `media_time == -1` is a delay; its duration is in the
 /// movie timescale, not the track timescale. The next entry's `media_time`
 /// is the point in the track that plays first, in track ticks.
+///
+/// Later segments are accepted when each starts in the media where the one
+/// before it ends: together they play like one. The last segment's duration
+/// isn't looked at, so 0, which a fragmented file writes for "to the end",
+/// needs nothing special.
 fn read_edit_list(
     data: &[u8],
     trak_body: usize,
     trak_end: usize,
     movie_timescale: Option<u64>,
+    timescale: u64,
 ) -> Result<(std::time::Duration, i64), Error> {
+    let several_segments = || {
+        Error::Demux("edit lists with more than one segment are not supported".into())
+    };
     let Some((_, edts_body, edts_end)) = find_box(data, trak_body, trak_end, b"edts") else {
         return Ok((std::time::Duration::ZERO, 0));
     };
@@ -885,12 +1079,7 @@ fn read_edit_list(
     }
     let entry_count = u32_at(data, body + 4)? as usize;
     let entry_size = if version == 0 { 12 } else { 20 };
-    if entry_count > 2 {
-        return Err(Error::Demux(
-            "edit lists with more than one segment are not supported".into(),
-        ));
-    }
-    let mut entries = Vec::with_capacity(entry_count);
+    let mut entries = Vec::new();
     for i in 0..entry_count {
         let off = body
             .checked_add(8)
@@ -915,15 +1104,16 @@ fn read_edit_list(
         .iter()
         .any(|&(_, _, rate_integer, rate_fraction)| rate_integer != 1 || rate_fraction != 0)
     {
-        return Err(Error::Demux(
-            "edit lists with more than one segment are not supported".into(),
-        ));
+        return Err(several_segments());
     }
     let has_delay = entries.first().is_some_and(|entry| entry.1 == -1);
-    if entries.len() > usize::from(has_delay) + 1 {
-        return Err(Error::Demux(
-            "edit lists with more than one segment are not supported".into(),
-        ));
+    let segments = &entries[usize::from(has_delay)..];
+    let one_segment = segments.windows(2).all(|pair| {
+        let (duration, media_time, ..) = pair[0];
+        segment_continues(duration, media_time, pair[1].1, movie_timescale, timescale)
+    });
+    if !one_segment {
+        return Err(several_segments());
     }
     let (delay_ticks, media_time) = if has_delay {
         let delay = entries[0].0;
@@ -942,6 +1132,29 @@ fn read_edit_list(
         duration_from_ticks(delay_ticks, scale)?
     };
     Ok((delay, media_time))
+}
+
+/// Whether an edit that plays `duration` movie ticks from `media_time` ends
+/// where the next one starts, at `next`.
+///
+/// The duration is rounded to the movie's ticks and the media times to the
+/// track's, so they may differ by one of the longer of the two.
+fn segment_continues(
+    duration: u64,
+    media_time: i64,
+    next: i64,
+    movie_timescale: Option<u64>,
+    timescale: u64,
+) -> bool {
+    let Some(movie_timescale) = movie_timescale.filter(|&scale| scale != 0) else {
+        return false;
+    };
+    if duration == 0 || media_time < 0 || next < 0 {
+        return false;
+    }
+    let played = i128::from(next - media_time) * i128::from(movie_timescale);
+    let stated = i128::from(duration) * i128::from(timescale);
+    (played - stated).abs() <= i128::from(movie_timescale.max(timescale))
 }
 
 /// Per-sample decode-time deltas (in track ticks), expanded from `stts` runs.
@@ -1303,12 +1516,12 @@ mod tests {
     use crate::demux::AnnexBDemuxer;
     use crate::mux::Mp4Muxer;
 
-    const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/tapo-1080p-cabac-8x8.h264");
-    const AUDIO_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/x264-aac-352x288.mp4");
+    const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/tapo-1080p-cabac-8x8.h264");
+    const AUDIO_FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/x264-aac-352x288.mp4");
     const SAR_FIXTURE: &[u8] =
-        include_bytes!("../../tests/fixtures/x264-aac-352x288-sar16x11.mp4");
-    const CO64_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/x264-aac-352x288-co64.mp4");
-    const BFRAME_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/x264-352x288-bframes.mp4");
+        include_bytes!("../../../tests/fixtures/x264-aac-352x288-sar16x11.mp4");
+    const CO64_FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/x264-aac-352x288-co64.mp4");
+    const BFRAME_FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/x264-352x288-bframes.mp4");
 
     fn find_bytes(data: &[u8], needle: &[u8]) -> usize {
         data.windows(needle.len())

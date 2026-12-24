@@ -324,9 +324,14 @@ mod tests {
             .collect()
     }
 
+    /// Low enough that the rate controller has to choose quantizers for
+    /// [`frames`]. At a higher rate every frame gets the best quality allowed,
+    /// and one encoder and a segmented one then write the same bytes.
+    const BITRATE: i32 = 12_000;
+
     /// An encoder for [`frames`], with four of them in a segment.
     fn segment_encoder(colour: Colour, jobs: usize) -> SegmentEncoder {
-        SegmentEncoder::new(TrackId(0), 64, 64, 2, 60_000, colour, jobs).unwrap()
+        SegmentEncoder::new(TrackId(0), 64, 64, 2, BITRATE, colour, jobs).unwrap()
     }
 
     fn assert_same_packets(actual: &[Packet], expected: &[Packet]) {
@@ -352,7 +357,7 @@ mod tests {
             let mut expected = Vec::new();
             for chunk in input.chunks(4) {
                 let mut reference =
-                    Av1Encoder::new(TrackId(0), 64, 64, 2, 60_000).unwrap();
+                    Av1Encoder::new(TrackId(0), 64, 64, 2, BITRATE).unwrap();
                 for frame in chunk {
                     expected.extend(reference.encode(frame).unwrap());
                 }
@@ -401,7 +406,7 @@ mod tests {
         }
         actual.extend(enc.flush().unwrap());
 
-        let mut reference = Av1Encoder::new(TrackId(0), 64, 64, 2, 60_000).unwrap();
+        let mut reference = Av1Encoder::new(TrackId(0), 64, 64, 2, BITRATE).unwrap();
         let mut expected = Vec::new();
         for frame in &input {
             expected.extend(reference.encode(frame).unwrap());
@@ -450,7 +455,7 @@ mod tests {
                 width: 64,
                 height: 64,
                 fps: 2,
-                bitrate: 60_000,
+                bitrate: BITRATE,
                 colour: Colour::default(),
             },
             frames(4),
@@ -477,9 +482,9 @@ mod tests {
         let chosen = |jobs| {
             let jobs = NonZeroUsize::new(jobs);
             let colour = Colour::default();
-            run(&mut *file_encoder(TrackId(0), 64, 64, 2, 60_000, colour, jobs).unwrap())
+            run(&mut *file_encoder(TrackId(0), 64, 64, 2, BITRATE, colour, jobs).unwrap())
         };
-        let whole = run(&mut Av1Encoder::new(TrackId(0), 64, 64, 2, 60_000).unwrap());
+        let whole = run(&mut Av1Encoder::new(TrackId(0), 64, 64, 2, BITRATE).unwrap());
         let segmented = run(&mut segment_encoder(Colour::default(), 2));
         assert!(
             whole.iter().zip(&segmented).any(|(a, b)| a.data != b.data),

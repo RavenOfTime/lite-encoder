@@ -1,5 +1,6 @@
 target/
 *.webm
+!tests/fixtures/*.webm
 todo.md
 
 # Camera captures and decoded frame dumps, at the repository root only.

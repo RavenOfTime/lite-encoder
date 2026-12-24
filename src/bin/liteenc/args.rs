@@ -38,9 +38,11 @@ transcode options:
   -r FPS       frame rate. Before -i, the rate used to synthesize timestamps
                for an elementary Annex B input (default: the SPS VUI timing
                when present, else 25). After -i, the rate the encoder is
-               configured with (default: the input's).
+               configured with, or the one a .y4m file states (default: the
+               input's).
   -c SPEC      codec for every stream; `-c copy` remuxes without decoding
-  -c:v SPEC    video codec: `copy`, or `av1` on a build with --features av1
+  -c:v SPEC    video codec: `copy`, `rawvideo` for decoded pictures in a
+               .y4m file, or `av1` on a build with --features av1
   -c:a SPEC    audio codec: `copy`
   -an          leave out every sound track
   -b:v RATE    target video bitrate, e.g. `1M`, `800k` (default 1M)
@@ -48,6 +50,9 @@ transcode options:
                faster but takes more memory: 4 at 1080p30 use about 2.1 GB.
                1 encodes the video in one piece. Default: one per 4 CPU
                cores, fewer when large frames would take more than 2 GB.
+  -movflags frag_keyframe
+               write a fragmented MP4, which can be played while it is
+               being written and needs no second pass
   -y           overwrite OUTPUT if it already exists
   -n           never overwrite OUTPUT (the default)
   -v           log to stderr
@@ -68,6 +73,7 @@ examples:
   liteenc -i clip.mp4 -c:v av1 -b:v 800k clip.webm
   liteenc -i clip.mp4 -c:v av1 -jobs 2 clip.webm
   liteenc -i clip.mp4 -c:v av1 -an clip.webm
+  liteenc -i clip.mp4 -an -c:v rawvideo clip.y4m
   liteenc probe clip.mkv";
 
 /// What the user asked for.
@@ -87,12 +93,14 @@ pub struct ProbeArgs {
     pub verbose: bool,
 }
 
-/// What to do with one stream: pass its packets through untouched, or decode
-/// and re-encode them to `To`'s codec.
+/// What to do with one stream: pass its packets through untouched, decode
+/// and re-encode them to `To`'s codec, or decode them and write the pictures
+/// as they are. Raw video is not a [`Codec`], and only video can ask for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecSpec {
     Copy,
     To(Codec),
+    RawVideo,
 }
 
 #[derive(Debug, PartialEq)]
@@ -114,6 +122,8 @@ pub struct TranscodeArgs {
     pub jobs: Option<NonZeroUsize>,
     /// `-an`: leave out every sound track.
     pub no_audio: bool,
+    /// `-movflags frag_keyframe`: write a fragmented MP4.
+    pub fragmented: bool,
     pub overwrite: bool,
     pub verbose: bool,
 }
@@ -203,6 +213,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
     let mut video_bitrate = DEFAULT_VIDEO_BITRATE;
     let mut jobs = None;
     let mut no_audio = false;
+    let mut fragmented = false;
     let mut audio_flag = false;
     let mut overwrite = false;
     let mut verbose = false;
@@ -238,16 +249,28 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
                 } = Some(fps);
             }
             "-c" | "-codec" => {
-                let spec = codec_spec(value(&mut it, arg)?)?;
+                let spec = video_codec_spec(value(&mut it, arg)?)?;
                 video = Some(spec);
-                audio = Some(spec);
+                // Raw video says nothing about the sound, which stays as it
+                // is and is refused later unless -an leaves it out.
+                audio = Some(if spec == CodecSpec::RawVideo {
+                    CodecSpec::Copy
+                } else {
+                    spec
+                });
             }
-            "-c:v" | "-vcodec" => video = Some(codec_spec(value(&mut it, arg)?)?),
+            "-c:v" | "-vcodec" => video = Some(video_codec_spec(value(&mut it, arg)?)?),
             "-c:a" | "-acodec" => {
                 audio = Some(codec_spec(value(&mut it, arg)?)?);
                 audio_flag = true;
             }
             "-an" => no_audio = true,
+            "-movflags" => match value(&mut it, "-movflags")? {
+                "frag_keyframe" | "+frag_keyframe" => fragmented = true,
+                other => {
+                    return err(format!("`-movflags` knows only frag_keyframe, not `{other}`"))
+                }
+            },
             "-b:v" => video_bitrate = bitrate(value(&mut it, "-b:v")?)?,
             "-jobs" => jobs = Some(job_count(value(&mut it, "-jobs")?)?),
             "-y" => overwrite = true,
@@ -285,6 +308,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         video_bitrate,
         jobs,
         no_audio,
+        fragmented,
         overwrite,
         verbose,
     })
@@ -317,6 +341,13 @@ fn container(name: &str) -> Result<Container, UsageError> {
             "unknown format `{name}`; run `liteenc formats` for the list"
         ))
     })
+}
+
+fn video_codec_spec(name: &str) -> Result<CodecSpec, UsageError> {
+    if name.eq_ignore_ascii_case("rawvideo") {
+        return Ok(CodecSpec::RawVideo);
+    }
+    codec_spec(name)
 }
 
 fn codec_spec(name: &str) -> Result<CodecSpec, UsageError> {
@@ -402,6 +433,16 @@ mod tests {
     }
 
     #[test]
+    fn rawvideo_is_a_video_choice_only() {
+        for flags in [["-c:v", "rawvideo"], ["-vcodec", "RawVideo"], ["-c", "rawvideo"]] {
+            let t = transcode(&["-i", "in.mp4", flags[0], flags[1], "out.y4m"]);
+            assert_eq!(t.video, CodecSpec::RawVideo, "{flags:?}");
+            assert_eq!(t.audio, CodecSpec::Copy, "{flags:?}");
+        }
+        assert!(parse_args(&["-i", "in.mp4", "-c:a", "rawvideo", "out.y4m"]).is_err());
+    }
+
+    #[test]
     fn format_and_rate_are_scoped_by_where_they_sit_relative_to_input() {
         let t = transcode(&[
             "-f", "annexb", "-r", "30", "-i", "in.bin", "-f", "mkv", "-r", "15", "out.bin",
@@ -467,6 +508,16 @@ mod tests {
         assert_eq!(t.audio, CodecSpec::Copy);
         assert!(parse_args(&["-i", "in.mp4", "-an", "-c:a", "copy", "out.mkv"]).is_err());
         assert!(parse_args(&["-i", "in.mp4", "-c:a", "copy", "-an", "out.mkv"]).is_err());
+    }
+
+    #[test]
+    fn movflags_asks_for_a_fragmented_file_and_knows_one_flag() {
+        assert!(!transcode(&["-i", "in.mp4", "out.mp4"]).fragmented);
+        for flag in ["frag_keyframe", "+frag_keyframe"] {
+            assert!(transcode(&["-i", "in.mp4", "-movflags", flag, "out.mp4"]).fragmented);
+        }
+        assert!(parse_args(&["-i", "in.mp4", "-movflags", "faststart", "out.mp4"]).is_err());
+        assert!(parse_args(&["-i", "in.mp4", "out.mp4", "-movflags"]).is_err());
     }
 
     #[test]

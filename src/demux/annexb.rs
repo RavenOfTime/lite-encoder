@@ -1,4 +1,4 @@
-//! Elementary H.264 Annex B as a [`Demuxer`].
+//! Elementary H.264 or H.265 in Annex B form as a [`Demuxer`].
 //!
 //! Elementary streams carry no timestamps, so `frame_rate` is required to
 //! synthesize PTS on read — the same convention the benches and
