@@ -8,6 +8,11 @@
 
 use crate::Error;
 
+pub mod adts;
+pub mod decoder;
+
+pub use decoder::{AacDecoder, AudioBlock};
+
 /// Sample rates indexed by the 4-bit samplingFrequencyIndex.
 const SAMPLE_RATES: [u32; 13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
