@@ -16,8 +16,10 @@ use crate::Error;
 
 use super::{av1, opus, vp9};
 
-/// The video track timescale. Whole milliseconds are enough for video.
-const VIDEO_TIMESCALE: u32 = 1000;
+/// The video track timescale. Pictures at 24, 25, 30, 50, 60 or 120 a second,
+/// and at 1000/1001 of those rates, all last a whole number of ticks, and so
+/// does a millisecond.
+const VIDEO_TIMESCALE: u32 = 120_000;
 
 /// What a codec's setup data in `extra_data` holds.
 pub(super) enum Setup {
@@ -235,10 +237,6 @@ impl TrackWriter {
     /// `pts` in the track's timescale.
     fn ticks(&self, pts: Duration) -> Result<u64, Error> {
         let overflow = || Error::Mux(format!("{:?} timestamp overflows", self.track.codec));
-        if !self.is_audio() {
-            // `VIDEO_TIMESCALE` is 1000, so each millisecond is one tick.
-            return u64::try_from(pts.as_millis()).map_err(|_| overflow());
-        }
         let rate = u128::from(self.timescale);
         let rounded = pts
             .as_nanos()
@@ -247,6 +245,9 @@ impl TrackWriter {
             .ok_or_else(overflow)?
             / 1_000_000_000;
         let real = u64::try_from(rounded).map_err(|_| overflow())?;
+        if !self.is_audio() {
+            return Ok(real);
+        }
         let Some((last, length)) = self.last else {
             return Ok(real);
         };

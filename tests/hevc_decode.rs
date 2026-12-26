@@ -36,27 +36,24 @@ const FIXTURE_CROP: &[u8] = include_bytes!("fixtures/x265-hevc-pb-crop-170x138.h
 const FIXTURE_CRA: &[u8] = include_bytes!("fixtures/x265-hevc-cra-rasl-176x144.hevc");
 
 fn crc(frame: &Frame) -> u32 {
+    let size = (frame.width as usize, frame.height as usize);
+    let half = (size.0.div_ceil(2), size.1.div_ceil(2));
+    let rows = [size, half, half].into_iter().enumerate().flat_map(|(p, (width, height))| {
+        (0..height).flat_map(move |y| &frame.planes[p][y * frame.strides[p]..][..width])
+    });
+    crc_of_bytes(rows.copied())
+}
+
+fn crc_of_bytes(bytes: impl Iterator<Item = u8>) -> u32 {
     let mut c = !0u32;
-    for (p, plane) in frame.planes.iter().enumerate() {
-        let (width, height) = if p == 0 {
-            (frame.width as usize, frame.height as usize)
-        } else {
-            (
-                (frame.width as usize).div_ceil(2),
-                (frame.height as usize).div_ceil(2),
-            )
-        };
-        for y in 0..height {
-            for &byte in &plane[y * frame.strides[p]..][..width] {
-                c ^= u32::from(byte);
-                for _ in 0..8 {
-                    c = if c & 1 == 1 {
-                        (c >> 1) ^ 0xEDB8_8320
-                    } else {
-                        c >> 1
-                    };
-                }
-            }
+    for byte in bytes {
+        c ^= u32::from(byte);
+        for _ in 0..8 {
+            c = if c & 1 == 1 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
         }
     }
     !c
@@ -288,6 +285,7 @@ fn cra_fixture_skips_its_rasl_picture_and_orders_by_order_count() {
                 decoded.push((picture.pic_order_cnt, picture.nal_unit_type));
             }
             Outcome::NoPicture => {}
+            Outcome::DeepPicture(_) => panic!("a picture of 8 bits"),
         }
         order.add(outcome);
     }
@@ -457,56 +455,42 @@ fn split_length_prefixed(data: &[u8], length_size: usize) -> Vec<&[u8]> {
     out
 }
 
-fn split_sample_nals(data: &[u8], length_size: usize) -> Vec<&[u8]> {
-    if data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1]) {
-        return annexb::nal_units(data).collect();
-    }
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + length_size <= data.len() {
-        let mut len = 0usize;
-        for &byte in &data[pos..pos + length_size] {
-            len = (len << 8) | usize::from(byte);
-        }
-        pos += length_size;
-        if pos + len > data.len() {
-            break;
-        }
-        if len > 0 {
-            out.push(&data[pos..pos + len]);
-        }
-        pos += len;
-    }
-    out
-}
-
+/// The pictures of ffmpeg in output order. Samples of more than 8 bits count as
+/// two bytes, the low one first.
 #[test]
-fn main10_mkv_record_is_refused_before_decoding() {
+fn main10_mkv_packets_decode_to_the_expected_pictures() {
     let mut demux = MkvDemuxer::new(FIXTURE_MAIN10).unwrap();
     let track = demux.tracks()[0].clone();
     let record = hvcc::parse_record(&track.extra_data).unwrap();
-    let sample = demux.read_packet().unwrap().unwrap();
-    let length_size = 4usize;
-    let mut nals: Vec<&[u8]> = Vec::new();
-    for array in &record.arrays {
-        for nal in &array.nals {
-            nals.push(nal.as_slice());
-        }
-    }
-    let sample_nals = split_sample_nals(&sample.data, length_size);
-    nals.extend(sample_nals);
-
+    let length_size = usize::from(record.length_size_minus_one) + 1;
+    let parameter_sets: Vec<&[u8]> =
+        record.arrays.iter().flat_map(|array| &array.nals).map(Vec::as_slice).collect();
     let mut decoder = PictureDecoder::new();
-    match decoder.decode(&nals) {
-        Err(Error::Decode(message)) => {
-            assert!(
-                message.contains("10-bit"),
-                "10-bit error names the format: {message}"
-            );
+    assert!(matches!(decoder.decode(&parameter_sets).unwrap(), Outcome::NoPicture));
+    let mut pictures = Vec::new();
+    while let Some(packet) = demux.read_packet().unwrap() {
+        match decoder.decode(&split_length_prefixed(&packet.data, length_size)).unwrap() {
+            Outcome::DeepPicture(picture) => {
+                let frame = &picture.frame;
+                assert_eq!((frame.width, frame.height, frame.bit_depths), (352, 288, [10, 10]));
+                let bytes = frame.planes.iter().flatten().flat_map(|sample| sample.to_le_bytes());
+                pictures.push((picture.pic_order_cnt, crc_of_bytes(bytes)));
+            }
+            other => panic!("not a picture of 10 bits: {other:?}"),
         }
-        Err(other) => panic!("unexpected error: {other}"),
-        Ok(_) => panic!("Main 10 picture was not refused"),
     }
+    pictures.sort_unstable();
+    let crcs: Vec<u32> = pictures.into_iter().map(|(_, crc)| crc).collect();
+    assert_eq!(
+        crcs,
+        [
+            0xd384_ef90, 0x93bb_b0e9, 0x9901_3e09, 0x805c_0758, 0x05e7_8c02, 0xd6f9_87cb,
+            0x9217_5f1e, 0x07f8_d006, 0x2629_a893, 0xf00b_918e, 0xb577_3ad9, 0x000c_5743,
+            0x5669_bac5, 0x84ea_aeb2, 0x5cb8_1c1a, 0x187e_cf2b, 0x956f_0c42, 0xdd5a_be9e,
+            0xa600_0aea, 0x4473_7c61, 0x8304_085b, 0x0523_932e, 0x1f0a_c0ec, 0x1c90_5060,
+            0x3b67_aa1c,
+        ]
+    );
 }
 
 // ---------------------------------------------------------- synthetic SPS --

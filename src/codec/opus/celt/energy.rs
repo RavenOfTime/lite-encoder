@@ -15,28 +15,28 @@ pub(crate) type Energies = [[f32; BANDS]; 2];
 /// The energy given to bands that are not coded, and to silence.
 pub(crate) const SILENCE: f32 = -28.0;
 /// No band is predicted from less than this.
-const LOWEST_PREDICTOR: f32 = -9.0;
+pub(crate) const LOWEST_PREDICTOR: f32 = -9.0;
 /// RFC 8251, section 8: the largest log energy that is turned into an amplitude.
 const HIGHEST: f32 = 32.0;
 
 /// How much of the last frame's energy is taken as the prediction, by `lm`.
-const TIME_PREDICTION: [f32; 4] = [
+pub(crate) const TIME_PREDICTION: [f32; 4] = [
     29440.0 / 32768.0,
     26112.0 / 32768.0,
     21248.0 / 32768.0,
     16384.0 / 32768.0,
 ];
 /// How much of the band below's error the prediction forgets, by `lm`.
-const BAND_DECAY: [f32; 4] = [
+pub(crate) const BAND_DECAY: [f32; 4] = [
     30147.0 / 32768.0,
     22282.0 / 32768.0,
     12124.0 / 32768.0,
     6554.0 / 32768.0,
 ];
-const BAND_DECAY_INTRA: f32 = 4915.0 / 32768.0;
+pub(crate) const BAND_DECAY_INTRA: f32 = 4915.0 / 32768.0;
 
 /// Used when fewer than 15 bits are left: 0, -1 or 1.
-const SMALL_ENERGY: [u8; 3] = [2, 1, 0];
+pub(crate) const SMALL_ENERGY: [u8; 3] = [2, 1, 0];
 
 /// A whole number with a Laplace-like distribution (section 4.3.2.1). `zero` is
 /// the frequency of 0 out of 32768, and `decay`/16384 the ratio of each further

@@ -388,7 +388,7 @@ pub struct Expected {
     /// without any, and the number of the slice segment they are in.
     pub blocks: Vec<(usize, usize, usize, usize)>,
     /// PCM samples: component, x, y, value.
-    pub pcm: Vec<(usize, usize, usize, u8)>,
+    pub pcm: Vec<(usize, usize, usize, u16)>,
 }
 
 /// A slice segment that has been written.
@@ -426,15 +426,15 @@ pub struct PictureWriter<'a> {
 
 impl<'a> PictureWriter<'a> {
     pub fn new(noise: &'a mut Noise, set: &'a Settings) -> PictureWriter<'a> {
-        let stride = set.width / 4;
-        let blocks = set.width / 8 * (set.height / 8);
+        let stride = set.format.width / 4;
+        let blocks = set.format.width / 8 * (set.format.height / 8);
         PictureWriter {
             noise,
             w: CabacWriter::new(),
             contexts: Contexts::new(0, 0),
             wpp: None,
             ds: None,
-            cells: vec![None; stride * set.height / 4],
+            cells: vec![None; stride * set.format.height / 4],
             stride,
             header: SliceHeader::default(),
             segment: 0,
@@ -464,7 +464,7 @@ impl<'a> PictureWriter<'a> {
     /// The availability process of 6.4.1. Blocks are written in z-scan
     /// order, so what is there comes earlier in it.
     fn available(&self, x: isize, y: isize) -> Option<Cell> {
-        if x < 0 || y < 0 || x as usize >= self.set.width || y as usize >= self.set.height {
+        if x < 0 || y < 0 || x as usize >= self.set.format.width || y as usize >= self.set.format.height {
             return None;
         }
         self.cells[y as usize / 4 * self.stride + x as usize / 4]
@@ -571,10 +571,12 @@ impl<'a> PictureWriter<'a> {
             if type_idx == 0 {
                 continue;
             }
-            let mut offsets = [0; 4].map(|_: i8| self.noise.between(0, 7) as i8);
+            // 9.3.3.2, with a prefix only.
+            let c_max = (1 << (self.set.format.bit_depths[c_idx.min(1)].min(10) - 5)) - 1;
+            let mut offsets = [0; 4].map(|_: i8| self.noise.between(0, c_max) as i8);
             for abs in offsets {
                 (0..abs).for_each(|_| self.w.bypass(true));
-                if abs < 7 {
+                if i32::from(abs) < c_max {
                     self.w.bypass(false);
                 }
             }
@@ -606,7 +608,7 @@ impl<'a> PictureWriter<'a> {
         let set = self.set;
         let size = 1 << log2_size;
         let mut split = log2_size > set.log2_min_cb;
-        if split && x0 + size <= set.width && y0 + size <= set.height {
+        if split && x0 + size <= set.format.width && y0 + size <= set.format.height {
             split = !self.one_in(3);
             let deeper = |cell: Option<Cell>| usize::from(cell.is_some_and(|c| c.ct_depth > depth));
             let ctx_inc = deeper(self.available(x0 as isize - 1, y0 as isize))
@@ -636,7 +638,7 @@ impl<'a> PictureWriter<'a> {
         }
         let half = size / 2;
         for (x, y) in [(x0, y0), (x0 + half, y0), (x0, y0 + half), (x0 + half, y0 + half)] {
-            if x < set.width && y < set.height {
+            if x < set.format.width && y < set.format.height {
                 self.coding_quadtree(x, y, log2_size - 1, depth + 1);
             }
         }
@@ -737,8 +739,8 @@ impl<'a> PictureWriter<'a> {
         self.last_qp_y = self.qp_y;
         let keep = bypass || (pcm && set.pcm.as_ref().is_some_and(|pcm| pcm.loop_filter_disabled));
         for (y, x) in (0..size * size / 64).map(|i| (y0 / 8 + i / (size / 8), x0 / 8 + i % (size / 8))) {
-            self.expected.qp_y[y * (set.width / 8) + x] = self.qp_y as i8;
-            self.expected.keep[y * (set.width / 8) + x] = keep;
+            self.expected.qp_y[y * (set.format.width / 8) + x] = self.qp_y as i8;
+            self.expected.keep[y * (set.format.width / 8) + x] = keep;
         }
     }
 
@@ -747,11 +749,12 @@ impl<'a> PictureWriter<'a> {
         let pcm = self.set.pcm.as_ref().unwrap();
         self.w.align();
         for (c_idx, bits, shift) in [(0, pcm.luma_bits, 0), (1, pcm.chroma_bits, 1), (2, pcm.chroma_bits, 1)] {
+            let bit_depth = self.set.format.bit_depths[shift];
             for y in y0 >> shift..(y0 + size) >> shift {
                 for x in x0 >> shift..(x0 + size) >> shift {
                     let value = self.noise.next() & ((1 << bits) - 1);
                     self.w.raw(value, bits);
-                    self.expected.pcm.push((c_idx, x, y, (value << (8 - bits)) as u8));
+                    self.expected.pcm.push((c_idx, x, y, (value << (bit_depth - bits)) as u16));
                 }
             }
         }
@@ -820,8 +823,10 @@ impl<'a> PictureWriter<'a> {
 
     /// 7.3.8.14 with 9.3.3.10, and equation 8-283.
     fn cu_qp_delta(&mut self) {
-        let largest = [0, 3, 25][self.noise.between(0, 2) as usize];
-        let value = self.noise.between(-largest - i32::from(largest == 25), largest);
+        let qp_bd_offset_y = 6 * (self.set.format.bit_depths[0] as i32 - 8);
+        let end = 25 + qp_bd_offset_y / 2;
+        let largest = [0, 3, end][self.noise.between(0, 2) as usize];
+        let value = self.noise.between(-largest - i32::from(largest == end), largest);
         let abs = value.abs();
         for bin_idx in 0..abs.min(5) {
             self.w.decision(&mut self.contexts.cu_qp_delta_abs[usize::from(bin_idx > 0)], true);
@@ -834,7 +839,8 @@ impl<'a> PictureWriter<'a> {
         if abs > 0 {
             self.w.bypass(value < 0);
         }
-        self.qp_y = (self.qp_y_pred + value + 52) % 52;
+        self.qp_y =
+            (self.qp_y_pred + value + 52 + 2 * qp_bd_offset_y) % (52 + qp_bd_offset_y) - qp_bd_offset_y;
     }
 
     /// 7.3.8.11.

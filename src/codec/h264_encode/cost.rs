@@ -9,6 +9,8 @@
 //! All of them run over rows of known width, so that the compiler can use
 //! vector instructions.
 
+use super::transform8::{transposed, Square};
+
 /// A block of samples inside a larger area: it starts at the first sample,
 /// and each row is `stride` after the one before.
 #[derive(Clone, Copy)]
@@ -180,6 +182,41 @@ fn remaining_steps<const W: usize>(d: &[[i16; W]; 4]) -> u32 {
     sum as u32
 }
 
+/// What [`satd`] measures, but with one transform over 8x8 differences: closer
+/// to what the 8x8 transform makes of them.
+#[inline(never)]
+pub(super) fn hadamard(d: &Square) -> u32 {
+    /// Two of the three butterflies in one direction, and the third if `LAST`.
+    #[inline(always)]
+    fn pass<const LAST: bool>(d: &Square) -> Square {
+        let mut out = [[0; 8]; 8];
+        for i in 0..8 {
+            let (s0, s1) = (d[0][i] + d[4][i], d[1][i] + d[5][i]);
+            let (s2, s3) = (d[2][i] + d[6][i], d[3][i] + d[7][i]);
+            let (d0, d1) = (d[0][i] - d[4][i], d[1][i] - d[5][i]);
+            let (d2, d3) = (d[2][i] - d[6][i], d[3][i] - d[7][i]);
+            let (a0, a1, a2, a3) = (s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+            let (b0, b1, b2, b3) = (d0 + d2, d1 + d3, d0 - d2, d1 - d3);
+            let last = |a: i16, b: i16| if LAST { (a + b, a - b) } else { (a.abs(), b.abs()) };
+            (out[0][i], out[1][i]) = last(a0, a1);
+            (out[2][i], out[3][i]) = last(a2, a3);
+            (out[4][i], out[5][i]) = last(b0, b1);
+            (out[6][i], out[7][i]) = last(b2, b3);
+        }
+        out
+    }
+    let t = pass::<false>(&transposed(&pass::<true>(d)));
+    // The last butterfly as in `satd`, with twice the larger one of each two.
+    // A transform of twice the size makes values twice as large.
+    let mut sums = [0i32; 8];
+    for i in 0..8 {
+        for r in 0..4 {
+            sums[i] += i32::from(t[2 * r][i].max(t[2 * r + 1][i]));
+        }
+    }
+    (sums.iter().sum::<i32>() as u32).div_ceil(2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +247,34 @@ mod tests {
             }
         }
         sum / 2
+    }
+
+    /// One transform of twice the size, by its definition: each entry of the
+    /// matrix is negative where the row and column numbers share an odd number
+    /// of bits.
+    #[test]
+    fn hadamard_matches_its_definition() {
+        let mut random = Random(77);
+        let sign = |a: usize, b: usize| 1 - 2 * ((a & b).count_ones() % 2) as i32;
+        for spread in [1, 20, 511] {
+            for _ in 0..50 {
+                let d: [[i16; 8]; 8] = std::array::from_fn(|_| {
+                    std::array::from_fn(|_| (random.below(spread) as i32 - spread as i32 / 2) as i16)
+                });
+                let mut sum = 0;
+                for v in 0..8 {
+                    for h in 0..8 {
+                        let places = (0..64).map(|i| (i / 8, i % 8));
+                        let c: i32 = places
+                            .map(|(y, x)| i32::from(d[y][x]) * sign(v, y) * sign(h, x))
+                            .sum();
+                        sum += c.unsigned_abs();
+                    }
+                }
+                assert_eq!(hadamard(&d), sum.div_ceil(2).div_ceil(2));
+            }
+        }
+        assert_eq!(hadamard(&[[255; 8]; 8]), 255 * 16);
     }
 
     #[test]

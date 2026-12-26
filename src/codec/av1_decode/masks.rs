@@ -290,3 +290,131 @@ pub fn blend_samples(out: &mut [u16], other: &[u16], mask: impl Fn(usize) -> u8)
         *out = ((m * u32::from(*out) + (64 - m) * u32::from(other) + 32) >> 6) as u16;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wedges_of_every_direction_match_the_printed_process() {
+        // The first, the fourth and the last row for 8x8 samples, worked out
+        // from the pseudocode of 7.11.3.11 apart from this program.
+        let expected: [(u8, [[u8; 8]; 3]); 6] = [
+            // 27, 63, 117 and 153 degrees through the middle.
+            (
+                0,
+                [
+                    [64, 64, 64, 63, 63, 62, 60, 58],
+                    [60, 58, 53, 46, 37, 27, 18, 11],
+                    [6, 4, 2, 1, 1, 0, 0, 0],
+                ],
+            ),
+            (
+                1,
+                [
+                    [64, 64, 63, 60, 53, 37, 18, 6],
+                    [63, 62, 58, 46, 27, 11, 4, 1],
+                    [58, 46, 27, 11, 4, 1, 0, 0],
+                ],
+            ),
+            (
+                2,
+                [
+                    [58, 46, 27, 11, 4, 1, 0, 0],
+                    [63, 60, 53, 37, 18, 6, 2, 1],
+                    [64, 64, 63, 60, 53, 37, 18, 6],
+                ],
+            ),
+            (
+                3,
+                [
+                    [58, 60, 62, 63, 63, 64, 64, 64],
+                    [11, 18, 27, 37, 46, 53, 58, 60],
+                    [0, 0, 0, 1, 1, 2, 4, 6],
+                ],
+            ),
+            // Horizontal in the upper part, vertical on the right.
+            (4, [[57; 8], [7; 8], [0; 8]]),
+            (7, [[64, 64, 64, 62, 57, 43, 21, 7]; 3]),
+        ];
+        for (index, rows) in expected {
+            let mask = wedge_mask(BLOCK_8X8, Wedge { index, sign: false });
+            let turned = wedge_mask(BLOCK_8X8, Wedge { index, sign: true });
+            assert_eq!([0, 3, 7].map(|row| &mask[row * 8..][..8]), rows.each_ref(), "{index}");
+            assert!(mask.iter().zip(turned).all(|(a, b)| a + b == 64), "{index}");
+        }
+        // Wide and tall blocks have other wedges with the same number.
+        let row = |size: usize, row: usize| {
+            let w = block_size4(size).0 * 4;
+            &wedge_mask(size, Wedge { index: 4, sign: false })[row * w..][..w]
+        };
+        assert_eq!(row(BLOCK_8X16, 3), [21; 8]);
+        assert_eq!(row(BLOCK_16X8, 0)[..8], [0, 2, 7, 21, 43, 57, 62, 64]);
+    }
+
+    #[test]
+    fn difference_masks_grow_by_one_for_16_steps_of_8_bits() {
+        // Predictions have 4 bits below a sample of 8 bits or of 10, and 2
+        // below one of 12.
+        for (bit_depth, one) in [(8, 16), (10, 64), (12, 64)] {
+            let differences = [0, 16 * one - one / 2 - 1, 16 * one - one / 2, 100 * one, 500 * one];
+            let first = differences.map(|d| (d - 8000) as i16 as u16);
+            let second = [-8000i16 as u16; 5];
+            let mut mask = [0; 5];
+            difference_mask(&first, &second, bit_depth, false, &mut mask);
+            assert_eq!(mask, [38, 38, 39, 44, 64], "{bit_depth} bits");
+            difference_mask(&second, &first, bit_depth, true, &mut mask);
+            assert_eq!(mask, [26, 26, 25, 20, 0], "{bit_depth} bits");
+        }
+    }
+
+    #[test]
+    fn distance_weights_give_the_nearer_frame_more() {
+        // Forward and backward weight for a pair of distances.
+        let cases = [
+            ([-1, 1], [7, 9]),
+            ([-2, 1], [5, 11]),
+            ([-3, 1], [4, 12]),
+            ([-4, 1], [3, 13]),
+            ([-1, 2], [11, 5]),
+            ([-1, 3], [12, 4]),
+            ([-1, 4], [13, 3]),
+            ([-3, 2], [5, 11]),
+            ([-2, 3], [11, 5]),
+            // One of them is the current frame's own time.
+            ([0, 1], [13, 3]),
+            ([-1, 0], [3, 13]),
+            ([0, 0], [3, 13]),
+            // More than 31 frames away counts as 31.
+            ([-60, 9], [4, 12]),
+        ];
+        for (distances, weights) in cases {
+            assert_eq!(distance_weights(distances), weights, "{distances:?}");
+            // Which side of the frame a reference is on makes no difference.
+            assert_eq!(distance_weights(distances.map(|d| -d)), weights, "{distances:?}");
+        }
+    }
+
+    #[test]
+    fn inter_intra_masks_fade_away_from_the_edge_of_the_intra_prediction() {
+        let mask = |mode: u8, size: (usize, usize)| {
+            let mut mask = vec![0; size.0 * size.1];
+            inter_intra_mask(mode, size, &mut mask);
+            mask
+        };
+        assert_eq!(mask(DC_PRED, (8, 8)), [32; 64]);
+        // Every 16th of the 128 weights for 8 samples, every 8th for 16.
+        let eight = [60, 34, 19, 11, 6, 4, 2, 1];
+        let down = mask(V_PRED, (8, 8));
+        assert!(down.as_chunks::<8>().0.iter().zip(eight).all(|(row, weight)| *row == [weight; 8]));
+        let along = mask(H_PRED, (8, 8));
+        assert!(along.as_chunks::<8>().0.iter().all(|row| *row == eight));
+        let smooth = mask(SMOOTH_PRED, (8, 8));
+        assert_eq!(smooth[3 * 8..4 * 8], [60, 34, 19, 11, 11, 11, 11, 11]);
+        // The longer side sets the pace for both.
+        let wide = mask(V_PRED, (16, 8));
+        assert_eq!([0, 1, 2, 7].map(|row| wide[row * 16]), [60, 45, 34, 8]);
+        let tall = mask(H_PRED, (4, 16));
+        assert_eq!(tall[..4], [60, 45, 34, 26]);
+    }
+}

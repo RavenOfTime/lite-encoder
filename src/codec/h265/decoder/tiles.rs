@@ -20,6 +20,10 @@ pub struct TileLayout {
     pub tile_id: Vec<u32>,
     /// `colBd` of the tile column each column of coding tree blocks is in.
     pub tile_start: Vec<u32>,
+    /// For each row of coding tree blocks, the row after the last of those
+    /// that are complete only together with it. With tiles next to each other
+    /// they are the rows of a tile, and otherwise it is just the next row.
+    pub row_ends: Vec<usize>,
 }
 
 /// `colBd` or `rowBd` (equations 6-3 to 6-6) for a picture `size` coding
@@ -65,7 +69,12 @@ impl TileLayout {
             ts_to_rs: Vec::with_capacity(size),
             tile_id: vec![0; size],
             tile_start: Vec::with_capacity(width),
+            row_ends: Vec::with_capacity(height),
         };
+        for rows in row_bd.windows(2) {
+            let end = |row: usize| if col_bd.len() > 2 { rows[1] } else { row + 1 };
+            layout.row_ends.extend((rows[0]..rows[1]).map(end));
+        }
         for cols in col_bd.windows(2) {
             layout.tile_start.extend((cols[0]..cols[1]).map(|_| cols[0] as u32));
         }
@@ -117,6 +126,7 @@ mod tests {
         assert_eq!(layout.rs_to_ts, layout.ts_to_rs);
         assert_eq!(layout.tile_id, [0; 15]);
         assert_eq!(layout.tile_start, [0; 5]);
+        assert_eq!(layout.row_ends, [1, 2, 3]);
     }
 
     #[test]
@@ -133,9 +143,23 @@ mod tests {
         assert_eq!(layout.tile_id, [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 3, 4, 4, 5, 5]);
         assert_eq!(layout.ts_to_rs, [0, 1, 2, 3, 4, 5, 10, 6, 7, 11, 12, 8, 9, 13, 14]);
         assert_eq!(layout.tile_start, [0, 1, 1, 3, 3]);
+        assert_eq!(layout.row_ends, [1, 3, 3]);
         for (rs, &ts) in layout.rs_to_ts.iter().enumerate() {
             assert_eq!(layout.ts_to_rs[ts as usize] as usize, rs);
         }
+    }
+
+    #[test]
+    fn stacked_tiles_keep_the_rows_in_order() {
+        let pps = Pps {
+            tiles_enabled_flag: 1,
+            uniform_spacing_flag: 1,
+            num_tile_rows_minus1: 1,
+            ..Pps::default()
+        };
+        let layout = layout(5, 4, pps).unwrap();
+        assert_eq!(layout.rs_to_ts, layout.ts_to_rs);
+        assert_eq!(layout.row_ends, [1, 2, 3, 4]);
     }
 
     #[test]

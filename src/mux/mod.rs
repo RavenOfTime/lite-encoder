@@ -1,18 +1,23 @@
 pub mod adts;
 pub mod ebml;
 pub mod flac;
+pub mod hls;
+pub mod images;
 pub(crate) mod matroska;
 pub mod mkv;
 pub mod mp3;
 pub mod mp4;
+pub mod ts;
 pub mod wav;
 pub mod webm;
 pub mod y4m;
 
 pub use adts::AdtsMuxer;
 pub use flac::FlacMuxer;
+pub use hls::HlsMuxer;
 pub use mkv::MkvMuxer;
 pub use mp3::Mp3Muxer;
+pub use ts::TsMuxer;
 pub use mp4::{FragmentOptions, FragmentedMp4Muxer, Mp4Muxer};
 pub use wav::WavMuxer;
 pub use webm::WebmMuxer;

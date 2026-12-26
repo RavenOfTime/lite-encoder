@@ -203,3 +203,197 @@ fn position(at: i32, delta: i32, sign: i32, end: i32, reach: i32) -> Option<usiz
     let range = (base - reach).max(0)..(base + 8 + reach).min(end);
     range.contains(&moved).then_some(moved as usize)
 }
+
+#[cfg(test)]
+impl MotionField {
+    /// A field with the same vector everywhere, for a frame of `cols` by
+    /// `rows` 8x8 blocks. It is not projected any further.
+    pub fn uniform(cols: usize, rows: usize, mv: [i16; 2]) -> MotionField {
+        let samples = vec![Sample { mv, distance: 1 }; cols * rows];
+        MotionField { cols, samples, distances: [1; 8] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::header::{FrameType, INTRA_FRAME};
+    use super::super::tables::{BLOCK_16X16, BLOCK_8X8};
+    use super::super::testing;
+    use super::*;
+
+    const BITS: u32 = 7;
+    /// The 8x8 blocks of the frames below.
+    const COLS: usize = 22;
+    const ROWS: usize = 18;
+
+    /// Frame 10 with frame 8 as `LAST_FRAME`, whose own `LAST_FRAME` was
+    /// frame 4 and whose `GOLDEN_FRAME` comes after it.
+    fn two_frames() -> (FrameHeader, Picture) {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let mut header = testing::inter_header(&parts);
+        header.order_hints[LAST_FRAME] = 8;
+        let mut last = testing::picture(&parts.seq, &header, 0);
+        let mut last_header = header.clone();
+        last_header.order_hint = 8;
+        last_header.order_hints[LAST_FRAME] = 4;
+        last_header.order_hints[GOLDEN_FRAME] = 9;
+        last_header.order_hints[ALTREF_FRAME] = 3;
+        last.header = last_header.into();
+        last.saved_mvs = vec![SavedMv::default(); COLS * ROWS];
+        (header, last)
+    }
+
+    /// Projects `last` and gives what is in the field then: place, vector
+    /// and distance, and whether the frame counts as used.
+    fn projected(header: &FrameHeader, last: &Picture) -> (Vec<(usize, usize, Sample)>, bool) {
+        let mut field = MotionField::default();
+        // Nothing but `LAST_FRAME` is there.
+        let mut references = [None; 8];
+        field.estimate(header, BITS, &references);
+        references[LAST_FRAME] = Some(last);
+        let used = field.project_frame(header, BITS, &references, LAST_FRAME, -1);
+        let all = (0..ROWS).flat_map(|row| (0..COLS).map(move |col| (row, col)));
+        let found = all.filter_map(|(row, col)| Some((row, col, field.at(row, col)?))).collect();
+        (found, used)
+    }
+
+    #[test]
+    fn a_vector_moves_on_to_where_it_passes_through_this_frame() {
+        let (header, mut last) = two_frames();
+        // From frame 8 to 4 it goes 32 samples up and 64 to the right, so
+        // from frame 8 to 10 it is 16 down and 32 to the left.
+        let mv = [-256, 512];
+        last.saved_mvs[COLS + 5] = SavedMv { mv, reference: LAST_FRAME as u8 };
+        let sample = Sample { mv, distance: 4 };
+        assert_eq!(projected(&header, &last), (vec![(3, 1, sample)], true));
+        // And from this frame to frame 8 it covers half of the four frames.
+        let mut field = MotionField::default();
+        field.estimate(&header, BITS, &[None, Some(&last), None, None, None, None, None, None]);
+        assert_eq!(field.at(3, 1), Some(sample));
+        assert_eq!(field.project(sample, LAST_FRAME as i8), [-128, 256]);
+        // One frame before this one, and frame 9 after the turn.
+        assert_eq!(field.project(sample, GOLDEN_FRAME as i8), [-64, 128]);
+    }
+
+    #[test]
+    fn vectors_that_lead_too_far_are_left_out() {
+        let (header, mut last) = two_frames();
+        let mut place = |row: usize, col: usize, mv: [i16; 2]| {
+            last.saved_mvs.fill(SavedMv::default());
+            last.saved_mvs[row * COLS + col] = SavedMv { mv, reference: LAST_FRAME as u8 };
+            let found = projected(&header, &last).0;
+            found.first().map(|&(row, col, _)| (row, col))
+        };
+        // A vector of 128 goes half as far, 8 samples or one block. Rows
+        // stay in their 64x64 block.
+        assert_eq!(place(9, 9, [128, 0]), Some((8, 9)));
+        assert_eq!(place(9, 9, [256, 0]), None);
+        assert_eq!(place(14, 9, [-128, 0]), Some((15, 9)));
+        assert_eq!(place(14, 9, [-256, 0]), None);
+        // Columns may go 8 blocks beyond it, but not out of the frame.
+        assert_eq!(place(9, 9, [0, 9 * 128]), Some((9, 0)));
+        assert_eq!(place(9, 9, [0, 10 * 128]), None);
+        assert_eq!(place(9, 17, [0, 9 * 128]), Some((9, 8)));
+        assert_eq!(place(9, 17, [0, 10 * 128]), None);
+        assert_eq!(place(9, 5, [0, -10 * 128]), Some((9, 15)));
+        assert_eq!(place(9, 5, [0, -11 * 128]), None);
+        assert_eq!(place(9, 20, [0, -128]), Some((9, 21)));
+        assert_eq!(place(9, 20, [0, -256]), None);
+        // The last two rows of the frame are only 16 samples high.
+        assert_eq!(place(16, 0, [-128, 0]), Some((17, 0)));
+        assert_eq!(place(17, 0, [-128, 0]), None);
+        // Less than 8 samples is no block.
+        assert_eq!(place(9, 9, [126, -126]), Some((9, 9)));
+    }
+
+    #[test]
+    fn references_after_the_frame_or_far_before_it_are_left_out() {
+        let (header, mut last) = two_frames();
+        let mut has_vector = |reference: usize, hint: u32| {
+            last.saved_mvs[0] = SavedMv { mv: [8, 8], reference: reference as u8 };
+            std::sync::Arc::make_mut(&mut last.header).order_hints[reference] = hint;
+            let (found, used) = projected(&header, &last);
+            assert!(used);
+            !found.is_empty()
+        };
+        assert!(has_vector(LAST_FRAME, 7));
+        assert!(!has_vector(LAST_FRAME, 8));
+        assert!(!has_vector(GOLDEN_FRAME, 9));
+        // Hints of seven bits go round at 128: 31 and 32 frames before 8.
+        assert!(has_vector(LAST_FRAME, 8 + 128 - 31));
+        assert!(!has_vector(LAST_FRAME, 8 + 128 - 32));
+        assert!(!has_vector(INTRA_FRAME, 4));
+    }
+
+    #[test]
+    fn frames_without_usable_vectors_are_left_out() {
+        let (header, mut last) = two_frames();
+        last.saved_mvs.fill(SavedMv { mv: [0; 2], reference: LAST_FRAME as u8 });
+        let (found, used) = projected(&header, &last);
+        assert_eq!((found.len(), used), (ROWS * COLS, true));
+        let change = |change: fn(&mut FrameHeader)| {
+            let mut other = testing::picture(&last.seq, &last.header, 0);
+            other.saved_mvs.clone_from(&last.saved_mvs);
+            change(std::sync::Arc::make_mut(&mut other.header));
+            let (found, used) = projected(&header, &other);
+            assert!(found.is_empty());
+            used
+        };
+        assert!(!change(|header| header.frame_type = FrameType::Key));
+        assert!(!change(|header| header.frame_type = FrameType::IntraOnly));
+        assert!(!change(|header| header.size.mi_cols -= 2));
+        assert!(!change(|header| header.size.mi_rows += 2));
+        // A frame that is too far away counts, but gives nothing.
+        let mut header = header;
+        header.order_hint = 8 + 32;
+        let (found, used) = projected(&header, &last);
+        assert_eq!((found.len(), used), (0, true));
+        // The last frame isn't used if its `ALTREF_FRAME` is the golden one.
+        header.order_hint = 10;
+        let mut field = MotionField::default();
+        let references = [None, Some(&last), None, None, None, None, None, None];
+        field.estimate(&header, BITS, &references);
+        assert!(field.at(0, 0).is_some());
+        header.order_hints[GOLDEN_FRAME] = 3;
+        field.estimate(&header, BITS, &references);
+        assert!(field.at(0, 0).is_none());
+    }
+
+    #[test]
+    fn a_frame_keeps_the_last_short_vector_to_a_frame_before_it() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let mut header = testing::inter_header(&parts);
+        // The backward reference comes after the frame.
+        header.order_hints[BWDREF_FRAME] = 12;
+        let mut frame = Frame::default();
+        frame.start(&parts.seq, &header, Default::default());
+        let (last, golden) = (LAST_FRAME as i8, GOLDEN_FRAME as i8);
+        let mut blocks = [testing::block_info(BLOCK_8X8, last, [4095, -4095]); 6];
+        blocks[1].mvs[0] = [4096, 0];
+        blocks[2].ref_frame = [last, golden];
+        blocks[2].mvs = [[1, 2], [3, 4]];
+        blocks[3].ref_frame = [last, BWDREF_FRAME as i8];
+        blocks[3].mvs = [[1, 2], [3, 4]];
+        blocks[4].ref_frame = [golden, last];
+        blocks[4].mvs = [[1, 2], [3, -4096]];
+        blocks[5] = testing::block_info(BLOCK_16X16, 0, [0; 2]);
+        for (i, block) in blocks.into_iter().enumerate() {
+            frame.add_block(0, i * 2, (2, 2), block);
+        }
+        let mut saved = Vec::new();
+        save(&frame, &header, BITS, &mut saved);
+        let entry = |mv, reference: usize| SavedMv { mv, reference: reference as u8 };
+        let expected = [
+            entry([4095, -4095], LAST_FRAME),
+            SavedMv::default(),
+            entry([3, 4], GOLDEN_FRAME),
+            entry([1, 2], LAST_FRAME),
+            entry([1, 2], GOLDEN_FRAME),
+            SavedMv::default(),
+        ];
+        assert_eq!((saved.len(), &saved[..6]), (ROWS * COLS, &expected[..]));
+        header.frame_type = FrameType::IntraOnly;
+        save(&frame, &header, BITS, &mut saved);
+        assert_eq!(saved, []);
+    }
+}

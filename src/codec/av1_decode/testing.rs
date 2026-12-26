@@ -2,13 +2,15 @@
 
 use std::sync::Arc;
 
-use super::cdf::Cdfs;
-use super::frame::Frame;
+use super::cdf::{Cdf, Cdfs};
+use super::frame::{BlockInfo, Frame, Plane};
 use super::header::{FrameHeader, FrameType};
 use super::inter::References;
 use super::sequence::SequenceHeader;
 use super::stream::{Sink, StreamReader};
+use super::tables::{DC_PRED, GLOBALMV};
 use super::tile::{TileDecoder, Work};
+use super::Picture;
 use crate::Error;
 
 pub const DEFAULT: &[u8] = include_bytes!("../../../tests/fixtures/av1-default-176x144.ivf");
@@ -82,10 +84,82 @@ pub fn with_decoder<T>(
     data: &[u8],
     test: impl FnOnce(&mut TileDecoder) -> T,
 ) -> T {
+    with_references(seq, header, &References::default(), data, test)
+}
+
+/// The same for a frame with references.
+pub fn with_references<T>(
+    seq: &SequenceHeader,
+    header: &FrameHeader,
+    refs: &References,
+    data: &[u8],
+    test: impl FnOnce(&mut TileDecoder) -> T,
+) -> T {
     let (mut frame, mut work) = (Frame::default(), Work::default());
     frame.start(seq, header, Default::default());
     work.start(header, seq.planes());
     let mut cdfs = Cdfs::new(header.quant.base_q_idx);
-    let refs = References::default();
-    test(&mut TileDecoder::new(seq, header, &mut frame, &mut work, &mut cdfs, &refs, 0, data))
+    test(&mut TileDecoder::new(seq, header, &mut frame, &mut work, &mut cdfs, refs, 0, data))
+}
+
+/// The header of an inter frame of the size of [`DEFAULT`], whose references
+/// are all right before it.
+pub fn inter_header(parts: &Parts) -> FrameHeader {
+    let mut header = (*parts.header).clone();
+    header.frame_type = FrameType::Inter;
+    header.order_hint = 10;
+    header.order_hints = [9; 8];
+    header
+}
+
+/// A picture of the frame `header`, with every sample `value`.
+pub fn picture(seq: &Arc<SequenceHeader>, header: &FrameHeader, value: u16) -> Picture {
+    let mut frame = Frame::default();
+    frame.start(seq, header, Default::default());
+    let planes = frame.planes.map(|plane| Plane { data: vec![value; plane.data.len()], ..plane });
+    Picture {
+        seq: seq.clone(),
+        header: Arc::new(header.clone()),
+        planes,
+        cdfs: Default::default(),
+        segment_ids: Vec::new(),
+        saved_mvs: Vec::new(),
+    }
+}
+
+/// What the neighbours of a block see of an intra block, or of an inter
+/// block with one reference.
+pub fn block_info(size: usize, reference: i8, mv: [i16; 2]) -> BlockInfo {
+    BlockInfo {
+        size: size as u8,
+        y_mode: if reference > 0 { GLOBALMV } else { DC_PRED },
+        uv_mode: DC_PRED,
+        segment_id: 0,
+        skip: false,
+        skip_mode: false,
+        is_inter: reference > 0,
+        palette_sizes: [0; 2],
+        ref_frame: [reference, -1],
+        mvs: [mv, [0; 2]],
+        interp_filter: [0; 2],
+        comp_group_idx: false,
+        compound_idx: false,
+        levels: [0; 4],
+    }
+}
+
+/// Tile data that lies far from both ends of the range of the symbol
+/// decoder, for some symbols with a CDF of [`always`].
+pub const MIDDLE: [u8; 64] = [0x55; 64];
+
+/// Changes a CDF so that `symbol` follows from almost any data.
+pub fn always<const M: usize>(cdf: &mut Cdf<M>, symbol: usize) {
+    let count = M - 1;
+    assert!(symbol < count);
+    for (i, c) in cdf.0[..count].iter_mut().enumerate() {
+        // The other symbols get the least probability there is.
+        let others = if i < symbol { i + 1 } else { count - 1 - i } as u16 * 64;
+        *c = if i < symbol { others } else { 32768 - others };
+    }
+    cdf.0[count] = 0;
 }

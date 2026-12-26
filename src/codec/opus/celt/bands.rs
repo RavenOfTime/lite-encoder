@@ -15,7 +15,7 @@ use crate::codec::opus::range::{bit_length, RangeDecoder, FRAC_BITS};
 /// One bit, in the 1/8 bits that all amounts here are in.
 const BIT: i32 = 1 << FRAC_BITS;
 /// An angle of 90 degrees between mid and side, or the two halves of a band.
-const RIGHT_ANGLE: i32 = 16384;
+pub(crate) const RIGHT_ANGLE: i32 = 16384;
 
 /// The end of the last band in the largest frame.
 const MAX_BINS: usize = 100 << 3;
@@ -655,7 +655,7 @@ impl Angle {
 }
 
 /// How finely the angle is coded: a number of steps, 1 meaning not at all.
-fn angle_steps(size: i32, bits: i32, offset: i32, pulse_cap: i32, stereo: bool) -> u32 {
+pub(crate) fn angle_steps(size: i32, bits: i32, offset: i32, pulse_cap: i32, stereo: bool) -> u32 {
     /// 2^(i/8) in Q14.
     const POWERS: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
     let freedom = 2 * size - 1 - i32::from(stereo && size == 2);
@@ -671,19 +671,19 @@ fn angle_steps(size: i32, bits: i32, offset: i32, pulse_cap: i32, stereo: bool) 
 }
 
 /// `a * b` in Q15, rounded, of 16-bit numbers.
-fn mul_q15(a: i32, b: i32) -> i32 {
+pub(crate) fn mul_q15(a: i32, b: i32) -> i32 {
     (16384 + a * b) >> 15
 }
 
 /// The cosine in Q15 of an angle in `1..RIGHT_ANGLE`, the same on every machine.
-fn exact_cos(angle: i32) -> i32 {
+pub(crate) fn exact_cos(angle: i32) -> i32 {
     let square = (4096 + angle * angle) >> 13;
     let series = mul_q15(-626, square) + 8277;
     1 + 32767 - square + mul_q15(square, mul_q15(square, series) - 7651)
 }
 
 /// Log2 of `sin / cos` in Q11, the same on every machine.
-fn exact_log2_tan(sin: i32, cos: i32) -> i32 {
+pub(crate) fn exact_log2_tan(sin: i32, cos: i32) -> i32 {
     let length = |x: i32| bit_length(x as u32) as i32;
     let (sin_length, cos_length) = (length(sin), length(cos));
     let fraction = |x: i32, length: i32| {
@@ -719,7 +719,7 @@ fn join_stereo(x: &mut [f32], y: &mut [f32], mid_gain: f32) {
 
 /// One step of a Haar transform on `stride` interleaved blocks: every two
 /// neighbouring bins of a block become their sum and difference. It undoes itself.
-fn haar(x: &mut [f32], stride: usize) {
+pub(crate) fn haar(x: &mut [f32], stride: usize) {
     use std::f32::consts::FRAC_1_SQRT_2;
     for pair in x.chunks_exact_mut(2 * stride) {
         let (low, high) = pair.split_at_mut(stride);
@@ -750,7 +750,7 @@ fn block_order(blocks: usize, long: bool) -> impl Fn(usize) -> usize {
 }
 
 /// From bins of all blocks taken in turn to one block after the other.
-fn separate_blocks(x: &mut [f32], blocks: usize, long: bool) {
+pub(crate) fn separate_blocks(x: &mut [f32], blocks: usize, long: bool) {
     let mut copy = [0.0f32; MAX_BAND];
     let copy = &mut copy[..x.len()];
     copy.copy_from_slice(x);

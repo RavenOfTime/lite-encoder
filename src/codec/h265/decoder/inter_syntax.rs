@@ -11,6 +11,7 @@ use crate::codec::h265::slice::SLICE_B;
 use super::coding_unit::CodingUnit;
 use super::inter;
 use super::motion::{self, CodingBlock, Motion, PredBlock, PRED_BI, PRED_L0, PRED_L1};
+use super::sample::Sample;
 use super::slice_data::SliceDecoder;
 
 /// The longest `abs_mvd_minus2` prefix read before the value is refused.
@@ -86,7 +87,7 @@ struct AmvpSyntax {
     mvp_flag: [usize; 2],
 }
 
-impl SliceDecoder<'_> {
+impl<S: Sample> SliceDecoder<'_, S> {
     /// `cu_skip_flag`; its context counts the left and above coding units
     /// that are available and skipped (spec 9.3.4.2.2).
     pub(super) fn cu_skip_flag(&mut self, cu: &CodingUnit) -> bool {

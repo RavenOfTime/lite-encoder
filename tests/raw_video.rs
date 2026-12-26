@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use lite_encoder::codec::h265::frontend::{AnyFrame, Frontend};
 use lite_encoder::codec::h265::{annexb, hvcc};
 use lite_encoder::demux::{AnnexBDemuxer, Demuxer, MkvDemuxer};
 use lite_encoder::media::{
@@ -192,6 +193,39 @@ fn a_cropped_picture_with_odd_chroma_planes_matches_ffmpeg() {
     );
 }
 
+/// Each sample is one of the two nearest to a quarter of the 10-bit one, and
+/// which of them it is evens out over a picture.
+#[test]
+fn ten_bit_h265_is_written_with_8_bits() {
+    let mut demux = MkvDemuxer::new(HEVC_MAIN10).expect("MKV fixture");
+    let sets = hvcc::annexb_parameter_sets(&demux.tracks()[0].extra_data).expect("sets");
+    let mut decoder = Frontend::new();
+    let mut decoded = Vec::new();
+    while let Some(packet) = demux.read_packet().expect("read packet") {
+        let unit = hvcc::access_unit_to_annexb(&packet.data, 4).expect("sample");
+        let unit = if packet.keyframe { [&sets[..], &unit].concat() } else { unit };
+        decoded.extend(decoder.decode_any_depth(&unit, packet.pts).expect("a picture"));
+    }
+    decoded.extend(decoder.flush_any_depth().expect("the last pictures"));
+
+    let written = raw(HEVC_MAIN10, "mkv");
+    assert!(written.header.starts_with("YUV4MPEG2 W352 H288 F25:1 Ip A16:11 C420"), "{}", written.header);
+    assert_eq!((written.pictures.len(), decoded.len()), (25, 25));
+    for (picture, frame) in written.pictures.iter().zip(&decoded) {
+        let AnyFrame::Deep(frame) = frame else { panic!("a picture of 8 bits") };
+        let samples = frame.planes.concat();
+        assert_eq!(picture.len(), samples.len());
+        let mut sum = 0;
+        for (&eight, &ten) in picture.iter().zip(&samples) {
+            let error = i32::from(eight) * 4 - i32::from(ten);
+            assert!((-3..=3).contains(&error), "{ten} became {eight}");
+            sum += error;
+        }
+        let mean = f64::from(sum) / samples.len() as f64;
+        assert!(mean.abs() < 0.05, "the picture is {mean} brighter");
+    }
+}
+
 #[test]
 fn an_unstated_shape_and_range_are_written_as_unknown() {
     assert_eq!(
@@ -313,17 +347,18 @@ fn the_frame_rate_is_the_inputs_own_unless_given() {
         assert_eq!(y4m.pictures.len(), 72);
     }
 
-    for (before, after, rate) in [
-        (&["-r", "50"][..], &[][..], "F50:1"),
-        (&[], &["-r", "10"], "F10:1"),
-        (&["-r", "50"], &["-r", "10"], "F10:1"),
+    // Another rate for the output leaves pictures out.
+    for (before, after, rate, count) in [
+        (&["-r", "50"][..], &[][..], "F50:1", 10),
+        (&[], &["-r", "10"], "F10:1", 3),
+        (&["-r", "50"], &["-r", "10"], "F10:1", 2),
     ] {
         let after = [&["-an", "-c:v", "rawvideo"], after].concat();
         let run = liteenc(HEVC_2997, "hevc", before, &after, "out.y4m");
         assert_eq!(run.code, 0, "{}", run.stderr);
         let y4m = Y4m::read(&run.output.expect("output file"));
         assert_eq!(header_rate(&y4m), rate);
-        assert_eq!(y4m.pictures.len(), 10);
+        assert_eq!(y4m.pictures.len(), count);
     }
 }
 
@@ -460,24 +495,17 @@ fn what_cannot_be_read_is_refused_before_the_output_exists() {
         "this build writes .y4m files but cannot read them",
     );
     assert_refused(
-        HEVC_MAIN10,
+        &vp8_mkv(),
         "mkv",
         &raw_flags,
         "out.y4m",
-        "cannot decode hevc (Main 10, yuv420p10le): H.265 10-bit pictures are not decoded",
-    );
-    assert_refused(
-        &vp9_mkv(),
-        "mkv",
-        &raw_flags,
-        "out.y4m",
-        "cannot decode vp9; this build decodes h264 and h265",
+        "cannot decode vp8; this build decodes h264, h265, vp9, av1 and mjpeg",
     );
 }
 
-fn vp9_mkv() -> Vec<u8> {
+fn vp8_mkv() -> Vec<u8> {
     let (mut track, packets) = annexb_packets(HEVC_PB);
-    track.codec = Codec::Vp9;
+    track.codec = Codec::Vp8;
     track.extra_data = Vec::new();
     mkv(track, &packets)
 }

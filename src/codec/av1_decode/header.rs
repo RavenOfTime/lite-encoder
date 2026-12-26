@@ -43,6 +43,8 @@ const SEG_LVL_MAX: usize = 8;
 /// the longest side the syntax can code.
 const MAX_LUMA_SAMPLES: u64 = 35_651_584;
 const MAX_SIDE: u32 = 65_536;
+/// Super-resolution makes no frame narrower than this.
+const MIN_SCALED_WIDTH: u32 = 16;
 
 const MAX_TILE_WIDTH: u32 = 4096;
 const MAX_TILE_AREA: u32 = 4096 * 2304;
@@ -903,7 +905,10 @@ impl Parser<'_, '_> {
         let use_superres = self.seq.enable_superres && self.r.bit()?;
         size.superres_denom = if use_superres { self.r.f(3)? + 9 } else { 8 };
         let denom = size.superres_denom;
-        size.width = (size.upscaled_width * 8 + denom / 2) / denom;
+        // Annex A wants frames at least 16 samples wide. libaom and libdav1d
+        // read one that would be narrower as that wide.
+        size.width = ((size.upscaled_width * 8 + denom / 2) / denom)
+            .max(size.upscaled_width.min(MIN_SCALED_WIDTH));
         let samples = u64::from(size.upscaled_width) * u64::from(size.height);
         if samples > MAX_LUMA_SAMPLES
             || size.upscaled_width > MAX_SIDE
@@ -1488,5 +1493,73 @@ pub fn inverse_recenter(r: i32, v: i32) -> i32 {
         r - ((v + 1) >> 1)
     } else {
         r + (v >> 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing;
+    use super::*;
+
+    #[test]
+    fn distances_between_order_hints_wrap_around() {
+        assert_eq!(relative_dist(7, 5, 3), 2);
+        assert_eq!(relative_dist(7, 1, 127), 2);
+        assert_eq!(relative_dist(7, 127, 1), -2);
+        // Half of the range away counts as before.
+        assert_eq!(relative_dist(7, 63, 0), 63);
+        assert_eq!(relative_dist(7, 64, 0), -64);
+        assert_eq!(relative_dist(3, 0, 7), 1);
+        // Without order hints every distance is 0.
+        assert_eq!(relative_dist(0, 5, 3), 0);
+    }
+
+    /// The parser of a frame with these order hints in the slots.
+    fn with_slots<T>(hints: [u32; 8], test: impl FnOnce(&mut Parser) -> T) -> T {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let seq = SequenceHeader { order_hint_bits: 7, ..(*parts.seq).clone() };
+        let mut slots = hints.map(|order_hint| RefSlot {
+            valid: true,
+            order_hint,
+            header: Some(parts.header.clone()),
+        });
+        let r = &mut BitReader::new(&[]);
+        test(&mut Parser { r, seq: &seq, slots: &mut slots, last_frame_id: 0 })
+    }
+
+    #[test]
+    fn references_follow_from_the_last_and_the_golden_one() {
+        // Frame 9 with 8 as last and 4 as golden frame. After it come 10, 12
+        // and 16: backward, second alternative and alternative reference.
+        // Before it 8 (once more) and 6 are the next ones.
+        let refs = with_slots([4, 6, 8, 2, 12, 16, 10, 8], |p| p.set_frame_refs(2, 0, 9));
+        assert_eq!(refs.unwrap(), [2, 7, 1, 0, 6, 4, 5]);
+        // The same across the wrap of the hints.
+        let hints = [4, 6, 8, 2, 12, 16, 10, 8].map(|hint| (hint + 119) & 127);
+        assert_eq!(with_slots(hints, |p| p.set_frame_refs(2, 0, 0)).unwrap(), [2, 7, 1, 0, 6, 4, 5]);
+        // Nothing comes after the frame: the later slots win between equals.
+        let refs = with_slots([8, 8, 8, 8, 8, 8, 8, 3], |p| p.set_frame_refs(0, 7, 9));
+        assert_eq!(refs.unwrap(), [0, 6, 5, 7, 4, 3, 2]);
+        // Nothing more comes before it: the earliest frame fills in.
+        let refs = with_slots([8, 5, 10, 11, 12, 13, 14, 15], |p| p.set_frame_refs(0, 1, 9));
+        assert_eq!(refs.unwrap(), [0, 1, 1, 1, 2, 3, 7]);
+        // Last and golden have to come before the frame.
+        assert!(with_slots([9; 8], |p| p.set_frame_refs(0, 1, 9)).is_err());
+    }
+
+    #[test]
+    fn super_resolution_stops_at_16_samples() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let seq = SequenceHeader { enable_superres: true, ..(*parts.seq).clone() };
+        let width = |upscaled_width: u32| {
+            // use_superres and coded_denom 7, which halves the width.
+            let r = &mut BitReader::new(&[0xf0]);
+            let mut slots = Default::default();
+            let mut parser = Parser { r, seq: &seq, slots: &mut slots, last_frame_id: 0 };
+            let mut size = FrameSize { upscaled_width, height: 16, ..FrameSize::default() };
+            parser.superres_params(&mut size).unwrap();
+            size.width
+        };
+        assert_eq!([200, 40, 24, 16, 9].map(width), [100, 20, 16, 16, 9]);
     }
 }

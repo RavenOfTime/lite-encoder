@@ -323,3 +323,70 @@ pub fn predict<O: Output>(
 fn window<T, const N: usize>(slice: &[T], at: usize) -> &[T; N] {
     slice[at..].first_chunk().expect("the area holds them")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: i32 = 1 << WARPEDMODEL_PREC_BITS;
+
+    #[test]
+    fn a_model_is_split_into_two_shears_if_they_are_small() {
+        let shear = |p2: i32, p3: i32, p4: i32, p5: i32| {
+            Warp::new([5, -7, ONE + p2, p3, p4, ONE + p5]).map(|warp| warp.shear)
+        };
+        // All four become multiples of 64, and the last one loses the
+        // product of the other two.
+        assert_eq!(shear(0, 0, 0, 0), Some([0; 4]));
+        assert_eq!(shear(1000, -500, 0, 95), Some([1024, -512, 0, 64]));
+        assert_eq!(shear(0, 1000, 1000, 40), Some([0, 1024, 1024, 0]));
+        assert_eq!(shear(0, 1000, 0, 40), Some([0, 1024, 0, 64]));
+        // The third is divided by what the first one scales to.
+        assert_eq!(shear(ONE, 0, 4096, 0), None);
+        assert_eq!(shear(8191, 0, 4608, 0), Some([8192, 0, 4096, 0]));
+        // 4 alpha + 7 beta and 4 gamma + 4 delta stay below 1 << 16.
+        assert!(shear(16384 - 64, 0, 0, 0).is_some());
+        assert!(shear(16384, 0, 0, 0).is_none());
+        assert!(shear(-16384, 0, 0, 0).is_none());
+        assert!(shear(0, 146 * 64, 0, 0).is_some());
+        assert!(shear(0, 147 * 64, 0, 0).is_none());
+        assert!(shear(0, 0, 8192, 8192 - 64).is_some());
+        assert!(shear(0, 0, 8192, 8192).is_none());
+        assert!(shear(0, 0, -8192, -8192).is_none());
+        // There is no divisor for a model that turns the picture over.
+        assert!(shear(-ONE, 0, 0, 0).is_none());
+        assert!(shear(-2 * ONE, 0, 0, 0).is_none());
+    }
+
+    #[test]
+    fn a_local_warp_follows_from_the_motion_of_the_neighbours() {
+        // A block of 16x16 samples at (32, 32) that moves by (4, 8) eighths.
+        // The expected models come from the formulas of 7.11.3.8, worked out
+        // apart from this program.
+        let model = |list: &[[i32; 4]]| {
+            let mut samples = WarpSamples { count: list.len(), ..WarpSamples::default() };
+            samples.list[..list.len()].copy_from_slice(list);
+            estimate(&samples, (8, 8), (4, 4), [4, 8])
+        };
+        let samples = [[280, 312, 284, 320], [312, 280, 316, 290], [280, 280, 282, 286]];
+        assert_eq!(model(&samples), Some([-7589, -96283, 64500, 2911, 1673, 67172]));
+        // One that moves by 32 samples more doesn't count.
+        let mut far = samples;
+        far[0][2] = 584;
+        assert_eq!(model(&far[..2]), Some([215881, 32807, 61038, 643, 0, 65535]));
+        assert_eq!(model(&far[1..2]), model(&far[..2]));
+        // Without any that counts there is no model.
+        assert_eq!(model(&[[280, 312, 600, 320]]), None);
+        assert_eq!(model(&[]), None);
+        // A model of its own can be too much for the warp process.
+        let b = Block { row: 8, col: 8, w4: 4, h4: 4, mvs: [[4, 8], [0; 2]], ..Block::default() };
+        let with = |list: &[[i32; 4]]| {
+            let mut b = b.clone();
+            b.warp_samples.count = list.len();
+            b.warp_samples.list[..list.len()].copy_from_slice(list);
+            local_warp(&b).map(|warp| warp.params)
+        };
+        assert_eq!(with(&samples), model(&samples));
+        assert_eq!(with(&[]), None);
+    }
+}

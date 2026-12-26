@@ -56,7 +56,7 @@ pub struct SampleRef {
 /// Which macroblocks of the current picture have been decoded, and by which
 /// slice, so that neighbour availability can be answered.
 #[derive(Debug, Clone)]
-pub struct Neighbourhood {
+pub struct Neighbourhood<const INTERLACED: bool = false> {
     width: usize,
     height: usize,
     /// Slice each macroblock belongs to; `None` until it is decoded.
@@ -74,6 +74,12 @@ impl Neighbourhood {
     /// `width` and `height` are in macroblocks (spec `PicWidthInMbs` and
     /// `FrameHeightInMbs`).
     pub fn new(width: usize, height: usize) -> Self {
+        Self::with_size(width, height)
+    }
+}
+
+impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
+    pub(super) fn with_size(width: usize, height: usize) -> Self {
         Self {
             width,
             height,
@@ -232,13 +238,21 @@ impl Neighbourhood {
     }
 
     /// Block A: the 4x4 luma block to the left.
+    ///
+    /// This one and the block above are asked for several times per block, so
+    /// their places come from tables. Both are always earlier in decoding
+    /// order.
+    #[inline]
     pub fn luma_4x4_a(&self, curr: MbAddr, blk: u8) -> Option<BlockRef> {
-        self.luma_4x4_neighbour(curr, blk, -1, 0)
+        let mb = if IN_LEFT_COLUMN >> blk & 1 == 1 { self.mb_a(curr)? } else { curr };
+        Some(BlockRef { mb, blk: LEFT_OF[usize::from(blk)] })
     }
 
     /// Block B: the 4x4 luma block above.
+    #[inline]
     pub fn luma_4x4_b(&self, curr: MbAddr, blk: u8) -> Option<BlockRef> {
-        self.luma_4x4_neighbour(curr, blk, 0, -1)
+        let mb = if IN_TOP_ROW >> blk & 1 == 1 { self.mb_b(curr)? } else { curr };
+        Some(BlockRef { mb, blk: ABOVE[usize::from(blk)] })
     }
 
     /// Block C: the 4x4 luma block above and to the right.
@@ -316,6 +330,14 @@ impl Neighbourhood {
     }
 }
 
+/// The 4x4 luma block to the left of each one and the one above it. For blocks
+/// in the left column and top row, one bit each in `IN_LEFT_COLUMN` and
+/// `IN_TOP_ROW`, that is a block of the neighbouring macroblock.
+const LEFT_OF: [u8; 16] = [5, 0, 7, 2, 1, 4, 3, 6, 13, 8, 15, 10, 9, 12, 11, 14];
+const ABOVE: [u8; 16] = [10, 11, 0, 1, 14, 15, 4, 5, 2, 3, 8, 9, 6, 7, 12, 13];
+const IN_LEFT_COLUMN: u16 = 1 << 0 | 1 << 2 | 1 << 8 | 1 << 10;
+const IN_TOP_ROW: u16 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5;
+
 /// Spec 6.4.3: the luma sample offset of a 4x4 block within its macroblock.
 ///
 /// The scan is not raster. Blocks are grouped into 8x8 quadrants taken in
@@ -370,6 +392,23 @@ mod tests {
             n.begin_macroblock(addr, 0);
         }
         n
+    }
+
+    /// The tables for the blocks to the left and above must agree with the
+    /// general rule, at the edges of the picture and of a slice as well.
+    #[test]
+    fn left_and_above_tables_follow_the_general_rule() {
+        let mut n = Neighbourhood::new(3, 3);
+        n.begin_picture();
+        for addr in 0..9 {
+            n.begin_macroblock(addr, u32::from(addr >= 4));
+        }
+        for addr in 0..9 {
+            for blk in 0..16 {
+                assert_eq!(n.luma_4x4_a(addr, blk), n.luma_4x4_neighbour(addr, blk, -1, 0));
+                assert_eq!(n.luma_4x4_b(addr, blk), n.luma_4x4_neighbour(addr, blk, 0, -1));
+            }
+        }
     }
 
     #[test]

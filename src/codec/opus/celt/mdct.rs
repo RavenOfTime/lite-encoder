@@ -22,13 +22,13 @@ pub(crate) static WINDOW: LazyLock<[f32; OVERLAP]> = LazyLock::new(|| {
 });
 
 /// Transforms for blocks of `120 << i` samples.
-static TRANSFORMS: LazyLock<[Transform; 4]> =
+pub(crate) static TRANSFORMS: LazyLock<[Transform; 4]> =
     LazyLock::new(|| std::array::from_fn(|i| Transform::new(OVERLAP << i)));
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Complex {
-    re: f32,
-    im: f32,
+pub(crate) struct Complex {
+    pub(crate) re: f32,
+    pub(crate) im: f32,
 }
 
 impl Complex {
@@ -57,7 +57,7 @@ impl Complex {
     }
 
     #[inline(always)]
-    fn mul(self, other: Self) -> Self {
+    pub(crate) fn mul(self, other: Self) -> Self {
         Complex {
             re: self.re * other.re - self.im * other.im,
             im: self.re * other.im + self.im * other.re,
@@ -89,9 +89,9 @@ struct Pass {
     twiddles: Vec<Complex>,
 }
 
-struct Transform {
+pub(crate) struct Transform {
     /// `e^(-i * pi * (8n + 1) / 8M)`: applied before and after the FFT.
-    turns: Vec<Complex>,
+    pub(crate) turns: Vec<Complex>,
     passes: Vec<Pass>,
 }
 
@@ -123,7 +123,7 @@ impl Transform {
     /// The FFT, without scaling. Each pass goes from one buffer to the other
     /// (Stockham's way), which leaves the output in order; returns the one that
     /// ends up with it.
-    fn fft<'a>(&self, mut from: &'a mut [Complex], mut to: &'a mut [Complex]) -> &'a [Complex] {
+    pub(crate) fn fft<'a>(&self, mut from: &'a mut [Complex], mut to: &'a mut [Complex]) -> &'a [Complex] {
         let mut stride = 1;
         for pass in &self.passes {
             match pass.radix {
@@ -228,7 +228,7 @@ fn pass5(from: &[Complex], to: &mut [Complex], stride: usize, twiddles: &[Comple
 
 /// Working memory for the transform.
 #[derive(Clone)]
-pub(crate) struct Workspace([[Complex; MAX_BLOCK / 2]; 2]);
+pub(crate) struct Workspace(pub(crate) [[Complex; MAX_BLOCK / 2]; 2]);
 
 impl Workspace {
     pub(crate) fn new() -> Self {

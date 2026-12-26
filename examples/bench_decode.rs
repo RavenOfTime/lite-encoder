@@ -1,11 +1,12 @@
-//! Times decoding of one file, on one thread, and throws the output away:
-//! `bench_decode FILE [passes]`.
+//! Times decoding of one file and throws the output away:
+//! `bench_decode FILE [passes] [threads]`.
 //!
 //! Reads raw H.264 (`.h264`), H.265 (`.hevc`), VP9 (`.ivf`), AAC (`.aac`) and
-//! FLAC (`.flac`). Prints the CPU time the fastest pass took.
+//! FLAC (`.flac`). Prints the CPU time and the wall time of the fastest pass
+//! of each. Only H.264 and H.265 use more than one thread so far.
 
 use std::hint::black_box;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lite_encoder::codec::aac::adts::AdtsReader;
 use lite_encoder::codec::aac::decoder::AacDecoder;
@@ -18,31 +19,49 @@ use lite_encoder::media::Decoder;
 
 type Failure = Box<dyn std::error::Error>;
 
-/// CPU seconds this process has used, from the kernel's own count.
+/// CPU seconds this process has used, from the kernel's own count of each of
+/// its threads. A thread that has ended is not counted any more, so ask while
+/// the decoder is still there.
 fn cpu_seconds() -> Result<f64, Failure> {
-    let stat = std::fs::read_to_string("/proc/self/schedstat")?;
-    let nanoseconds: f64 = stat.split(' ').next().ok_or("empty schedstat")?.parse()?;
-    Ok(nanoseconds / 1e9)
+    let mut total = 0.0;
+    for thread in std::fs::read_dir("/proc/self/task")? {
+        let stat = std::fs::read_to_string(thread?.path().join("schedstat"))?;
+        let nanoseconds: f64 = stat.split(' ').next().ok_or("empty schedstat")?.parse()?;
+        total += nanoseconds / 1e9;
+    }
+    Ok(total)
 }
 
-/// Decodes the whole file and returns how many pictures or audio samples per
-/// channel came out.
-fn decode(kind: &str, data: &[u8]) -> Result<u64, Failure> {
+/// Decodes the whole file. Returns how many pictures or audio samples per
+/// channel came out, and [`cpu_seconds`] at the end.
+fn decode(kind: &str, data: &[u8], threads: usize) -> Result<(u64, f64), Failure> {
     let mut count = 0u64;
     match kind {
         "h264" => {
-            let mut decoder = h264::decoder::Frontend::new();
+            let mut decoder = h264::decoder::Frontend::with_threads(threads);
             for unit in h264::annexb::access_units(data) {
                 count += black_box(decoder.decode_access_unit(unit, Duration::ZERO)?).len() as u64;
             }
-            count += black_box(decoder.flush()?).len() as u64;
+            loop {
+                let frames = black_box(decoder.flush()?);
+                if frames.is_empty() {
+                    return Ok((count, cpu_seconds()?));
+                }
+                count += frames.len() as u64;
+            }
         }
         "hevc" => {
-            let mut decoder = h265::frontend::Frontend::new();
+            let mut decoder = h265::frontend::Frontend::with_threads(threads);
             for unit in h265::annexb::access_units(data) {
-                count += black_box(decoder.decode_access_unit(&unit, Duration::ZERO)?).len() as u64;
+                count += black_box(decoder.decode_any_depth(&unit, Duration::ZERO)?).len() as u64;
             }
-            count += black_box(decoder.flush()?).len() as u64;
+            loop {
+                let frames = black_box(decoder.flush_any_depth()?);
+                if frames.is_empty() {
+                    return Ok((count, cpu_seconds()?));
+                }
+                count += frames.len() as u64;
+            }
         }
         "ivf" => {
             let mut reader = IvfReader::new(data)?;
@@ -69,21 +88,26 @@ fn decode(kind: &str, data: &[u8]) -> Result<u64, Failure> {
         }
         other => return Err(format!("no decoder for .{other}").into()),
     }
-    Ok(count)
+    Ok((count, cpu_seconds()?))
 }
 
 fn main() -> Result<(), Failure> {
-    let path = std::env::args().nth(1).ok_or("usage: bench_decode FILE [passes]")?;
-    let passes: usize = std::env::args().nth(2).map_or(Ok(3), |text| text.parse())?;
+    let mut args = std::env::args().skip(1);
+    let path = args.next().ok_or("usage: bench_decode FILE [passes] [threads]")?;
+    let passes: usize = args.next().map_or(Ok(3), |text| text.parse())?;
+    let threads: usize = args.next().map_or(Ok(1), |text| text.parse())?;
     let kind = path.rsplit('.').next().unwrap_or_default().to_owned();
     let data = std::fs::read(&path)?;
-    let mut best = f64::MAX;
+    let (mut best_cpu, mut best_wall) = (f64::MAX, f64::MAX);
     let mut count = 0;
     for _ in 0..passes.max(1) {
-        let start = cpu_seconds()?;
-        count = decode(&kind, &data)?;
-        best = best.min(cpu_seconds()? - start);
+        let (start_cpu, start) = (cpu_seconds()?, Instant::now());
+        let (decoded, end_cpu) = decode(&kind, &data, threads)?;
+        best_wall = best_wall.min(start.elapsed().as_secs_f64());
+        best_cpu = best_cpu.min(end_cpu - start_cpu);
+        count = decoded;
     }
-    println!("count {count} cpu {best:.3} s rate {:.1}/s", count as f64 / best);
+    let rate = count as f64 / best_cpu;
+    println!("count {count} cpu {best_cpu:.3} s rate {rate:.1}/s wall {best_wall:.3} s");
     Ok(())
 }

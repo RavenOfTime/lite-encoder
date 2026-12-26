@@ -6,9 +6,10 @@
 //! and Chau, 2002), and then over half and quarter samples in a small
 //! diamond. Every candidate pays for the bits its vector takes.
 
-use super::bits::se_length;
+use super::arith::BIT;
 use super::cost::{sad, sad_quarters, satd, satd_quarters, Block};
-use super::planes::{average, Mv, Reference, REACH};
+use super::macroblock::VectorPrices;
+use super::planes::{lowest_reach, Lens, Mv, Reference, REACH};
 
 /// Costs count in this many parts of one unit of absolute difference, so that
 /// the price of a bit can be a fraction.
@@ -23,18 +24,18 @@ pub(super) struct Limits {
 
 impl Limits {
     /// The limits for the macroblock at (`x`, `y`) in luma samples: so far
-    /// outside the picture as the reference has samples, and no further than
-    /// the level allows. Spec A.3.1 gives -2048 to 2047.75 for the horizontal
+    /// outside the picture as the reference has samples, no further than the
+    /// level allows, and downwards no further than [`lowest_reach`]. Spec A.3.1 gives -2048 to 2047.75 for the horizontal
     /// range of every level.
     pub(super) fn new(reference: &Reference, (x, y): (i32, i32), vertical_range: i32) -> Self {
-        let luma = &reference.picture.luma;
         let span = |at: i32, size: usize, range: i32| {
             let least = (-at - REACH).max(-range);
             let most = (size as i32 - 16 - at + REACH).min(range - 1);
             (4 * least, 4 * most)
         };
-        let (left, right) = span(x, luma.width, 2048);
-        let (up, down) = span(y, luma.height, vertical_range);
+        let (left, right) = span(x, reference.width, 2048);
+        let (up, down) = span(y, reference.height, vertical_range);
+        let down = down.min(4 * lowest_reach(reference.height) as i32);
         Limits { min: Mv::new(left, up), max: Mv::new(right, down) }
     }
 
@@ -65,6 +66,8 @@ pub(super) struct Depth {
 pub(super) struct Found {
     pub(super) mv: Mv,
     pub(super) cost: u32,
+    /// The place in the list of the picture it leads to.
+    pub(super) reference: i8,
 }
 
 /// A block of the macroblock, in luma samples.
@@ -78,21 +81,18 @@ pub(super) struct Part {
 /// The search for one macroblock.
 #[derive(Clone, Copy)]
 pub(super) struct Search<'a> {
-    pub(super) reference: &'a Reference,
+    pub(super) reference: Lens<'a>,
+    /// Its place in the list.
+    pub(super) index: i8,
     pub(super) source: &'a [u8; 256],
     /// Where the macroblock is, in luma samples.
     pub(super) origin: (i32, i32),
     pub(super) limits: Limits,
     /// The price of a bit, in parts of a unit of absolute difference.
     pub(super) price: u32,
+    /// What vectors take, given the predicted one.
+    pub(super) vectors: &'a VectorPrices,
     pub(super) depth: Depth,
-}
-
-/// The bits of a vector, given the predicted one.
-#[inline(always)]
-pub(super) fn vector_bits(mv: Mv, predicted: Mv) -> u32 {
-    let difference = |a: i16, b: i16| se_length(i32::from(a) - i32::from(b));
-    difference(mv.x, predicted.x) + difference(mv.y, predicted.y)
 }
 
 /// What searching for the whole macroblock found out, about its parts too.
@@ -108,9 +108,27 @@ pub(super) struct Survey {
 }
 
 impl Survey {
-    fn new(mv: Mv) -> Self {
-        let nothing = Found { mv, cost: u32::MAX };
+    fn new(mv: Mv, reference: i8) -> Self {
+        let nothing = Found { mv, cost: u32::MAX, reference };
         Survey { whole: nothing, parts: [nothing; 8] }
+    }
+
+    /// Takes over what is better in another one, for the whole and for each
+    /// part.
+    pub(super) fn merge(&mut self, other: &Survey) {
+        let ours = std::iter::once(&mut self.whole).chain(&mut self.parts);
+        for (ours, theirs) in ours.zip(std::iter::once(&other.whole).chain(&other.parts)) {
+            if theirs.cost < ours.cost {
+                *ours = *theirs;
+            }
+        }
+    }
+
+    /// Adds what it costs to say which picture it is about.
+    pub(super) fn charge(&mut self, cost: u32) {
+        for found in std::iter::once(&mut self.whole).chain(&mut self.parts) {
+            found.cost = found.cost.saturating_add(cost);
+        }
     }
 
     /// Takes in one vector: the difference of each quarter, and the price of
@@ -121,7 +139,7 @@ impl Survey {
         let sums = [a + b, c + d, a + c, b + d, a, b, c, d];
         for (part, sum) in self.parts.iter_mut().zip(sums) {
             if sum + bits < part.cost {
-                *part = Found { mv, cost: sum + bits };
+                *part = Found { mv, cost: sum + bits, ..*part };
             }
         }
         self.add_whole(mv, sums[0] + sums[1] + bits)
@@ -132,7 +150,7 @@ impl Survey {
     fn add_whole(&mut self, mv: Mv, cost: u32) -> bool {
         let better = cost < self.whole.cost;
         if better {
-            self.whole = Found { mv, cost };
+            self.whole = Found { mv, cost, ..self.whole };
         }
         better
     }
@@ -144,24 +162,25 @@ impl Search<'_> {
         Block::new(self.source, 16).at(part.x, part.y)
     }
 
+    /// What it costs to write a vector.
     #[inline(always)]
-    fn bits(&self, mv: Mv, predicted: Mv) -> u32 {
-        self.price * vector_bits(mv, predicted)
+    pub(super) fn bits(&self, mv: Mv, predicted: Mv) -> u32 {
+        let difference = |a: i16, b: i16| i32::from(a) - i32::from(b);
+        self.worth(self.vectors.of(difference(mv.x, predicted.x), difference(mv.y, predicted.y)))
+    }
+
+    /// Bits, given in parts of [`BIT`], as parts of a unit of absolute
+    /// difference.
+    #[inline(always)]
+    pub(super) fn worth(&self, bits: u32) -> u32 {
+        (self.price * bits) / BIT
     }
 
     /// Calls `with` with the prediction for any vector, `W` wide.
     #[inline(always)]
-    fn predicted<const W: usize, R>(&self, part: Part, mv: Mv, with: impl FnOnce(Block<'_>) -> R) -> R {
+    pub(super) fn predicted<const W: usize, R>(&self, part: Part, mv: Mv, with: impl FnOnce(Block<'_>) -> R) -> R {
         let (x, y) = (self.origin.0 + part.x as i32, self.origin.1 + part.y as i32);
-        let (first, second) = self.reference.luma(x, y, mv);
-        let Some(second) = second else {
-            return with(first);
-        };
-        let mut rows = [[0u8; W]; 16];
-        for (r, row) in rows[..part.height].iter_mut().enumerate() {
-            average(first.row(r), second.row(r), row);
-        }
-        with(Block::new(rows.as_flattened(), W))
+        self.reference.luma::<W, R>((x, y), mv, part.height, with)
     }
 
     /// Transformed difference of a block `W` wide, and the bits of the vector.
@@ -187,7 +206,7 @@ impl Search<'_> {
             let quarters = self.predicted::<16, _>(whole, mv, |block| satd_quarters(source, block));
             survey.add(mv, quarters, self.bits(mv, predicted))
         };
-        let mut survey = Survey::new(rough.whole.mv);
+        let mut survey = Survey::new(rough.whole.mv, self.index);
         look(&mut survey, rough.whole.mv);
         let [half, quarter] = self.depth.fine;
         self.diamond(survey.whole, 2, half, |mv| look(&mut survey, mv));
@@ -214,7 +233,7 @@ impl Search<'_> {
                     _ => self.fine::<8>(block, part.mv, predicted),
                 };
                 if cost < found.cost {
-                    *found = Found { mv: part.mv, cost };
+                    *found = Found { mv: part.mv, cost, ..part };
                 }
             }
         }
@@ -223,7 +242,7 @@ impl Search<'_> {
 
     /// Searches for the whole macroblock by plain differences only, which is a
     /// good deal quicker, and leaves its parts alone.
-    pub(super) fn glance(&self, predicted: Mv, starts: impl Iterator<Item = Mv>) -> Found {
+    pub(super) fn glance(&self, predicted: Mv, starts: impl Iterator<Item = Mv>) -> Survey {
         let source = Block::new(self.source, 16);
         let whole = Part { x: 0, y: 0, height: 16 };
         let cost = |mv: Mv, block: Block<'_>| {
@@ -241,7 +260,7 @@ impl Search<'_> {
             look(&mut best, predicted);
         }
         self.diamond(best.whole, 1, quarter, |mv| look(&mut best, mv));
-        best.whole
+        best
     }
 
     /// The search over whole samples: tries the places to start from, and
@@ -253,13 +272,12 @@ impl Search<'_> {
         starts: impl Iterator<Item = Mv>,
         add: impl Fn(&mut Survey, Mv, Block<'_>) -> bool,
     ) -> Survey {
-        let luma = &self.reference.picture.luma;
         let look = |best: &mut Survey, mv: Mv| {
             let (x, y) = (i32::from(mv.x) >> 2, i32::from(mv.y) >> 2);
-            add(best, mv, luma.block(self.origin.0 + x, self.origin.1 + y))
+            self.reference.whole(self.origin.0 + x, self.origin.1 + y, |block| add(best, mv, block))
         };
         let first = rounded(self.limits.clamp(predicted));
-        let mut best = Survey::new(first);
+        let mut best = Survey::new(first, self.index);
         look(&mut best, first);
         let mut last = first;
         for start in starts {
@@ -283,7 +301,7 @@ impl Search<'_> {
     ) -> Found {
         let fine = |mv: Mv| self.fine::<W>(part, mv, predicted);
         let first = self.limits.clamp(predicted);
-        let mut best = Found { mv: first, cost: fine(first) };
+        let mut best = Found { mv: first, cost: fine(first), reference: self.index };
         let mut last = first;
         for start in starts {
             let mv = self.limits.clamp(start);
@@ -291,7 +309,7 @@ impl Search<'_> {
                 last = mv;
                 let cost = fine(mv);
                 if cost < best.cost {
-                    best = Found { mv, cost };
+                    best = Found { mv, cost, ..best };
                 }
             }
         }
@@ -300,7 +318,7 @@ impl Search<'_> {
                 let cost = fine(mv);
                 let better = cost < best.cost;
                 if better {
-                    best = Found { mv, cost };
+                    best = Found { mv, cost, ..best };
                 }
                 better
             });
@@ -371,13 +389,15 @@ fn rounded(mv: Mv) -> Mv {
 
 #[cfg(test)]
 mod tests {
+    use super::super::macroblock::ChoicePrices;
+    use super::super::planes::Canvas;
     use super::*;
 
     /// A picture of smooth waves, 96 samples wide and high, and one
     /// macroblock from the middle of it moved by `mv`.
     fn moved(mv: Mv) -> (Reference, [u8; 256]) {
-        let mut reference = Reference::new(6, 6);
-        let luma = &mut reference.picture.luma;
+        let mut canvas = Canvas::new(6, 6);
+        let luma = &mut canvas.picture.luma;
         for y in 0..96 {
             for x in 0..96 {
                 let (u, v) = (f64::from(x), f64::from(y));
@@ -386,19 +406,21 @@ mod tests {
                 luma.samples[at] = value as u8;
             }
         }
-        reference.prepare();
+        let reference = canvas.reference();
         let mut source = [0; 256];
-        reference.predict_luma::<16>((32, 32), mv, 16, &mut source, 16);
+        reference.plain().predict_luma::<16>((32, 32), mv, 16, &mut source, 16);
         (reference, source)
     }
 
     fn search<'a>(reference: &'a Reference, source: &'a [u8; 256]) -> Search<'a> {
         Search {
-            reference,
+            reference: reference.plain(),
+            index: 0,
             source,
             origin: (32, 32),
             limits: Limits::new(reference, (32, 32), 128),
             price: 4 << COST_SHIFT,
+            vectors: &ChoicePrices::CAVLC.vectors[0],
             depth: Depth { steps: 16, fine: [2, 2], part_fine: [2, 4] },
         }
     }
@@ -411,9 +433,9 @@ mod tests {
             let search = search(&reference, &source);
             let survey = search.survey(Mv::ZERO, std::iter::empty());
             // Nothing but the bits of the vector is left.
-            let bits = search.price * vector_bits(mv, Mv::ZERO);
+            let bits = search.bits(mv, Mv::ZERO);
             assert_eq!((survey.whole.mv, survey.whole.cost), (mv, bits));
-            assert_eq!(search.glance(Mv::ZERO, std::iter::empty()).mv, mv);
+            assert_eq!(search.glance(Mv::ZERO, std::iter::empty()).whole.mv, mv);
             // Its parts went the same way.
             for part in survey.parts {
                 assert_eq!((part.mv, part.cost), (mv, bits));
@@ -429,15 +451,15 @@ mod tests {
     /// on, it stays where the reference has samples.
     #[test]
     fn no_vector_leaves_the_limits() {
-        let mut reference = Reference::new(2, 2);
-        let luma = &mut reference.picture.luma;
+        let mut canvas = Canvas::new(2, 2);
+        let luma = &mut canvas.picture.luma;
         for y in 0..32 {
             for x in 0..32 {
                 let at = luma.offset(x, y);
                 luma.samples[at] = (4 * x + 3 * y) as u8;
             }
         }
-        reference.prepare();
+        let reference = canvas.reference();
         for (level, source) in [(0, [0; 256]), (0, [255; 256]), (1, [128; 256])] {
             for origin in [(0, 0), (16, 0), (0, 16), (16, 16)] {
                 let limits = Limits::new(&reference, origin, [128, 8][level]);
@@ -445,7 +467,7 @@ mod tests {
                 for start in [Mv::new(-32_768, 32_767), Mv::new(32_767, -32_768), Mv::ZERO] {
                     let survey = search.survey(start, [start, Mv::new(5, 5)].into_iter());
                     let glance = search.glance(start, std::iter::once(start));
-                    assert!(limits.contains(survey.whole.mv) && limits.contains(glance.mv));
+                    assert!(limits.contains(survey.whole.mv) && limits.contains(glance.whole.mv));
                     assert!(survey.parts.iter().all(|part| limits.contains(part.mv)));
                     let part = Part { x: 8, y: 8, height: 8 };
                     let found = search.refine::<8>(part, start, std::iter::once(start));

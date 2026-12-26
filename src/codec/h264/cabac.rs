@@ -201,7 +201,10 @@ impl<'a> ArithDecoder<'a> {
         }
     }
 
-    #[inline]
+    /// A call on purpose: few decisions need it, and all of them would have to
+    /// save the registers it uses.
+    #[cold]
+    #[inline(never)]
     fn load(&mut self) {
         let word = match self.data.get(self.next..).and_then(<[u8]>::first_chunk) {
             Some(bytes) => u32::from_be_bytes(*bytes),
@@ -251,8 +254,10 @@ impl<'a> ArithDecoder<'a> {
         ctx.state = TRANSITIONS[usize::from(is_lps)][state];
 
         // `RenormD`, spec figure 9-6: double the interval until it is at
-        // least 256, all at once.
-        let shift = range.leading_zeros() - 23;
+        // least 256, all at once. It is at least 6 here, so setting the lowest
+        // bit does not change its length. It tells the compiler that there is
+        // one, which it cannot know and would have to check.
+        let shift = (range | 1).leading_zeros() - 23;
         self.range = range << shift;
         self.ahead -= shift;
         self.refill();

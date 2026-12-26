@@ -60,12 +60,16 @@ fn is_still(colocated: &ColocatedMb, blk: u8, direct_8x8_inference: bool) -> boo
 
 /// Spatial direct prediction, spec 8.4.1.2.2.
 ///
+/// `still_counts` says whether a block without motion in the co-located
+/// picture stays without: not if that is a long-term reference picture.
+///
 /// `neighbours[list]` are the neighbours A, B and C of the whole 16x16 block
 /// for that list, with C already falling back to D. `direct` has one bit per
 /// 8x8 block predicted with direct.
 pub fn spatial(
     neighbours: [[Neighbour; 3]; 2],
     colocated: &ColocatedMb,
+    still_counts: bool,
     direct_8x8_inference: bool,
     direct: u8,
 ) -> DirectMotion {
@@ -109,6 +113,7 @@ pub fn spatial(
             motion.ref_idx[list][q] = ref_idx;
             for blk in q * 4..q * 4 + 4 {
                 let mv = if ref_idx == 0
+                    && still_counts
                     && is_still(colocated, blk as u8, direct_8x8_inference)
                 {
                     (0, 0)
@@ -142,8 +147,9 @@ pub fn temporal_scale(cur_poc: i64, poc0: i64, poc1: i64) -> Option<i32> {
 /// Temporal direct prediction, spec 8.4.1.2.3.
 ///
 /// `list0_ids` are the picture ids in list 0 and `scales` the scale factor
-/// for each list 0 entry, worked out once per slice. `direct` has one bit
-/// per 8x8 block predicted with direct.
+/// for each list 0 entry, worked out once per slice: `None` for a picture that
+/// vectors are not scaled for. `direct` has one bit per 8x8 block predicted
+/// with direct.
 pub fn temporal(
     colocated: &ColocatedMb,
     direct_8x8_inference: bool,
@@ -243,7 +249,7 @@ mod tests {
     fn spatial_direct_without_a_reference_uses_index_zero_and_zero_motion() {
         let neighbours = [[Neighbour::UNAVAILABLE; 3]; 2];
         let colocated = ColocatedMb::EMPTY;
-        let motion = spatial(neighbours, &colocated, true, 0x0f);
+        let motion = spatial(neighbours, &colocated, true, true, 0x0f);
         for list in 0..2 {
             for q in 0..4 {
                 assert_eq!(motion.ref_idx[list][q], 0);
@@ -264,7 +270,7 @@ mod tests {
             ],
             [Neighbour::INTRA; 3],
         ];
-        let motion = spatial(neighbours, &ColocatedMb::EMPTY, true, 0x0f);
+        let motion = spatial(neighbours, &ColocatedMb::EMPTY, true, true, 0x0f);
         for q in 0..4 {
             assert_eq!(motion.ref_idx[0][q], 0, "smallest non-negative is 0");
             assert_eq!(motion.ref_idx[1][q], NO_REF, "list 1 has no reference");
@@ -296,7 +302,7 @@ mod tests {
             mv: [[1, 1]; 16],
         };
         colocated.mv[0] = [2, 0];
-        let inferred = spatial(neighbours, &colocated, true, 0x0f);
+        let inferred = spatial(neighbours, &colocated, true, true, 0x0f);
         // Block 0 is not still and is the outer corner for all of quadrant 0.
         for blk in 0..4 {
             assert_eq!(inferred.mv[0][blk], [10, 10], "block {blk}");
@@ -304,15 +310,18 @@ mod tests {
         for blk in 4..16 {
             assert_eq!(inferred.mv[0][blk], [0, 0], "still block {blk}");
         }
-        let own = spatial(neighbours, &colocated, false, 0x0f);
+        let own = spatial(neighbours, &colocated, true, false, 0x0f);
         assert_eq!(own.mv[0][0], [10, 10]);
         for blk in 1..16 {
             assert_eq!(own.mv[0][blk], [0, 0], "still block {blk}");
         }
+        // Nor does stillness count in a long-term reference picture.
+        let long_term = spatial(neighbours, &colocated, false, true, 0x0f);
+        assert_eq!(long_term.mv[0], [[10, 10]; 16]);
         // An intra co-located block is never still.
         let mut intra = colocated;
         intra.ref_idx = [NO_REF; 4];
-        let motion = spatial(neighbours, &intra, true, 0x0f);
+        let motion = spatial(neighbours, &intra, true, true, 0x0f);
         for blk in 0..16 {
             assert_eq!(motion.mv[0][blk], [10, 10], "intra colocated block {blk}");
         }

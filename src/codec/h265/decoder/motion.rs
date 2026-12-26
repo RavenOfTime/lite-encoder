@@ -8,10 +8,12 @@ use std::sync::Arc;
 use crate::codec::h265::slice::SLICE_B;
 
 use super::availability::CtbNeighbours;
-use super::dpb::{RefEntry, RefPicture};
+use super::dpb::RefEntry;
+use super::reference::RefPicture;
 use super::inter::PredWeights;
 use super::inter_syntax::PartMode;
 use super::picture::Picture;
+use super::sample::Sample;
 
 pub use super::motion_data::{Motion, Mv, StoredMotion, PRED_BI, PRED_L0, PRED_L1};
 
@@ -36,9 +38,9 @@ pub struct PredBlock {
 
 /// Per-slice values for inter prediction.
 #[derive(Clone, Default)]
-pub struct InterSlice {
+pub struct InterSlice<S> {
     pub slice_type: u8,
-    pub lists: [Vec<RefEntry>; 2],
+    pub lists: [Vec<RefEntry<S>>; 2],
     /// `MaxNumMergeCand`.
     pub max_num_merge_cand: usize,
     /// `Log2ParMrgLevel`.
@@ -46,7 +48,7 @@ pub struct InterSlice {
     /// `slice_temporal_mvp_enabled_flag`.
     pub temporal_mvp: bool,
     /// The collocated picture, when temporal candidates are enabled.
-    pub col_pic: Option<Arc<RefPicture>>,
+    pub col_pic: Option<Arc<RefPicture<S>>>,
     pub collocated_from_l0: bool,
     /// `NoBackwardPredFlag`: no reference picture follows the current one
     /// in output order.
@@ -55,9 +57,9 @@ pub struct InterSlice {
     pub weights: Option<PredWeights>,
 }
 
-impl InterSlice {
+impl<S: Sample> InterSlice<S> {
     /// The order count and long-term flag of `RefPicListX[ref_idx]`.
-    fn reference(&self, list: usize, ref_idx: i8) -> Option<&RefEntry> {
+    fn reference(&self, list: usize, ref_idx: i8) -> Option<&RefEntry<S>> {
         usize::try_from(ref_idx)
             .ok()
             .and_then(|index| self.lists[list].get(index))
@@ -116,14 +118,13 @@ pub fn add_mvd(mvp: Mv, mvd: [i32; 2]) -> Mv {
 }
 
 /// What the motion of a prediction block is predicted from.
-#[derive(Clone, Copy)]
-pub struct Surroundings<'a> {
-    pub pic: &'a Picture,
+pub struct Surroundings<'a, S> {
+    pub pic: &'a Picture<S>,
     pub ctb: &'a CtbNeighbours,
-    pub inter: &'a InterSlice,
+    pub inter: &'a InterSlice<S>,
 }
 
-impl<'a> Surroundings<'a> {
+impl<'a, S: Sample> Surroundings<'a, S> {
     /// The motion of the prediction block that covers luma `(xn, yn)`, when
     /// it is available (spec 6.4.2): decoded, in the same slice and tile,
     /// and not intra.
@@ -150,13 +151,13 @@ impl<'a> Surroundings<'a> {
 
 /// The collocated vector for list `x` from the block at `(x_col, y_col)`
 /// of the collocated picture (spec 8.5.3.2.9), aimed at `target`.
-fn collocated_mv(
-    around: &Surroundings,
-    col: &RefPicture,
+fn collocated_mv<S: Sample>(
+    around: &Surroundings<S>,
+    col: &RefPicture<S>,
     x_col: usize,
     y_col: usize,
     x: usize,
-    target: &RefEntry,
+    target: &RefEntry<S>,
 ) -> Option<Mv> {
     let stored = col.col_motion_at(x_col, y_col);
     let motion = stored.motion;
@@ -189,7 +190,7 @@ fn collocated_mv(
 /// 8.5.3.2.8): the bottom-right collocated block when it lies in the same
 /// CTB row and inside the picture, else the centre one. Collocated motion
 /// is read on the 16x16 grid.
-fn temporal_mv(around: &Surroundings, pb: &PredBlock, x: usize, ref_idx: usize) -> Option<Mv> {
+fn temporal_mv<S: Sample>(around: &Surroundings<S>, pb: &PredBlock, x: usize, ref_idx: usize) -> Option<Mv> {
     let &Surroundings { pic, ctb, inter } = around;
     if !inter.temporal_mvp {
         return None;
@@ -227,8 +228,8 @@ const COMBINED_CANDIDATES: [(usize, usize); 12] = [
 
 /// The motion a merge-mode prediction block takes (spec 8.5.3.2.2):
 /// entry `merge_idx` of the merge candidate list.
-pub fn merge_motion(
-    around: &Surroundings,
+pub fn merge_motion<S: Sample>(
+    around: &Surroundings<S>,
     cb: &CodingBlock,
     pb_coded: &PredBlock,
     merge_idx: usize,
@@ -420,8 +421,8 @@ fn finish_merge(mut motion: Motion, pb: &PredBlock) -> Motion {
 
 /// The luma vector predictor `mvpLX` for list `x`, reference index
 /// `ref_idx` and `mvp_lX_flag` (spec 8.5.3.2.6 and 8.5.3.2.7).
-pub fn amvp_predictor(
-    around: &Surroundings,
+pub fn amvp_predictor<S: Sample>(
+    around: &Surroundings<S>,
     pb: &PredBlock,
     x: usize,
     ref_idx: usize,
@@ -509,22 +510,28 @@ pub fn amvp_predictor(
 
 #[cfg(test)]
 mod tests {
+    use super::super::reference::{tests::{eight, ready}, BandLayout};
     use super::*;
     use crate::codec::h265::params::{Pps, Sps};
     use crate::codec::h265::slice::SLICE_P;
 
     /// A picture being decoded, and the slice it is in.
     struct Fixture {
-        pic: Picture,
-        inter: InterSlice,
+        pic: Picture<u8>,
+        inter: InterSlice<u8>,
     }
 
     impl Fixture {
         /// What a block in the 32x32 coding tree block at `(x, y)` sees,
         /// with all its neighbours available.
-        fn at(&self, ctb: &'static CtbNeighbours) -> Surroundings<'_> {
+        fn at(&self, ctb: &'static CtbNeighbours) -> Surroundings<'_, u8> {
             Surroundings { pic: &self.pic, ctb, inter: &self.inter }
         }
+    }
+
+    /// The bands of such a picture.
+    fn layout() -> BandLayout {
+        BandLayout::new(eight(64, 64), 5, &[1, 2])
     }
 
     /// The first coding tree block of the picture.
@@ -551,8 +558,8 @@ mod tests {
             ..Sps::default()
         };
         let mut pic = Picture::default();
-        pic.begin(&sps, &Pps::default(), 8, None);
-        let reference = Arc::new(RefPicture::generated(4, 64, 64));
+        pic.begin_whole(&sps, &Pps::default(), 8);
+        let reference = Arc::new(ready(4, layout(), |_, _, _| 128, |_, _| StoredMotion::default()));
         let inter = InterSlice {
             slice_type: SLICE_P,
             lists: [
@@ -587,13 +594,12 @@ mod tests {
         let mut fixture = picture();
         // The collocated picture is 4 and refers to 0: the same distance as
         // 8 to 4, so vectors are not scaled.
-        let mut col = RefPicture::generated(4, 64, 64);
-        let mut put = |x: usize, y: usize, mv: Mv| {
-            col.col_motion[(y >> 4) * col.col_stride + (x >> 4)] = uni(mv, 0);
-        };
-        put(16, 16, [1, 0]);
-        put(0, 16, [2, 0]);
-        put(16, 32, [3, 0]);
+        let col = ready(4, layout(), |_, _, _| 128, |x, y| match (x, y) {
+            (1, 1) => uni([1, 0], 0),
+            (0, 1) => uni([2, 0], 0),
+            (1, 2) => uni([3, 0], 0),
+            _ => StoredMotion::default(),
+        });
         fixture.inter.temporal_mvp = true;
         fixture.inter.collocated_from_l0 = true;
         fixture.inter.col_pic = Some(Arc::new(col));

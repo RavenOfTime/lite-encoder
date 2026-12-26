@@ -40,14 +40,16 @@ pub fn support(container: Container, codec: Codec) -> Support {
         // directions, and MP3 and MP2 for reading; see `mux::Mp4Muxer` and
         // `demux::Mp4Demuxer`.
         Container::Mp4 => Support {
-            read: is_in_mp4(codec) || matches!(codec, Codec::Mp3 | Codec::Mp2),
+            read: is_in_mp4(codec)
+                || matches!(codec, Codec::Mp3 | Codec::Mp2 | Codec::Mjpeg),
             write: is_in_mp4(codec),
         },
-        // H.264 or H.265 read only; see `demux::TsDemuxer`. TS write is
-        // not planned.
-        Container::MpegTs => Support {
-            read: matches!(codec, Codec::H264 | Codec::H265),
-            write: false,
+        // Both directions; see `demux::TsDemuxer` and `mux::ts::TsMuxer`.
+        Container::MpegTs => both(is_in_mpeg_ts(codec)),
+        // Segments of either kind; see `demux::hls` and `mux::hls`.
+        Container::Hls => Support {
+            read: is_in_mpeg_ts(codec) || is_in_mp4(codec),
+            write: is_in_mpeg_ts(codec) || is_in_mp4(codec),
         },
         // Raw pictures only, which are not a `Codec`; see
         // `writes_raw_video`.
@@ -61,6 +63,10 @@ pub fn support(container: Container, codec: Codec) -> Support {
             read: matches!(codec, Codec::Mp3 | Codec::Mp2),
             write: codec == Codec::Mp3,
         },
+        // Files of one picture each; see `demux::images` and `mux::images`.
+        Container::Image => both(matches!(codec, Codec::Mjpeg | Codec::Png | Codec::Bmp)),
+        // See `codec::gif`.
+        Container::Gif => both(codec == Codec::Gif),
     }
 }
 
@@ -83,6 +89,13 @@ pub fn can_read(container: Container, codec: Codec) -> bool {
 
 pub fn can_write(container: Container, codec: Codec) -> bool {
     support(container, codec).write
+}
+
+fn is_in_mpeg_ts(codec: Codec) -> bool {
+    matches!(
+        codec,
+        Codec::H264 | Codec::H265 | Codec::Aac | Codec::Mp3 | Codec::Mp2 | Codec::Opus
+    )
 }
 
 fn is_in_mp4(codec: Codec) -> bool {
@@ -110,6 +123,18 @@ mod tests {
         assert!(!can_read(Container::AnnexB, Codec::Av1));
         assert!(!can_write(Container::AnnexB, Codec::H264));
         assert!(!can_write(Container::AnnexB, Codec::H265));
+    }
+
+    #[test]
+    fn pictures_are_files_of_their_own() {
+        for codec in [Codec::Mjpeg, Codec::Png, Codec::Bmp] {
+            assert!(can_read(Container::Image, codec) && can_write(Container::Image, codec));
+            assert!(!can_write(Container::Mp4, codec) && !can_write(Container::WebM, codec));
+        }
+        assert!(can_read(Container::Gif, Codec::Gif) && can_write(Container::Gif, Codec::Gif));
+        // Motion JPEG.
+        assert!(can_read(Container::Mp4, Codec::Mjpeg));
+        assert!(can_read(Container::Matroska, Codec::Mjpeg));
     }
 
     #[test]
@@ -186,10 +211,16 @@ mod tests {
     }
 
     #[test]
-    fn mpeg_ts_reads_h264_and_h265() {
-        assert!(can_read(Container::MpegTs, Codec::H264));
-        assert!(can_read(Container::MpegTs, Codec::H265));
-        assert!(!can_read(Container::MpegTs, Codec::Av1));
-        assert!(!can_write(Container::MpegTs, Codec::H264));
+    fn mpeg_ts_and_hls_go_both_ways() {
+        for codec in [Codec::H264, Codec::H265, Codec::Aac, Codec::Mp3, Codec::Mp2, Codec::Opus] {
+            for container in [Container::MpegTs, Container::Hls] {
+                assert!(can_read(container, codec) && can_write(container, codec));
+            }
+        }
+        // Only in segments of MP4.
+        for codec in [Codec::Av1, Codec::Flac] {
+            assert!(!can_read(Container::MpegTs, codec) && !can_write(Container::MpegTs, codec));
+            assert!(can_read(Container::Hls, codec) && can_write(Container::Hls, codec));
+        }
     }
 }

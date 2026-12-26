@@ -18,9 +18,14 @@ use lite_encoder::Error;
 
 use crate::args::{CodecSpec, TranscodeArgs};
 use crate::audio::{target_codec, Damage, Sample, SoundStage};
-use crate::av1::VideoStage;
+use crate::cut::Window;
+use crate::encode::VideoStage;
+use crate::frame_rate::Times;
 use crate::output::Output;
-use crate::run::{check_writable, create_output, report, warn_unsupported_rotation, Failure};
+use crate::run::{
+    check_writable, report, warn_lost_rotation, warn_unsupported_rotation, Failure,
+};
+use crate::video::Stated;
 
 /// Gaps are filled with silence. When that comes to more than this, and to
 /// more than [`MAX_SILENCE_SHARE`] times the sound there is, the times are
@@ -61,9 +66,9 @@ pub fn retarget(mut track: Track, out_container: Container) -> Result<(Track, Re
     // Both MP4 and Matroska want length-prefixed samples and a record with the
     // parameter sets. Input that already has them (MP4, or Matroska written by
     // anything conformant) passes through untouched; Annex B input is
-    // reframed. No other container that packets are written to holds H.264 or
-    // H.265, and `check_writable` has already rejected those by the time we
-    // get here.
+    // reframed. The writers of transport streams and HLS segments take either,
+    // and `check_writable` has already rejected all other containers by the
+    // time we get here.
     if !matches!(
         out_container,
         Container::Mp4 | Container::Matroska | Container::WebM
@@ -94,15 +99,14 @@ enum Route {
 /// The same, before the input has been looked through.
 enum Plan {
     Copy(Track, Reframe),
-    Video(Box<VideoStage>),
+    Video(Track, Codec),
     Sound(Track, Codec),
 }
 
 impl Plan {
     fn source(&self) -> TrackId {
         match self {
-            Plan::Copy(track, _) | Plan::Sound(track, _) => track.id,
-            Plan::Video(stage) => stage.id(),
+            Plan::Copy(track, _) | Plan::Video(track, _) | Plan::Sound(track, _) => track.id,
         }
     }
 }
@@ -110,28 +114,32 @@ impl Plan {
 /// Read the input's packets and write every track of `tracks`, copied or
 /// converted as `args` says.
 ///
-/// `open` opens the input again. The start of the output depends on what
-/// converted sound decodes to and on where the sound ends, so then the input
-/// is read once in advance.
+/// `open` opens the input again. The start of the output depends on the frame
+/// rate of encoded pictures, on what converted sound decodes to and on where
+/// the sound ends, so then the input is read once in advance.
+///
+/// Both give no more than the packets of `window`.
 pub fn convert(
     mut demuxer: Box<dyn Demuxer>,
     open: impl Fn() -> Result<Box<dyn Demuxer>, Failure>,
     tracks: Vec<Track>,
     container: Container,
     args: &TranscodeArgs,
-    input_frame_rate: u32,
+    window: &Window,
 ) -> Result<(), Failure> {
-    let plans = plan(tracks, container, args, input_frame_rate)?;
+    let plans = plan(tracks, container, args)?;
     let converts_sound = plans.iter().any(|plan| matches!(plan, Plan::Sound(..)));
     let has_pictures = plans.iter().any(|plan| match plan {
         Plan::Copy(track, _) => track.codec.is_video(),
-        Plan::Video(_) => true,
+        Plan::Video(..) => true,
         Plan::Sound(..) => false,
     });
     // Next to pictures, copied sound keeps an encoder's delay as part of the
-    // sound. On its own it is worth being exact.
-    let trims_copies = !has_pictures;
-    let surveys = if converts_sound || trims_copies {
+    // sound. On its own it is worth being exact, and where it was cut it has to
+    // be: the first packet starts before the pictures.
+    let trims_copies = !has_pictures || window.is_cut();
+    let encodes = plans.iter().any(|plan| matches!(plan, Plan::Video(..)));
+    let surveys = if converts_sound || encodes || trims_copies {
         let surveys = survey(&mut *demuxer, &plans)?;
         // The old demuxer goes before the new one comes: either can hold its
         // own copy of every packet.
@@ -164,7 +172,15 @@ pub fn convert(
                 }
                 (track, Route::Copy(reframe))
             }
-            Plan::Video(stage) => (stage.output_track(), Route::Video(stage)),
+            Plan::Video(track, codec) => {
+                let times = seen.map(|seen| seen.times).unwrap_or_default();
+                let times = window.times(id).unwrap_or(&times);
+                let frame_rate = args
+                    .frame_rate()
+                    .unwrap_or_else(|| times.frame_rate(Stated::of(&track).frame_rate));
+                let stage = VideoStage::new(&track, codec, args, frame_rate, window)?;
+                (stage.output_track(), Route::Video(Box::new(stage)))
+            }
             Plan::Sound(track, codec) => {
                 let sample = seen.and_then(|seen| seen.sample).expect("made for this plan");
                 let source = sample.finish(&track)?;
@@ -179,7 +195,7 @@ pub fn convert(
     trims.retain(|(_, trim)| *trim != Trim::default());
 
     // An encoder's delay comes before the sound, and no time is before 0. So
-    // everything moves back to make room for it.
+    // everything moves back to make room for it, what is heard as well.
     let room = routes
         .iter()
         .filter_map(|input| match &input.route {
@@ -188,15 +204,27 @@ pub fn convert(
         })
         .max()
         .unwrap_or(Duration::ZERO);
+    for input in &mut routes {
+        match &mut input.route {
+            Route::Sound(stage) => stage.move_back(room),
+            Route::Video(stage) => stage.move_back(room)?,
+            Route::Copy(_) => {}
+        }
+    }
 
-    let output = Output::new(
+    let origin = if window.is_cut() { window.from } else { lead_in };
+    let mut output = Output::new(
         container,
-        create_output(args)?,
+        args,
         out_tracks,
-        args.fragmented,
         trims.clone(),
-        room + lead_in,
+        room + origin,
     )?;
+    for input in &routes {
+        if let Some(time) = window.hidden_until(input.id) {
+            output.hide_before(input.id, room + time)?;
+        }
+    }
     let mut job = Job {
         lanes: lanes(&routes, converts_sound),
         output,
@@ -235,7 +263,6 @@ fn plan(
     tracks: Vec<Track>,
     container: Container,
     args: &TranscodeArgs,
-    input_frame_rate: u32,
 ) -> Result<Vec<Plan>, Failure> {
     let mut codecs = Vec::with_capacity(tracks.len());
     for track in &tracks {
@@ -246,21 +273,35 @@ fn plan(
     }
     let mut plans = Vec::with_capacity(tracks.len());
     let mut encoded = None;
-    if args.video == CodecSpec::To(Codec::Av1) {
-        let stage = VideoStage::new(&tracks, container, args, input_frame_rate)?;
-        encoded = Some(stage.id());
-        plans.push(Plan::Video(Box::new(stage)));
+    if let CodecSpec::To(codec) = args.video {
+        let video = tracks
+            .iter()
+            .find(|track| matches!(track.kind, TrackKind::Video { .. }))
+            .ok_or_else(|| Failure::unsupported("no video stream to encode"))?;
+        VideoStage::check(video, codec, args.packet_container(container), args)?;
+        encoded = Some((video.id, codec));
+        // It comes first, unless `-map` gives an order.
+        if args.maps.is_empty() {
+            plans.push(Plan::Video(video.clone(), codec));
+        }
     }
     for (track, codec) in tracks.into_iter().zip(codecs) {
         warn_unsupported_rotation(&track);
-        if encoded == Some(track.id) {
+        if let Some((_, codec)) = encoded.filter(|(id, _)| *id == track.id) {
+            if !args.maps.is_empty() {
+                plans.push(Plan::Video(track, codec));
+            }
             continue;
         }
         if let Some(codec) = codec {
             plans.push(Plan::Sound(track, codec));
             continue;
         }
-        check_writable(container, track.codec)?;
+        let holder = args.packet_container(container);
+        check_writable(holder, track.codec)?;
+        if holder == Container::MpegTs {
+            warn_lost_rotation(&track);
+        }
         let (track, reframe) = retarget(track, container)?;
         plans.push(Plan::Copy(track, reframe));
     }
@@ -272,6 +313,8 @@ fn plan(
 /// What reading a track in advance shows.
 struct Survey {
     packets: u64,
+    /// Of a video track.
+    times: Times,
     /// The time of the first packet, and the samples from there.
     counter: Option<PacketCounter>,
     first: Duration,
@@ -292,6 +335,7 @@ fn survey(demuxer: &mut dyn Demuxer, plans: &[Plan]) -> Result<Vec<Survey>, Fail
     for (plan, track) in plans.iter().zip(&sources) {
         surveys.push(Survey {
             packets: 0,
+            times: Times::default(),
             counter: None,
             first: Duration::ZERO,
             sound: 0,
@@ -317,6 +361,7 @@ impl Survey {
     fn add(&mut self, track: &Track, packet: &Packet) {
         self.packets += 1;
         if track.codec.is_video() {
+            self.times.add(packet.pts);
             return;
         }
         match &mut self.counter {

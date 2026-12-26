@@ -221,7 +221,7 @@ fn raw_h264_with_b_frames_keeps_display_times_through_mkv() {
     let tracks = demux.tracks().to_vec();
     let mut original = Vec::new();
     while let Some(pkt) = demux.read_packet().unwrap() {
-        let expected = Duration::from_millis(order[original.len()] as u64 * 1000 / u64::from(FRAME_RATE));
+        let expected = Duration::from_nanos(order[original.len()] as u64 * 1_000_000_000 / u64::from(FRAME_RATE));
         assert_eq!(pkt.pts, expected, "packet {} pts", original.len());
         original.push(pkt);
     }

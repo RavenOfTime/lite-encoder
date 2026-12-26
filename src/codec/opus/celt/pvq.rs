@@ -150,7 +150,7 @@ fn rotate(shape: &mut [f32], blocks: usize, pulses: usize, spread: Spread) {
 }
 
 /// Turns every pair of bins `step` apart, up the band and back down.
-fn rotate_pairs(block: &mut [f32], step: usize, cos: f32, sin: f32) {
+pub(crate) fn rotate_pairs(block: &mut [f32], step: usize, cos: f32, sin: f32) {
     let len = block.len();
     let mut turn = |i: usize| {
         let (low, high) = (block[i], block[i + step]);

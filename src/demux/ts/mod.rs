@@ -1,0 +1,643 @@
+//! Reading an MPEG transport stream (`.ts`, `.m2ts`): ISO/IEC 13818-1.
+//!
+//! [`TsDemuxer`] reads the pictures (H.264, H.265) and the sound (AAC in ADTS
+//! frames, MP3, MP2, Opus) of one program, the first that has any. Whatever
+//! else is in it is listed by [`Demuxer::skipped`].
+//!
+//! Transport streams are made for recording from the air, so a file may start
+//! and end anywhere, and pieces may be missing. What was hit by that is left
+//! out, and so is every picture that can't be decoded without it, up to the
+//! next key picture. [`TsDemuxer::losses`] tells how much that was.
+//!
+//! Times start at 0 with the first picture or sound. They go on when the
+//! stream's 33-bit clock starts again, and when it jumps.
+//!
+//! Packets hold a whole frame each: pictures as Annex B, just as they are in
+//! the stream, and sound without its ADTS or Opus control header.
+
+mod clock;
+pub(crate) mod packets;
+mod pes;
+mod sound;
+mod tables;
+mod video;
+
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use crate::audio::frames_to_time;
+use crate::codec::h264::annexb::{sps_colour, sps_dimensions, sps_pixel_aspect};
+use crate::codec::h265::info as hevc_info;
+use crate::media::time::mpegts_pts_to_duration;
+use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
+use crate::Error;
+
+use super::{no_usable_track, Audible, Demuxer, SkippedTrack};
+use clock::Clock;
+use packets::{Counter, Cursor, Follows, TsPacket};
+use pes::{Gatherer, Pes};
+use sound::{Description, Frames, Opus, Time};
+use tables::{Directory, Format, Program};
+use video::{Stamp, Traits, Video};
+
+/// What is missing from a transport stream, or damaged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Losses {
+    /// Transport packets that never came, as far as the counters tell, which
+    /// start again after 16.
+    pub packets: u64,
+    /// Bytes that belong to no transport packet.
+    pub bytes: u64,
+    /// Pictures that were left out: those that were hit, and those that can't
+    /// be decoded because an earlier picture is missing. That includes the
+    /// ones in front of the first key picture.
+    pub pictures: u64,
+    /// Frames of sound that are missing, as far as the times tell.
+    pub sound_frames: u64,
+}
+
+/// How the packets of a stream are read.
+enum Reader {
+    Video(Box<Video>),
+    Frames(Frames),
+    Opus(Opus),
+}
+
+/// A stream of the program, and what of it is on the way.
+struct Stream {
+    pid: u16,
+    until: usize,
+    reader: Reader,
+    counter: Counter,
+    gatherer: Gatherer,
+}
+
+/// A packet for a track, by the track's place in the list of streams.
+struct Ready {
+    stream: usize,
+    time: Time,
+    keyframe: bool,
+    data: Bytes,
+}
+
+/// Goes through the stream once.
+struct Machine {
+    data: Bytes,
+    /// What to read, one after the other. Between two parts the packets may
+    /// count from anywhere, and nothing is lost.
+    parts: VecDeque<Range<usize>>,
+    cursor: Cursor,
+    streams: Vec<Stream>,
+    clock_pids: Vec<u16>,
+    clock: Clock,
+    losses: Losses,
+}
+
+impl Machine {
+    fn new(data: Bytes, parts: &[Range<usize>], program: &Program, readers: Vec<Reader>) -> Self {
+        let streams: Vec<Stream> = program
+            .streams
+            .iter()
+            .filter(|stream| stream.format.is_known())
+            .zip(readers)
+            .map(|(stream, reader)| Stream {
+                pid: stream.pid,
+                until: stream.until,
+                reader,
+                counter: Counter::default(),
+                gatherer: Gatherer::default(),
+            })
+            .collect();
+        let mut parts: VecDeque<_> = parts.iter().cloned().collect();
+        Machine {
+            cursor: Cursor::new(parts.pop_front().unwrap_or(0..0)),
+            data,
+            parts,
+            clock: Clock::new(streams.len()),
+            streams,
+            clock_pids: program.clock_pids.clone(),
+            losses: Losses::default(),
+        }
+    }
+
+    /// Take the next transport packet. `false` when there is none.
+    fn step(&mut self, ready: &mut VecDeque<Ready>) -> bool {
+        let data = self.data.clone();
+        let Some((at, packet)) = self.cursor.next(&data) else {
+            for index in 0..self.streams.len() {
+                self.finish_pes(index, ready);
+                self.streams[index].counter.reset();
+            }
+            self.losses.bytes += self.cursor.skipped;
+            let Some(part) = self.parts.pop_front() else {
+                self.cursor.skipped = 0;
+                for index in 0..self.streams.len() {
+                    self.finish_stream(index, ready);
+                }
+                return false;
+            };
+            self.cursor = Cursor::new(part);
+            return true;
+        };
+        if let Some(pcr) = packet.pcr {
+            if self.clock_pids.contains(&packet.pid) {
+                self.clock.tick(pcr, packet.is_discontinuous);
+            }
+        }
+        if !packet.payload.is_empty() {
+            let index = self.streams.iter().position(|stream| stream.pid == packet.pid);
+            if let Some(index) = index.filter(|&index| at < self.streams[index].until) {
+                self.take(index, &data, &packet, ready);
+            }
+        }
+        true
+    }
+
+    fn take(&mut self, index: usize, data: &[u8], packet: &TsPacket, ready: &mut VecDeque<Ready>) {
+        let stream = &mut self.streams[index];
+        match stream.counter.follow(data, packet) {
+            Follows::Directly => {}
+            Follows::Again => return,
+            Follows::After(missing) => {
+                self.losses.packets += u64::from(missing);
+                stream.gatherer.gap();
+            }
+        }
+        if packet.is_scrambled {
+            stream.gatherer.gap();
+            return;
+        }
+        if packet.starts_unit {
+            self.finish_pes(index, ready);
+            self.streams[index].gatherer.start();
+        }
+        let stream = &mut self.streams[index];
+        stream.gatherer.push(&data[packet.payload.clone()], packet.is_filled_up);
+        // Sound says how long its packets are. Pictures wait for the next.
+        if !matches!(stream.reader, Reader::Video(_)) && stream.gatherer.is_complete() {
+            self.finish_pes(index, ready);
+        }
+    }
+
+    fn finish_pes(&mut self, index: usize, ready: &mut VecDeque<Ready>) {
+        if let Some(pes) = self.streams[index].gatherer.take() {
+            self.read(index, pes, ready);
+        }
+    }
+
+    /// Turn a PES packet into packets.
+    fn read(&mut self, index: usize, pes: Pes, ready: &mut VecDeque<Ready>) {
+        let place = |clock: &mut Clock, stamp| clock.place(index, stamp);
+        let mut frames = Vec::new();
+        let end = match &mut self.streams[index].reader {
+            Reader::Video(video) => {
+                let stamp = pes.pts.or(pes.dts).map(|pts| {
+                    let raw = pes.dts.unwrap_or(pts);
+                    let dts = place(&mut self.clock, raw);
+                    // How long the picture is kept, which is not long.
+                    let kept = (pts - raw) & ((1 << crate::mux::ts::packet::CLOCK_BITS) - 1);
+                    let is_possible = kept <= 10 * crate::mux::ts::timing::CLOCK;
+                    Stamp {
+                        pts: dts + if is_possible { kept } else { 0 },
+                        dts,
+                    }
+                });
+                let mut units = Vec::new();
+                video.push(pes, stamp, &mut units);
+                push_pictures(index, units, ready);
+                return;
+            }
+            Reader::Frames(reader) => {
+                let stamp = pes.pts.map(|pts| place(&mut self.clock, pts));
+                reader.push(pes, stamp, &mut frames);
+                reader.end()
+            }
+            Reader::Opus(reader) => {
+                let stamp = pes.pts.map(|pts| place(&mut self.clock, pts));
+                reader.push(pes, stamp, &mut frames);
+                reader.end()
+            }
+        };
+        if let Some(end) = end {
+            self.clock.set_end(index, end);
+        }
+        ready.extend(frames.into_iter().map(|frame| Ready {
+            stream: index,
+            time: frame.time,
+            keyframe: true,
+            data: frame.data,
+        }));
+    }
+
+    /// Nothing more comes for this stream.
+    fn finish_stream(&mut self, index: usize, ready: &mut VecDeque<Ready>) {
+        let stream = &mut self.streams[index];
+        match &mut stream.reader {
+            Reader::Video(video) => {
+                let mut units = Vec::new();
+                video.finish(&mut units);
+                push_pictures(index, units, ready);
+                self.losses.pictures += video.lost();
+            }
+            Reader::Frames(reader) => self.losses.sound_frames += reader.lost(),
+            Reader::Opus(reader) => self.losses.sound_frames += reader.lost(),
+        }
+    }
+}
+
+fn push_pictures(stream: usize, units: Vec<video::Unit>, ready: &mut VecDeque<Ready>) {
+    ready.extend(units.into_iter().filter_map(|unit| {
+        Some(Ready {
+            stream,
+            time: Time {
+                ticks: unit.stamp?.pts,
+                samples: 0,
+            },
+            keyframe: unit.is_key,
+            data: unit.data,
+        })
+    }));
+}
+
+/// What going through the whole stream once tells about each part of it.
+struct Survey {
+    streams: Vec<Stream>,
+    losses: Losses,
+    /// The first time of each stream, in the order they are shown.
+    starts: Vec<Option<i64>>,
+}
+
+/// Reads an MPEG transport stream. See the [module documentation](self).
+pub struct TsDemuxer {
+    machine: Machine,
+    ready: VecDeque<Ready>,
+    tracks: Vec<Track>,
+    skipped: Vec<SkippedTrack>,
+    /// For each stream the machine reads: its place in `tracks`, and the rate
+    /// its samples are counted in.
+    places: Vec<Option<(usize, u32)>>,
+    pids: Vec<u16>,
+    audible: Vec<Audible>,
+    start: i64,
+    losses: Losses,
+}
+
+impl TsDemuxer {
+    pub fn new(data: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes(Bytes::copy_from_slice(data))
+    }
+
+    /// Read from `data` without copying all of it.
+    pub fn from_bytes(data: Bytes) -> Result<Self, Error> {
+        let whole = 0..data.len();
+        Self::from_parts(data, &[whole])
+    }
+
+    /// Read `parts` of `data`, which follow each other without a loss, though
+    /// each may count its packets anew: segments of an HLS stream.
+    pub(crate) fn from_parts(data: Bytes, parts: &[Range<usize>]) -> Result<Self, Error> {
+        let program = find_program(&data, parts)?;
+        let survey = survey(&data, parts, &program);
+
+        let mut tracks = Vec::new();
+        let mut skipped = Vec::new();
+        let mut places = Vec::new();
+        let mut pids = Vec::new();
+        let mut audible = Vec::new();
+        let mut readers = Vec::new();
+        let mut read = survey.streams.into_iter().zip(survey.starts);
+        for (id, listed) in (1..).zip(&program.streams) {
+            let mut skip = |format: String| {
+                skipped.push(SkippedTrack {
+                    id,
+                    kind: listed.format.kind(),
+                    format,
+                });
+            };
+            let next = if listed.format.is_known() { read.next() } else { None };
+            let Some((stream, start)) = next else {
+                skip(listed.format.name());
+                continue;
+            };
+            let described = describe(&listed.format, &stream.reader);
+            let described = described.and_then(|track| match start {
+                Some(start) => Ok((track, start)),
+                None if listed.has_data => Err(format!("damaged {}", listed.format.name())),
+                None => Err(format!("{} without any data", listed.format.name())),
+            });
+            readers.push(stream.reader.renewed());
+            match described {
+                Ok((track, start)) => {
+                    let rate = match track.kind {
+                        _ if track.codec == Codec::Opus => Opus::RATE,
+                        TrackKind::Audio { sample_rate, .. } => sample_rate,
+                        TrackKind::Video { .. } => 1,
+                    };
+                    places.push(Some((tracks.len(), rate)));
+                    audible.push((start, stream.reader));
+                    pids.push(listed.pid);
+                    tracks.push(Track {
+                        id: TrackId(id),
+                        ..track
+                    });
+                }
+                Err(why) => {
+                    places.push(None);
+                    skip(why);
+                }
+            }
+        }
+        if tracks.is_empty() {
+            return Err(no_usable_track(&skipped));
+        }
+        let start = audible.iter().map(|&(start, _)| start).min().unwrap_or(0);
+        let audible = audible.iter().map(|(first, reader)| reader.audible(first - start)).collect();
+        Ok(TsDemuxer {
+            machine: Machine::new(data, parts, &program, readers),
+            ready: VecDeque::new(),
+            tracks,
+            skipped,
+            places,
+            pids,
+            audible,
+            start,
+            losses: survey.losses,
+        })
+    }
+
+    /// What is missing from the whole file, or damaged. It is known from the
+    /// start on.
+    pub fn losses(&self) -> Losses {
+        self.losses
+    }
+
+    /// What the stream's own clock says at time 0.
+    pub fn start_time(&self) -> Duration {
+        let ticks = self.start & ((1 << crate::mux::ts::packet::CLOCK_BITS) - 1);
+        mpegts_pts_to_duration(ticks as u64)
+    }
+
+    /// The PID of a track.
+    pub fn pid(&self, track: TrackId) -> Option<u16> {
+        let index = self.tracks.iter().position(|other| other.id == track)?;
+        self.pids.get(index).copied()
+    }
+}
+
+/// A look at every packet's header, and at the tables.
+fn find_program(data: &[u8], parts: &[Range<usize>]) -> Result<Program, Error> {
+    let mut directory = Directory::default();
+    let mut has_packets = false;
+    for part in parts {
+        let mut cursor = Cursor::new(part.clone());
+        while let Some((at, packet)) = cursor.next(data) {
+            has_packets = true;
+            directory.push(data, at, &packet);
+        }
+    }
+    if !has_packets {
+        return Err(Error::Demux("no MPEG transport stream packets found".into()));
+    }
+    let mut program = directory.program().ok_or_else(|| {
+        Error::Demux("the transport stream doesn't say what is in it (no program map table)".into())
+    })?;
+    for stream in &mut program.streams {
+        if matches!(stream.format, Format::Unnamed(_)) {
+            if let Some(format) = recognise(data, parts, stream.pid) {
+                stream.format = format;
+            }
+        }
+    }
+    Ok(program)
+}
+
+/// What a stream holds that the tables have no name for. Some writers of
+/// `.m2ts` files put sound under a type that only means private data.
+fn recognise(data: &[u8], parts: &[Range<usize>], pid: u16) -> Option<Format> {
+    // Three frames of the longest kind.
+    const ENOUGH: usize = 3 * 8192;
+    let mut found = Vec::new();
+    let mut gatherer = Gatherer::default();
+    for part in parts {
+        let mut cursor = Cursor::new(part.clone());
+        while let Some((_, packet)) = cursor.next(data) {
+            if packet.pid != pid || packet.payload.is_empty() || packet.is_scrambled {
+                continue;
+            }
+            if packet.starts_unit {
+                if let Some(pes) = gatherer.take() {
+                    found.extend_from_slice(&pes.data);
+                }
+                gatherer.start();
+            }
+            gatherer.push(&data[packet.payload], packet.is_filled_up);
+            if found.len() > ENOUGH {
+                break;
+            }
+        }
+    }
+    if let Some(pes) = gatherer.take() {
+        found.extend_from_slice(&pes.data);
+    }
+    sound::recognise(&found).map(|is_adts| if is_adts { Format::Adts } else { Format::MpegAudio })
+}
+
+/// Go through the whole stream to find out about each part of it.
+fn survey(data: &Bytes, parts: &[Range<usize>], program: &Program) -> Survey {
+    let mut readers: Vec<Reader> = program
+        .streams
+        .iter()
+        .filter_map(|stream| {
+            // As nearly all streams are.
+            let usual = Traits {
+                has_keys: true,
+                has_untimed: false,
+            };
+            Some(match stream.format {
+                Format::H264 => Reader::Video(Box::new(Video::new(Codec::H264, usual))),
+                Format::H265 => Reader::Video(Box::new(Video::new(Codec::H265, usual))),
+                Format::Adts => Reader::Frames(Frames::new(true, None)),
+                Format::MpegAudio => Reader::Frames(Frames::new(false, None)),
+                Format::Opus(_) => Reader::Opus(Opus::default()),
+                Format::Other(..) | Format::Unnamed(_) => return None,
+            })
+        })
+        .collect();
+    loop {
+        let mut machine = Machine::new(data.clone(), parts, program, readers);
+        let mut starts = vec![None; machine.streams.len()];
+        let mut ready = VecDeque::new();
+        loop {
+            let goes_on = machine.step(&mut ready);
+            for packet in ready.drain(..) {
+                let start: &mut Option<i64> = &mut starts[packet.stream];
+                let ticks = packet.time.to_ticks(machine.streams[packet.stream].reader.rate());
+                *start = Some(start.map_or(ticks, |start| start.min(ticks)));
+            }
+            if !goes_on {
+                break;
+            }
+        }
+        // A stream that isn't as expected takes another look.
+        if !machine.streams.iter().any(|stream| stream.reader.is_unexpected()) {
+            return Survey {
+                streams: machine.streams,
+                losses: machine.losses,
+                starts,
+            };
+        }
+        readers = machine.streams.iter().map(|stream| stream.reader.renewed()).collect();
+    }
+}
+
+impl Reader {
+    /// The rate that samples are counted in.
+    fn rate(&self) -> u32 {
+        match self {
+            Reader::Video(_) => 1,
+            Reader::Frames(frames) => frames.first.map_or(1, |first| first.rate()),
+            Reader::Opus(_) => Opus::RATE,
+        }
+    }
+
+    /// Whether the stream is another kind than it was read as.
+    fn is_unexpected(&self) -> bool {
+        matches!(self, Reader::Video(video) if video.traits != video.settled_traits())
+    }
+
+    /// A reader for the same stream from its start on, which knows what this
+    /// one found out.
+    fn renewed(&self) -> Reader {
+        match self {
+            Reader::Video(video) => {
+                Reader::Video(Box::new(Video::new(video.codec, video.settled_traits())))
+            }
+            Reader::Frames(frames) => Reader::Frames(Frames::new(frames.is_adts, frames.first)),
+            Reader::Opus(_) => Reader::Opus(Opus::default()),
+        }
+    }
+
+    /// The part that is meant to be heard of a track that starts at `first`.
+    fn audible(&self, first: i64) -> Audible {
+        let Reader::Opus(opus) = self else {
+            return Audible::ALL;
+        };
+        if opus.start_trim == 0 && opus.end_trim == 0 {
+            return Audible::ALL;
+        }
+        let start = mpegts_pts_to_duration(first.max(0) as u64);
+        let samples = |samples: u32| frames_to_time(samples.into(), Opus::RATE);
+        let end = opus.end().zip(opus.first()).filter(|_| opus.end_trim > 0);
+        Audible {
+            from: start + samples(opus.start_trim),
+            to: end.map(|(end, first)| {
+                let length = mpegts_pts_to_duration((end - first).max(0) as u64);
+                (start + length).saturating_sub(samples(opus.end_trim))
+            }),
+        }
+    }
+}
+
+/// The track that a stream makes, with no id yet, or why it makes none.
+fn describe(format: &Format, reader: &Reader) -> Result<Track, String> {
+    let sound = |sound: Description| Track {
+        id: TrackId(0),
+        codec: sound.codec,
+        kind: TrackKind::Audio {
+            sample_rate: sound.sample_rate,
+            channels: sound.channels,
+        },
+        extra_data: sound.extra_data,
+    };
+    match reader {
+        Reader::Video(video) => describe_video(video),
+        Reader::Frames(frames) => match frames.first {
+            Some(first) => first.describe().map(sound),
+            None => Err(format!("{} without any frames", format.name())),
+        },
+        Reader::Opus(opus) => {
+            let Format::Opus(head) = format else {
+                return Err(format.name());
+            };
+            let mut head = head.clone();
+            head.pre_skip = opus.start_trim.try_into().unwrap_or(u16::MAX);
+            Ok(sound(Description {
+                codec: Codec::Opus,
+                sample_rate: head.input_sample_rate,
+                channels: head.channels,
+                extra_data: head.to_bytes(),
+            }))
+        }
+    }
+}
+
+fn describe_video(video: &Video) -> Result<Track, String> {
+    let extra_data = video.parameter_sets();
+    let missing = || format!("{} without usable parameter sets", video.codec.name());
+    let (width, height, colour, pixel_aspect) = if video.codec == Codec::H265 {
+        let info = hevc_info::from_extra_data(&extra_data).ok_or_else(missing)?;
+        (info.width, info.height, info.colour, info.pixel_aspect)
+    } else {
+        let (width, height) = sps_dimensions(&extra_data).ok_or_else(missing)?;
+        (width, height, sps_colour(&extra_data), sps_pixel_aspect(&extra_data))
+    };
+    Ok(Track {
+        id: TrackId(0),
+        codec: video.codec,
+        kind: TrackKind::Video {
+            width,
+            height,
+            display: Display {
+                rotation: Rotation::None,
+                colour,
+                pixel_aspect: pixel_aspect.unwrap_or_default(),
+            },
+        },
+        extra_data,
+    })
+}
+
+impl Demuxer for TsDemuxer {
+    fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
+        loop {
+            while let Some(packet) = self.ready.pop_front() {
+                let Some((track, rate)) = self.places[packet.stream] else {
+                    continue;
+                };
+                let Time { ticks, samples } = packet.time;
+                let ticks = mpegts_pts_to_duration((ticks - self.start).max(0) as u64);
+                let offset = frames_to_time(samples.unsigned_abs(), rate);
+                let pts = if samples < 0 {
+                    ticks.saturating_sub(offset)
+                } else {
+                    ticks + offset
+                };
+                return Ok(Some(Packet {
+                    track: self.tracks[track].id,
+                    pts,
+                    keyframe: packet.keyframe,
+                    data: packet.data,
+                }));
+            }
+            if !self.machine.step(&mut self.ready) && self.ready.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn skipped(&self) -> &[SkippedTrack] {
+        &self.skipped
+    }
+
+    fn audible(&self, track: TrackId) -> Audible {
+        let index = self.tracks.iter().position(|other| other.id == track);
+        index.map_or(Audible::ALL, |index| self.audible[index])
+    }
+}

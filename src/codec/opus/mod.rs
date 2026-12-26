@@ -17,6 +17,7 @@
 
 mod celt;
 mod decoder;
+pub mod encoder;
 mod head;
 mod packet;
 mod range;

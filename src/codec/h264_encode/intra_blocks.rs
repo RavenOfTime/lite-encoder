@@ -1,13 +1,20 @@
-//! Coding a macroblock as sixteen predicted 4x4 blocks (Intra_4x4).
+//! Coding a macroblock as sixteen predicted 4x4 blocks (Intra_4x4) or four
+//! predicted 8x8 blocks (Intra_8x8).
 
-use super::decide::{Current, PictureCoder};
+use super::arith::BIT;
+use super::cost::{hadamard, ssd};
+use super::decide::{weigh, Current, RowCoder};
 use super::intra::{Predictions4x4, DC_4X4, MODES_4X4};
+use super::intra8::{Predictions8x8, Samples8x8};
 use super::macroblock::{ModeCode, BLOCK_ORDER};
 use super::motion::COST_SHIFT;
 use super::planes::Plane;
+use super::residual::Costs;
+use super::residual8::{blocks_of, quarter, set_quarter, Coded8x8};
 use super::transform::Blocks;
+use super::transform8::{add, difference};
 
-impl PictureCoder<'_> {
+impl RowCoder<'_> {
     /// Codes the luma as sixteen predicted 4x4 blocks into the trial. Gives
     /// up and returns false once that costs more than the best so far.
     ///
@@ -19,22 +26,23 @@ impl PictureCoder<'_> {
         let trial = &mut *self.trial;
         let luma = &mut trial.luma;
         luma.dc = None;
+        luma.wide = false;
         (luma.pattern, luma.bits, luma.error) = (0, 0, 0);
-        let mut spent = u64::from(trial.chroma.error) * 256 + self.lambda * u64::from(trial.chroma.bits);
+        let mut spent = weigh(self.lambda, trial.chroma.error, trial.chroma.bits);
         let mut group_bits = 0;
         for (i, b) in BLOCK_ORDER.into_iter().enumerate() {
             let (bx, by) = (b % 4, b / 4);
-            let (x, y) = (current.x * 16 + bx * 4, current.y * 16 + by * 4);
-            let predictions = predictions_4x4(&self.io.picture.luma, current, (bx, by), (x, y));
+            let (x, y) = (current.x * 16 + bx * 4, current.line * 16 + by * 4);
+            let predictions = predictions_4x4(&self.row.strip.luma, current, (bx, by), (x, y));
             let source: [u8; 16] =
                 std::array::from_fn(|p| current.source.luma[(by * 4 + p / 4) * 16 + bx * 4 + p % 4]);
 
             let likely = current.around.likely_mode(&modes, bx, by);
             let mut differences = [[0; 16]; 16];
             let mut costs = mode_costs(&source, &predictions.samples, &mut differences);
-            let mode_bits = |mode: usize| if mode == usize::from(likely) { 1 } else { 4 };
+            let mode_bits = |mode: usize| self.choices.mode(ModeCode::new(mode as u8, likely));
             for (mode, cost) in costs.iter_mut().enumerate() {
-                *cost = (*cost << COST_SHIFT) + mode_bits(mode) * self.price;
+                *cost = (*cost << COST_SHIFT) + mode_bits(mode) * self.price / BIT;
                 if predictions.allowed >> mode & 1 == 0 {
                     *cost = u32::MAX;
                 }
@@ -59,13 +67,14 @@ impl PictureCoder<'_> {
                 }
             }
             let mut c = before;
-            let coded = self.io.residual.intra_4x4(&mut c, ways, counts.luma_table(b));
+            let slot = self.costs.luma(&counts, b, true);
+            let coded = self.residual.intra_4x4(&mut c, ways, slot);
             let errors = rebuild(&source, &before, &mut c);
             let mut chosen: Option<(u64, usize)> = None;
             for way in 0..ways {
                 if coded[way].legal {
                     let bits = coded[way].bits + mode_bits(tried[way]);
-                    let cost = u64::from(errors[way]) * 256 + self.lambda * u64::from(bits);
+                    let cost = weigh(self.lambda, errors[way], bits);
                     if chosen.is_none_or(|best| cost < best.0) {
                         chosen = Some((cost, way));
                     }
@@ -74,7 +83,8 @@ impl PictureCoder<'_> {
             let Some((cost, way)) = chosen else {
                 return false;
             };
-            spent += cost;
+            // Illegal chroma has made it as high as it goes.
+            spent = spent.saturating_add(cost);
             if spent >= self.best.cost {
                 return false;
             }
@@ -102,7 +112,98 @@ impl PictureCoder<'_> {
             for (r, row) in samples.as_chunks::<4>().0.iter().enumerate() {
                 luma.samples[(by * 4 + r) * 16 + bx * 4..][..4].copy_from_slice(row);
             }
-            self.io.picture.luma.write::<4>(x, y, &samples);
+            self.row.strip.luma.write::<4>(x, y, &samples);
+        }
+        trial.modes = modes;
+        true
+    }
+
+    /// The same with four 8x8 blocks.
+    pub(super) fn code_8x8(&mut self, current: &Current) -> bool {
+        let cavlc = matches!(self.costs, Costs::Cavlc(_));
+        let mut counts = current.counts;
+        let mut modes = [DC_4X4; 16];
+        let trial = &mut *self.trial;
+        let luma = &mut trial.luma;
+        luma.dc = None;
+        luma.wide = true;
+        luma.counts = [0; 16];
+        (luma.pattern, luma.bits, luma.error) = (0, 0, 0);
+        let mut spent = weigh(self.lambda, trial.chroma.error, trial.chroma.bits);
+        for group in 0..4 {
+            let (bx, by) = (group % 2, group / 2);
+            let (x, y) = (current.x * 16 + bx * 8, current.line * 16 + by * 8);
+            // Of the four blocks, the lower left one finds the upper right
+            // one coded, and the lower right one nothing.
+            let right = match group {
+                1 => current.around.above_right.is_some(),
+                _ => group < 3,
+            };
+            let predictions = Predictions8x8::read(&self.row.strip.luma, x, y, right);
+            let source = quarter(&current.source.luma, group);
+            let likely = current.around.likely_mode(&modes, 2 * bx, 2 * by);
+            let mode_bits = |mode: u8| self.choices.mode(ModeCode::new(mode, likely));
+
+            // The most promising modes, best first.
+            let mut tried = [(u32::MAX, 0u8); 4];
+            let ways = self.tools.wide_modes_tried;
+            for mode in (0..MODES_4X4 as u8).filter(|&mode| predictions.allowed >> mode & 1 == 1) {
+                let mut prediction = [0; 64];
+                predictions.predict(mode, &mut prediction);
+                let cost = hadamard(&difference(&source, &prediction));
+                let mut this = ((cost << COST_SHIFT) + mode_bits(mode) * self.price / BIT, mode);
+                for place in &mut tried[..ways] {
+                    if this < *place {
+                        std::mem::swap(place, &mut this);
+                    }
+                }
+            }
+
+            struct Best {
+                cost: u64,
+                mode: u8,
+                error: u32,
+                coded: Option<Coded8x8>,
+                samples: Samples8x8,
+            }
+            let mut best: Option<Best> = None;
+            for &(_, mode) in tried[..ways].iter().filter(|(cost, _)| *cost != u32::MAX) {
+                let mut samples = [0; 64];
+                predictions.predict(mode, &mut samples);
+                let mut c = difference(&source, &samples);
+                let coded = self.residual.square(&mut c, group, true, (&self.costs, &counts));
+                if coded.as_ref().is_some_and(|coded| !coded.legal) {
+                    continue;
+                }
+                if coded.is_some() {
+                    add(&mut samples, &c);
+                }
+                let error = ssd(&source, &samples);
+                let bits = coded.as_ref().map_or(0, |coded| coded.bits) + mode_bits(mode);
+                let cost = weigh(self.lambda, error, bits);
+                if best.as_ref().is_none_or(|best| cost < best.cost) {
+                    best = Some(Best { cost, mode, error, coded, samples });
+                }
+            }
+            let Some(Best { cost, mode, error, coded, samples }) = best else {
+                return false;
+            };
+            spent = spent.saturating_add(cost);
+            if spent >= self.best.cost {
+                return false;
+            }
+
+            trial.header.mode_codes[group] = ModeCode::new(mode, likely);
+            if let Some(coded) = &coded {
+                luma.set_square(group, coded, cavlc);
+            }
+            for b in blocks_of(group) {
+                modes[b] = mode;
+                counts.set_luma(b, luma.counts[b]);
+            }
+            luma.error += error;
+            set_quarter(&mut luma.samples, group, &samples);
+            self.row.strip.luma.write::<8>(x, y, &samples);
         }
         trial.modes = modes;
         true

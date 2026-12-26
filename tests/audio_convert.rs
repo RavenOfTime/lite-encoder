@@ -634,6 +634,138 @@ fn flac_in_mp4_gets_its_length_and_md5() {
     assert_eq!(flac_samples(&flac).len(), 44_100);
 }
 
+// ---------------------------------------------------------------------- AAC --
+
+/// How much louder `samples` is than what differs from `expected`, in dB.
+fn likeness(samples: &[f32], expected: &[f32]) -> f64 {
+    let square = |x: f32| f64::from(x) * f64::from(x);
+    let sound: f64 = expected.iter().map(|&x| square(x)).sum();
+    let noise: f64 = samples.iter().zip(expected).map(|(&a, &b)| square(a - b)).sum();
+    10.0 * (sound / noise).log10()
+}
+
+#[test]
+fn aac_keeps_the_length_and_place_of_the_sound() {
+    // Sources that start with a delay of their own, late, and right away.
+    for (input, ending) in [
+        (AV_MP4, "mp4"),
+        (AV_MP4, "mkv"),
+        (AV_MKV, "mp4"),
+        (LATE, "mp4"),
+        (LATE, "mkv"),
+        (MP3, "m4a"),
+        (MP3, "mka"),
+        (OPUS, "m4a"),
+        (OPUS, "mka"),
+    ] {
+        let file = convert(input, &["-c:a", "aac", "-q:a", "0.8"], &format!("out.{ending}"));
+        let (format, samples) = wav(&convert(&file, &TO_F32, "out.wav"));
+        let (source_format, expected) = wav(&convert(input, &TO_F32, "out.wav"));
+        assert_eq!(sample_rate(&format), sample_rate(&source_format));
+        assert_eq!(samples.len(), expected.len(), "{ending}");
+        let likeness = likeness(&samples, &expected);
+        assert!(likeness > 25.0, "{ending}: {likeness:.1} dB");
+    }
+}
+
+#[test]
+fn opus_keeps_the_length_and_place_of_the_sound() {
+    let at_48k = ["-vn", "-ar", "48000", "-c:a", "pcm_f32le"];
+    for (input, ending, channels) in [
+        (AV_MP4, "webm", 1),
+        (AV_MP4, "mp4", 1),
+        (AV_MKV, "mkv", 1),
+        (LATE, "mkv", 1),
+        (MP3, "webm", 2),
+        (MP3, "m4a", 2),
+        (OPUS, "mka", 2),
+        (FLAC_51, "mka", 6),
+        (FLAC_51, "webm", 6),
+        (FLAC_51, "mp4", 6),
+    ] {
+        let video = if ending == "webm" { "-vn" } else { "-y" };
+        let args = ["-c:a", "opus", "-b:a", "256k", video];
+        let file = convert(input, &args, &format!("out.{ending}"));
+        let (format, samples) = wav(&convert(&file, &TO_F32, "out.wav"));
+        let (_, expected) = wav(&convert(input, &at_48k, "out.wav"));
+        assert_eq!(sample_rate(&format), (48_000, channels));
+        // An MP4 file says how long the sound is in whole milliseconds.
+        let spare = if ending.starts_with('m') && ending.contains('4') { 48 } else { 0 };
+        let longer = samples.len() as i64 / i64::from(channels) - expected.len() as i64 / i64::from(channels);
+        assert!((0..=spare).contains(&longer), "{ending}: {longer}");
+        let likeness = likeness(&samples, &expected);
+        assert!(likeness > 20.0, "{ending}: {likeness:.1} dB");
+    }
+}
+
+#[test]
+fn sound_that_webm_cannot_hold_becomes_opus() {
+    let codec = |args: &[&str]| {
+        let file = convert(MP3, args, "out.webm");
+        (MkvDemuxer::new(&file).unwrap().tracks()[0].codec, file.len())
+    };
+    let (usual, large) = (codec(&[]), codec(&["-b:a", "256k"]));
+    assert_eq!((usual.0, large.0), (Codec::Opus, Codec::Opus));
+    // 64 kb/s per channel is the usual rate, which short sounds only come near.
+    assert!((1.7..2.1).contains(&(large.1 as f64 / usual.1 as f64)), "{usual:?} {large:?}");
+}
+
+/// The time of the first picture and of the first sample that is heard.
+fn starts(demuxer: &mut dyn Demuxer) -> (Duration, Duration) {
+    let (tracks, packets) = read(demuxer);
+    let first = |sound| {
+        let track = tracks.iter().find(|track| track.codec.is_video() != sound).unwrap().id;
+        let times = packets.iter().filter(|packet| packet.track == track).map(|p| p.pts);
+        (track, times.min().unwrap())
+    };
+    let (track, sound) = first(true);
+    (first(false).1, sound.max(demuxer.audible(track).from))
+}
+
+#[test]
+fn converted_sound_stays_in_sync_with_the_pictures() {
+    for (input, late, codec) in
+        [(AV_MP4, 0, "aac"), (LATE, 400, "aac"), (AV_MP4, 0, "opus"), (LATE, 400, "opus")]
+    {
+        let file = convert(input, &["-c:a", codec], "out.mp4");
+        let mp4 = starts(&mut Mp4Demuxer::new(&file).unwrap());
+        let file = convert(input, &["-c:a", codec], "out.mkv");
+        let mkv = starts(&mut MkvDemuxer::new(&file).unwrap());
+        for (picture, sound) in [mp4, mkv] {
+            let apart = sound.as_secs_f64() - picture.as_secs_f64();
+            assert!((apart - f64::from(late) / 1e3).abs() < 0.001, "{codec} {late}: {apart}");
+        }
+    }
+}
+
+#[test]
+fn sound_that_an_mp4_cannot_hold_becomes_aac() {
+    let codec = |file: &[u8]| Mp4Demuxer::new(file).unwrap().tracks()[0].codec;
+    let small = convert(MP3, &["-b:a", "48k"], "out.m4a");
+    let large = convert(MP3, &["-b:a", "192k"], "out.m4a");
+    assert_eq!((codec(&small), codec(&large)), (Codec::Aac, Codec::Aac));
+    assert!(large.len() > 3 * small.len(), "{} {}", large.len(), small.len());
+    // What it can hold stays as it is until something changes it.
+    let copied = convert(AV_MP4, &["-vn"], "out.m4a");
+    let stereo = convert(AV_MP4, &["-vn", "-ac", "2"], "out.m4a");
+    let config = |file: &[u8]| {
+        let track = Mp4Demuxer::new(file).unwrap().tracks()[0].clone();
+        (track.codec, sample_rate(&track))
+    };
+    assert_eq!(config(&copied), (Codec::Aac, (44_100, 1)));
+    assert_eq!(config(&stereo), (Codec::Aac, (44_100, 2)));
+}
+
+#[test]
+fn a_bare_aac_file_says_what_it_cannot_say() {
+    let run = run(MP3, &["-c:a", "aac"], "out.aac");
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(run.stderr.contains("1024 samples at the start"), "{}", run.stderr);
+    let whole = decode_aac(&mut AdtsDemuxer::new(&run.output.unwrap()).unwrap(), 1);
+    // 32 packets: the delay, and 30,870 samples.
+    assert_eq!(whole.len(), 32 * 1024 * 2);
+}
+
 // ------------------------------------------------------------------ options --
 
 /// An input, options, an output name, the exit code, and what the message
@@ -643,12 +775,12 @@ type Refusal = (&'static [u8], &'static [&'static str], &'static str, i32, &'sta
 #[test]
 fn what_cannot_be_done_is_refused_by_name() {
     let video_only = include_bytes!("fixtures/x264-352x288-bframes.mp4");
-    let cases: [Refusal; 20] = [
+    let cases: [Refusal; 27] = [
         // Copied sound can't be changed.
         (AV_MP4, &["-c:a", "copy", "-ar", "8000"], "out.mkv", 2, "-ar"),
         (AV_MP4, &["-c", "copy", "-ac", "1"], "out.mkv", 2, "-ac"),
         (AV_MP4, &["-ar", "8000"], "out.mkv", 2, "-c:a flac"),
-        (AV_MP4, &["-vn", "-ac", "1"], "out.aac", 3, "no encoder"),
+        (MP3, &["-c:a", "copy", "-ac", "1"], "out.webm", 2, "-ac"),
         (AV_MP4, &["-vn", "-an"], "out.mkv", 2, "-an"),
         (AV_MP4, &["-vn", "-c:v", "copy"], "out.mkv", 2, "-c:v"),
         // Pictures and sound where they have no place.
@@ -659,15 +791,23 @@ fn what_cannot_be_done_is_refused_by_name() {
         (video_only, &["-vn", "-c", "copy"], "out.mkv", 3, "no sound"),
         (video_only, &[], "out.flac", 3, "no sound"),
         // No encoder, or no place in the container.
-        (MP3, &["-c:a", "aac"], "out.m4a", 3, "no aac encoder"),
-        (MP3, &["-c:a", "opus"], "out.webm", 3, "no opus encoder"),
-        (MP3, &[], "out.m4a", 3, "cannot write mp3 into mp4"),
+        (AV_MP4, &["-vn", "-c:a", "mp3"], "out.mp3", 3, "no mp3 encoder"),
+        (MP3, &["-c:a", "vorbis"], "out.webm", 3, "no vorbis encoder"),
+        (MP3, &["-c:a", "copy"], "out.m4a", 3, "cannot write mp3 into mp4"),
         (MP3, &["-c:a", "pcm_s16le"], "out.mkv", 3, "cannot write pcm_s16le into matroska"),
         (MP3, &["-c:a", "flac"], "out.wav", 3, "cannot write flac into wav"),
-        (AV_MP4, &["-vn"], "out.webm", 3, "WebM cannot hold aac"),
+        (AV_MP4, &["-vn", "-c:a", "copy"], "out.webm", 3, "WebM cannot hold aac"),
         // Outside what the converters can do.
         (MP3, &["-ac", "9"], "out.wav", 3, "9"),
         (MP3, &["-ar", "999"], "out.wav", 3, "999"),
+        // What AAC doesn't have, and what only one codec has.
+        (MP3, &["-c:a", "aac", "-ar", "37800"], "out.mka", 3, "44100"),
+        (MP3, &["-c:a", "aac", "-ac", "7"], "out.mka", 3, "7 channels"),
+        (MP3, &["-b:a", "2k"], "out.m4a", 3, "2000"),
+        (MP3, &["-b:a", "128k"], "out.flac", 2, "-b:a"),
+        (MP3, &["-q:a", "0.5"], "out.webm", 2, "-q:a"),
+        (MP3, &["-c:a", "opus", "-ar", "44100"], "out.mka", 3, "48000"),
+        (MP3, &["-sample_fmt", "s16"], "out.m4a", 2, "-c:a flac"),
     ];
     for (input, args, output, code, reason) in cases {
         let message = refused(input, args, output, code);
@@ -790,5 +930,5 @@ fn probe_and_formats_know_the_sound_formats() {
     assert!(line("wav        write").ends_with("pcm_f64le"), "{formats}");
     assert!(line("mp3        read").ends_with("mp3 mp2"), "{formats}");
     assert!(line("decode:").contains("aac mp3 mp2 opus flac pcm_u8"), "{formats}");
-    assert!(line("encode:").contains("rawvideo flac pcm_u8"), "{formats}");
+    assert!(line("encode:").contains("rawvideo aac opus flac pcm_u8"), "{formats}");
 }

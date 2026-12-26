@@ -25,6 +25,12 @@ pub(super) trait Sink {
     fn se(&mut self, value: i32) {
         self.ue(se_code(value));
     }
+
+    /// `mb_qp_delta`, spec 7.3.5.
+    #[inline]
+    fn quantizer(&mut self, delta: i32) {
+        self.se(delta);
+    }
 }
 
 /// The unsigned code number of a signed value: 0, 1, -1, 2, -2 and so on.
@@ -85,7 +91,6 @@ impl Sink for BitWriter {
 
 impl BitWriter {
     /// How many bits were written.
-    #[cfg(test)]
     pub(super) fn length(&self) -> usize {
         self.bytes.len() * 8 + self.held as usize
     }
@@ -113,6 +118,15 @@ impl BitWriter {
         self.raw(&[]);
         self.bytes
     }
+
+    /// Ones up to a byte boundary, as before the data of a CABAC slice, spec
+    /// 7.3.4, and then the bytes so far.
+    pub(super) fn finish_with_ones(mut self) -> Vec<u8> {
+        let missing = (8 - self.held % 8) % 8;
+        self.put((1 << missing) - 1, missing);
+        self.raw(&[]);
+        self.bytes
+    }
 }
 
 /// Adds a NAL unit to `out`: a 4-byte length, the header byte, and the
@@ -122,6 +136,17 @@ impl BitWriter {
 /// could then be read inside the payload. A 3 goes in between, and also after
 /// a payload that ends in a zero byte.
 pub(super) fn append_nal(out: &mut Vec<u8>, header: u8, payload: &[u8]) {
+    append_padded_nal(out, header, payload, |_| 0);
+}
+
+/// The same with a number of `cabac_zero_word`s at the end, spec 7.3.2.10,
+/// which depends on the size of the NAL unit without them.
+pub(super) fn append_padded_nal(
+    out: &mut Vec<u8>,
+    header: u8,
+    payload: &[u8],
+    zero_words: impl Fn(usize) -> usize,
+) {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
     out.push(header);
@@ -136,6 +161,9 @@ pub(super) fn append_nal(out: &mut Vec<u8>, header: u8, payload: &[u8]) {
     }
     if payload.last() == Some(&0) {
         out.push(3);
+    }
+    for _ in 0..zero_words(out.len() - start - 4) {
+        out.extend_from_slice(&[0, 0, 3]);
     }
     let length = (out.len() - start - 4) as u32;
     out[start..start + 4].copy_from_slice(&length.to_be_bytes());
@@ -215,6 +243,18 @@ mod tests {
             assert_eq!(&bits[..lead as usize], "1".repeat(lead as usize));
             assert!(!bits[lead as usize..start].contains('1'));
             assert_eq!(&bits[start..], "10101011110011011011000".to_string() + "0");
+        }
+    }
+
+    #[test]
+    fn slice_data_starts_after_ones() {
+        assert!(BitWriter::default().finish_with_ones().is_empty());
+        for lead in 1..=40usize {
+            let mut w = BitWriter::default();
+            (0..lead).for_each(|_| w.put(0, 1));
+            let bits = text(&w.finish_with_ones());
+            assert_eq!(bits.len(), lead.div_ceil(8) * 8);
+            assert!(!bits[..lead].contains('1') && !bits[lead..].contains('0'));
         }
     }
 

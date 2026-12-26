@@ -1,0 +1,427 @@
+//! Frames of sound out of PES packets. Only the first frame that starts in
+//! one has a time; the others follow it by their lengths.
+
+use bytes::{Bytes, BytesMut};
+
+use crate::codec::aac::adts::AdtsHeader;
+use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::mp3::{FrameHeader, Layer};
+use crate::media::Codec;
+use crate::mux::mp4::opus::packet_duration;
+use crate::mux::ts::opus::Control;
+use crate::mux::ts::timing::CLOCK;
+
+use super::pes::Pes;
+
+/// A time in ticks, and samples from there on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Time {
+    pub(super) ticks: i64,
+    pub(super) samples: i64,
+}
+
+impl Time {
+    /// To the nearest tick.
+    pub(super) fn to_ticks(self, rate: u32) -> i64 {
+        let rate = i128::from(rate.max(1));
+        let ticks = (i128::from(self.samples) * i128::from(CLOCK) * 2 + rate).div_euclid(rate * 2);
+        self.ticks + ticks as i64
+    }
+}
+
+/// A frame, without what only the transport stream puts around it.
+#[derive(Debug, Clone)]
+pub(super) struct Frame {
+    pub(super) time: Time,
+    pub(super) data: Bytes,
+}
+
+/// The header of a frame, of either kind.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Header {
+    Adts(AdtsHeader),
+    Mpeg(FrameHeader),
+}
+
+impl Header {
+    /// The most bytes a header has.
+    const SIZE: usize = 7;
+
+    /// The header at the start of `data`, and how long the frame is.
+    fn parse(is_adts: bool, data: &[u8]) -> Option<(Header, usize)> {
+        if is_adts {
+            // The two bits for the layer are 0 in AAC, and never in MP3.
+            let header = AdtsHeader::parse(data).ok().filter(|_| data[1] & 6 == 0)?;
+            Some((Header::Adts(header), header.frame_length))
+        } else {
+            let header = FrameHeader::parse(data)?;
+            Some((Header::Mpeg(header), header.frame_length()?))
+        }
+    }
+
+    /// Whether `other` can follow in the same track.
+    fn is_like(&self, other: &Header) -> bool {
+        match (self, other) {
+            (Header::Adts(a), Header::Adts(b)) => {
+                a.profile == b.profile
+                    && a.sampling_frequency_index == b.sampling_frequency_index
+                    && a.channel_configuration == b.channel_configuration
+                    && (a.raw_data_blocks > 1) == (b.raw_data_blocks > 1)
+            }
+            (Header::Mpeg(a), Header::Mpeg(b)) => {
+                a.same_stream(b) && (a.channels == 1) == (b.channels == 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn samples(&self) -> u32 {
+        match self {
+            Header::Adts(header) => 1024 * u32::from(header.raw_data_blocks),
+            Header::Mpeg(header) => header.samples,
+        }
+    }
+
+    pub(super) fn rate(&self) -> u32 {
+        self.describe().map_or(0, |sound| sound.sample_rate)
+    }
+
+    /// What a track of such frames is like, or why there can't be one.
+    pub(super) fn describe(&self) -> Result<Description, String> {
+        match self {
+            Header::Adts(header) if header.channel_configuration == 0 => {
+                Err("aac with channel configuration 0".into())
+            }
+            Header::Adts(header) if header.raw_data_blocks > 1 => {
+                Err(format!("aac with {} raw data blocks in a frame", header.raw_data_blocks))
+            }
+            Header::Adts(header) => {
+                let describe = || {
+                    let extra_data = header.audio_specific_config()?;
+                    let config = AudioSpecificConfig::parse(&extra_data)?;
+                    Ok(Description {
+                        codec: Codec::Aac,
+                        sample_rate: config.sample_rate,
+                        channels: config.channels.unwrap_or(0),
+                        extra_data,
+                    })
+                };
+                describe().map_err(|error: crate::Error| format!("aac ({error})"))
+            }
+            Header::Mpeg(header) => Ok(Description {
+                codec: if header.layer == Layer::III { Codec::Mp3 } else { Codec::Mp2 },
+                sample_rate: header.sample_rate,
+                channels: header.channels,
+                extra_data: Vec::new(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Description {
+    pub(super) codec: Codec,
+    pub(super) sample_rate: u32,
+    pub(super) channels: u8,
+    pub(super) extra_data: Vec<u8>,
+}
+
+/// The time of the frames that follow, and what was lost.
+#[derive(Debug, Clone, Default)]
+struct Line {
+    /// The time of the next frame, if it is known.
+    next: Option<Time>,
+    /// Where the first frame started and the last one ended that were handed
+    /// out.
+    start: Option<i64>,
+    end: Option<i64>,
+    is_after_gap: bool,
+    /// Frames that are missing, by the time they would take.
+    lost: u64,
+    /// Frames and their samples, whose time isn't known before that of the
+    /// next one is.
+    held: Vec<(Bytes, u32)>,
+}
+
+impl Line {
+    /// More than a PES packet of sound can hold: the smallest frame has 24
+    /// bytes.
+    const MAX_HELD: usize = 4000;
+
+    /// Something is missing here.
+    fn gap(&mut self) {
+        self.next = None;
+        self.is_after_gap = true;
+        self.held.clear();
+    }
+
+    /// The next frame starts at `ticks`, so those that were held start before.
+    fn set_time(&mut self, ticks: i64, rate: u32, out: &mut Vec<Frame>) {
+        let held = std::mem::take(&mut self.held);
+        let before: i64 = held.iter().map(|&(_, samples)| i64::from(samples)).sum();
+        self.next = Some(Time {
+            ticks,
+            samples: -before,
+        });
+        for (data, samples) in held {
+            self.push(data, samples, rate, out);
+        }
+        self.next = Some(Time { ticks, samples: 0 });
+    }
+
+    /// Take the next frame.
+    fn push(&mut self, data: Bytes, samples: u32, rate: u32, out: &mut Vec<Frame>) {
+        let Some(time) = self.next else {
+            if self.held.len() < Line::MAX_HELD {
+                self.held.push((data, samples));
+            }
+            return;
+        };
+        let start = time.to_ticks(rate);
+        if std::mem::take(&mut self.is_after_gap) {
+            let length = (Time { ticks: 0, samples: samples.into() }).to_ticks(rate).max(1);
+            let missing = self.end.map_or(0, |end| (start - end + length / 2) / length);
+            self.lost += u64::try_from(missing).unwrap_or(0);
+        }
+        self.start = self.start.or(Some(start));
+        out.push(Frame { time, data });
+        self.advance(samples, rate);
+    }
+
+    fn advance(&mut self, samples: u32, rate: u32) {
+        if let Some(time) = &mut self.next {
+            time.samples += i64::from(samples);
+            self.end = Some(time.to_ticks(rate));
+        }
+    }
+}
+
+/// AAC in ADTS, or MPEG audio: frames that start with a header.
+#[derive(Debug, Clone)]
+pub(super) struct Frames {
+    pub(super) is_adts: bool,
+    /// The kind of frame that the track is made of.
+    pub(super) first: Option<Header>,
+    /// The start of a frame that goes on in the next PES packet.
+    rest: BytesMut,
+    /// Times, each for the first frame that starts at this place in `rest` or
+    /// behind it.
+    stamps: Vec<(usize, i64)>,
+    in_step: bool,
+    line: Line,
+    /// Frames of another kind.
+    unlike: u64,
+}
+
+impl Frames {
+    /// The most bytes a frame has.
+    const LARGEST: usize = 8191;
+
+    pub(super) fn new(is_adts: bool, first: Option<Header>) -> Self {
+        Frames {
+            is_adts,
+            first,
+            rest: BytesMut::new(),
+            stamps: Vec::new(),
+            in_step: false,
+            line: Line::default(),
+            unlike: 0,
+        }
+    }
+
+    pub(super) fn lost(&self) -> u64 {
+        self.line.lost + self.unlike
+    }
+
+    /// Where the sound so far ends, in ticks.
+    pub(super) fn end(&self) -> Option<i64> {
+        self.line.end
+    }
+
+    /// Something is missing here.
+    fn gap(&mut self) {
+        self.rest.clear();
+        self.stamps.clear();
+        self.in_step = false;
+        self.line.gap();
+    }
+
+    /// Take a PES packet, and add the frames that are complete now to `out`.
+    /// `stamp` is the time of the first frame that starts in it.
+    pub(super) fn push(&mut self, mut pes: Pes, stamp: Option<i64>, out: &mut Vec<Frame>) {
+        if pes.is_after_gap {
+            self.gap();
+        }
+        let mut stamp = stamp;
+        let mut start = 0;
+        for gap in std::mem::take(&mut pes.gaps) {
+            let piece = pes.data.split_to(gap - start);
+            self.read(piece, stamp.take(), out);
+            self.gap();
+            start = gap;
+        }
+        self.read(pes.data, stamp, out);
+    }
+
+    /// How far from the start of `data` a frame is that another one follows,
+    /// or the end of the data. The sync word turns up in any data by chance.
+    fn synchronise(&self, data: &[u8]) -> Option<usize> {
+        (0..data.len()).find(|&at| {
+            let Some((header, length)) = Header::parse(self.is_adts, &data[at..]) else {
+                return false;
+            };
+            if self.first.is_some_and(|first| !first.is_like(&header)) {
+                return false;
+            }
+            match data.get(at + length..) {
+                Some([]) => true,
+                Some(next) => Header::parse(self.is_adts, next)
+                    .is_some_and(|(next, _)| header.is_like(&next)),
+                None => false,
+            }
+        })
+    }
+
+    fn read(&mut self, piece: BytesMut, stamp: Option<i64>, out: &mut Vec<Frame>) {
+        self.stamps.extend(stamp.map(|ticks| (self.rest.len(), ticks)));
+        let mut data = std::mem::take(&mut self.rest);
+        if data.is_empty() {
+            data = piece;
+        } else {
+            data.extend_from_slice(&piece);
+        }
+        let data = data.freeze();
+        let mut at = 0;
+        loop {
+            if !self.in_step {
+                let Some(skipped) = self.synchronise(&data[at..]) else {
+                    // Maybe with more behind it.
+                    at = at.max(data.len().saturating_sub(Self::LARGEST));
+                    break;
+                };
+                if skipped > 0 {
+                    self.line.gap();
+                }
+                at += skipped;
+                self.in_step = true;
+            }
+            if data.len() - at < Header::SIZE {
+                break;
+            }
+            let Some((header, length)) = Header::parse(self.is_adts, &data[at..]) else {
+                self.in_step = false;
+                continue;
+            };
+            if at + length > data.len() {
+                break;
+            }
+            let due = self.stamps.iter().take_while(|&&(place, _)| place <= at).count();
+            if let Some((_, ticks)) = self.stamps.drain(..due).next_back() {
+                let rate = self.first.map_or(1, |first| first.rate());
+                self.line.set_time(ticks, rate, out);
+            }
+            self.take_frame(header, data.slice(at..at + length), out);
+            at += length;
+        }
+        self.rest = BytesMut::from(&data[at..]);
+        for (place, _) in &mut self.stamps {
+            *place = place.saturating_sub(at);
+        }
+    }
+
+    fn take_frame(&mut self, header: Header, data: Bytes, out: &mut Vec<Frame>) {
+        let first = *self.first.get_or_insert(header);
+        let rate = first.rate();
+        if !first.is_like(&header) {
+            // It takes its time all the same.
+            self.unlike += 1;
+            self.line.advance(header.samples(), header.rate());
+            return;
+        }
+        let data = match header {
+            Header::Adts(header) => data.slice(header.header_length()..),
+            Header::Mpeg(_) => data,
+        };
+        self.line.push(data, header.samples(), rate, out);
+    }
+}
+
+/// Whether `data` from some PES packets holds frames of sound, for streams
+/// whose tables don't say: `true` for ADTS, `false` for MPEG audio.
+pub(super) fn recognise(data: &[u8]) -> Option<bool> {
+    // This many in a row are no accident.
+    const COUNT: usize = 3;
+    [true, false].into_iter().find(|&is_adts| {
+        let mut at = Frames::new(is_adts, None).synchronise(data);
+        let mut count = 0;
+        while let Some((_, length)) = at.and_then(|at| Header::parse(is_adts, &data[at..])) {
+            count += 1;
+            at = at.map(|at| at + length).filter(|&at| at < data.len());
+        }
+        count >= COUNT
+    })
+}
+
+/// Opus packets behind control headers.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Opus {
+    line: Line,
+    has_started: bool,
+    /// Samples at the start and the end that are not meant to be heard.
+    pub(super) start_trim: u32,
+    pub(super) end_trim: u32,
+}
+
+impl Opus {
+    /// Opus is always decoded at this rate.
+    pub(super) const RATE: u32 = 48_000;
+
+    pub(super) fn lost(&self) -> u64 {
+        self.line.lost
+    }
+
+    pub(super) fn end(&self) -> Option<i64> {
+        self.line.end
+    }
+
+    /// Where the first packet starts, in ticks.
+    pub(super) fn first(&self) -> Option<i64> {
+        self.line.start
+    }
+
+    pub(super) fn push(&mut self, pes: Pes, stamp: Option<i64>, out: &mut Vec<Frame>) {
+        if pes.is_after_gap {
+            self.line.gap();
+        }
+        if let Some(ticks) = stamp {
+            self.line.set_time(ticks, Self::RATE, out);
+        }
+        let data = pes.data.freeze();
+        let end = pes.gaps.first().copied().unwrap_or(data.len());
+        let mut at = 0;
+        while at < end {
+            let Some((control, samples, packet)) = Control::parse(&data[at..end])
+                .and_then(|control| {
+                    let start = at + control.header;
+                    let packet = start..start + control.size;
+                    let samples = packet_duration(data[..end].get(packet.clone())?)?;
+                    Some((control, samples, packet))
+                })
+            else {
+                self.line.gap();
+                break;
+            };
+            at = packet.end;
+            // The delay may take several packets from the start on.
+            if !self.has_started {
+                self.start_trim += control.start_trim;
+                self.has_started = control.start_trim < samples;
+            }
+            self.end_trim = control.end_trim;
+            self.line.push(data.slice(packet), samples, Self::RATE, out);
+        }
+        if !pes.gaps.is_empty() {
+            self.line.gap();
+        }
+    }
+}

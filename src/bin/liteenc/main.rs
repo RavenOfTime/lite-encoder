@@ -4,19 +4,27 @@
 //! subcommand — because that is the muscle memory anyone reaching for this
 //! already has. Argument parsing lives in [`args`], and [`run`] decides what
 //! to do. The packet loop is in [`convert`], with one stage for each kind of
-//! stream it changes, [`av1`] and [`audio`], and the output file in
-//! [`output`]. Pictures are decoded in [`video`], and [`raw`] writes them as
+//! stream it changes, [`encode`] and [`audio`], and the output file in
+//! [`output`]. [`cut`] leaves out what is before `-ss` and
+//! behind `-t`. Pictures are decoded in [`video`], and [`raw`] writes them as
 //! they are.
 //!
 //! Exit codes are part of the interface; see [`args::USAGE`].
 
 mod args;
 mod audio;
-mod av1;
 mod convert;
+mod cut;
+mod encode;
+mod expression;
+mod filters;
+mod frame_rate;
+mod images;
+mod maps;
 mod output;
 mod raw;
 mod run;
+mod sound_filters;
 mod video;
 
 fn main() {

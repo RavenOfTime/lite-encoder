@@ -415,12 +415,14 @@ fn window_mut<const N: usize>(data: &mut [u16], at: usize) -> &mut [u16; N] {
     data[at..].first_chunk_mut().expect("the edges are inside the plane")
 }
 
-/// Eight values, by lane.
+/// Eight values, by lane. The loop counts on purpose: the compiler makes
+/// longer code of an iterator.
+#[allow(clippy::needless_range_loop)]
 #[inline(always)]
 fn lanes(value: impl Fn(usize) -> i16) -> Lanes {
     let mut out = [0; 8];
-    for (i, out) in out.iter_mut().enumerate() {
-        *out = value(i);
+    for i in 0..8 {
+        out[i] = value(i);
     }
     out
 }

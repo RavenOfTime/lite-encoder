@@ -2,8 +2,8 @@
 //!
 //! Implementations: [`annexb::AnnexBDemuxer`] for elementary H.264 and H.265,
 //! [`mkv::MkvDemuxer`] (also for WebM) and [`mp4::Mp4Demuxer`] for their
-//! containers, [`ts::TsDemuxer`] for H.264 and H.265 in an MPEG transport
-//! stream with one program, [`ivf`] for VP9 test streams, and for files
+//! containers, [`ts::TsDemuxer`] for one program of an MPEG transport stream,
+//! [`hls::HlsDemuxer`] for a playlist and its segments, [`ivf`] for VP9 test streams, and for files
 //! that are only sound [`wav::WavDemuxer`], [`flac::FlacDemuxer`],
 //! [`mpeg_audio::MpegAudioDemuxer`] (MP3 and MP2) and [`adts::AdtsDemuxer`]
 //! (AAC).
@@ -11,6 +11,8 @@
 pub mod adts;
 pub mod annexb;
 pub mod flac;
+pub mod hls;
+pub mod images;
 pub mod ivf;
 pub mod mkv;
 pub mod mp4;
@@ -24,6 +26,7 @@ pub use flac::FlacDemuxer;
 pub use mkv::MkvDemuxer;
 pub use mp4::Mp4Demuxer;
 pub use mpeg_audio::MpegAudioDemuxer;
+pub use hls::HlsDemuxer;
 pub use ts::TsDemuxer;
 pub use wav::WavDemuxer;
 
@@ -58,6 +61,9 @@ pub struct SkippedTrack {
 
 /// The part of a sound track that is meant to be heard, on the packets' own
 /// timeline.
+///
+/// A video track has it too: pictures before `from` are only there for later
+/// ones to build on.
 ///
 /// Packets hold whole frames, but not every sample in them is sound: an
 /// encoder puts a delay in front of it and padding behind it. To find the

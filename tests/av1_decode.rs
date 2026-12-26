@@ -67,9 +67,13 @@ fn frame_md5(frame: &Av1Frame) -> String {
     let (width, height) = (frame.width as usize, frame.height as usize);
     let mut bytes = Vec::new();
     for (plane, samples) in frame.planes.iter().enumerate() {
-        // Every fixture is 4:2:0.
-        let shift = usize::from(plane > 0);
-        let (width, height) = (width.div_ceil(1 << shift), height.div_ceil(1 << shift));
+        let (x_step, y_step) = match (plane, frame.format) {
+            (0, _) | (_, ChromaFormat::Yuv444) => (1, 1),
+            (_, ChromaFormat::Yuv422) => (2, 1),
+            (_, ChromaFormat::Yuv420) => (2, 2),
+            (_, ChromaFormat::Monochrome) => continue,
+        };
+        let (width, height) = (width.div_ceil(x_step), height.div_ceil(y_step));
         for row in samples.chunks(frame.strides[plane]).take(height) {
             for &sample in &row[..width] {
                 let sample = sample.to_le_bytes();
@@ -117,6 +121,45 @@ fn check(file: &[u8], (width, height): (u32, u32), bit_depth: u8, expected: &[&s
         assert_eq!(frame.format, ChromaFormat::Yuv420);
         assert_eq!(frame_md5(&frame), *want, "frame {i}");
     }
+}
+
+/// The name ffmpeg has for the format of a picture.
+fn format_name(frame: &Av1Frame) -> String {
+    let format = match frame.format {
+        ChromaFormat::Monochrome => "gray",
+        ChromaFormat::Yuv420 => "yuv420p",
+        ChromaFormat::Yuv422 => "yuv422p",
+        ChromaFormat::Yuv444 => "yuv444p",
+    };
+    match frame.bit_depth {
+        8 => format.to_string(),
+        depth => format!("{format}{depth}le"),
+    }
+}
+
+/// Decodes fixtures with inter frames and compares every picture with the
+/// list of what libdav1d makes of them: a line `FILE SIZE FORMAT MD5` for
+/// each. Returns how many lines the list has for these files.
+fn check_listed(is_wanted: impl Fn(&str) -> bool) -> usize {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let list = std::fs::read_to_string(format!("{folder}/av1-inter-md5s.txt")).unwrap();
+    let name = |line: &&str| line.split(' ').next().unwrap().to_string();
+    let lines: Vec<&str> = list.lines().filter(|line| is_wanted(&name(line))).collect();
+    for expected in lines.chunk_by(|a, b| name(a) == name(b)) {
+        let file = name(&expected[0]);
+        let mut decoder = Av1Decoder::new();
+        let mut shown = Vec::new();
+        for unit in units(&std::fs::read(format!("{folder}/{file}")).unwrap()) {
+            for frame in decoder.decode(&unit).unwrap_or_else(|error| panic!("{file}: {error}")) {
+                let (size, format) = ((frame.width, frame.height), format_name(&frame));
+                shown.push(format!("{file} {}x{} {format} {}", size.0, size.1, frame_md5(&frame)));
+            }
+        }
+        let wrong = shown.iter().zip(expected).position(|(shown, expected)| shown != expected);
+        assert_eq!(wrong, None, "the first wrong picture of {file}");
+        assert_eq!(shown.len(), expected.len(), "{file}");
+    }
+    lines.len()
 }
 
 /// The OBUs of a temporal unit: type, extension byte and payload. All have a
@@ -213,6 +256,16 @@ fn screen_content_tools_match_libdav1d() {
 fn super_resolution_and_restoration_match_libdav1d() {
     let expected = ["63abd02bd6ad2689c61f6ab28183ceba", "87636f72005e37fee27f63e896b57e08"];
     check(SUPERRES, (240, 136), 8, &expected);
+}
+
+#[test]
+fn inter_frames_match_libdav1d() {
+    assert_eq!(check_listed(|file| !file.starts_with("av1-random/")), 94);
+}
+
+#[test]
+fn random_streams_match_libdav1d() {
+    assert_eq!(check_listed(|file| file.starts_with("av1-random/")), 200);
 }
 
 #[test]

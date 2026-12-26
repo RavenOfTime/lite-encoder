@@ -10,6 +10,8 @@ use std::path::Path;
 use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::mp3::FrameHeader;
 use crate::demux::id3v2_length;
+use crate::demux::images::ImageFormat;
+use crate::demux::ts::packets;
 use crate::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub enum Container {
     Matroska,
     Mp4,
     MpegTs,
+    /// An HTTP Live Streaming playlist, and the segments it lists.
+    Hls,
     /// YUV4MPEG2: raw pictures behind a one-line text header. Write only.
     Y4m,
     /// Uncompressed sound, in RIFF or RF64.
@@ -30,6 +34,10 @@ pub enum Container {
     Mp3,
     /// AAC frames, each behind an ADTS header.
     Adts,
+    /// JPEG, PNG or BMP files, one or numbered ones.
+    Image,
+    /// A GIF file, still or moving.
+    Gif,
 }
 
 impl Container {
@@ -40,11 +48,14 @@ impl Container {
         Container::Matroska,
         Container::Mp4,
         Container::MpegTs,
+        Container::Hls,
         Container::Y4m,
         Container::Wav,
         Container::Flac,
         Container::Mp3,
         Container::Adts,
+        Container::Image,
+        Container::Gif,
     ];
 
     /// The CLI's name for this container, as accepted by `liteenc -f`.
@@ -55,11 +66,14 @@ impl Container {
             Container::Matroska => "matroska",
             Container::Mp4 => "mp4",
             Container::MpegTs => "mpegts",
+            Container::Hls => "hls",
             Container::Y4m => "y4m",
             Container::Wav => "wav",
             Container::Flac => "flac",
             Container::Mp3 => "mp3",
             Container::Adts => "adts",
+            Container::Image => "image2",
+            Container::Gif => "gif",
         }
     }
 
@@ -128,6 +142,14 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
     if data.starts_with(b"YUV4MPEG2") {
         return Some(Container::Y4m);
     }
+    if data.starts_with(b"#EXTM3U") {
+        return Some(Container::Hls);
+    }
+    match ImageFormat::from_bytes(data) {
+        Some(ImageFormat::Gif) => return Some(Container::Gif),
+        Some(_) => return Some(Container::Image),
+        None => {}
+    }
     if is_mpeg_ts(data) {
         return Some(Container::MpegTs);
     }
@@ -135,7 +157,10 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
         return Some(Container::AnnexB);
     }
     // An ID3v2 tag may stand in front of any of these.
-    sniff_sound(&data[id3v2_length(data)..])
+    sniff_sound(&data[id3v2_length(data)..]).or_else(|| {
+        // A recording may start in the middle of a packet.
+        packets::is_transport_stream(data).then_some(Container::MpegTs)
+    })
 }
 
 fn sniff_sound(data: &[u8]) -> Option<Container> {
@@ -159,15 +184,16 @@ fn sniff_sound(data: &[u8]) -> Option<Container> {
 }
 
 /// MPEG-TS packets are a fixed 188 bytes, each starting with sync byte 0x47.
-/// One matching byte could be coincidence; four in a row is the format.
+/// One matching byte could be coincidence; four in a row is the format. In
+/// `.m2ts` files each packet has four more bytes in front.
 fn is_mpeg_ts(data: &[u8]) -> bool {
     const PACKET: usize = 188;
     const CHECK: usize = 4;
+    let is_in_step = |start: usize, step: usize, count: usize| {
+        (0..count).all(|i| data.get(start + i * step) == Some(&0x47))
+    };
     let available = data.len() / PACKET;
-    if available == 0 {
-        return false;
-    }
-    (0..available.min(CHECK)).all(|i| data[i * PACKET] == 0x47)
+    available > 0 && is_in_step(0, PACKET, available.min(CHECK)) || is_in_step(4, PACKET + 4, CHECK)
 }
 
 fn starts_with_annexb_code(data: &[u8]) -> bool {
@@ -190,12 +216,15 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
         "webm" => Some(Container::WebM),
         "mkv" | "mka" => Some(Container::Matroska),
         "mp4" | "m4v" | "m4a" | "mov" => Some(Container::Mp4),
-        "ts" | "m2ts" => Some(Container::MpegTs),
+        "ts" | "m2ts" | "m2t" | "mts" => Some(Container::MpegTs),
+        "m3u8" => Some(Container::Hls),
         "y4m" => Some(Container::Y4m),
         "wav" => Some(Container::Wav),
         "flac" => Some(Container::Flac),
         "mp3" | "mp2" | "mp1" | "mpga" => Some(Container::Mp3),
         "aac" | "adts" => Some(Container::Adts),
+        "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "bmp" | "dib" => Some(Container::Image),
+        "gif" => Some(Container::Gif),
         _ => None,
     }
 }
@@ -203,6 +232,16 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sniffs_pictures() {
+        let first = |data: &[u8]| probe(data, None).unwrap();
+        assert_eq!(first(&[0xFF, 0xD8, 0xFF, 0xE0]), Container::Image);
+        assert_eq!(first(b"\x89PNG\r\n\x1a\n"), Container::Image);
+        assert_eq!(first(b"GIF89a"), Container::Gif);
+        let path = Path::new("shot%04d.png");
+        assert_eq!(probe(&[], Some(path)).unwrap(), Container::Image);
+    }
 
     #[test]
     fn sniffs_annexb_by_start_code() {
@@ -235,6 +274,25 @@ mod tests {
             data[i * 188] = 0x47;
         }
         assert_eq!(probe(&data, None).unwrap(), Container::MpegTs);
+    }
+
+    #[test]
+    fn sniffs_mpeg_ts_with_arrival_times_or_cut_anywhere() {
+        // Zeros in front look like the start code of Annex B.
+        let mut data = vec![0u8; 192 * 6];
+        for i in 0..6 {
+            data[i * 192 + 3] = 1;
+            data[i * 192 + 4] = 0x47;
+        }
+        assert_eq!(probe(&data, None).unwrap(), Container::MpegTs);
+        let mut data = vec![0xaau8; 188 * 6];
+        for i in 0..6 {
+            data[i * 188 + 100] = 0x47;
+        }
+        assert_eq!(probe(&data, None).unwrap(), Container::MpegTs);
+        assert!(probe(&data[..188 * 4], None).is_err(), "too few to tell");
+        data[188 * 2 + 100] = 0;
+        assert!(probe(&data, None).is_err());
     }
 
     #[test]

@@ -11,6 +11,7 @@
 use super::availability::CtbNeighbours;
 use super::motion_data::{Mv, StoredMotion, PRED_BI};
 use super::picture::Picture;
+use super::sample::Sample;
 
 /// What the edges of the current coding tree block need besides motion.
 #[derive(Default)]
@@ -65,7 +66,7 @@ fn motion_differs(p: &StoredMotion, q: &StoredMotion) -> bool {
 /// `bS` on a transform block edge between the prediction blocks `p` and
 /// `q`; `coded` says whether either transform block has coefficients.
 #[inline]
-fn transform_edge_strength(pic: &Picture, p: u32, q: u32, coded: bool) -> u8 {
+fn transform_edge_strength<S: Sample>(pic: &Picture<S>, p: u32, q: u32, coded: bool) -> u8 {
     if p == 0 || q == 0 {
         2
     } else {
@@ -91,9 +92,9 @@ impl Edges {
     /// The left and top edge of a transform block of `size` luma samples at
     /// luma `(x, y)`, or of a coding block without a transform tree. The
     /// motion of the coding unit has to be stored by now.
-    pub fn transform_block(
+    pub fn transform_block<S: Sample>(
         &mut self,
-        pic: &mut Picture,
+        pic: &mut Picture<S>,
         x: usize,
         y: usize,
         size: usize,
@@ -127,7 +128,7 @@ impl Edges {
     /// The vertical edge between two prediction blocks inside a coding
     /// block, `length` luma samples down from `(x, y)`. Called after
     /// [`Self::transform_block`] for the transform blocks there.
-    pub fn vertical_prediction_edge(&self, pic: &mut Picture, x: usize, y: usize, length: usize) {
+    pub fn vertical_prediction_edge<S: Sample>(&self, pic: &mut Picture<S>, x: usize, y: usize, length: usize) {
         if !x.is_multiple_of(8) || !self.inside {
             return;
         }
@@ -141,7 +142,7 @@ impl Edges {
 
     /// The horizontal edge, `length` luma samples to the right from
     /// `(x, y)`.
-    pub fn horizontal_prediction_edge(&self, pic: &mut Picture, x: usize, y: usize, length: usize) {
+    pub fn horizontal_prediction_edge<S: Sample>(&self, pic: &mut Picture<S>, x: usize, y: usize, length: usize) {
         if !y.is_multiple_of(8) || !self.inside {
             return;
         }
@@ -209,8 +210,8 @@ mod tests {
             log2_diff_max_min_luma_coding_block_size: 1,
             ..Sps::default()
         };
-        let mut pic = Picture::default();
-        pic.begin(&sps, &Pps::default(), 0, None);
+        let mut pic = Picture::<u8>::default();
+        pic.begin_whole(&sps, &Pps::default(), 0);
         let mut edges = Edges::default();
         edges.begin_picture(32, 16);
         let first = CtbNeighbours { size: 16, ..CtbNeighbours::default() };
@@ -244,8 +245,8 @@ mod tests {
             log2_diff_max_min_luma_coding_block_size: 1,
             ..Sps::default()
         };
-        let mut pic = Picture::default();
-        pic.begin(&sps, &Pps::default(), 0, None);
+        let mut pic = Picture::<u8>::default();
+        pic.begin_whole(&sps, &Pps::default(), 0);
         let mut edges = Edges::default();
         edges.begin_picture(32, 16);
         let ctb = CtbNeighbours { x: 16, size: 16, ..CtbNeighbours::default() };

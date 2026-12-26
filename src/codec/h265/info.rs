@@ -6,7 +6,7 @@
 //! probe line in its old `hevc, WxH` form.
 
 use super::annexb::nal_units;
-use super::decoder::PictureDecoder;
+use super::decoder::unit::{check_format, check_range_extension};
 use super::hvcc;
 use super::nal::NalHeader;
 use super::params::{parse_sps, parse_vps, sps_vps_id, ParameterSets, Sps};
@@ -376,13 +376,13 @@ pub fn check_decodable(extra_data: &[u8]) -> Result<(), Error> {
         let _ = sets.parse_nal(&nal);
         if !sps_checked {
             if let Some(sps) = sets.sps.iter().flatten().next() {
-                PictureDecoder::check_format(sps)?;
+                check_format(sps)?;
                 sps_checked = true;
             }
         }
         if !pps_checked {
             if let Some(pps) = sets.pps.iter().flatten().next() {
-                PictureDecoder::check_range_extension(pps)?;
+                check_range_extension(pps)?;
                 pps_checked = true;
             }
         }

@@ -133,6 +133,21 @@ impl TrackReader {
         Ok(())
     }
 
+    /// When the first picture is shown, in track ticks, if there are others
+    /// before the point that the edit list starts at. A millisecond is for
+    /// writers that round.
+    fn first_shown_ticks(&self) -> Option<i64> {
+        let slack = i64::try_from(self.timescale / 1000).unwrap_or(i64::MAX);
+        let start = self.media_time.saturating_sub(slack);
+        let times = self.samples.iter().map(|sample| {
+            let decode = i64::try_from(sample.decode).unwrap_or(i64::MAX);
+            decode.saturating_add(sample.composition)
+        });
+        let first = times.clone().filter(|&time| time >= start).min()?;
+        times.min().filter(|&earliest| earliest < first)?;
+        Some(first)
+    }
+
     /// The first and the last point in a sound track that is heard, in track
     /// ticks. `None` for one that hides nothing.
     fn heard_ticks(&self, source: &[u8]) -> Result<(Option<i64>, Option<i64>), Error> {
@@ -250,6 +265,9 @@ impl Mp4Demuxer {
             in_band::complete_extra_data(data, &mut reader)?;
             in_band::read_mpeg_audio_header(data, &mut reader)?;
             let track = reader.track.clone();
+            if let Some(from) = reader.first_shown_ticks().filter(|_| track.codec.is_video()) {
+                heard.push((track.id, Some(reader.ticks_to_timeline(from)?), None));
+            }
             if !track.codec.is_video() {
                 let (from, to) = reader.heard_ticks(data)?;
                 let from = from.map(|from| reader.ticks_to_timeline(from)).transpose()?;
@@ -453,7 +471,15 @@ fn read_trak(
         let wanted = if skipped_kind == SkippedKind::Video {
             matches!(
                 &fourcc,
-                b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09"
+                b"avc1"
+                    | b"avc3"
+                    | b"hvc1"
+                    | b"hev1"
+                    | b"av01"
+                    | b"vp09"
+                    | b"jpeg"
+                    | b"mjpa"
+                    | b"mp4v"
             )
         } else {
             matches!(&fourcc, b"mp4a" | b"Opus" | b"fLaC")
@@ -486,6 +512,12 @@ fn read_trak(
         b"vp09" => match parse_vp09(data, entry_body, entry_end)? {
             Some((kind, extra_data)) => (Codec::Vp9, kind, extra_data),
             None => return skipped(skipped_kind, without("vpcC")),
+        },
+        b"jpeg" | b"mjpa" | b"mp4v" => match parse_mjpeg(data, &fourcc, entry_body, entry_end)? {
+            Ok(kind) => (Codec::Mjpeg, kind, Vec::new()),
+            Err(object_type) => {
+                return skipped(skipped_kind, format!("mp4v.{object_type:02x}"));
+            }
         },
         b"Opus" => match parse_opus(data, entry_body, entry_end)? {
             Some((kind, extra_data)) => (Codec::Opus, kind, extra_data),
@@ -742,6 +774,34 @@ fn parse_avc1(
         display,
     };
     Ok((kind, record.to_vec()))
+}
+
+/// Parse a sample entry of Motion JPEG: `jpeg` and `mjpa` of QuickTime, or
+/// `mp4v` with the object type of ISO/IEC 10918-1. Of another `mp4v` this is
+/// the object type.
+fn parse_mjpeg(
+    data: &[u8],
+    fourcc: &[u8; 4],
+    entry_body: usize,
+    entry_end: usize,
+) -> Result<std::result::Result<TrackKind, u8>, Error> {
+    const JPEG: u8 = 0x6c;
+    let (width, height, children) = video_entry(data, entry_body, "mjpeg")?;
+    if fourcc == b"mp4v" {
+        let (_, body, end) = find_box(data, children, entry_end, b"esds")
+            .ok_or_else(|| Error::Demux("mp4v sample entry has no esds box".into()))?;
+        match parse_esds(data, body, end)? {
+            Esds::NotAac(JPEG) => {}
+            Esds::NotAac(object_type) => return Ok(Err(object_type)),
+            Esds::Aac { .. } => return Ok(Err(0x40)),
+        }
+    }
+    let display = video_display(data, children, entry_end, Colour::default(), None);
+    Ok(Ok(TrackKind::Video {
+        width,
+        height,
+        display,
+    }))
 }
 
 /// Parse an `av01` sample entry. `None` when it has no `av1C` box, whose

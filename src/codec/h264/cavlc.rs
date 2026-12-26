@@ -567,7 +567,7 @@ impl<'a> Cavlc<'a> {
         self.counts
     }
 
-    fn luma_nc(counts: &[[u8; 24]], state: &PictureState, addr: MbAddr, blk: u8) -> i32 {
+    fn luma_nc<const INTERLACED: bool>(counts: &[[u8; 24]], state: &PictureState<INTERLACED>, addr: MbAddr, blk: u8) -> i32 {
         let n = &state.neighbours;
         let left = n
             .luma_4x4_a(addr, blk)
@@ -582,9 +582,9 @@ impl<'a> Cavlc<'a> {
         }
     }
 
-    fn chroma_nc(
+    fn chroma_nc<const INTERLACED: bool>(
         counts: &[[u8; 24]],
-        state: &PictureState,
+        state: &PictureState<INTERLACED>,
         addr: MbAddr,
         comp: usize,
         blk: u8,
@@ -606,7 +606,7 @@ impl<'a> Cavlc<'a> {
 }
 
 impl Entropy for Cavlc<'_> {
-    fn skipped(&mut self, c: &MbContext<'_>, _b_slice: bool) -> Result<bool, Error> {
+    fn skipped<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, _b_slice: bool) -> Result<bool, Error> {
         let run = match self.run.take() {
             Some(run) => run,
             None => self.bits.ue()?,
@@ -621,7 +621,7 @@ impl Entropy for Cavlc<'_> {
         Ok(true)
     }
 
-    fn mb_type(&mut self, _c: &MbContext<'_>, kind: SliceKind) -> Result<MbType, Error> {
+    fn mb_type<const INTERLACED: bool>(&mut self, _c: &MbContext<'_, INTERLACED>, kind: SliceKind) -> Result<MbType, Error> {
         let value = self.bits.ue()?;
         let ty = match kind {
             SliceKind::I => mb::mb_type(mb::SliceKind::I, value),
@@ -644,7 +644,7 @@ impl Entropy for Cavlc<'_> {
         })
     }
 
-    fn transform_size_8x8(&mut self, _c: &MbContext<'_>) -> Result<bool, Error> {
+    fn transform_size_8x8<const INTERLACED: bool>(&mut self, _c: &MbContext<'_, INTERLACED>) -> Result<bool, Error> {
         Ok(self.bits.u(1)? == 1)
     }
 
@@ -656,7 +656,7 @@ impl Entropy for Cavlc<'_> {
         Ok(mode + u8::from(mode >= predicted))
     }
 
-    fn intra_chroma_pred_mode(&mut self, _c: &MbContext<'_>) -> Result<u8, Error> {
+    fn intra_chroma_pred_mode<const INTERLACED: bool>(&mut self, _c: &MbContext<'_, INTERLACED>) -> Result<u8, Error> {
         let mode = self.bits.ue()?;
         if mode > 3 {
             return Err(Error::Decode(format!(
@@ -666,7 +666,7 @@ impl Entropy for Cavlc<'_> {
         Ok(mode as u8)
     }
 
-    fn coded_block_pattern(&mut self, c: &MbContext<'_>) -> Result<(u8, u8), Error> {
+    fn coded_block_pattern<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<(u8, u8), Error> {
         let value = self.bits.ue()?;
         if value >= 48 {
             return Err(Error::Decode(format!(
@@ -692,9 +692,9 @@ impl Entropy for Cavlc<'_> {
         Ok(delta)
     }
 
-    fn ref_idx(
+    fn ref_idx<const INTERLACED: bool>(
         &mut self,
-        _c: &MbContext<'_>,
+        _c: &MbContext<'_, INTERLACED>,
         _list: usize,
         _blk: u8,
         active: usize,
@@ -715,7 +715,7 @@ impl Entropy for Cavlc<'_> {
         Ok(index as i8)
     }
 
-    fn mvd(&mut self, _c: &MbContext<'_>, _list: usize, _blk: u8) -> Result<[i16; 2], Error> {
+    fn mvd<const INTERLACED: bool>(&mut self, _c: &MbContext<'_, INTERLACED>, _list: usize, _blk: u8) -> Result<[i16; 2], Error> {
         let x = self.bits.se()?;
         let y = self.bits.se()?;
         let x = i16::try_from(x)
@@ -725,9 +725,9 @@ impl Entropy for Cavlc<'_> {
         Ok([x, y])
     }
 
-    fn residual(
+    fn residual<const INTERLACED: bool>(
         &mut self,
-        state: &PictureState,
+        state: &PictureState<INTERLACED>,
         addr: MbAddr,
         info: &mut MbInfo,
         _constrained: bool,

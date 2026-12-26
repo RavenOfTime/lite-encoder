@@ -31,15 +31,15 @@ use super::state::{MbInfo, PictureState};
 /// which several derivations must read: a motion vector difference is coded
 /// against the partition to its left, and for the right-hand partitions of a
 /// macroblock that partition is one this same macroblock has just decoded.
-pub struct MbContext<'a> {
-    pub state: &'a PictureState,
+pub struct MbContext<'a, const INTERLACED: bool = false> {
+    pub state: &'a PictureState<INTERLACED>,
     pub cur: &'a MbInfo,
     pub addr: MbAddr,
     /// `constrained_intra_pred_flag` from the picture parameter set.
     pub constrained_intra: bool,
 }
 
-impl MbContext<'_> {
+impl<const INTERLACED: bool> MbContext<'_, INTERLACED> {
     /// The state behind a block reference, taking the in-progress macroblock
     /// from `cur` rather than from the picture.
     fn info(&self, block: BlockRef) -> &MbInfo {
@@ -66,22 +66,22 @@ impl MbContext<'_> {
 /// The context is how many of the two neighbours were *not* skipped, so a
 /// macroblock surrounded by skips costs almost nothing to skip itself. In
 /// surveillance footage that is most of the picture.
-pub fn decode_mb_skip_flag(d: &mut ArithDecoder<'_>, cx: &mut ContextState, c: &MbContext) -> bool {
+pub fn decode_mb_skip_flag<const INTERLACED: bool>(d: &mut ArithDecoder<'_>, cx: &mut ContextState, c: &MbContext<'_, INTERLACED>) -> bool {
     let inc = not_skipped_neighbours(c);
     d.decode_decision(&mut cx[11 + inc]) == 1
 }
 
 /// `mb_skip_flag` in a B slice, spec 9.3.3.1.1.1: contexts 24..26.
-pub fn decode_b_mb_skip_flag(
+pub fn decode_b_mb_skip_flag<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
-    c: &MbContext,
+    c: &MbContext<'_, INTERLACED>,
 ) -> bool {
     let inc = not_skipped_neighbours(c);
     b_mb_skip_flag_bins(|ctx| u32::from(d.decode_decision(&mut cx[ctx])), inc)
 }
 
-fn not_skipped_neighbours(c: &MbContext) -> usize {
+fn not_skipped_neighbours<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>) -> usize {
     let not_skipped = |mb: Option<&MbInfo>| usize::from(mb.is_some_and(|m| !m.is_skipped()));
     not_skipped(c.mb_a()) + not_skipped(c.mb_b())
 }
@@ -104,10 +104,10 @@ fn decode_bin(d: &mut ArithDecoder<'_>, cx: &mut ContextState, ctx: usize) -> u3
 
 /// `mb_type` in an I or P slice: the bin strings of 9.3.2.5 with the contexts
 /// of tables 9-39 and 9-41.
-pub fn decode_mb_type(
+pub fn decode_mb_type<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
-    c: &MbContext,
+    c: &MbContext<'_, INTERLACED>,
     slice: SliceKind,
 ) -> Option<MbType> {
     let mut bin = |ctx: usize| decode_bin(d, cx, ctx);
@@ -123,7 +123,7 @@ pub fn decode_mb_type(
 
 /// `ctxIdxInc` for the first bin of `mb_type` in an I slice: 9.3.3.1.1.3 counts
 /// the neighbours that are available and are not `I_NxN`.
-fn i_mb_type_neighbours(c: &MbContext) -> usize {
+fn i_mb_type_neighbours<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>) -> usize {
     let counts = |mb: Option<&MbInfo>| usize::from(mb.is_some_and(|m| !m.is_intra_nxn()));
     counts(c.mb_a()) + counts(c.mb_b())
 }
@@ -188,10 +188,10 @@ fn p_mb_type_bins<F: FnMut(usize) -> u32>(bin: &mut F) -> u32 {
 /// `mb_type` in a B slice, spec 9.3.3.1.1.3 and table 9-37.
 ///
 /// Returns `None` only if the decoded value falls outside the type table.
-pub fn decode_b_mb_type(
+pub fn decode_b_mb_type<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
-    c: &MbContext,
+    c: &MbContext<'_, INTERLACED>,
 ) -> Option<MbType> {
     let value = decode_b_mb_type_value(d, cx, b_mb_type_neighbours(c));
     mb::b_mb_type(value)
@@ -201,7 +201,7 @@ pub fn decode_b_mb_type(
 ///
 /// Spec 9.3.3.1.1.3 counts neighbours that are available and are neither
 /// `B_Skip` nor `B_Direct_16x16`.
-fn b_mb_type_neighbours(c: &MbContext) -> usize {
+fn b_mb_type_neighbours<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>) -> usize {
     let counts = |mb: Option<&MbInfo>| {
         usize::from(mb.is_some_and(|m| {
             !matches!(m.mb_type, MbType::BSkip | MbType::BDirect16x16)
@@ -376,10 +376,10 @@ fn b_sub_mb_type_bins<F: FnMut(usize) -> u32>(mut bin: F) -> u32 {
 }
 
 /// `transform_size_8x8_flag`, spec 9.3.3.1.1.10. Contexts 399..401.
-pub fn decode_transform_size_8x8(
+pub fn decode_transform_size_8x8<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
-    c: &MbContext,
+    c: &MbContext<'_, INTERLACED>,
 ) -> bool {
     let uses_8x8 = |mb: Option<&MbInfo>| usize::from(mb.is_some_and(|m| m.transform_8x8));
     let inc = uses_8x8(c.mb_a()) + uses_8x8(c.mb_b());
@@ -387,10 +387,10 @@ pub fn decode_transform_size_8x8(
 }
 
 /// `intra_chroma_pred_mode`, spec 9.3.3.1.1.8. Contexts 64..67.
-pub fn decode_intra_chroma_pred_mode(
+pub fn decode_intra_chroma_pred_mode<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
-    c: &MbContext,
+    c: &MbContext<'_, INTERLACED>,
 ) -> u8 {
     // An inter or I_PCM neighbour contributes nothing, and so does one that
     // chose mode 0; both are stored as mode 0, so one test covers them.
@@ -442,26 +442,28 @@ pub fn decode_intra_pred_mode(
 /// `coded_block_pattern`, spec 9.3.3.1.1.4. Contexts 73..76 and 77..84.
 ///
 /// Returns `(CodedBlockPatternLuma, CodedBlockPatternChroma)`.
-pub fn decode_coded_block_pattern(
+pub fn decode_coded_block_pattern<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
-    c: &MbContext,
+    c: &MbContext<'_, INTERLACED>,
 ) -> (u8, u8) {
+    // The context counts neighbouring 8x8 blocks that are *empty*, so a
+    // macroblock in a flat region codes its empty pattern cheaply. A missing
+    // neighbour is not evidence of emptiness, and I_PCM has every coefficient
+    // by definition.
+    let neighbour = |mb: Option<&MbInfo>| match mb {
+        Some(info) if info.mb_type != MbType::IPcm => info.cbp_luma,
+        _ => 0xf,
+    };
+    let (left, above) = (neighbour(c.mb_a()), neighbour(c.mb_b()));
     let mut luma = 0u8;
     for blk in 0..4u8 {
-        // The context counts neighbouring 8x8 blocks that are *empty*, so a
-        // macroblock in a flat region codes its empty pattern cheaply. Blocks
-        // already decoded in this macroblock count, which is why `luma` is
-        // read back as it is built.
-        let empty = |dx: i32, dy: i32| {
-            let Some(n) = c.state.neighbours.luma_8x8_neighbour(c.addr, blk, dx, dy) else {
-                // An unavailable neighbour is not evidence of emptiness.
-                return 0;
-            };
-            let info = self_or(c, n, luma);
-            usize::from(!info)
-        };
-        let inc = empty(-1, 0) + 2 * empty(0, -1);
+        // Blocks 0 and 1 are above 2 and 3. Inside the macroblock, the blocks
+        // decoded so far count, which is why `luma` is read back as it is
+        // built.
+        let to_the_left = if blk & 1 == 0 { left >> (blk + 1) } else { luma >> (blk - 1) };
+        let on_top = if blk < 2 { above >> (blk + 2) } else { luma >> (blk - 2) };
+        let inc = usize::from(!to_the_left & 1) + 2 * usize::from(!on_top & 1);
         luma |= d.decode_decision(&mut cx[73 + inc]) << blk;
     }
 
@@ -483,17 +485,6 @@ pub fn decode_coded_block_pattern(
     }
     let inc = 4 + usize::from(a == 2) + 2 * usize::from(b == 2);
     (luma, 1 + d.decode_decision(&mut cx[77 + inc]))
-}
-
-/// Whether an 8x8 luma block has coded coefficients, reading the in-progress
-/// pattern for blocks of the current macroblock.
-fn self_or(c: &MbContext, n: BlockRef, luma_so_far: u8) -> bool {
-    if n.mb == c.addr {
-        return luma_so_far >> n.blk & 1 == 1;
-    }
-    let info = c.state.at(n);
-    // I_PCM has every coefficient, by definition; skip has none.
-    info.mb_type == MbType::IPcm || info.luma_8x8_coded(n.blk)
 }
 
 /// `mb_qp_delta`, spec 9.3.2.7 and 9.3.3.1.1.5. Contexts 60..63.
@@ -541,10 +532,10 @@ fn signed_from_mapped(mapped: u32) -> i32 {
 }
 
 /// `ref_idx`, spec 9.3.3.1.1.6. Contexts 54..59 for either list.
-pub fn decode_ref_idx(
+pub fn decode_ref_idx<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
-    c: &MbContext,
+    c: &MbContext<'_, INTERLACED>,
     list: usize,
     blk: u8,
 ) -> u8 {
@@ -565,7 +556,7 @@ fn ref_idx_bins<F: FnMut(usize) -> u32>(bin: F, first: usize) -> u8 {
 /// this partition more likely to as well. A block predicted with direct
 /// has no `ref_idx` in the stream, so it does not count even when its
 /// derived index is above 0.
-fn ref_idx_ctx_inc(c: &MbContext, list: usize, blk: u8) -> usize {
+fn ref_idx_ctx_inc<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, list: usize, blk: u8) -> usize {
     let refers_away = |n: Option<BlockRef>| {
         usize::from(n.is_some_and(|n| {
             let info = c.info(n);
@@ -578,10 +569,10 @@ fn ref_idx_ctx_inc(c: &MbContext, list: usize, blk: u8) -> usize {
 
 /// One component of `mvd`, spec 9.3.2.3 and 9.3.3.1.1.7. Contexts 40..46 for
 /// the horizontal component and 47..53 for the vertical one.
-pub fn decode_mvd(
+pub fn decode_mvd<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
-    c: &MbContext,
+    c: &MbContext<'_, INTERLACED>,
     list: usize,
     blk: u8,
     comp: usize,
@@ -616,7 +607,7 @@ pub fn decode_mvd(
 /// Every block with nothing coded for this list and component holds a
 /// difference of 0 (see [`MbInfo::mvd`]), which covers direct blocks and the
 /// list a block does not use.
-fn mvd_ctx_inc(c: &MbContext, list: usize, blk: u8, comp: usize) -> usize {
+fn mvd_ctx_inc<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, list: usize, blk: u8, comp: usize) -> usize {
     let abs_mvd_comp = |n: Option<BlockRef>| {
         n.map_or(0, |n| {
             let info = c.info(n);
@@ -662,13 +653,13 @@ pub enum CbfBlock {
 /// intra and as uncoded when it is inter, because an intra macroblock at a
 /// picture edge is far more likely to carry residual than an inter one that
 /// simply had nothing to correct.
-pub fn coded_block_flag_ctx_inc(c: &MbContext, block: CbfBlock) -> usize {
+pub fn coded_block_flag_ctx_inc<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, block: CbfBlock) -> usize {
     let a = neighbouring_cbf(c, block, -1, 0);
     let b = neighbouring_cbf(c, block, 0, -1);
     usize::from(a) + 2 * usize::from(b)
 }
 
-fn neighbouring_cbf(c: &MbContext, block: CbfBlock, dx: i32, dy: i32) -> bool {
+fn neighbouring_cbf<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, block: CbfBlock, dx: i32, dy: i32) -> bool {
     let neighbours = &c.state.neighbours;
     let found = match block {
         CbfBlock::LumaDc | CbfBlock::ChromaDc(_) => {

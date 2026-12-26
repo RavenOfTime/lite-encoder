@@ -10,6 +10,7 @@ use crate::media::Frame;
 use crate::Error;
 
 use super::poc::Poc;
+use super::slice::frame_height_mbs;
 
 /// How long pictures wait for their turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ pub fn output_delay(sps: &SeqParameterSet) -> OutputDelay {
             release_next: false,
         };
     };
-    let mbs = u64::from(sps.pic_width_in_mbs()) * u64::from(sps.pic_height_in_map_units());
+    let mbs = u64::from(sps.pic_width_in_mbs()) * u64::from(frame_height_mbs(sps));
     let depth = max_dpb_mbs
         .checked_div(mbs)
         .map_or(16, |depth| depth.min(16) as usize);
@@ -90,22 +91,32 @@ fn max_dpb_mbs(level_idc: u8) -> Option<u64> {
 }
 
 #[derive(Debug)]
-struct Held {
-    frame: Frame,
+struct Held<T> {
+    frame: T,
     poc: Poc,
 }
 
-/// Decoded pictures waiting for their turn to be shown.
-#[derive(Debug, Default)]
-pub struct OutputQueue {
-    held: Vec<Held>,
+/// Decoded pictures waiting for their turn to be shown. `T` is a picture with
+/// whatever goes with it.
+#[derive(Debug)]
+pub struct OutputQueue<T = Frame> {
+    held: Vec<Held<T>>,
     /// POC of the last picture released in the current sequence.
     last_released: Option<i64>,
 }
 
-impl OutputQueue {
+impl<T> Default for OutputQueue<T> {
+    fn default() -> Self {
+        Self {
+            held: Vec::new(),
+            last_released: None,
+        }
+    }
+}
+
+impl<T> OutputQueue<T> {
     /// Adds a picture and returns the ones that are now ready, in display order.
-    pub fn push(&mut self, frame: Frame, poc: Poc, delay: OutputDelay) -> Result<Vec<Frame>, Error> {
+    pub fn push(&mut self, frame: T, poc: Poc, delay: OutputDelay) -> Result<Vec<T>, Error> {
         let mut out = Vec::new();
         if poc.starts_sequence {
             self.release_all(&mut out);
@@ -132,7 +143,7 @@ impl OutputQueue {
     }
 
     /// Returns everything still waiting, in display order.
-    pub fn flush(&mut self) -> Vec<Frame> {
+    pub fn flush(&mut self) -> Vec<T> {
         let mut out = Vec::new();
         self.release_all(&mut out);
         out
@@ -146,11 +157,11 @@ impl OutputQueue {
             .map(|(index, _)| index)
     }
 
-    fn lowest(&self) -> Option<&Held> {
+    fn lowest(&self) -> Option<&Held<T>> {
         self.lowest_index().map(|index| &self.held[index])
     }
 
-    fn release_lowest(&mut self, out: &mut Vec<Frame>) -> Result<(), Error> {
+    fn release_lowest(&mut self, out: &mut Vec<T>) -> Result<(), Error> {
         let Some(index) = self.lowest_index() else {
             return Ok(());
         };
@@ -168,7 +179,7 @@ impl OutputQueue {
         Ok(())
     }
 
-    fn release_all(&mut self, out: &mut Vec<Frame>) {
+    fn release_all(&mut self, out: &mut Vec<T>) {
         while let Some(index) = self.lowest_index() {
             let held = self.held.remove(index);
             out.push(held.frame);
@@ -200,6 +211,8 @@ mod tests {
         Poc {
             decoding: output,
             output,
+            decoding_fields: [output; 2],
+            output_fields: [output; 2],
             starts_sequence,
         }
     }

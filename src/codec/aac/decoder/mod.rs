@@ -9,14 +9,14 @@
 //! config element with an unusual layout gives its channels in the order it
 //! lists them.
 
-mod bits;
-mod config;
-mod filterbank;
-mod huffman;
-mod huffman_tables;
-mod ics;
-mod spectrum;
-mod tables;
+pub(super) mod bits;
+pub(super) mod config;
+pub(super) mod filterbank;
+pub(super) mod huffman;
+pub(super) mod huffman_tables;
+pub(super) mod ics;
+pub(super) mod spectrum;
+pub(super) mod tables;
 
 use bits::BitReader;
 use config::{read_program_config, DecoderConfig, ElementKind};

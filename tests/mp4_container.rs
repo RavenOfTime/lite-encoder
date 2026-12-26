@@ -516,25 +516,25 @@ fn a_sample_may_end_exactly_at_the_limit_of_an_mdat() {
 
 #[test]
 fn durations_over_32_bits_use_version_1_boxes() {
-    // Four pictures 25 days apart make 99 days, more than 2^32 ms. The sound
-    // starts with the third, after an empty edit that is as long.
-    let step = 1u64 << 31;
+    // 130 pictures nine hours apart make more than 2^32 ms. The sound starts
+    // with the last but one, after an empty edit that is as long.
+    let step = 1u64 << 25;
     let data = Bytes::from_static(&[1, 2, 3]);
-    let mut packets: Vec<Packet> = (0..4)
+    let mut packets: Vec<Packet> = (0..130)
         .map(|i| packet(1, i * step, i == 0, data.clone()))
         .collect();
-    packets.push(packet(2, 2 * step + 5, true, data.clone()));
+    packets.push(packet(2, 128 * step + 5, true, data.clone()));
     let file = write_plain(&[h264_track(1), aac_track(2)], &packets);
 
     let mvhd = find_all(&file, b"mvhd")[0];
-    assert_eq!((mvhd[0], u64_at(mvhd, 24)), (1, 4 * step));
+    assert_eq!((mvhd[0], u64_at(mvhd, 24)), (1, 130 * step));
     let tkhd = find_all(&file, b"tkhd");
-    assert_eq!((tkhd[0][0], u64_at(tkhd[0], 28)), (1, 4 * step));
+    assert_eq!((tkhd[0][0], u64_at(tkhd[0], 28)), (1, 130 * step));
     let mdhd = find_all(&file, b"mdhd");
-    assert_eq!((mdhd[0][0], u64_at(mdhd[0], 24)), (1, 4 * step));
+    assert_eq!((mdhd[0][0], u64_at(mdhd[0], 24)), (1, 130 * step * TICKS_PER_MS));
     assert_eq!(mdhd[1][0], 0, "one sound packet is short");
     let elst = find_all(&file, b"elst");
-    assert_eq!((elst[0][0], u64_at(elst[0], 8)), (1, 2 * step + 5));
+    assert_eq!((elst[0][0], u64_at(elst[0], 8)), (1, 128 * step + 5));
 
     let (_, copied) = read(&file);
     let times = |packets: &[Packet], id| -> Vec<Duration> {
@@ -568,6 +568,9 @@ fn fragments(file: &[u8]) -> Vec<Vec<(u32, u64)>> {
         .collect()
 }
 
+/// The video timescale is 120000.
+const TICKS_PER_MS: u64 = 120;
+
 /// Pictures numbered in the order they are shown, 40 ms each, and stored in
 /// this order. 0 and multiples of 8 are key frames.
 fn pictures(order: &[u64]) -> Vec<Packet> {
@@ -578,6 +581,40 @@ fn pictures(order: &[u64]) -> Vec<Packet> {
 }
 
 #[test]
+fn a_single_picture_lasts_some_time() {
+    let one = packet(1, 700, true, Bytes::from_static(&[1]));
+    let file = write_plain(&[h264_track(1)], &[one]);
+    let stts = find_all(&file, b"stts")[0];
+    assert_eq!([4, 8, 12].map(|at| u32_at(stts, at)), [1, 1, 40 * TICKS_PER_MS as u32]);
+    assert_eq!(u32_at(find_all(&file, b"mvhd")[0], 16), 40);
+}
+
+#[test]
+fn usual_frame_rates_are_stated_exactly() {
+    for (rate, per, ticks) in [
+        (24, 1, 5000),
+        (24_000, 1001, 5005),
+        (25, 1, 4800),
+        (30, 1, 4000),
+        (30_000, 1001, 4004),
+        (50, 1, 2400),
+        (60_000, 1001, 2002),
+        (120, 1, 1000),
+    ] {
+        let packets: Vec<Packet> = (0..500)
+            .map(|i| Packet {
+                pts: Duration::from_nanos(i * per * 1_000_000_000 / rate),
+                ..packet(1, 0, i == 0, Bytes::from_static(&[1]))
+            })
+            .collect();
+        let file = write_plain(&[h264_track(1)], &packets);
+        // One entry: 500 pictures that last as long.
+        let stts = find_all(&file, b"stts")[0];
+        assert_eq!([4, 8, 12].map(|at| u32_at(stts, at)), [1, 500, ticks], "{rate}/{per}");
+    }
+}
+
+#[test]
 fn a_fragment_starts_at_its_first_decode_time() {
     // Pictures 5 to 7 are stored after key frame 8 and shown before it, so
     // the second fragment's first decode time is that of picture 5.
@@ -585,7 +622,7 @@ fn a_fragment_starts_at_its_first_decode_time() {
     let file = write_fragments(&[h264_track(1)], &packets, FragmentOptions::default());
     assert_eq!(
         fragments(&file),
-        [vec![(1, 0)], vec![(1, 5 * 40)], vec![(1, 9 * 40)]]
+        [0, 5, 9].map(|first| vec![(1, first * 40 * TICKS_PER_MS)])
     );
     let (_, copied) = read(&file);
     let times: Vec<_> = copied.iter().map(|packet| (packet.pts, packet.keyframe)).collect();
@@ -603,13 +640,13 @@ fn every_fragment_holds_all_tracks_and_ends_a_playable_file() {
     assert!(keys >= 3);
     assert_eq!(found.len(), keys, "a fragment for every key frame");
 
-    // The picture's timescale is 1000 and the sound's is 48000. A fragment's
+    // The picture's timescale is 120000 and the sound's is 48000. A fragment's
     // sound starts where its picture does, give or take a few packets.
     for fragment in &found {
         let [(1, picture), (2, sound)] = fragment[..] else {
             panic!("tracks {fragment:?}");
         };
-        let apart = (picture as f64 / 1000.0 - sound as f64 / 48000.0).abs();
+        let apart = (picture as f64 / 120_000.0 - sound as f64 / 48000.0).abs();
         assert!(apart < 0.15, "picture and sound start {apart} s apart");
     }
 
@@ -644,14 +681,17 @@ fn fragments_are_as_long_as_the_options_say() {
         min_duration: Duration::from_millis(min),
         max_duration: Duration::from_millis(max),
     };
+    let video_starts = |file: &[u8]| -> Vec<u64> {
+        starts(file, 1).iter().map(|ticks| ticks / TICKS_PER_MS).collect()
+    };
     // A key frame every 320 ms.
     let in_order = pictures(&(0..40).collect::<Vec<_>>());
     let video = |options| write_fragments(&[h264_track(1)], &in_order, options);
-    assert_eq!(starts(&video(options(0, 5000)), 1), [0, 320, 640, 960, 1280]);
-    assert_eq!(starts(&video(options(320, 5000)), 1), [0, 320, 640, 960, 1280]);
-    assert_eq!(starts(&video(options(321, 5000)), 1), [0, 640, 1280]);
+    assert_eq!(video_starts(&video(options(0, 5000))), [0, 320, 640, 960, 1280]);
+    assert_eq!(video_starts(&video(options(320, 5000))), [0, 320, 640, 960, 1280]);
+    assert_eq!(video_starts(&video(options(321, 5000))), [0, 640, 1280]);
     // Too long to wait for the next key frame.
-    assert_eq!(starts(&video(options(0, 200)), 1), [0, 200, 320, 520, 640, 840, 960, 1160, 1280, 1480]);
+    assert_eq!(video_starts(&video(options(0, 200))), [0, 200, 320, 520, 640, 840, 960, 1160, 1280, 1480]);
 
     // Sound alone ends a fragment every 5 s: 235 packets of 1024 samples are
     // the first that make 5 s.
@@ -679,7 +719,7 @@ fn flush_ends_the_fragment() {
         mux.write_packet(&packet).unwrap();
     }
     mux.finalize().unwrap();
-    assert_eq!(fragments(&out), [vec![(1, 0)], vec![(1, 120)]]);
+    assert_eq!(fragments(&out), [vec![(1, 0)], vec![(1, 120 * TICKS_PER_MS)]]);
     assert_eq!(read(&out).1.len(), 5);
 }
 
@@ -700,7 +740,7 @@ fn mfra_points_to_every_key_frame() {
     let keys = of_track(&packets, tracks[0].id).into_iter().filter(|packet| packet.keyframe);
     for (i, key) in keys.enumerate() {
         let entry = &tfra[16 + 28 * i..][..28];
-        let time = (key.pts - start).as_millis() as u64;
+        let time = (key.pts - start).as_micros() as u64 * 3 / 25; // in ticks
         assert!(u64_at(entry, 0).abs_diff(time) <= 1, "entry {i}");
         assert_eq!(u64_at(entry, 8), moofs[i], "entry {i}");
         // The first sample of the first `trun` of the first `traf`.

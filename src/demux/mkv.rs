@@ -633,6 +633,7 @@ fn codec_from_matroska_id(codec_id: &str, bit_depth: Option<u64>) -> Option<Code
         "V_MPEGH/ISO/HEVC" => Codec::H265,
         "V_AV1" => Codec::Av1,
         "V_VP9" => Codec::Vp9,
+        "V_MJPEG" => Codec::Mjpeg,
         "V_VP8" => Codec::Vp8,
         "A_AAC" => Codec::Aac,
         "A_OPUS" => Codec::Opus,

@@ -83,7 +83,8 @@ fn fixture_round_trips_through_mp4_via_the_avcc_bitstream_filter() {
             .read_packet()
             .unwrap()
             .expect("round trip must not lose packets");
-        assert_eq!(pkt.pts, pts);
+        // To the nearest of 120000 ticks a second.
+        assert!(pkt.pts.abs_diff(pts).as_nanos() <= 4167, "{:?} for {pts:?}", pkt.pts);
         assert_eq!(pkt.keyframe, keyframe);
         assert_eq!(
             &pkt.data[..],

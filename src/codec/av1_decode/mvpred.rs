@@ -547,3 +547,198 @@ fn step(block4: usize, candidate4: usize, far: bool) -> usize {
     }
     length
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::inter::References;
+    use super::super::motion_field::MotionField;
+    use super::super::testing::{self, always, block_info};
+    use super::*;
+
+    /// 4x4 blocks of the frame in the tests, 176x144 samples.
+    const COLS: usize = 44;
+    const ROWS: usize = 36;
+
+    fn block_at(row: usize, col: usize, size: usize) -> Block {
+        let (w4, h4) = block_size4(size);
+        Block {
+            row,
+            col,
+            size,
+            w4,
+            h4,
+            avail_up: row > 0,
+            avail_left: col > 0,
+            ref_frame: [1, -1],
+            ..Block::default()
+        }
+    }
+
+    #[test]
+    fn near_vectors_come_first_and_heavy_ones_before_light_ones() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let mut header = testing::inter_header(&parts);
+        header.use_ref_frame_mvs = false;
+        // Quarters of a sample.
+        header.allow_high_precision_mv = false;
+        let (a, b, c) = ([8, 16], [-24, 32], [40, -48]);
+        testing::with_decoder(&parts.seq, &header, &[], |decoder| {
+            // Intra blocks above and to the left, which add nothing.
+            let intra = block_info(BLOCK_8X8, 0, [0; 2]);
+            decoder.frame.add_block(0, 0, (COLS, 8), intra);
+            decoder.frame.add_block(8, 0, (8, ROWS - 8), intra);
+            let mut add = |row, col, size, mv, y_mode| {
+                let block = BlockInfo { y_mode, ..block_info(size, 1, mv) };
+                decoder.frame.add_block(row, col, block_size4(size), block);
+            };
+            // Two blocks above, one to the left, one at the corner.
+            add(6, 8, BLOCK_8X8, a, NEWMV);
+            add(6, 10, BLOCK_8X8, b, NEARESTMV);
+            add(8, 4, BLOCK_16X16, b, NEARESTMV);
+            add(6, 6, BLOCK_8X8, c, NEARESTMV);
+            let stack = decoder.find_mv_stack(&block_at(8, 8, BLOCK_16X16));
+            let single = |mv: [i16; 2]| [mv.map(i32::from), [0; 2]];
+            assert_eq!(stack.count, 3);
+            assert_eq!(stack.mvs[..3], [single(b), single(a), single(c)]);
+            // Twice the length along the edge: 2 for each block above and 4
+            // for the left one, which the third column meets once more. The
+            // corner has 4. What touches the block has 640 more.
+            assert_eq!(stack.weights[..3], [640 + 4 + 8 + 8, 640 + 4, 4]);
+            // Both sides match, one with a new vector.
+            assert_eq!((stack.new_mv_ctx, stack.ref_mv_ctx, stack.zero_mv_ctx), (4, 5, 0));
+            assert_eq!([0, 1, 2].map(|i| stack.drl_ctx(i)), [0, 1, 0]);
+            // Nothing refers to the second frame, but what refers to the
+            // first one is searched for one more vector or two.
+            let other = Block { ref_frame: [2, -1], ..block_at(8, 8, BLOCK_16X16) };
+            let stack = decoder.find_mv_stack(&other);
+            assert_eq!(stack.count, 2);
+            assert_eq!(stack.mvs[..2], [single(a), single(b)]);
+            assert_eq!(stack.weights[..2], [2, 2]);
+            assert_eq!((stack.new_mv_ctx, stack.ref_mv_ctx), (0, 0));
+        });
+    }
+
+    #[test]
+    fn equal_weights_keep_their_order() {
+        let mut stack = MvStack::default();
+        let entry = |i: i32| [[i, 0], [0; 2]];
+        for (i, weight) in [4, 8, 4, 8, 2].into_iter().enumerate() {
+            stack.add(entry(i as i32), weight);
+        }
+        // The last three on their own, then all of them.
+        stack.sort(2, 5);
+        assert_eq!(stack.mvs[..5], [0, 1, 3, 2, 4].map(entry));
+        stack.sort(0, 5);
+        assert_eq!(stack.mvs[..5], [1, 3, 0, 2, 4].map(entry));
+        assert_eq!(stack.weights[..5], [8, 8, 4, 4, 2]);
+        // One that is there gets heavier. The stack takes eight.
+        stack.add(entry(4), 7);
+        assert_eq!((stack.count, stack.weights[4]), (5, 9));
+        (10..20).for_each(|i| stack.add(entry(i), 1));
+        assert_eq!((stack.count, stack.mvs[7]), (8, entry(12)));
+    }
+
+    #[test]
+    fn samples_of_the_motion_field_stay_in_the_block_of_64_samples() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let mut header = testing::inter_header(&parts);
+        header.use_ref_frame_mvs = true;
+        header.allow_high_precision_mv = true;
+        header.force_integer_mv = false;
+        let mv = [16, -3];
+        let mut refs = References::default();
+        refs.motion_field = MotionField::uniform(COLS / 2, ROWS / 2, mv);
+        testing::with_references(&parts.seq, &header, &refs, &[], |decoder| {
+            decoder.frame.add_block(0, 0, (COLS, ROWS), block_info(BLOCK_8X8, 0, [0; 2]));
+            let samples = |row, col, size| {
+                let stack = decoder.find_mv_stack(&block_at(row, col, size));
+                assert_eq!((stack.count, stack.mvs[0][0]), (1, mv.map(i32::from)));
+                assert_eq!(stack.zero_mv_ctx, 1);
+                // Each has a weight of 2.
+                assert_eq!(stack.weights[0] % 2, 0);
+                stack.weights[0] / 2
+            };
+            // One for every 8x8 block, and up to three beyond the block:
+            // below on the left, below on the right, and on the right.
+            assert_eq!(samples(8, 8, BLOCK_16X16), 4 + 3);
+            assert_eq!(samples(8, 12, BLOCK_16X16), 4 + 1);
+            assert_eq!(samples(12, 8, BLOCK_16X16), 4 + 1);
+            assert_eq!(samples(12, 12, BLOCK_16X16), 4);
+            assert_eq!(samples(8, 16, BLOCK_16X16), 4 + 2);
+            assert_eq!(samples(8, 8, BLOCK_8X8), 1 + 3);
+            // Blocks 4 samples wide or high have none beyond, and those of
+            // 64 samples only every second row and column.
+            assert_eq!(samples(8, 8, BLOCK_4X16), 2);
+            assert_eq!(samples(8, 8, BLOCK_16X4), 2);
+            assert_eq!(samples(0, 0, BLOCK_64X64), 16);
+            assert_eq!(samples(0, 0, BLOCK_16X64), 8);
+            // Below the last row of the frame, and right of the last column.
+            assert_eq!(samples(32, 8, BLOCK_16X16), 4 + 1);
+            assert_eq!(samples(8, 40, BLOCK_16X16), 4 + 1);
+        });
+        // Less than two whole samples from the global vector.
+        refs.motion_field = MotionField::uniform(COLS / 2, ROWS / 2, [15, -15]);
+        testing::with_references(&parts.seq, &header, &refs, &[], |decoder| {
+            decoder.frame.add_block(0, 0, (COLS, ROWS), block_info(BLOCK_8X8, 0, [0; 2]));
+            assert_eq!(decoder.find_mv_stack(&block_at(8, 8, BLOCK_8X8)).zero_mv_ctx, 0);
+        });
+    }
+
+    #[test]
+    fn vector_differences_of_every_joint_class_and_precision() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let mut header = testing::inter_header(&parts);
+        // Codes the same component twice: sign, class, whole samples,
+        // quarters and the last eighth.
+        let mut read = |precision: (bool, bool), joint: usize, code: [usize; 5]| {
+            (header.force_integer_mv, header.allow_high_precision_mv) = precision;
+            let [sign, class, whole, quarters, eighth] = code;
+            testing::with_decoder(&parts.seq, &header, &testing::MIDDLE, |decoder| {
+                let cdfs = &mut *decoder.cdfs;
+                always(&mut cdfs.mv_joint[0], joint);
+                for comp in 0..2 {
+                    always(&mut cdfs.mv_sign[0][comp], sign);
+                    always(&mut cdfs.mv_class[0][comp], class);
+                    always(&mut cdfs.mv_class0_bit[0][comp], whole & 1);
+                    for i in 0..10 {
+                        always(&mut cdfs.mv_bit[0][comp][i], whole >> i & 1);
+                    }
+                    // Class 0 has its own ones for each whole sample. The
+                    // others must not be looked at.
+                    let fr = &mut cdfs.mv_class0_fr[0][comp];
+                    always(&mut fr[whole & 1], if class == 0 { quarters } else { 3 - quarters });
+                    always(&mut fr[1 - (whole & 1)], 3 - quarters);
+                    let other = if class == 0 { 3 - quarters } else { quarters };
+                    always(&mut cdfs.mv_fr[0][comp], other);
+                    let (hp0, hp) = if class == 0 { (0, 1) } else { (1, 0) };
+                    always(&mut cdfs.mv_class0_hp[0][comp], eighth ^ hp0);
+                    always(&mut cdfs.mv_hp[0][comp], eighth ^ hp);
+                }
+                decoder.read_mv_difference(0)
+            })
+        };
+        const EIGHTHS: (bool, bool) = (false, true);
+        const QUARTERS: (bool, bool) = (false, false);
+        const WHOLE: (bool, bool) = (true, false);
+        // The joint names the components: none, the column, the row, both.
+        assert_eq!(read(EIGHTHS, 0, [0, 0, 1, 2, 0]), [0, 0]);
+        assert_eq!(read(EIGHTHS, 1, [0, 0, 1, 2, 0]), [0, 13]);
+        assert_eq!(read(EIGHTHS, 2, [1, 0, 1, 2, 0]), [-13, 0]);
+        assert_eq!(read(EIGHTHS, 3, [0, 0, 0, 0, 0]), [1, 1]);
+        // Class 0 takes 1 to 16 eighths, class n those above 8 << n.
+        for class in 0..11 {
+            let low = if class == 0 { 0 } else { 8 << class };
+            let last = if class == 0 { 1 } else { (1 << class) - 1 };
+            assert_eq!(read(EIGHTHS, 2, [0, class, 0, 0, 0]), [low + 1, 0], "class {class}");
+            assert_eq!(read(EIGHTHS, 1, [1, class, last, 3, 1]), [0, -(low.max(8) * 2)]);
+            // Without the eighth there are only even ones, and without a
+            // fraction whole samples.
+            assert_eq!(read(QUARTERS, 2, [0, class, 0, 0, 0]), [low + 2, 0]);
+            assert_eq!(read(QUARTERS, 2, [1, class, 0, 2, 0]), [-(low + 6), 0]);
+            assert_eq!(read(WHOLE, 2, [0, class, 0, 0, 0]), [low + 8, 0]);
+            assert_eq!(read(WHOLE, 2, [1, class, last, 0, 0]), [-(low.max(8) * 2), 0]);
+        }
+        // The lowest bit comes first.
+        assert_eq!(read(EIGHTHS, 2, [0, 5, 0b00110, 1, 1]), [256 + (6 << 3 | 1 << 1 | 1) + 1, 0]);
+    }
+}

@@ -1198,7 +1198,7 @@ fn ts_reader_reads_h265_fixture_with_pes_times() {
         );
         assert_eq!(
             pkt.pts,
-            Duration::from_millis(1480 + DISPLAY_POSITIONS[index] as u64 * 40),
+            Duration::from_millis(DISPLAY_POSITIONS[index] as u64 * 40),
             "packet {index} pts"
         );
         assert_eq!(
@@ -1677,7 +1677,7 @@ fn command_line_probe_prints_the_fixture_lines() {
         ),
         (
             "tests/fixtures/x265-hevc-352x288.ts",
-            "Input #0, mpegts, from 'tests/fixtures/x265-hevc-352x288.ts':\n  Duration: 00:00:02.440, streams: 1, packets: 25, size: 34.3 KiB\n    Stream #0:0(track 1): Video: hevc (Main, yuv420p), 352x288, 25 packets, 27.1 KiB, avg 9.84 fps\n",
+            "Input #0, mpegts, from 'tests/fixtures/x265-hevc-352x288.ts':\n  Duration: 00:00:00.960, streams: 1, packets: 25, size: 34.3 KiB\n    Stream #0:0(track 1): Video: hevc (Main, yuv420p), 352x288, 25 packets, 27.1 KiB, avg 25.00 fps\n",
         ),
         (
             "tests/fixtures/x265-hevc-aac-352x288.mp4",

@@ -167,7 +167,8 @@ impl<'a> BitReader<'a> {
 #[derive(Default)]
 pub struct BitWriter {
     bytes: Vec<u8>,
-    /// Bits not yet written out; only the low `pending` bits are meaningful.
+    /// Bits not yet in `bytes`; only the low `pending` bits are meaningful.
+    /// They move over 32 at a time, so `pending` stays below 32.
     acc: u64,
     pending: u32,
 }
@@ -175,6 +176,14 @@ pub struct BitWriter {
 impl BitWriter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A writer with room for `bytes` bytes before it has to grow.
+    pub fn with_capacity(bytes: usize) -> Self {
+        BitWriter {
+            bytes: Vec::with_capacity(bytes),
+            ..Self::default()
+        }
     }
 
     /// Bits written so far.
@@ -191,9 +200,10 @@ impl BitWriter {
         let mask = if count == 32 { u32::MAX } else { (1u32 << count) - 1 };
         self.acc = (self.acc << count) | u64::from(value & mask);
         self.pending += count;
-        while self.pending >= 8 {
-            self.pending -= 8;
-            self.bytes.push((self.acc >> self.pending) as u8);
+        if self.pending >= 32 {
+            self.pending -= 32;
+            let word = (self.acc >> self.pending) as u32;
+            self.bytes.extend_from_slice(&word.to_be_bytes());
         }
     }
 
@@ -215,25 +225,29 @@ impl BitWriter {
     /// `value` as a Rice code with parameter `param`.
     pub fn write_rice(&mut self, value: i32, param: u32) {
         let folded = ((value << 1) ^ (value >> 31)) as u32;
-        self.write_unary(folded >> param);
-        self.write(folded, param);
+        let zeros = folded >> param;
+        if zeros + param < 32 {
+            // The zeros, the 1 and the low part in one go.
+            let low = folded & ((1 << param) - 1);
+            self.write((1 << param) | low, zeros + 1 + param);
+        } else {
+            self.write_unary(zeros);
+            self.write(folded, param);
+        }
     }
 
     /// Pads with 0 bits to the next byte boundary.
     pub fn align(&mut self) {
-        if self.pending > 0 {
-            self.write(0, 8 - self.pending);
-        }
-    }
-
-    /// The whole bytes written so far.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.write(0, self.pending.wrapping_neg() % 8);
     }
 
     /// The bytes, after padding to a byte boundary.
     pub fn into_bytes(mut self) -> Vec<u8> {
         self.align();
+        while self.pending > 0 {
+            self.pending -= 8;
+            self.bytes.push((self.acc >> self.pending) as u8);
+        }
         self.bytes
     }
 }

@@ -22,6 +22,11 @@ pub enum Codec {
     Av1,
     Vp9,
     Vp8,
+    // Still pictures, and Motion JPEG.
+    Mjpeg,
+    Png,
+    Gif,
+    Bmp,
     // Ingest-side audio.
     Aac,
     /// G.711 mu-law.
@@ -59,7 +64,12 @@ impl Codec {
         matches!(
             self,
             Codec::H264 | Codec::H265 | Codec::Av1 | Codec::Vp9 | Codec::Vp8
-        )
+        ) || self.is_picture()
+    }
+
+    /// Whether each packet is a whole picture file, or a JPEG of a stream.
+    pub fn is_picture(self) -> bool {
+        matches!(self, Codec::Mjpeg | Codec::Png | Codec::Gif | Codec::Bmp)
     }
 
     /// Every codec this crate has a name for, in matrix order.
@@ -72,6 +82,10 @@ impl Codec {
         Codec::Av1,
         Codec::Vp9,
         Codec::Vp8,
+        Codec::Mjpeg,
+        Codec::Png,
+        Codec::Gif,
+        Codec::Bmp,
         Codec::Aac,
         Codec::Pcmu,
         Codec::Pcma,
@@ -97,6 +111,10 @@ impl Codec {
             Codec::Av1 => "av1",
             Codec::Vp9 => "vp9",
             Codec::Vp8 => "vp8",
+            Codec::Mjpeg => "mjpeg",
+            Codec::Png => "png",
+            Codec::Gif => "gif",
+            Codec::Bmp => "bmp",
             Codec::Aac => "aac",
             Codec::Pcmu => "pcm_mulaw",
             Codec::Pcma => "pcm_alaw",
@@ -143,6 +161,7 @@ impl Codec {
             Codec::Av1 => "V_AV1",
             Codec::Vp9 => "V_VP9",
             Codec::Vp8 => "V_VP8",
+            Codec::Mjpeg => "V_MJPEG",
             Codec::Aac => "A_AAC",
             Codec::Opus => "A_OPUS",
             Codec::Vorbis => "A_VORBIS",
@@ -154,6 +173,8 @@ impl Codec {
             Codec::Pcmu | Codec::Pcma => return None,
             // Read, but not written: see `demux::mkv`.
             Codec::Pcm(_) => return None,
+            // Only as files of their own.
+            Codec::Png | Codec::Gif | Codec::Bmp => return None,
         })
     }
 }
@@ -372,6 +393,21 @@ pub struct Frame {
     /// picture; non-zero means mid-grey was painted into holes (packet loss,
     /// incomplete slice coverage, etc.).
     pub concealed_macroblocks: u32,
+}
+
+/// A decoded picture with more than 8 bits a sample, in luma or in chroma.
+#[derive(Debug, Clone)]
+pub struct DeepFrame {
+    /// As in [`Frame`].
+    pub pts: Duration,
+    pub width: u32,
+    pub height: u32,
+    /// How many bits a sample of luma and of chroma has. Both are 8 or more,
+    /// and need not be the same.
+    pub bit_depths: [u8; 2],
+    /// Planar YUV 4:2:0: Y, U, V. The bits of a sample are the low ones.
+    pub planes: [Vec<u16>; 3],
+    pub strides: [usize; 3],
 }
 
 impl Frame {

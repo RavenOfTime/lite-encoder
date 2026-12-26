@@ -16,6 +16,7 @@ use super::restoration::SGR_PARAMS;
 use super::sequence::SequenceHeader;
 use super::symbol::SymbolDecoder;
 use super::tables::*;
+use super::transform::Residual;
 use super::warp::WarpSamples;
 use crate::Error;
 
@@ -76,7 +77,7 @@ pub struct Work {
     /// `Dequant`, rows of at most 32. All 0 between transform blocks.
     pub coeffs: Box<[i32; 1024]>,
     /// `Residual` of a transform block, in rows as wide as the block.
-    pub residual: Box<[i32; 4096]>,
+    pub residual: Residual,
     /// `MaxLumaW` and `MaxLumaH`.
     pub max_luma: (usize, usize),
     /// `AboveSegPredContext` and `LeftSegPredContext`.
@@ -103,7 +104,7 @@ impl Default for Work {
             tx_types: [[0; SB]; SB],
             levels: Box::new([0; LEVEL_STRIDE * LEVEL_STRIDE]),
             coeffs: Box::new([0; 1024]),
-            residual: Box::new([0; 4096]),
+            residual: Residual::default(),
             max_luma: (0, 0),
             above_seg_pred: Vec::new(),
             left_seg_pred: [0; SB],
@@ -920,6 +921,48 @@ mod tests {
         assert_eq!([1, 2, 3, 4].map(|d| neg_deinterleave(d, 2, 8)), [3, 1, 4, 0]);
         assert_eq!([1, 2, 3, 4].map(|d| neg_deinterleave(d, 5, 8)), [6, 4, 7, 3]);
         assert_eq!([5, 6, 7].map(|d| neg_deinterleave(d, 5, 8)), [2, 1, 0]);
+    }
+
+    #[test]
+    fn a_skipped_block_takes_the_segment_its_neighbours_predict() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let mut header = testing::inter_header(&parts);
+        header.segmentation.enabled = true;
+        header.segmentation.update_map = true;
+        header.segmentation.last_active_id = 7;
+        // The segments of the blocks at the corner, above and to the left.
+        let read = |[corner, above, left]: [u8; 3], [avail_up, avail_left]: [bool; 2]| {
+            testing::with_decoder(&parts.seq, &header, &testing::MIDDLE, |decoder| {
+                for (row, col, segment_id) in [(0, 0, corner), (0, 2, above), (2, 0, left)] {
+                    let block = BlockInfo {
+                        segment_id,
+                        ..testing::block_info(BLOCK_8X8, 1, [0; 2])
+                    };
+                    decoder.frame.add_block(row, col, (2, 2), block);
+                }
+                let mut b = Block {
+                    row: 2,
+                    col: 2,
+                    size: BLOCK_8X8,
+                    w4: 2,
+                    h4: 2,
+                    avail_up,
+                    avail_left,
+                    skip: true,
+                    ..Block::default()
+                };
+                decoder.read_segment_id(&mut b).unwrap();
+                b.segment_id
+            })
+        };
+        // The left one, unless there is no change from the corner to above.
+        assert_eq!(read([1, 2, 3], [true, true]), 3);
+        assert_eq!(read([2, 2, 3], [true, true]), 2);
+        assert_eq!(read([3, 2, 3], [true, true]), 3);
+        // The only one there is, or segment 0.
+        assert_eq!(read([3, 2, 3], [true, false]), 2);
+        assert_eq!(read([1, 1, 3], [false, true]), 3);
+        assert_eq!(read([1, 2, 3], [false, false]), 0);
     }
 
     #[test]

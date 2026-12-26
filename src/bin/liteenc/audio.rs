@@ -11,16 +11,18 @@ use std::time::Duration;
 use lite_encoder::audio::format::{self, ByteOrder, Dither, Quantizer, SampleFormat, SampleWriter};
 use lite_encoder::audio::{
     decoded_rate, frames_to_time, packet_frames, AudioBuffer, ChannelLayout, Mixer, Resampler,
-    SampleClock, Step, MAX_RATE, MIN_RATE,
+    SampleClock, Speaker, Step, MAX_RATE, MIN_RATE,
 };
+use lite_encoder::codec::aac::encoder::{AacEncoder, AacRate, AacSettings};
 use lite_encoder::codec::aac::AacDecoder;
 use lite_encoder::codec::flac::decoder::update_md5;
 use lite_encoder::codec::flac::encoder::BLOCK_SIZE;
 use lite_encoder::codec::flac::md5::Md5;
-use lite_encoder::codec::flac::{
-    crc, frame, metadata, FlacEncoder, FlacReader, PcmBlock, StreamInfo,
-};
+use lite_encoder::codec::flac::{metadata, FlacReader, FrameEncoder, StreamInfo};
 use lite_encoder::codec::mp3::{FrameHeader, Mp3Decoder};
+use lite_encoder::codec::opus::encoder::{
+    OpusComplexity, OpusEncoder, OpusFrame, OpusMode, OpusPacket, OpusSettings,
+};
 use lite_encoder::codec::opus::OpusDecoder;
 use lite_encoder::demux::{flac, Audible};
 use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
@@ -42,10 +44,13 @@ pub fn target_codec(
     container: Container,
     track: &Track,
 ) -> Result<Option<Codec>, Failure> {
-    // What a file that holds one kind of sound gets when nothing is named.
+    let container = args.packet_container(container);
+    // What sound becomes when nothing is named but it can't stay as it is.
     let usual = match container {
         Container::Wav => Some(Codec::Pcm(SampleFormat::S16)),
         Container::Flac => Some(Codec::Flac),
+        Container::Mp4 | Container::MpegTs | Container::Adts => Some(Codec::Aac),
+        Container::WebM => Some(Codec::Opus),
         _ => None,
     };
     let codec = match (args.audio, args.sound_change()) {
@@ -54,7 +59,8 @@ pub fn target_codec(
             Some(codec) => codec,
             None if registry::can_write(container, Codec::Flac) => {
                 return Err(Failure::usage(format!(
-                    "`{flag}` changes the sound, so it needs a codec for it: add -c:a flac"
+                    "`{flag}` changes the sound, so it needs a codec for it: add -c:a aac or \
+                     -c:a opus, or -c:a flac to lose nothing"
                 )));
             }
             None => {
@@ -70,8 +76,8 @@ pub fn target_codec(
         (None | Some(CodecSpec::Copy), _) => {
             if container == Container::WebM && track.codec == Codec::Aac {
                 return Err(Failure::unsupported(
-                    "WebM cannot hold aac audio; write to a .mkv file to keep the sound, \
-                     or add -an to leave it out",
+                    "WebM cannot hold aac audio; add -c:a opus to convert it, write to a .mkv \
+                     file to keep it, or add -an to leave it out",
                 ));
             }
             check_writable(container, track.codec)?;
@@ -87,6 +93,21 @@ pub fn target_codec(
         )));
     }
     check_writable(container, codec)?;
+    if args.sample_size.is_some() && codec != Codec::Flac {
+        return Err(Failure::usage("`-sample_fmt` is for FLAC: add -c:a flac"));
+    }
+    if let Some(flag) = args.sound_rate() {
+        let (takes_it, what) = match args.audio_quality {
+            Some(_) => (codec == Codec::Aac, "AAC"),
+            None => (matches!(codec, Codec::Aac | Codec::Opus), "AAC and Opus"),
+        };
+        if !takes_it {
+            return Err(Failure::usage(format!(
+                "`{flag}` is for {what}, and a {container} file gets {} here",
+                codec.name()
+            )));
+        }
+    }
     if let Some(rate) = args.sample_rate.filter(|rate| !(MIN_RATE..=MAX_RATE).contains(rate)) {
         return Err(Failure::unsupported(format!(
             "`-ar` takes {MIN_RATE} to {MAX_RATE} Hz, not {rate}"
@@ -94,6 +115,11 @@ pub fn target_codec(
     }
     if let Some(channels) = args.channels {
         layout_for(channels)?;
+    }
+    match codec {
+        Codec::Aac => AacPackets::check(args)?,
+        Codec::Opus => OpusPackets::check(args)?,
+        _ => {}
     }
     Ok(Some(codec))
 }
@@ -346,7 +372,9 @@ struct Encoded {
 
 /// The encoder for one sound track.
 pub enum SoundEncoder {
+    Aac(Box<AacPackets>),
     Flac(Box<FlacPackets>),
+    Opus(Box<OpusPackets>),
     Pcm {
         format: SampleFormat,
         layout: ChannelLayout,
@@ -357,6 +385,8 @@ pub enum SoundEncoder {
 impl SoundEncoder {
     /// The codecs [`SoundEncoder::new`] takes.
     pub const CODECS: &'static [Codec] = &[
+        Codec::Aac,
+        Codec::Opus,
         Codec::Flac,
         Codec::Pcm(SampleFormat::U8),
         Codec::Pcm(SampleFormat::S16),
@@ -372,17 +402,19 @@ impl SoundEncoder {
         codec: Codec,
         layout: ChannelLayout,
         rate: u32,
-        size: Option<SampleSize>,
+        args: &TranscodeArgs,
         source_bits: Option<u8>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Failure> {
         Ok(match codec {
+            Codec::Aac => SoundEncoder::Aac(Box::new(AacPackets::new(layout, rate, args)?)),
+            Codec::Opus => SoundEncoder::Opus(Box::new(OpusPackets::new(layout, args)?)),
             Codec::Pcm(format) => SoundEncoder::Pcm {
                 format,
                 layout,
                 writer: SampleWriter::new(format, ByteOrder::Little, Dither::None),
             },
             Codec::Flac => {
-                let bits = match (size, source_bits) {
+                let bits = match (args.sample_size, source_bits) {
                     (Some(SampleSize::S16), _) | (None, Some(..=16)) => 16,
                     (Some(SampleSize::S32), _) | (None, _) => 24,
                 };
@@ -396,7 +428,9 @@ impl SoundEncoder {
     /// after [`Self::finish`].
     fn setup_data(&self) -> Vec<u8> {
         match self {
+            SoundEncoder::Aac(encoder) => encoder.encoder.audio_specific_config(),
             SoundEncoder::Flac(encoder) => encoder.setup_data(),
+            SoundEncoder::Opus(encoder) => encoder.encoder.head().to_bytes(),
             SoundEncoder::Pcm { layout, .. } => layout.mask().to_le_bytes().to_vec(),
         }
     }
@@ -406,6 +440,8 @@ impl SoundEncoder {
     /// codecs have no such samples.
     fn trim(&self) -> Trim {
         match self {
+            SoundEncoder::Aac(encoder) => encoder.trim(),
+            SoundEncoder::Opus(encoder) => encoder.trim(),
             SoundEncoder::Flac(_) | SoundEncoder::Pcm { .. } => Trim::default(),
         }
     }
@@ -413,7 +449,9 @@ impl SoundEncoder {
     /// Take in interleaved samples, and append the packets they complete.
     fn encode(&mut self, samples: &[f32], packets: &mut Vec<Encoded>) -> Result<(), Error> {
         match self {
+            SoundEncoder::Aac(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Flac(encoder) => encoder.encode(samples, packets),
+            SoundEncoder::Opus(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Pcm {
                 layout, writer, ..
             } => {
@@ -433,25 +471,223 @@ impl SoundEncoder {
     /// Append the packets that are left.
     fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
         match self {
+            SoundEncoder::Aac(encoder) => encoder.finish(packets),
             SoundEncoder::Flac(encoder) => encoder.finish(packets),
+            SoundEncoder::Opus(encoder) => encoder.finish(packets),
             SoundEncoder::Pcm { .. } => Ok(()),
         }
     }
 
     fn codec(&self) -> Codec {
         match self {
+            SoundEncoder::Aac(_) => Codec::Aac,
             SoundEncoder::Flac(_) => Codec::Flac,
+            SoundEncoder::Opus(_) => Codec::Opus,
             SoundEncoder::Pcm { format, .. } => Codec::Pcm(*format),
+        }
+    }
+
+    fn layout(&self) -> ChannelLayout {
+        match self {
+            SoundEncoder::Aac(encoder) => encoder.layout,
+            SoundEncoder::Flac(encoder) => encoder.layout,
+            SoundEncoder::Opus(encoder) => encoder.layout,
+            SoundEncoder::Pcm { layout, .. } => *layout,
         }
     }
 }
 
-/// Makes FLAC frames one at a time.
-///
-/// The library's encoder gives a whole file at the end. So every frame here
-/// is made as a file of its own, and then gets its number in the stream.
+/// Makes AAC packets, and counts what a player has to leave out.
+pub struct AacPackets {
+    layout: ChannelLayout,
+    encoder: AacEncoder,
+    /// Samples per channel taken in, and in the packets.
+    given: u64,
+    made: u64,
+}
+
+impl AacPackets {
+    /// Samples per channel in a packet.
+    const BLOCK: u64 = 1024;
+    /// The sample rates AAC has.
+    const RATES: [u32; 13] = [
+        7_350, 8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 64_000,
+        88_200, 96_000,
+    ];
+
+    /// Refuse a sample rate or channel count that was asked for and that AAC
+    /// doesn't have.
+    fn check(args: &TranscodeArgs) -> Result<(), Failure> {
+        if let Some(rate) = args.sample_rate.filter(|rate| !Self::RATES.contains(rate)) {
+            return Err(Failure::unsupported(format!(
+                "AAC has no sample rate of {rate} Hz; the nearest above is {} Hz",
+                Self::rate_for(rate)
+            )));
+        }
+        if args.channels == Some(7) {
+            return Err(Failure::unsupported("AAC has no layout of 7 channels; use -ac 6 or 8"));
+        }
+        Ok(())
+    }
+
+    /// The sample rate for sound of `rate` Hz: the same if AAC has it, else
+    /// the next one above, which keeps all of the sound.
+    fn rate_for(rate: u32) -> u32 {
+        Self::RATES.into_iter().find(|&r| r >= rate).unwrap_or(96_000)
+    }
+
+    /// The speakers for sound of `layout`: the same if AAC has them, else the
+    /// smallest set that keeps all channels apart. With `exact`, as many
+    /// channels as `layout` has.
+    fn layout_for(layout: ChannelLayout, exact: bool) -> ChannelLayout {
+        match layout {
+            ChannelLayout::Quad if exact => ChannelLayout::Surround40,
+            ChannelLayout::Stereo21 if exact => ChannelLayout::Surround30,
+            ChannelLayout::Quad => ChannelLayout::Surround50,
+            ChannelLayout::Stereo21 | ChannelLayout::Surround51Side => ChannelLayout::Surround51,
+            ChannelLayout::Surround61 => ChannelLayout::Surround71,
+            same => same,
+        }
+    }
+
+    /// Bits per second when none are asked for: 64 kb/s for every channel but
+    /// the low-frequency one, and less for sound of few samples per second.
+    fn usual_rate(layout: ChannelLayout, rate: u32) -> u32 {
+        full_channels(layout) * (rate + rate / 2).min(64_000)
+    }
+
+    fn new(layout: ChannelLayout, rate: u32, args: &TranscodeArgs) -> Result<Self, Failure> {
+        let settings = AacSettings {
+            sample_rate: rate,
+            channels: layout.channels() as u16,
+            rate: match (args.audio_bitrate, args.audio_quality) {
+                (_, Some(quality)) => AacRate::Quality(quality),
+                (Some(bits), _) => AacRate::Constant(bits),
+                _ => AacRate::Constant(Self::usual_rate(layout, rate)),
+            },
+            bandwidth: None,
+        };
+        let encoder = AacEncoder::new(settings).map_err(|error| match error {
+            Error::Spec(reason) | Error::Encode(reason) => Failure::unsupported(reason),
+            other => other.into(),
+        })?;
+        Ok(AacPackets {
+            layout,
+            encoder,
+            given: 0,
+            made: 0,
+        })
+    }
+
+    fn trim(&self) -> Trim {
+        let start = self.encoder.delay();
+        let end = self.made.saturating_sub(u64::from(start) + self.given);
+        Trim {
+            start,
+            end: end as u32,
+        }
+    }
+
+    fn encode(&mut self, samples: &[f32], packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        self.given += (samples.len() / self.layout.channels()) as u64;
+        let blocks = self.encoder.encode(samples)?;
+        self.add(blocks, packets);
+        Ok(())
+    }
+
+    fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        let blocks = self.encoder.finish()?;
+        self.add(blocks, packets);
+        Ok(())
+    }
+
+    fn add(&mut self, blocks: Vec<Vec<u8>>, packets: &mut Vec<Encoded>) {
+        self.made += blocks.len() as u64 * Self::BLOCK;
+        packets.extend(blocks.into_iter().map(|data| Encoded {
+            data,
+            samples: Self::BLOCK,
+        }));
+    }
+}
+
+/// The channels of `layout` without the low-frequency one, which needs hardly
+/// any bits.
+fn full_channels(layout: ChannelLayout) -> u32 {
+    layout.speakers().iter().filter(|&&s| s != Speaker::LowFrequency).count() as u32
+}
+
+/// Makes Opus packets, which are always at [`OPUS_RATE`].
+pub struct OpusPackets {
+    layout: ChannelLayout,
+    encoder: OpusEncoder,
+}
+
+impl OpusPackets {
+    /// Refuse a sample rate that was asked for and that Opus doesn't have.
+    fn check(args: &TranscodeArgs) -> Result<(), Failure> {
+        match args.sample_rate.filter(|&rate| rate != OPUS_RATE) {
+            Some(rate) => Err(Failure::unsupported(format!(
+                "Opus is always at {OPUS_RATE} Hz; leave out `-ar {rate}`"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The speakers for sound of `layout`, chosen as for [AAC](AacPackets::layout_for).
+    fn layout_for(layout: ChannelLayout, exact: bool) -> ChannelLayout {
+        match layout {
+            ChannelLayout::Surround40 if exact => ChannelLayout::Quad,
+            ChannelLayout::Stereo21 if exact => ChannelLayout::Surround30,
+            ChannelLayout::Surround40 => ChannelLayout::Surround61,
+            ChannelLayout::Stereo21 | ChannelLayout::Surround51Side => ChannelLayout::Surround51,
+            same => same,
+        }
+    }
+
+    fn new(layout: ChannelLayout, args: &TranscodeArgs) -> Result<Self, Failure> {
+        let settings = OpusSettings {
+            channels: layout.channels() as u8,
+            bitrate: args.audio_bitrate.unwrap_or(64_000 * full_channels(layout)),
+            mode: OpusMode::Variable,
+            frame: OpusFrame::Ms20,
+            complexity: OpusComplexity::Normal,
+        };
+        let encoder = OpusEncoder::new(settings).map_err(|error| match error {
+            Error::Spec(reason) | Error::Encode(reason) => Failure::unsupported(reason),
+            other => other.into(),
+        })?;
+        Ok(OpusPackets { layout, encoder })
+    }
+
+    fn trim(&self) -> Trim {
+        Trim {
+            start: self.encoder.head().pre_skip.into(),
+            end: self.encoder.padding() as u32,
+        }
+    }
+
+    fn encode(&mut self, samples: &[f32], packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        add_opus(self.encoder.encode(samples)?, packets);
+        Ok(())
+    }
+
+    fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        add_opus(self.encoder.finish()?, packets);
+        Ok(())
+    }
+}
+
+fn add_opus(made: Vec<OpusPacket>, packets: &mut Vec<Encoded>) {
+    packets.extend(made.into_iter().map(|packet| Encoded {
+        data: packet.data,
+        samples: packet.samples.into(),
+    }));
+}
+
+/// Makes FLAC frames one at a time, and the stream's facts at the end.
 pub struct FlacPackets {
     layout: ChannelLayout,
+    encoder: FrameEncoder,
     quantizer: Quantizer,
     /// Interleaved samples that don't fill a block yet.
     pending: Vec<i32>,
@@ -465,6 +701,7 @@ impl FlacPackets {
     fn new(layout: ChannelLayout, rate: u32, bits: u8) -> Result<Self, Error> {
         Ok(FlacPackets {
             layout,
+            encoder: FrameEncoder::new(layout.channels() as u16, rate, bits)?,
             quantizer: Quantizer::new(u32::from(bits), Dither::None)?,
             pending: Vec::new(),
             md5: Md5::new(),
@@ -490,62 +727,36 @@ impl FlacPackets {
     fn encode(&mut self, samples: &[f32], packets: &mut Vec<Encoded>) -> Result<(), Error> {
         self.pending.extend(samples.iter().map(|&sample| self.quantizer.quantize(sample)));
         let block = BLOCK_SIZE * self.layout.channels();
-        let mut done = 0;
-        while self.pending.len() - done >= block {
-            let samples = self.pending[done..done + block].to_vec();
+        let mut pending = std::mem::take(&mut self.pending);
+        let whole = pending.len() / block * block;
+        for samples in pending[..whole].chunks_exact(block) {
             packets.push(self.frame(samples)?);
-            done += block;
         }
-        self.pending.drain(..done);
+        pending.drain(..whole);
+        self.pending = pending;
         Ok(())
     }
 
     fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
         if !self.pending.is_empty() {
             let samples = std::mem::take(&mut self.pending);
-            packets.push(self.frame(samples)?);
+            packets.push(self.frame(&samples)?);
         }
         self.info.md5 = std::mem::take(&mut self.md5).finish();
         Ok(())
     }
 
-    fn frame(&mut self, samples: Vec<i32>) -> Result<Encoded, Error> {
+    fn frame(&mut self, samples: &[i32]) -> Result<Encoded, Error> {
         let info = &mut self.info;
-        update_md5(&mut self.md5, &samples, info.bits_per_sample);
-        let block = PcmBlock {
-            samples,
-            channels: u16::from(info.channels),
-            sample_rate: info.sample_rate,
-            bits_per_sample: info.bits_per_sample,
-        };
-        let mut encoder =
-            FlacEncoder::new(block.channels, block.sample_rate, block.bits_per_sample)?;
-        encoder.push(&block)?;
-        let file = encoder.finish()?;
-        let first = &file[metadata::read(&file)?.frames_start..];
-        let header = frame::parse_header(first)?;
-        let mut data = Vec::with_capacity(first.len() + 8);
-        frame::write_header(
-            self.frames,
-            header.block_size,
-            info.sample_rate,
-            header.channels,
-            info.bits_per_sample,
-            &mut data,
-        );
-        // All of the frame but its header and its checksum.
-        data.extend_from_slice(&first[header.len..first.len() - 2]);
-        data.extend_from_slice(&crc::crc16(&data).to_be_bytes());
-
+        update_md5(&mut self.md5, samples, info.bits_per_sample);
+        let data = self.encoder.encode(samples, self.frames)?;
         let size = data.len() as u32;
         info.min_frame_size = if self.frames == 0 { size } else { info.min_frame_size.min(size) };
         info.max_frame_size = info.max_frame_size.max(size);
-        info.total_samples += u64::from(header.block_size);
+        let samples = (samples.len() / usize::from(info.channels)) as u64;
+        info.total_samples += samples;
         self.frames += 1;
-        Ok(Encoded {
-            data,
-            samples: u64::from(header.block_size),
-        })
+        Ok(Encoded { data, samples })
     }
 }
 
@@ -553,6 +764,9 @@ impl FlacPackets {
 
 /// From the source's channels and rate to the output's.
 struct Chain {
+    /// The filters of `-af`.
+    filters: Option<Mixer>,
+    filtered: Vec<f32>,
     /// Fewer channels are mixed before the rate is changed, and more after:
     /// less work, and the same sound.
     before: Option<Mixer>,
@@ -569,6 +783,8 @@ impl Chain {
         let channels = to.layout.channels().min(from.layout.channels()) as u16;
         let (before, after) = if fewer { (mixer, None) } else { (None, mixer) };
         Ok(Chain {
+            filters: None,
+            filtered: Vec::new(),
             before,
             resampler: (from.rate != to.rate)
                 .then(|| Resampler::new(channels, from.rate, to.rate))
@@ -582,6 +798,11 @@ impl Chain {
     /// Convert interleaved samples and append what is ready to `output`.
     fn process(&mut self, samples: &[f32], output: &mut Vec<f32>) -> Result<(), Error> {
         let mut samples = samples;
+        if let Some(mixer) = &self.filters {
+            self.filtered.clear();
+            mixer.process(samples, &mut self.filtered)?;
+            samples = &self.filtered;
+        }
         if let Some(mixer) = &self.before {
             self.mixed.clear();
             mixer.process(samples, &mut self.mixed)?;
@@ -680,13 +901,39 @@ impl SoundStage {
         codec: Codec,
         args: &TranscodeArgs,
     ) -> Result<Self, Failure> {
-        let target = SourceFormat {
+        let filters = match &args.sound_filters {
+            Some(filters) => filters.mixer(source.layout).map_err(|reason| {
+                Failure::usage(format!("`-af`: {reason}"))
+            })?,
+            None => None,
+        };
+        let (filters, layout) = match filters {
+            Some((mixer, layout)) => (Some(mixer), layout),
+            None => (None, source.layout),
+        };
+        let filtered = SourceFormat { layout, ..source };
+        let mut target = SourceFormat {
             layout: match args.channels {
-                Some(n) if usize::from(n) != source.layout.channels() => layout_for(n)?,
-                _ => source.layout,
+                Some(n) if usize::from(n) != layout.channels() => layout_for(n)?,
+                _ => layout,
             },
             rate: args.sample_rate.unwrap_or(source.rate),
         };
+        match codec {
+            Codec::Aac => {
+                target = SourceFormat {
+                    layout: AacPackets::layout_for(target.layout, args.channels.is_some()),
+                    rate: AacPackets::rate_for(target.rate),
+                };
+            }
+            Codec::Opus => {
+                target = SourceFormat {
+                    layout: OpusPackets::layout_for(target.layout, args.channels.is_some()),
+                    rate: OPUS_RATE,
+                };
+            }
+            _ => {}
+        }
         let decoder = SoundDecoder::new(track)?;
         let bits = decoder.bits();
         Ok(SoundStage {
@@ -697,8 +944,8 @@ impl SoundStage {
             clock: None,
             heard: 0..u64::MAX,
             usual: 0,
-            chain: Chain::new(source, target)?,
-            encoder: SoundEncoder::new(codec, target.layout, target.rate, args.sample_size, bits)?,
+            chain: Chain { filters, ..Chain::new(filtered, target)? },
+            encoder: SoundEncoder::new(codec, target.layout, target.rate, args, bits)?,
             ready: Vec::new(),
             output_rate: target.rate,
             start: None,
@@ -715,11 +962,7 @@ impl SoundStage {
             codec: encoder.codec(),
             kind: TrackKind::Audio {
                 sample_rate: self.output_rate,
-                channels: match encoder {
-                    SoundEncoder::Flac(encoder) => encoder.layout,
-                    SoundEncoder::Pcm { layout, .. } => *layout,
-                }
-                .channels() as u8,
+                channels: encoder.layout().channels() as u8,
             },
             extra_data: encoder.setup_data(),
         }
@@ -734,6 +977,13 @@ impl SoundStage {
     /// How long [`Self::delay`] is.
     pub fn delay_time(&self) -> Duration {
         frames_to_time(u64::from(self.delay()), self.output_rate)
+    }
+
+    /// Say that the packets will come with times later by `room` than they have
+    /// in the input. Call it before the first one.
+    pub fn move_back(&mut self, room: Duration) {
+        self.audible.from += room;
+        self.audible.to = self.audible.to.map(|to| to + room);
     }
 
     /// Convert the track's next packet.
@@ -937,10 +1187,95 @@ mod tests {
         assert_eq!(count, samples.len());
     }
 
+    /// What `liteenc -i in.wav OPTIONS out.m4a` asks for.
+    fn args(options: &[&str]) -> TranscodeArgs {
+        let line = [&["-i", "in.wav"], options, &["out.m4a"]].concat();
+        let line: Vec<String> = line.into_iter().map(String::from).collect();
+        match parse(&line) {
+            Ok(Command::Transcode(args)) => args,
+            other => panic!("{options:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn aac_gets_a_rate_and_speakers_that_it_has() {
+        for (rate, expected) in [
+            (1_000, 7_350),
+            (8_000, 8_000),
+            (37_800, 44_100),
+            (44_100, 44_100),
+            (50_000, 64_000),
+            (192_000, 96_000),
+        ] {
+            assert_eq!(AacPackets::rate_for(rate), expected);
+        }
+        for layout in ChannelLayout::ALL {
+            for exact in [false, true] {
+                let made = AacPackets::layout_for(layout, exact);
+                assert!(made.channels() >= layout.channels());
+                let missing = [ChannelLayout::Quad, ChannelLayout::Stereo21];
+                assert!(!missing.contains(&made) && made != ChannelLayout::Surround51Side);
+                let encoder = AacPackets::new(made, 48_000, &args(&[]));
+                assert!(encoder.is_ok(), "{layout:?} as {made:?}");
+                if exact && layout != ChannelLayout::Surround61 {
+                    assert_eq!(made.channels(), layout.channels());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opus_gets_speakers_that_it_has() {
+        for layout in ChannelLayout::ALL {
+            for exact in [false, true] {
+                let made = OpusPackets::layout_for(layout, exact);
+                // A file only says how many channels there are.
+                assert_eq!(ChannelLayout::for_channels(made.channels() as u16), Some(made), "{layout:?}");
+                assert!(made.channels() >= layout.channels());
+                assert!(!exact || made.channels() == layout.channels());
+                assert!(OpusPackets::new(made, &args(&[])).is_ok(), "{layout:?} as {made:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn aac_has_a_usual_bit_rate_for_every_format() {
+        for (layout, rate, expected) in [
+            (ChannelLayout::Mono, 48_000, 64_000),
+            (ChannelLayout::Stereo, 44_100, 128_000),
+            (ChannelLayout::Surround51, 48_000, 320_000),
+            (ChannelLayout::Stereo, 32_000, 96_000),
+            (ChannelLayout::Mono, 8_000, 12_000),
+        ] {
+            assert_eq!(AacPackets::usual_rate(layout, rate), expected);
+        }
+        for rate in AacPackets::RATES {
+            assert!(AacPackets::new(ChannelLayout::Surround71, rate, &args(&[])).is_ok());
+        }
+    }
+
+    #[test]
+    fn aac_says_what_is_not_heard() {
+        for samples in [0, 1, 1023, 1024, 1025, 5000] {
+            let mut encoder = AacPackets::new(ChannelLayout::Stereo, 48_000, &args(&[])).unwrap();
+            assert_eq!(encoder.trim(), Trim { start: 1024, end: 0 });
+            let mut packets = Vec::new();
+            for part in vec![0.1; 2 * samples].chunks(2 * 700) {
+                encoder.encode(part, &mut packets).unwrap();
+            }
+            encoder.finish(&mut packets).unwrap();
+            let made: u64 = packets.iter().map(|packet| packet.samples).sum();
+            let trim = encoder.trim();
+            assert_eq!(made, 1024 + samples as u64 + u64::from(trim.end));
+            assert!(trim.end < 1024);
+        }
+    }
+
     #[test]
     fn flac_takes_no_more_bits_than_the_source_has() {
-        let bits = |size, source_bits| {
-            match SoundEncoder::new(Codec::Flac, ChannelLayout::Mono, 8_000, size, source_bits) {
+        let bits = |size: Option<&str>, source_bits| {
+            let args = args(&size.map_or(vec![], |size| vec!["-c:a", "flac", "-sample_fmt", size]));
+            match SoundEncoder::new(Codec::Flac, ChannelLayout::Mono, 8_000, &args, source_bits) {
                 Ok(SoundEncoder::Flac(encoder)) => encoder.info.bits_per_sample,
                 _ => panic!("no FLAC encoder"),
             }
@@ -951,8 +1286,8 @@ mod tests {
         assert_eq!(bits(None, Some(32)), 24);
         // Sound from a lossy codec has no size.
         assert_eq!(bits(None, None), 24);
-        assert_eq!(bits(Some(SampleSize::S16), None), 16);
-        assert_eq!(bits(Some(SampleSize::S32), Some(16)), 24);
+        assert_eq!(bits(Some("s16"), None), 16);
+        assert_eq!(bits(Some("s32"), Some(16)), 24);
     }
 
     /// A stage from 16-bit mono at 1 kHz to the same, whose packets are heard

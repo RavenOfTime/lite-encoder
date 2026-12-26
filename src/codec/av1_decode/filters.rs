@@ -11,6 +11,7 @@
 //! compiler turns into vectors of eight columns.
 
 use super::inter::{Source, BIAS, MAX_BLOCK};
+use super::lanes::lines_mut;
 
 /// Rows of a strip with the seven more that a filter looks at.
 const STRIP_ROWS: usize = MAX_BLOCK + 7;
@@ -182,17 +183,6 @@ fn lines<const N: usize>(mut data: &[u16], stride: usize) -> impl Iterator<Item 
     })
 }
 
-/// The first eight samples of each row, to be written.
-#[inline(always)]
-fn lines_mut(mut data: &mut [u16], stride: usize) -> impl Iterator<Item = &mut [u16; 8]> {
-    std::iter::from_fn(move || {
-        let all = std::mem::take(&mut data);
-        let (line, rest) = all.split_at_mut(stride.min(all.len()));
-        data = rest;
-        line.first_chunk_mut()
-    })
-}
-
 /// The block inter prediction process from a reference of the same size:
 /// `w` by `h` samples from the position `start` in sixteenths of a sample.
 /// Whole blocks are 2, 4 or a multiple of 8 samples wide.
@@ -359,20 +349,24 @@ impl<const PREP: bool> Strip<'_, PREP> {
 
 /// `N` rows, or `N` places in a row, weighted. With 8 bit samples a sum fits
 /// in 16 bits: no filter's coefficients of one sign add up to more than 92.
+///
+/// The loops count on purpose: with iterators the code gets a quarter
+/// longer.
+#[allow(clippy::needless_range_loop)]
 #[inline(always)]
 fn weigh<const N: usize>(at: impl Fn(usize, usize) -> i16, taps: &[i16; N], add: i16) -> Row {
     // In two halves: with eight rows of eight columns in one loop the
     // compiler would make its vectors along the rows.
     let mut sum = [add; 8];
     let mut more = [0; 8];
-    for (k, tap) in taps.iter().enumerate().take(N / 2) {
-        for (i, sum) in sum.iter_mut().enumerate() {
-            *sum += at(k, i) * tap;
+    for k in 0..N / 2 {
+        for i in 0..8 {
+            sum[i] += at(k, i) * taps[k];
         }
     }
-    for (k, tap) in taps.iter().enumerate().skip(N / 2) {
-        for (i, more) in more.iter_mut().enumerate() {
-            *more += at(k, i) * tap;
+    for k in N / 2..N {
+        for i in 0..8 {
+            more[i] += at(k, i) * taps[k];
         }
     }
     for i in 0..8 {
@@ -578,6 +572,121 @@ pub fn predict_scaled<const PREP: bool>(
         for (c, value) in out[..w].iter_mut().enumerate() {
             let samples = std::array::from_fn(|k| i32::from(rows[k][c]));
             *value = rounding.close((sum_of(samples, taps) + add) >> shift);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::frame::Plane;
+    use super::super::inter_tables::SUBPEL_FILTERS;
+    use super::*;
+
+    /// The block inter prediction process (7.11.3.4) as it is printed, with
+    /// the rounding variables of 7.11.3.2. The positions are in 1024ths of a
+    /// sample.
+    fn direct(
+        (bit_depth, is_compound): (u8, bool),
+        plane: &Plane,
+        (start_x, start_y): (i32, i32),
+        (step_x, step_y): (i32, i32),
+        kinds: [usize; 2],
+        (w, h): (usize, usize),
+    ) -> Vec<i32> {
+        let (first, second) = match (bit_depth, is_compound) {
+            (12, false) => (5, 9),
+            (12, true) => (5, 7),
+            (_, false) => (3, 11),
+            (_, true) => (3, 7),
+        };
+        let round = |v: i32, shift: u32| (v + (1 << (shift - 1))) >> shift;
+        // The table has halved coefficients.
+        let taps = |kind: usize, at: i32| {
+            SUBPEL_FILTERS[kind][(at >> 6 & 15) as usize].map(|c| 2 * i32::from(c))
+        };
+        let sample = |x: i32, y: i32| {
+            let x = x.clamp(0, plane.width as i32 - 1) as usize;
+            let y = y.clamp(0, plane.height as i32 - 1) as usize;
+            i32::from(plane.row(y)[x])
+        };
+        let mut out = Vec::new();
+        for r in 0..h as i32 {
+            let y = (start_y & 1023) + step_y * r;
+            for c in 0..w as i32 {
+                let x = start_x + step_x * c;
+                let filter = taps(kinds[1], x);
+                let row = |t: i32| {
+                    let y = (start_y >> 10) + (y >> 10) + t - 3;
+                    let sum = (0..8).map(|t| filter[t as usize] * sample((x >> 10) + t - 3, y));
+                    round(sum.sum(), first)
+                };
+                let filter = taps(kinds[0], y);
+                out.push(round((0..8).map(|t| filter[t as usize] * row(t)).sum(), second));
+            }
+        }
+        out
+    }
+
+    /// A picture of samples that are random, or for an odd `seed` only the
+    /// lowest and the highest, on which sums get largest.
+    fn noise(seed: u32, bit_depth: u8) -> Plane {
+        let mut plane = Plane::new(40, 24, (48, 24));
+        let mut state = seed;
+        let max = (1u32 << bit_depth) - 1;
+        for sample in &mut plane.data {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let random = state >> 16;
+            *sample = if seed & 1 == 0 { random & max } else { max * (random & 1) } as u16;
+        }
+        plane
+    }
+
+    /// Compares both kinds of prediction with the printed process.
+    fn check<const PREP: bool>(bit_depth: u8) {
+        let rounding = Rounding::<PREP> { bit_depth };
+        let max = (1 << bit_depth) - 1;
+        let bias = if bit_depth > 8 { BIAS } else { 0 };
+        let mut buffers = Buffers::default();
+        // Starts inside and outside the picture, with and without a fraction
+        // on either side, in 16ths.
+        let starts = [(48, 64), (53, 64), (48, 75), (-93, 71), (600, 377), (5, -200), (137, 129)];
+        for (i, start) in starts.into_iter().enumerate() {
+            let plane = noise(i as u32 + 4, bit_depth);
+            for (j, size) in [(4, 4), (8, 8), (16, 8), (2, 2), (8, 16)].into_iter().enumerate() {
+                let kinds = [(i + j) % 6, (i + 2 * j + 1) % 6];
+                let filters = kinds.map(|kind| &SUBPEL_FILTERS[kind]);
+                let source = Source { plane: &plane, sub: (0, 0) };
+                for step in [(1024, 1024), (2048, 1500), (700, 512)] {
+                    // The fraction below a 16th only matters with a scale.
+                    let at = (start.0 * 64, start.1 * 64);
+                    let at = if step.0 == 1024 { at } else { (at.0 + 33, at.1 + 60) };
+                    let mut out = vec![0; size.0 * size.1];
+                    if step.0 == 1024 {
+                        predict_unscaled(
+                            rounding, source, start, filters, size, &mut out, size.0, &mut buffers,
+                        );
+                    } else {
+                        predict_scaled(
+                            rounding, source, at, step, filters, size, &mut out, size.0,
+                            &mut buffers,
+                        );
+                    }
+                    let expected: Vec<u16> =
+                        direct((bit_depth, PREP), &plane, at, step, kinds, size)
+                            .into_iter()
+                            .map(|v| if PREP { v - bias } else { v.clamp(0, max) } as u16)
+                            .collect();
+                    assert_eq!(out, expected, "{bit_depth} bits, {start:?} {size:?} {step:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predictions_round_as_printed_at_every_bit_depth() {
+        for bit_depth in [8, 10, 12] {
+            check::<false>(bit_depth);
+            check::<true>(bit_depth);
         }
     }
 }

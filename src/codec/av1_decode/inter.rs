@@ -542,3 +542,132 @@ fn obmc_mask(length: usize) -> &'static [u8] {
         _ => &OBMC_MASK_32,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::{self, block_info};
+    use super::*;
+
+    #[test]
+    fn short_sides_have_filters_of_their_own() {
+        const REGULAR: usize = EIGHTTAP as usize;
+        const SMOOTH: usize = 1;
+        const SHARP: usize = EIGHTTAP_SHARP as usize;
+        let numbers = |kinds: [usize; 2], size: (usize, usize)| {
+            filters_of(kinds.map(|kind| kind as u8), size)
+                .map(|filter| SUBPEL_FILTERS.iter().position(|other| other == filter).unwrap())
+        };
+        // The first filter goes down the columns, so the height counts for
+        // it, and the width for the second one.
+        assert_eq!(numbers([SMOOTH, SHARP], (8, 8)), [1, 2]);
+        assert_eq!(numbers([SMOOTH, SHARP], (4, 8)), [1, 4]);
+        assert_eq!(numbers([SMOOTH, SHARP], (8, 4)), [5, 2]);
+        assert_eq!(numbers([SHARP, SMOOTH], (2, 2)), [4, 5]);
+        assert_eq!(numbers([REGULAR, REGULAR], (4, 128)), [0, 4]);
+        // Two taps are short enough for all.
+        assert_eq!(numbers([3, 3], (2, 64)), [3, 3]);
+    }
+
+    #[test]
+    fn positions_in_a_reference_of_another_size_keep_the_middle_of_samples() {
+        let (twice, half) = (2 << REF_SCALE_SHIFT, 1 << (REF_SCALE_SHIFT - 1));
+        let sample = 1024;
+        // The middle of sample 16, 16.5, is at 33 in a frame twice as large:
+        // half a sample after the middle of number 32. All starts are 32
+        // more, which rounds to the nearest 16th.
+        assert_eq!(scaled_position(16, 0, 0, twice), (32 * sample + 512 + 32, 2 * sample));
+        // And at 8.25 in one half as large, a quarter before that of 8.
+        assert_eq!(scaled_position(16, 0, 0, half), (8 * sample - 256 + 32, sample / 2));
+        // A vector of one sample, in eighths, goes two and half a sample.
+        // It is half as long in a plane with half the samples.
+        let start = |at, mv, sub, scale| scaled_position(at, mv, sub, scale).0 - 32;
+        assert_eq!(start(16, 8, 0, twice) - start(16, 0, 0, twice), 2 * sample);
+        assert_eq!(start(16, -8, 0, half) - start(16, 0, 0, half), -sample / 2);
+        assert_eq!(start(16, 8, 1, twice) - start(16, 0, 0, twice), sample);
+        assert_eq!(start(16, -1, 1, twice) - start(16, 0, 0, twice), -128);
+        // Left of the frame: -63.5 is at -31.75.
+        assert_eq!(start(0, -64 * 8, 0, half), -32 * sample - 256);
+        // A size that isn't a multiple: 1 / 3, rounded away from 0.
+        let third = (1 << REF_SCALE_SHIFT) / 3;
+        assert_eq!(scaled_position(3, 0, 0, third), (683 + 32, 341));
+        assert_eq!(start(0, -3 * 8, 0, third), -1365);
+    }
+
+    #[test]
+    fn scales_are_only_for_frames_of_another_size() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let size = parts.header.size;
+        let with = |upscaled_width: u32, height: u32| {
+            scale_of(&size, &FrameSize { upscaled_width, height, ..size })
+        };
+        let same = 1 << REF_SCALE_SHIFT;
+        assert_eq!(with(176, 144), None);
+        assert_eq!(with(352, 144), Some([2 * same, same]));
+        assert_eq!(with(176, 72), Some([same, same / 2]));
+        // 100 / 176 of 16384 is 9309.1.
+        assert_eq!(with(100, 144), Some([9309, same]));
+    }
+
+    #[test]
+    fn overlaps_take_as_many_neighbours_as_the_size_allows() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let header = testing::inter_header(&parts);
+        let mut refs = References::default();
+        let picture = Arc::new(testing::picture(&parts.seq, &header, 200));
+        refs.frames[LAST_FRAME] = Some(Reference { picture, scale: None });
+        // The samples along the first row and the first column of a block of
+        // 64x64 that was 100 everywhere, one for every 8.
+        let blend = |inter: &dyn Fn(usize) -> bool, size: usize, (up, left): (bool, bool)| {
+            testing::with_references(&parts.seq, &header, &refs, &[], |decoder| {
+                for i in 0..22 {
+                    let reference = i8::from(inter(i));
+                    let block = block_info(BLOCK_8X8, reference, [0; 2]);
+                    decoder.frame.add_block(14, 2 * i, (2, 2), block);
+                    decoder.frame.add_block(2 * i, 14, (2, 2), block);
+                }
+                let plane = &mut decoder.frame.planes[0];
+                plane.data.fill(100);
+                let (w4, h4) = block_size4(size);
+                let b = Block {
+                    row: 16,
+                    col: 16,
+                    size,
+                    w4,
+                    h4,
+                    avail_up: up,
+                    avail_left: left,
+                    ..Block::default()
+                };
+                let (w, h) = (w4 * 4, h4 * 4);
+                let at = Region { plane: 0, sub: (0, 0), x: 64, y: 64, w, h };
+                decoder.predict_overlaps(&b, at);
+                let plane = &decoder.frame.planes[0];
+                let row: Vec<u16> = plane.row(64)[64..136].iter().copied().step_by(8).collect();
+                let col: Vec<u16> = (64..136).step_by(8).map(|y| plane.row(y)[64]).collect();
+                (row, col)
+            })
+        };
+        // The first of 32 weights is 33: 33 * 100 and 31 * 200 make 148.
+        let all: &dyn Fn(usize) -> bool = &|_| true;
+        let (row, col) = blend(all, BLOCK_64X64, (true, false));
+        assert_eq!(row, [148, 148, 148, 148, 100, 100, 100, 100, 100]);
+        // Down the first column it fades out within 24 samples.
+        assert!(col[..4].is_sorted_by(|a, b| a > b));
+        assert_eq!(col[3..], [100; 6]);
+        // Intra blocks don't count, but take up their place.
+        let (row, _) = blend(&|i| i != 9 && i != 10, BLOCK_64X64, (true, false));
+        assert_eq!(row, [148, 100, 100, 148, 148, 148, 100, 100, 100]);
+        // From the left it is the same, with the rows.
+        let (row, col) = blend(all, BLOCK_64X64, (false, true));
+        assert_eq!(col, [148, 148, 148, 148, 100, 100, 100, 100, 100]);
+        assert!(row[..4].is_sorted_by(|a, b| a > b) && row[3..] == [100; 6]);
+        // One neighbour for 8 samples, two for 16 and three for 32.
+        for (size, count) in [(BLOCK_8X8, 1), (BLOCK_16X16, 2), (BLOCK_32X32, 3)] {
+            let (row, _) = blend(all, size, (true, false));
+            assert_eq!(row.iter().filter(|&&sample| sample != 100).count(), count);
+        }
+        // Where both sides meet, that from the left comes second.
+        let (row, _) = blend(all, BLOCK_64X64, (true, true));
+        assert_eq!(row[0], 173);
+    }
+}

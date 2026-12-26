@@ -8,12 +8,12 @@
 //! contexts can adapt on the small high-frequency coefficients before
 //! reaching the large low-frequency ones, which is where the coding gain is.
 //!
-//! # Scope
+//! # Field macroblocks
 //!
-//! Frame-coded 4:2:0 only. The field-coded significance tables are a second
-//! full set of context offsets and a second scan order; interlacing is
-//! rejected at the parameter-set stage, so they are absent rather than
-//! unreachable. See [`super`].
+//! The lines of a field are twice as far apart as those of a frame, so its
+//! blocks have more detail from line to line than along a line. Field
+//! macroblocks have a scan order of their own for that, which goes down
+//! faster, and contexts of their own for the significance map.
 
 use super::cabac::{ArithDecoder, ContextState};
 
@@ -30,6 +30,16 @@ pub const ZIGZAG_8X8: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// Field scan for a 4x4 block, spec table 8-13.
+pub const FIELD_SCAN_4X4: [usize; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
+/// Field scan for an 8x8 block, spec table 8-14.
+pub const FIELD_SCAN_8X8: [usize; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3, 18, 41, 49, 57, 26, 11, 4, 19, 34, 42,
+    50, 58, 27, 12, 5, 20, 35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37, 45, 53,
+    61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63,
 ];
 
 /// Spec `ctxBlockCat`, table 9-42: which kind of block is being decoded.
@@ -90,19 +100,24 @@ impl BlockCat {
         85 + 4 * self as usize
     }
 
-    /// Base `ctxIdx` for `significant_coeff_flag`, frame coded.
-    fn significant_base(self) -> usize {
-        match self {
-            BlockCat::Luma8x8 => 402,
-            _ => 105 + CAT_4X4_OFFSETS[self as usize],
+    /// Base `ctxIdx` for `significant_coeff_flag`, in a field or frame
+    /// macroblock.
+    fn significant_base(self, field: bool) -> usize {
+        match (self, field) {
+            (BlockCat::Luma8x8, false) => 402,
+            (BlockCat::Luma8x8, true) => 436,
+            (_, false) => 105 + CAT_4X4_OFFSETS[self as usize],
+            (_, true) => 277 + CAT_4X4_OFFSETS[self as usize],
         }
     }
 
-    /// Base `ctxIdx` for `last_significant_coeff_flag`, frame coded.
-    fn last_significant_base(self) -> usize {
-        match self {
-            BlockCat::Luma8x8 => 417,
-            _ => 166 + CAT_4X4_OFFSETS[self as usize],
+    /// Likewise for `last_significant_coeff_flag`.
+    fn last_significant_base(self, field: bool) -> usize {
+        match (self, field) {
+            (BlockCat::Luma8x8, false) => 417,
+            (BlockCat::Luma8x8, true) => 451,
+            (_, false) => 166 + CAT_4X4_OFFSETS[self as usize],
+            (_, true) => 338 + CAT_4X4_OFFSETS[self as usize],
         }
     }
 
@@ -136,8 +151,15 @@ const SIG_8X8: [u8; 63] = [
     13, 11, 14, 10, 12,
 ];
 
-/// Spec table 9-43: `ctxIdxInc` for `last_significant_coeff_flag` in a
-/// frame-coded 8x8 block. Coarser than [`SIG_8X8`]: nine contexts, and this
+/// As [`SIG_8X8`], for a field-coded block.
+const SIG_8X8_FIELD: [u8; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, 6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8,
+    11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 8, 13, 13, 9, 9,
+    10, 10, 14, 14, 14, 14, 14,
+];
+
+/// Spec table 9-43: `ctxIdxInc` for `last_significant_coeff_flag` in an 8x8
+/// block, frame or field. Coarser than [`SIG_8X8`]: nine contexts, and this
 /// one *is* monotonic, since how likely a position is to be the last non-zero
 /// coefficient depends only on how far into the scan it is.
 const LAST_8X8: [u8; 63] = [
@@ -183,14 +205,29 @@ pub fn decode_coefficients(
     // One copy of the loops per way of picking contexts, so the choice is not
     // made again for every coefficient.
     match cat {
-        BlockCat::Luma8x8 => decode_block(d, contexts, BlockCat::Luma8x8, out),
-        BlockCat::ChromaDc => decode_block(d, contexts, BlockCat::ChromaDc, out),
-        _ => decode_block(d, contexts, cat, out),
+        BlockCat::Luma8x8 => decode_block::<false>(d, contexts, BlockCat::Luma8x8, out),
+        BlockCat::ChromaDc => decode_block::<false>(d, contexts, BlockCat::ChromaDc, out),
+        _ => decode_block::<false>(d, contexts, cat, out),
+    }
+}
+
+/// As [`decode_coefficients`], for a block of a field macroblock. The scan
+/// order is then that of [`FIELD_SCAN_4X4`] and [`FIELD_SCAN_8X8`].
+pub fn decode_field_coefficients(
+    d: &mut ArithDecoder<'_>,
+    contexts: &mut ContextState,
+    cat: BlockCat,
+    out: &mut [i16],
+) {
+    match cat {
+        BlockCat::Luma8x8 => decode_block::<true>(d, contexts, BlockCat::Luma8x8, out),
+        BlockCat::ChromaDc => decode_block::<true>(d, contexts, BlockCat::ChromaDc, out),
+        _ => decode_block::<true>(d, contexts, cat, out),
     }
 }
 
 #[inline(always)]
-fn decode_block(
+fn decode_block<const FIELD: bool>(
     d: &mut ArithDecoder<'_>,
     contexts: &mut ContextState,
     cat: BlockCat,
@@ -207,13 +244,13 @@ fn decode_block(
     // [`ArithDecoder::overran`] after every macroblock.
     let mut positions = [0u8; 64];
     let mut count = 0usize;
-    let sig_base = cat.significant_base();
-    let last_base = cat.last_significant_base();
+    let sig_base = cat.significant_base(FIELD);
+    let last_base = cat.last_significant_base(FIELD);
     let mut ended = false;
     // Go through `sig_inc` and `last_inc`, the same lookups the context
     // tests check, so the tests cannot pass on a copy that never runs.
     for i in 0..max - 1 {
-        if d.decode_decision(&mut contexts[sig_base + sig_inc(cat, i)]) == 1 {
+        if d.decode_decision(&mut contexts[sig_base + sig_inc(cat, FIELD, i)]) == 1 {
             positions[count & 63] = i as u8;
             count += 1;
             if d.decode_decision(&mut contexts[last_base + last_inc(cat, i)]) == 1 {
@@ -276,8 +313,9 @@ fn decode_block(
 
 /// `ctxIdxInc` for `significant_coeff_flag` at scan position `i`.
 #[inline(always)]
-fn sig_inc(cat: BlockCat, i: usize) -> usize {
+fn sig_inc(cat: BlockCat, field: bool, i: usize) -> usize {
     match cat {
+        BlockCat::Luma8x8 if field => SIG_8X8_FIELD[i] as usize,
         BlockCat::Luma8x8 => SIG_8X8[i] as usize,
         // 4:2:0 chroma DC has four coefficients and three contexts, so the
         // last two share. Spec writes this as Min(i / NumC8x8, 2), and
@@ -383,13 +421,13 @@ mod tests {
                     assert!(cat.coded_block_flag_base() + inc < NUM_CONTEXTS);
                 }
             }
-            for i in 0..max - 1 {
+            for (i, field) in (0..max - 1).flat_map(|i| [(i, false), (i, true)]) {
                 assert!(
-                    cat.significant_base() + sig_inc(cat, i) < NUM_CONTEXTS,
+                    cat.significant_base(field) + sig_inc(cat, field, i) < NUM_CONTEXTS,
                     "{cat:?} significance at {i}"
                 );
                 assert!(
-                    cat.last_significant_base() + last_inc(cat, i) < NUM_CONTEXTS,
+                    cat.last_significant_base(field) + last_inc(cat, i) < NUM_CONTEXTS,
                     "{cat:?} last-significance at {i}"
                 );
             }
@@ -406,15 +444,15 @@ mod tests {
     #[test]
     fn the_context_banks_of_different_categories_are_disjoint() {
         let mut used: Vec<(usize, String)> = Vec::new();
-        for cat in CATS {
+        for (cat, field) in CATS.into_iter().flat_map(|cat| [(cat, false), (cat, true)]) {
             for i in 0..cat.max_coeffs() - 1 {
                 used.push((
-                    cat.significant_base() + sig_inc(cat, i),
-                    format!("{cat:?} significance"),
+                    cat.significant_base(field) + sig_inc(cat, field, i),
+                    format!("{cat:?} significance, field: {field}"),
                 ));
                 used.push((
-                    cat.last_significant_base() + last_inc(cat, i),
-                    format!("{cat:?} last-significance"),
+                    cat.last_significant_base(field) + last_inc(cat, i),
+                    format!("{cat:?} last-significance, field: {field}"),
                 ));
             }
         }
@@ -434,11 +472,17 @@ mod tests {
     /// rather than re-listing the values.
     #[test]
     fn the_eight_by_eight_significance_tables_have_the_right_shape() {
-        assert_eq!(*SIG_8X8.iter().max().unwrap(), 14);
-        assert_eq!(SIG_8X8[0], 0);
-        // Fifteen contexts, all of them used.
-        let used: std::collections::BTreeSet<_> = SIG_8X8.iter().collect();
-        assert_eq!(used.len(), 15);
+        for table in [&SIG_8X8, &SIG_8X8_FIELD] {
+            assert_eq!(*table.iter().max().unwrap(), 14);
+            assert_eq!(table[0], 0);
+            // Fifteen contexts, all of them used.
+            let used: std::collections::BTreeSet<_> = table.iter().collect();
+            assert_eq!(used.len(), 15);
+        }
+        // The one for fields at the places where it turns.
+        for (at, inc) in [(8, 5), (13, 8), (16, 6), (44, 8), (45, 13), (57, 10), (58, 14)] {
+            assert_eq!(SIG_8X8_FIELD[at], inc, "position {at}");
+        }
 
         // The last-significance table is monotonic and uses nine contexts.
         assert!(LAST_8X8.windows(2).all(|w| w[1] >= w[0]));
@@ -453,13 +497,36 @@ mod tests {
     fn context_increments_saturate_only_for_chroma_dc() {
         assert_eq!(
             (0..3)
-                .map(|i| sig_inc(BlockCat::ChromaDc, i))
+                .map(|i| sig_inc(BlockCat::ChromaDc, false, i))
                 .collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
         for i in 0..15 {
-            assert_eq!(sig_inc(BlockCat::Luma4x4, i), i);
+            assert_eq!(sig_inc(BlockCat::Luma4x4, i % 2 == 1, i), i);
             assert_eq!(last_inc(BlockCat::Intra16x16Ac, i), i);
+        }
+    }
+
+    /// The scans of field blocks go down the columns rather than along
+    /// diagonals. Checked against figure 8-9 at a few places, and for having
+    /// every position once.
+    #[test]
+    fn field_scans_go_down_first_and_cover_the_block() {
+        assert_eq!(FIELD_SCAN_4X4[..6], [0, 4, 1, 8, 12, 5]);
+        assert_eq!(FIELD_SCAN_8X8[..9], [0, 8, 16, 1, 9, 24, 32, 17, 2]);
+        assert_eq!(FIELD_SCAN_8X8[58..], [23, 31, 39, 47, 55, 63]);
+        let mut small = FIELD_SCAN_4X4;
+        small.sort_unstable();
+        assert!(small.iter().copied().eq(0..16));
+        let mut large = FIELD_SCAN_8X8;
+        large.sort_unstable();
+        assert!(large.iter().copied().eq(0..64));
+        // Within a column every scan goes down.
+        for (width, scan) in [(4, &FIELD_SCAN_4X4[..]), (8, &FIELD_SCAN_8X8[..])] {
+            for column in 0..width {
+                let rows: Vec<_> = scan.iter().filter(|&&at| at % width == column).collect();
+                assert!(rows.is_sorted(), "column {column} of {width}");
+            }
         }
     }
 

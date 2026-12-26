@@ -5,6 +5,7 @@
 
 pub use crate::codec::h264::annexb::nal_units;
 
+use crate::codec::h264::annexb::find_start_code;
 use crate::media::Codec;
 use crate::Error;
 
@@ -175,10 +176,6 @@ fn raw_parameter_sets(stream: &[u8]) -> Vec<(&[u8], &[u8])> {
         pos = end;
     }
     out
-}
-
-fn find_start_code(stream: &[u8], from: usize) -> Option<usize> {
-    (from..stream.len().saturating_sub(2)).find(|&i| stream[i..i + 3] == [0, 0, 1])
 }
 
 fn trim_zeroes(nal: &[u8]) -> &[u8] {

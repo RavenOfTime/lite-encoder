@@ -13,6 +13,7 @@
 
 use super::intra::Available;
 use super::picture::{Picture, NOT_DECODED};
+use super::sample::Sample;
 use super::tiles::TileLayout;
 
 /// The coding tree block being decoded, and which of its neighbours are
@@ -31,8 +32,8 @@ pub struct CtbNeighbours {
 
 impl CtbNeighbours {
     /// For the block with raster address `rs` in the slice `slice_addr`.
-    pub fn new(
-        pic: &Picture,
+    pub fn new<S: Sample>(
+        pic: &Picture<S>,
         tiles: &TileLayout,
         rs: usize,
         slice_addr: u32,
@@ -220,8 +221,8 @@ mod tests {
                 pps.num_tile_rows_minus1 = 1;
             }
             let tiles = TileLayout::new(&sps, &pps).unwrap();
-            let mut pic = Picture::default();
-            pic.begin(&sps, &pps, 0, None);
+            let mut pic = Picture::<u8>::default();
+            pic.begin_whole(&sps, &pps, 0);
             let mut state = Reconstructed::default();
             state.begin_picture(tiles.width);
             let mut slice = 0;
