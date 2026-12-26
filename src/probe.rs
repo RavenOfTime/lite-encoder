@@ -17,6 +17,8 @@ pub enum Container {
     Matroska,
     Mp4,
     MpegTs,
+    /// YUV4MPEG2: raw pictures behind a one-line text header. Write only.
+    Y4m,
 }
 
 impl Container {
@@ -27,6 +29,7 @@ impl Container {
         Container::Matroska,
         Container::Mp4,
         Container::MpegTs,
+        Container::Y4m,
     ];
 
     /// The CLI's name for this container, as accepted by `liteenc -f`.
@@ -37,11 +40,12 @@ impl Container {
             Container::Matroska => "matroska",
             Container::Mp4 => "mp4",
             Container::MpegTs => "mpegts",
+            Container::Y4m => "y4m",
         }
     }
 
     /// Parse a `-f` format name, accepting the file extensions as aliases so
-    /// `-f mkv` and `-f matroska` both work (ffmpeg accepts the same pair).
+    /// `-f mkv` works as well as `-f matroska`, the only one ffmpeg knows.
     pub fn from_name(name: &str) -> Option<Container> {
         let lower = name.to_ascii_lowercase();
         if let Some(c) = Container::ALL.iter().find(|c| c.name() == lower) {
@@ -94,6 +98,9 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
     if data.len() >= 8 && &data[4..8] == b"ftyp" {
         return Some(Container::Mp4);
     }
+    if data.starts_with(b"YUV4MPEG2") {
+        return Some(Container::Y4m);
+    }
     if is_mpeg_ts(data) {
         return Some(Container::MpegTs);
     }
@@ -136,6 +143,7 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
         "mkv" => Some(Container::Matroska),
         "mp4" | "m4v" | "mov" => Some(Container::Mp4),
         "ts" | "m2ts" => Some(Container::MpegTs),
+        "y4m" => Some(Container::Y4m),
         _ => None,
     }
 }
@@ -175,6 +183,19 @@ mod tests {
             data[i * 188] = 0x47;
         }
         assert_eq!(probe(&data, None).unwrap(), Container::MpegTs);
+    }
+
+    #[test]
+    fn sniffs_y4m_by_its_signature_and_extension() {
+        assert_eq!(
+            probe(b"YUV4MPEG2 W2 H2 F25:1\n", None).unwrap(),
+            Container::Y4m
+        );
+        assert_eq!(
+            container_from_path(Path::new("out.y4m")),
+            Some(Container::Y4m)
+        );
+        assert_eq!(Container::from_name("y4m"), Some(Container::Y4m));
     }
 
     #[test]

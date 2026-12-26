@@ -23,12 +23,15 @@
 //! # A note on the decoder's shape
 //!
 //! The spec writes the engine against a `read_bits` primitive that pulls one
-//! bit at a time. That is what is implemented here. Production decoders keep
-//! `codIOffset` in a wider register and refill 16 bits at a time to cut
-//! renormalisation branches; that is a change to this file alone, and worth
-//! doing only once real streams decode correctly.
+//! bit at a time. Here `codIOffset` sits in a 64-bit register together with
+//! bits read ahead, 32 at a time, and the range is scaled up to match instead
+//! of the offset being shifted up bit by bit. The spec's own form is kept
+//! under `#[cfg(test)]`, and the tests run both side by side.
 
 use super::cabac_tables::{CONTEXT_INIT, RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS};
+
+/// `pStateIdx` after a most probable symbol, then after a least probable one.
+const TRANSITIONS: [[u8; 64]; 2] = [TRANS_IDX_MPS, TRANS_IDX_LPS];
 
 /// Which column of [`CONTEXT_INIT`] a slice selects. Spec 9.3.1.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,13 +137,21 @@ impl std::ops::IndexMut<usize> for ContextState {
 /// after `cabac_alignment_one_bit` padding.
 pub struct ArithDecoder<'a> {
     data: &'a [u8],
-    /// Next bit to consume, counted from the start of `data`.
-    bit_pos: usize,
+    /// Next byte to load, counted on past the end of `data` for the zero
+    /// bytes that stand in there.
+    next: usize,
+    /// `codIOffset` in the bits from `ahead` up, and below it `ahead` bits
+    /// read ahead.
+    value: u64,
+    /// At least [`MIN_AHEAD`] between calls.
+    ahead: u32,
     /// `codIRange`, the width of the current interval.
     range: u32,
-    /// `codIOffset`, the position of the coded value within the interval.
-    offset: u32,
 }
+
+/// The most bits one decision can consume: an interval of 2, the smallest in
+/// the table, takes 7 doublings to reach 256 again.
+const MIN_AHEAD: u32 = 7;
 
 impl<'a> ArithDecoder<'a> {
     /// Initialise the engine. Spec 9.3.1.2.
@@ -158,86 +169,93 @@ impl<'a> ArithDecoder<'a> {
         if data.len() * 8 < bit_pos + 9 {
             return None;
         }
+        let first = bit_pos / 8;
         let mut d = ArithDecoder {
             data,
-            bit_pos,
+            next: first + 2,
+            // Nine bits from any bit of a byte lie within two bytes.
+            value: u64::from(u16::from_be_bytes([data[first], data[first + 1]])),
+            ahead: 7 - (bit_pos % 8) as u32,
             range: 510,
-            offset: 0,
         };
-        d.offset = d.read_bits(9);
+        d.value &= (1 << (d.ahead + 9)) - 1;
+        // Offsets of 510 and 511 are not allowed (9.3.1.2). Everything below
+        // counts on the offset being less than the range, so a damaged slice
+        // that starts with one gets the largest that is.
+        d.value = d.value.min((510 << d.ahead) - 1);
+        d.refill();
         Some(d)
     }
 
-    /// Read one bit, MSB first. Reads past the end yield zeroes.
+    /// Tops the bits read ahead up to at least [`MIN_AHEAD`]. Reads past the
+    /// end yield zeroes.
     ///
     /// The spec guarantees a conforming stream never over-reads, so this is a
     /// robustness measure rather than a decoding rule: a truncated or corrupt
     /// slice should decode to nonsense, not panic. The macroblock layer
-    /// detects the resulting desynchronisation through `decode_terminate`.
-    #[inline]
-    fn read_bit(&mut self) -> u32 {
-        let byte = self.bit_pos >> 3;
-        let bit = 7 - (self.bit_pos & 7);
-        self.bit_pos += 1;
-        match self.data.get(byte) {
-            Some(&b) => ((b >> bit) & 1) as u32,
-            None => 0,
+    /// detects the resulting desynchronisation through [`Self::overran`].
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.ahead < MIN_AHEAD {
+            self.load();
         }
     }
 
     #[inline]
-    fn read_bits(&mut self, n: usize) -> u32 {
-        let mut v = 0;
-        for _ in 0..n {
-            v = (v << 1) | self.read_bit();
-        }
-        v
+    fn load(&mut self) {
+        let word = match self.data.get(self.next..).and_then(<[u8]>::first_chunk) {
+            Some(bytes) => u32::from_be_bytes(*bytes),
+            None => {
+                let byte = |i: usize| self.data.get(self.next + i).copied().unwrap_or(0);
+                u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)])
+            }
+        };
+        self.next += 4;
+        // Nine bits of offset, fewer than seven ahead and these 32 fit easily.
+        self.value = self.value << 32 | u64::from(word);
+        self.ahead += 32;
     }
 
     /// Whether the engine has consumed past the end of its data, which means
     /// the slice was truncated or the decoder lost synchronisation.
     pub fn overran(&self) -> bool {
-        self.bit_pos > self.data.len() * 8
-    }
-
-    /// `RenormD`, spec figure 9-6. Rescale until the interval is at least 256.
-    #[inline]
-    fn renorm(&mut self) {
-        while self.range < 256 {
-            self.range <<= 1;
-            self.offset = (self.offset << 1) | self.read_bit();
-        }
+        self.bits_read() > self.data.len() * 8
     }
 
     /// `DecodeDecision`, spec 9.3.3.2.1: decode one bin against an adaptive
     /// context, updating that context's probability state.
+    ///
+    /// Which symbol comes out is close to random by design, so a branch on it
+    /// would be mispredicted all the time. Both outcomes are computed and the
+    /// right one selected instead.
     #[inline]
     pub fn decode_decision(&mut self, ctx: &mut Context) -> u8 {
+        let state = usize::from(ctx.state & 63);
         // Which quarter of the 256..511 range we are in selects the row of
         // the LPS table; this is the range quantisation the whole scheme
         // depends on for staying in integer arithmetic.
-        let q = ((self.range >> 6) & 3) as usize;
-        let lps_range = RANGE_TAB_LPS[ctx.state as usize][q] as u32;
-        self.range -= lps_range;
+        let lps_range = u32::from(RANGE_TAB_LPS[state][(self.range >> 6 & 3) as usize]);
+        let mps_range = self.range - lps_range;
+        let split = u64::from(mps_range) << self.ahead;
 
-        let bin;
-        if self.offset >= self.range {
-            // Least probable symbol.
-            bin = 1 - ctx.mps;
-            self.offset -= self.range;
-            self.range = lps_range;
-            // Reaching state 0 and coding an LPS means the model was wrong
-            // about which symbol is more probable, so flip it.
-            if ctx.state == 0 {
-                ctx.mps = 1 - ctx.mps;
-            }
-            ctx.state = TRANS_IDX_LPS[ctx.state as usize];
-        } else {
-            bin = ctx.mps;
-            ctx.state = TRANS_IDX_MPS[ctx.state as usize];
-        }
+        // All ones when this is the least probable symbol.
+        let lps = u64::from(self.value >= split).wrapping_neg();
+        self.value -= split & lps;
+        let range = mps_range ^ ((mps_range ^ lps_range) & lps as u32);
 
-        self.renorm();
+        let is_lps = lps as u8 & 1;
+        let bin = ctx.mps ^ is_lps;
+        // Reaching state 0 and coding an LPS means the model was wrong about
+        // which symbol is more probable, so flip it.
+        ctx.mps ^= is_lps & u8::from(state == 0);
+        ctx.state = TRANSITIONS[usize::from(is_lps)][state];
+
+        // `RenormD`, spec figure 9-6: double the interval until it is at
+        // least 256, all at once.
+        let shift = range.leading_zeros() - 23;
+        self.range = range << shift;
+        self.ahead -= shift;
+        self.refill();
         bin
     }
 
@@ -248,13 +266,12 @@ impl<'a> ArithDecoder<'a> {
     /// where adaptation buys nothing.
     #[inline]
     pub fn decode_bypass(&mut self) -> u8 {
-        self.offset = (self.offset << 1) | self.read_bit();
-        if self.offset >= self.range {
-            self.offset -= self.range;
-            1
-        } else {
-            0
-        }
+        self.ahead -= 1;
+        let split = u64::from(self.range) << self.ahead;
+        let one = u64::from(self.value >= split);
+        self.value -= split & one.wrapping_neg();
+        self.refill();
+        one as u8
     }
 
     /// `DecodeTerminate`, spec 9.3.3.2.4: decode the `end_of_slice_flag` and
@@ -265,12 +282,20 @@ impl<'a> ArithDecoder<'a> {
     /// answer is 0.
     pub fn decode_terminate(&mut self) -> u8 {
         self.range -= 2;
-        if self.offset >= self.range {
-            1
-        } else {
-            self.renorm();
-            0
+        if self.value >= u64::from(self.range) << self.ahead {
+            // A valid slice decodes nothing more. A damaged one may, and gets
+            // an engine that is still in a possible state.
+            self.range = 256;
+            self.value &= (1 << self.ahead) - 1;
+            return 1;
         }
+        // The range was at least 256, so at most one doubling is due.
+        if self.range < 256 {
+            self.range <<= 1;
+            self.ahead -= 1;
+            self.refill();
+        }
+        0
     }
 
     // -- Binarisation helpers, spec 9.3.2 ---------------------------------
@@ -339,9 +364,10 @@ impl<'a> ArithDecoder<'a> {
         while self.decode_bypass() == 1 {
             value += 1 << k;
             k += 1;
-            // A conforming stream cannot reach this; a corrupt one must not
-            // spin forever.
-            if k > 30 {
+            // Levels of 8-bit video and vector differences in quarter samples
+            // stay within 2^15 (clauses 7.4.5.1 and 7.4.5.3.3), for which `k`
+            // ends at 14 or less. Past 16 the data is damaged.
+            if k > 16 {
                 return value;
             }
         }
@@ -355,14 +381,14 @@ impl<'a> ArithDecoder<'a> {
 
     /// Bits consumed so far, for callers that need to resynchronise.
     pub fn bits_read(&self) -> usize {
-        self.bit_pos
+        self.next * 8 - self.ahead as usize
     }
 
     /// Reads the 384 raw samples of an `I_PCM` block, which begin at the
     /// current bit position rounded up to a byte, and returns them with a
     /// fresh arithmetic decoder positioned after them.
     pub fn raw_block(&self) -> Option<([u8; 384], ArithDecoder<'a>)> {
-        let start = self.bit_pos.div_ceil(8);
+        let start = self.bits_read().div_ceil(8);
         let end = start + 384;
         if end > self.data.len() {
             return None;
@@ -820,5 +846,197 @@ mod tests {
             dec.decode_bypass();
         }
         assert!(dec.overran(), "expected the overrun flag to be set");
+    }
+
+    // -- The spec's engine, one bit at a time -----------------------------
+
+    /// The engine exactly as the spec writes it, to check the real one by.
+    struct SpecDecoder<'a> {
+        data: &'a [u8],
+        /// Next bit to consume, counted from the start of `data`.
+        bit_pos: usize,
+        /// `codIRange`, the width of the current interval.
+        range: u32,
+        /// `codIOffset`, the position of the coded value within the interval.
+        offset: u32,
+    }
+
+    impl<'a> SpecDecoder<'a> {
+        fn new_at_bit(data: &'a [u8], bit_pos: usize) -> Option<Self> {
+            if data.len() * 8 < bit_pos + 9 {
+                return None;
+            }
+            let mut d = SpecDecoder {
+                data,
+                bit_pos,
+                range: 510,
+                offset: 0,
+            };
+            d.offset = d.read_bits(9);
+            Some(d)
+        }
+
+        /// Read one bit, MSB first. Reads past the end yield zeroes.
+        ///
+        /// The spec guarantees a conforming stream never over-reads, so this is a
+        /// robustness measure rather than a decoding rule: a truncated or corrupt
+        /// slice should decode to nonsense, not panic. The macroblock layer
+        /// detects the resulting desynchronisation.
+        fn read_bit(&mut self) -> u32 {
+            let byte = self.bit_pos >> 3;
+            let bit = 7 - (self.bit_pos & 7);
+            self.bit_pos += 1;
+            match self.data.get(byte) {
+                Some(&b) => ((b >> bit) & 1) as u32,
+                None => 0,
+            }
+        }
+
+        fn read_bits(&mut self, n: usize) -> u32 {
+            let mut v = 0;
+            for _ in 0..n {
+                v = (v << 1) | self.read_bit();
+            }
+            v
+        }
+
+        /// Whether the engine has consumed past the end of its data, which means
+        /// the slice was truncated or the decoder lost synchronisation.
+        fn overran(&self) -> bool {
+            self.bit_pos > self.data.len() * 8
+        }
+
+        /// `RenormD`, spec figure 9-6. Rescale until the interval is at least 256.
+        fn renorm(&mut self) {
+            while self.range < 256 {
+                self.range <<= 1;
+                self.offset = (self.offset << 1) | self.read_bit();
+            }
+        }
+
+        /// `DecodeDecision`, spec 9.3.3.2.1: decode one bin against an adaptive
+        /// context, updating that context's probability state.
+        fn decode_decision(&mut self, ctx: &mut Context) -> u8 {
+            // Which quarter of the 256..511 range we are in selects the row of
+            // the LPS table; this is the range quantisation the whole scheme
+            // depends on for staying in integer arithmetic.
+            let q = ((self.range >> 6) & 3) as usize;
+            let lps_range = RANGE_TAB_LPS[ctx.state as usize][q] as u32;
+            self.range -= lps_range;
+
+            let bin;
+            if self.offset >= self.range {
+                // Least probable symbol.
+                bin = 1 - ctx.mps;
+                self.offset -= self.range;
+                self.range = lps_range;
+                // Reaching state 0 and coding an LPS means the model was wrong
+                // about which symbol is more probable, so flip it.
+                if ctx.state == 0 {
+                    ctx.mps = 1 - ctx.mps;
+                }
+                ctx.state = TRANS_IDX_LPS[ctx.state as usize];
+            } else {
+                bin = ctx.mps;
+                ctx.state = TRANS_IDX_MPS[ctx.state as usize];
+            }
+
+            self.renorm();
+            bin
+        }
+
+        /// `DecodeBypass`, spec 9.3.3.2.3: decode one bin with a fixed 50/50
+        /// model and no context update.
+        ///
+        /// Used for sign bits and the suffix of large coefficient magnitudes,
+        /// where adaptation buys nothing.
+        fn decode_bypass(&mut self) -> u8 {
+            self.offset = (self.offset << 1) | self.read_bit();
+            if self.offset >= self.range {
+                self.offset -= self.range;
+                1
+            } else {
+                0
+            }
+        }
+
+        /// `DecodeTerminate`, spec 9.3.3.2.4: decode the `end_of_slice_flag` and
+        /// `mb_type`-terminating bins.
+        ///
+        /// Returns 1 when the slice ends. Note this steals two counts from the
+        /// range rather than consulting a context, and only renormalises when the
+        /// answer is 0.
+        fn decode_terminate(&mut self) -> u8 {
+            self.range -= 2;
+            if self.offset >= self.range {
+                1
+            } else {
+                self.renorm();
+                0
+            }
+        }
+    }
+
+    /// Both engines must give the same bins, contexts and position for any
+    /// data, whatever mix of calls is made, on past the end of the data.
+    #[test]
+    fn the_engine_matches_the_spec_bit_by_bit() {
+        let mut seed = 0x1234_5678;
+        for round in 0..400 {
+            let bytes: Vec<u8> = (0..4 + round % 90).map(|_| (lcg(&mut seed) >> 16) as u8).collect();
+            let start = (lcg(&mut seed) >> 16) as usize % 16;
+            let mut fast = ArithDecoder::new_at_bit(&bytes, start).unwrap();
+            let mut spec = SpecDecoder::new_at_bit(&bytes, start).unwrap();
+            if spec.offset >= 510 {
+                // Not allowed; `a_forbidden_start_stays_in_bounds` has these.
+                continue;
+            }
+            let mut contexts: Vec<(Context, Context)> = (0..64u8)
+                .flat_map(|state| [0, 1].map(|mps| Context { state, mps }))
+                .map(|context| (context, context))
+                .collect();
+            for step in 0..bytes.len() * 12 {
+                let pick = lcg(&mut seed) >> 16;
+                let (a, b) = match pick % 8 {
+                    0 | 1 => (fast.decode_bypass(), spec.decode_bypass()),
+                    2 => (fast.decode_terminate(), spec.decode_terminate()),
+                    _ => {
+                        let (x, y) = &mut contexts[(pick >> 3) as usize % 128];
+                        let bins = (fast.decode_decision(x), spec.decode_decision(y));
+                        assert_eq!(x, y, "round {round} step {step}: contexts differ");
+                        bins
+                    }
+                };
+                assert_eq!(a, b, "round {round} step {step}: bins differ");
+                assert_eq!(fast.bits_read(), spec.bit_pos, "round {round} step {step}");
+                assert_eq!(fast.overran(), spec.overran(), "round {round} step {step}");
+                // Nothing is decoded after the end of a slice.
+                if pick % 8 == 2 && a == 1 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Slices of all ones start with an offset the spec forbids, and a bin of
+    /// 1 from `decode_terminate` ends the data. Damaged slices do both and
+    /// decode on, which must neither overflow nor lose the offset's bound.
+    #[test]
+    fn a_forbidden_start_stays_in_bounds() {
+        for fill in [0xffu8, 0xfe, 0x00] {
+            let data = [fill; 40];
+            let mut d = ArithDecoder::new(&data).unwrap();
+            let mut context = Context { state: 10, mps: 0 };
+            for step in 0..600 {
+                match step % 5 {
+                    0 => d.decode_terminate(),
+                    1 | 2 => d.decode_bypass(),
+                    _ => d.decode_decision(&mut context),
+                };
+                assert!((256..=510).contains(&d.range), "{fill:#x} step {step}: {}", d.range);
+                assert!(d.value < u64::from(d.range) << d.ahead, "{fill:#x} step {step}");
+            }
+            assert!(d.decode_exp_golomb_bypass(3) < 1 << 18);
+        }
     }
 }

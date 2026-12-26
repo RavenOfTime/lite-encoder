@@ -1,15 +1,18 @@
-//! Decode Annex B H.265 I pictures and print a checksum per picture.
+//! Decode Annex B H.265 pictures and print a checksum per picture.
 //!
-//! usage: decode_hevc STREAM [--yuv FILE] [--no-loop-filters]
+//! usage: decode_hevc STREAM [--yuv FILE] [--no-loop-filters] [--parse-only]
+//!
+//! `--parse-only` parses every slice but reconstructs nothing; its
+//! checksums mean nothing, and it ends with `complete` when the whole
+//! stream parsed.
 
 use std::io::Write;
 
 use lite_encoder::codec::h265::annexb::{self, UnitPlacement};
 use lite_encoder::codec::h265::decoder::{
-    DecodedPicture, Outcome, PictureDecoder, INTER_NOT_DECODED,
+    DecodedPicture, Outcome, PictureDecoder,
 };
 use lite_encoder::codec::h265::nal::{is_vcl, NalHeader};
-use lite_encoder::Error;
 
 fn md5(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
@@ -124,12 +127,13 @@ fn is_picture_unit(unit: &[u8]) -> bool {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: decode_hevc STREAM [--yuv FILE] [--no-loop-filters]");
+        eprintln!("usage: decode_hevc STREAM [--yuv FILE] [--no-loop-filters] [--parse-only]");
         std::process::exit(1);
     }
     let stream_path = &args[0];
     let mut yuv_path: Option<String> = None;
     let mut loop_filters = true;
+    let mut parse_only = false;
     let mut index = 1usize;
     while index < args.len() {
         match args[index].as_str() {
@@ -142,6 +146,7 @@ fn main() {
                 yuv_path = Some(args[index].clone());
             }
             "--no-loop-filters" => loop_filters = false,
+            "--parse-only" => parse_only = true,
             other => {
                 eprintln!("error: unknown argument {other}");
                 std::process::exit(1);
@@ -181,9 +186,9 @@ fn main() {
 
     let mut decoder = PictureDecoder::new();
     decoder.set_loop_filters(loop_filters);
+    decoder.set_parse_only(parse_only);
     let mut pictures = 0usize;
     let mut outputs: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut stopped = false;
     let mut failed: Option<String> = None;
 
     for (unit_index, unit) in units.iter().enumerate() {
@@ -201,14 +206,17 @@ fn main() {
                 pictures += 1;
             }
             Ok(Outcome::Picture(picture)) => {
-                let decoder_output = picture.pic_output_flag;
-                if decoder_output != placements[unit_index].output {
+                // A picture the decoder outputs may still be dropped by the
+                // output process, at an IRAP picture with
+                // NoOutputOfPriorPicsFlag 1; one it does not output must
+                // never be placed for output.
+                if !picture.pic_output_flag && placements[unit_index].output {
                     failed = Some(
                         "decoder output does not match part 1's placement".into(),
                     );
                     break;
                 }
-                if decoder_output {
+                if placements[unit_index].output {
                     let o = output_index(unit_index);
                     let bytes = picture_bytes(&picture);
                     println!(
@@ -222,11 +230,6 @@ fn main() {
                     println!("picture {pictures} not output");
                 }
                 pictures += 1;
-            }
-            Err(Error::Decode(message)) if message == INTER_NOT_DECODED => {
-                stopped = true;
-                println!("stopped at picture {pictures}: P or B slice");
-                break;
             }
             Err(error) => {
                 failed = Some(error.to_string());
@@ -255,9 +258,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-    }
-    if stopped {
-        std::process::exit(0);
     }
     println!("complete");
 }

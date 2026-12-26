@@ -6,11 +6,13 @@
 //! probe line in its old `hevc, WxH` form.
 
 use super::annexb::nal_units;
+use super::decoder::PictureDecoder;
 use super::hvcc;
 use super::nal::NalHeader;
 use super::params::{parse_sps, parse_vps, sps_vps_id, ParameterSets, Sps};
 use super::bits::Bits;
 use crate::media::{Colour, PixelAspect};
+use crate::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
@@ -90,11 +92,20 @@ fn timing_rate(num_units_in_tick: u32, time_scale: u32) -> Option<u32> {
     }
 }
 
-fn sps_frame_rate(sps: &Sps) -> Option<u32> {
+/// `(time_scale, num_units_in_tick)` when it makes a usable frame rate.
+fn usable_timing(num_units_in_tick: u32, time_scale: u32) -> Option<(u32, u32)> {
+    timing_rate(num_units_in_tick, time_scale).map(|_| (time_scale, num_units_in_tick))
+}
+
+fn sps_timing(sps: &Sps) -> Option<(u32, u32)> {
     if sps.vui_parameters_present_flag == 0 || sps.vui.vui_timing_info_present_flag == 0 {
         return None;
     }
-    timing_rate(sps.vui.vui_num_units_in_tick, sps.vui.vui_time_scale)
+    usable_timing(sps.vui.vui_num_units_in_tick, sps.vui.vui_time_scale)
+}
+
+fn sps_frame_rate(sps: &Sps) -> Option<u32> {
+    sps_timing(sps).and_then(|(time_scale, units)| timing_rate(units, time_scale))
 }
 
 fn resolved_profile_idc(sps: &Sps) -> u8 {
@@ -215,7 +226,14 @@ struct Scanned {
     first_sps: Option<Info>,
     colour: Option<Colour>,
     pixel_aspect: Option<PixelAspect>,
-    frame_rate: Option<u32>,
+    timing: Option<(u32, u32)>,
+}
+
+impl Scanned {
+    fn frame_rate(&self) -> Option<u32> {
+        let (time_scale, units) = self.timing?;
+        timing_rate(units, time_scale)
+    }
 }
 
 fn record_sps(sps: &Sps, scanned: &mut Scanned) {
@@ -232,10 +250,8 @@ fn record_sps(sps: &Sps, scanned: &mut Scanned) {
             scanned.pixel_aspect = Some(aspect);
         }
     }
-    if scanned.frame_rate.is_none() {
-        if let Some(rate) = sps_frame_rate(sps) {
-            scanned.frame_rate = Some(rate);
-        }
+    if scanned.timing.is_none() {
+        scanned.timing = sps_timing(sps);
     }
 }
 
@@ -244,10 +260,10 @@ fn scan(extra_data: &[u8]) -> Scanned {
         first_sps: None,
         colour: None,
         pixel_aspect: None,
-        frame_rate: None,
+        timing: None,
     };
     let mut sets = ParameterSets::new();
-    let mut vps_rate: Option<u32> = None;
+    let mut vps_timing: Option<(u32, u32)> = None;
     let mut pending_sps: Vec<Vec<u8>> = Vec::new();
     for nal in parameter_sets_in(extra_data) {
         let Some(kind) = is_parameter_set(&nal) else {
@@ -256,10 +272,10 @@ fn scan(extra_data: &[u8]) -> Scanned {
         match kind {
             32 => {
                 if let Ok((vps, _)) = parse_vps(&nal, false) {
-                    if vps_rate.is_none()
+                    if vps_timing.is_none()
                         && vps.vps_timing_info_present_flag != 0
                     {
-                        vps_rate = timing_rate(
+                        vps_timing = usable_timing(
                             vps.vps_num_units_in_tick,
                             vps.vps_time_scale,
                         );
@@ -328,9 +344,10 @@ fn scan(extra_data: &[u8]) -> Scanned {
             _ => {}
         }
     }
-    if scanned.frame_rate.is_none() {
-        scanned.frame_rate = vps_rate;
+    if scanned.timing.is_none() {
+        scanned.timing = vps_timing;
     }
+    let frame_rate = scanned.frame_rate();
     if let Some(info) = &mut scanned.first_sps {
         if let Some(colour) = scanned.colour {
             info.colour = colour;
@@ -338,7 +355,7 @@ fn scan(extra_data: &[u8]) -> Scanned {
         if scanned.pixel_aspect.is_some() {
             info.pixel_aspect = scanned.pixel_aspect;
         }
-        info.frame_rate = scanned.frame_rate;
+        info.frame_rate = frame_rate;
     }
     scanned
 }
@@ -347,6 +364,36 @@ fn scan(extra_data: &[u8]) -> Scanned {
 /// SPS.
 pub fn from_extra_data(extra_data: &[u8]) -> Option<Info> {
     scan(extra_data).first_sps
+}
+
+/// Whether the decoder can decode the pictures these parameter sets
+/// describe, going by the first SPS and the first PPS. The error names what
+/// it cannot decode. Sets that cannot be read pass: decoding reports them.
+pub fn check_decodable(extra_data: &[u8]) -> Result<(), Error> {
+    let mut sets = ParameterSets::new();
+    let (mut sps_checked, mut pps_checked) = (false, false);
+    for nal in parameter_sets_in(extra_data) {
+        let _ = sets.parse_nal(&nal);
+        if !sps_checked {
+            if let Some(sps) = sets.sps.iter().flatten().next() {
+                PictureDecoder::check_format(sps)?;
+                sps_checked = true;
+            }
+        }
+        if !pps_checked {
+            if let Some(pps) = sets.pps.iter().flatten().next() {
+                PictureDecoder::check_range_extension(pps)?;
+                pps_checked = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Frames per second as `(time_scale, num_units_in_tick)`, from the first SPS
+/// VUI timing or else the VPS timing.
+pub fn frame_timing_from_extra_data(extra_data: &[u8]) -> Option<(u32, u32)> {
+    scan(extra_data).timing
 }
 
 /// Colour from the first SPS whose VUI holds it, or the default.
@@ -361,5 +408,5 @@ pub fn pixel_aspect_from_extra_data(extra_data: &[u8]) -> Option<PixelAspect> {
 
 /// Frame rate from the first SPS VUI timing or else the VPS timing.
 pub fn stream_frame_rate(stream: &[u8]) -> Option<u32> {
-    scan(stream).frame_rate
+    scan(stream).frame_rate()
 }

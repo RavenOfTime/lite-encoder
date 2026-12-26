@@ -1,21 +1,32 @@
-//! Inverse transforms and dequantisation.
+//! Scaling and inverse transforms of residual blocks: 8.5.10 to 8.5.13, with
+//! the scaling factors of 8.5.9 and the default scaling lists of tables 7-3
+//! and 7-4.
 //!
-//! H.264 does not use a floating-point DCT. It uses integer transforms chosen
-//! so that encoder and decoder agree bit-exactly on every platform, with the
-//! usual DCT scaling folded into the quantisation tables instead. That is why
-//! dequantisation and the transform have to be read together: neither is
-//! normalised on its own.
+//! H.264 has no floating-point DCT. Its transforms are sums and shifts of
+//! integers, so that every decoder gets the same samples, and the scaling
+//! factors make up for basis functions of different lengths. Scaling and
+//! transform therefore only make sense together.
 //!
-//! Everything here is pure arithmetic over small fixed-size blocks, with no
-//! bitstream state, so it is testable against the spec in isolation. Sections
-//! cited are from ITU-T H.264 (03/2010).
+//! # Sixteen bits
+//!
+//! For every step these clauses forbid a stream to produce a value outside
+//! -2^(7 + bitDepth) to 2^(7 + bitDepth) - 1. At a bit depth of 8, the only
+//! one decoded here, that is the range of `i16`. So blocks are `i16`, eight
+//! values fit in one vector register, and the transforms add with wrapping. A
+//! valid stream never makes them wrap. In a damaged one the block comes out
+//! wrong, as it would anyway, but nothing overflows. Only scaling multiplies
+//! in 32 bits, since its limit holds for the result and not for the product
+//! (the notes at the end of 8.5.10 and 8.5.11.2 point that out).
+//!
+//! # Layout
+//!
+//! Element (i, j) of a block, row i and column j, is at `i * width + j`.
 
-/// `normAdjust4x4`, spec table 8-15 / equation 8-317.
-///
-/// Indexed by `[qP % 6][position class]`. The three position classes exist
-/// because the 4x4 transform's basis functions have three distinct norms:
-/// corners, centres, and everything else.
-const NORM_ADJUST_4X4: [[i32; 3]; 6] = [
+use super::residual::{ZIGZAG_4X4, ZIGZAG_8X8};
+
+/// The matrix v of equation 8-315, by `qP % 6`: `normAdjust4x4` for positions
+/// where row and column are both even, both odd, and the rest.
+const NORM_ADJUST_4X4: [[i16; 3]; 6] = [
     [10, 16, 13],
     [11, 18, 14],
     [13, 20, 16],
@@ -24,214 +35,31 @@ const NORM_ADJUST_4X4: [[i32; 3]; 6] = [
     [18, 29, 23],
 ];
 
-/// Which of the three `normAdjust4x4` classes each raster position falls into.
-const POS_CLASS_4X4: [usize; 16] = [
-    0, 2, 0, 2, //
-    2, 1, 2, 1, //
-    0, 2, 0, 2, //
-    2, 1, 2, 1,
-];
-
-/// Flat weight scale, used whenever no custom scaling list is in force.
-///
-/// A flat list is 16 at every position, which makes `LevelScale` reduce to
-/// `normAdjust` scaled by 16. Cameras essentially always use flat lists, but
-/// SPS/PPS may override them, so the API takes the list rather than assuming.
-pub const FLAT_WEIGHT_SCALE_4X4: [u8; 16] = [16; 16];
-
-/// Spec Table 7-3 `Default_4x4_Intra`. The spec prints it in scan order; this is
-/// the same list laid out in raster order.
-pub const DEFAULT_SCALING_LIST_4X4_INTRA: [u8; 16] = [
-    6, 13, 20, 28, 13, 20, 28, 32, 20, 28, 32, 37, 28, 32, 37, 42,
-];
-
-/// Spec Table 7-3 `Default_4x4_Inter`. The spec prints it in scan order; this is
-/// the same list laid out in raster order.
-pub const DEFAULT_SCALING_LIST_4X4_INTER: [u8; 16] = [
-    10, 14, 20, 24, 14, 20, 24, 27, 20, 24, 27, 30, 24, 27, 30, 34,
-];
-
-/// `LevelScale4x4(m, i, j)`, spec equation 8-318.
-#[inline]
-fn level_scale_4x4(weight_scale: &[u8; 16], m: usize, pos: usize) -> i32 {
-    weight_scale[pos] as i32 * NORM_ADJUST_4X4[m][POS_CLASS_4X4[pos]]
-}
-
-/// Dequantise the coefficients of a 4x4 residual block. Spec 8.5.12.1.
-///
-/// `qp` is the block's quantisation parameter, already clipped to 0..=51 by
-/// the caller. The two branches are not an optimisation: below qP 24 the
-/// scale factor is fractional, so the spec rounds rather than shifting left.
-///
-/// When `skip_dc` is set, position 0 is left untouched because it carries a
-/// DC value produced by [`dequant_luma_dc`] or [`dequant_chroma_dc`] instead.
-pub fn dequant_4x4(block: &mut [i32; 16], qp: u8, weight_scale: &[u8; 16], skip_dc: bool) {
-    let qp = qp as usize;
-    let (m, shift) = (qp % 6, qp / 6);
-    let start = usize::from(skip_dc);
-
-    // Cameras almost always use flat scaling lists; precomputing the three
-    // position-class scales removes two lookups and a multiply per
-    // coefficient.
-    let scale_at = |pos: usize| {
-        if *weight_scale == FLAT_WEIGHT_SCALE_4X4 {
-            16 * NORM_ADJUST_4X4[m][POS_CLASS_4X4[pos]]
-        } else {
-            level_scale_4x4(weight_scale, m, pos)
-        }
-    };
-
-    if qp >= 24 {
-        let shift = shift - 4;
-        for (pos, c) in block.iter_mut().enumerate().skip(start) {
-            *c = (*c * scale_at(pos)) << shift;
-        }
-    } else {
-        let shift = 4 - shift;
-        let round = 1 << (shift - 1);
-        for (pos, c) in block.iter_mut().enumerate().skip(start) {
-            *c = (*c * scale_at(pos) + round) >> shift;
-        }
+/// The column of [`NORM_ADJUST_4X4`] for a position, equation 8-314.
+const fn norm_class_4x4(pos: usize) -> usize {
+    let (i, j) = (pos / 4, pos % 4);
+    match (i % 2, j % 2) {
+        (0, 0) => 0,
+        (1, 1) => 1,
+        _ => 2,
     }
 }
 
-/// The 4x4 inverse integer transform, in place. Spec 8.5.12.2.
-///
-/// Input is dequantised coefficients in raster order; output is residual
-/// samples, already rounded by the final `(x + 32) >> 6`.
-///
-/// The `>> 1` terms are what make this an integer approximation of the DCT
-/// rather than the DCT itself. They are arithmetic shifts, so they round
-/// toward negative infinity on negative values, and the spec depends on that.
-pub fn inverse_4x4(block: &mut [i32; 16]) {
-    // A block whose only non-zero dequantised coefficient is DC transforms
-    // to a flat residual sample `(dc + 32) >> 6`: every row and column
-    // butterfly reduces to copying the DC term. Checking the fifteen AC
-    // entries is cheaper than running the transform, and the unit test pins
-    // this against the full transform for every possible DC level.
-    if block[1..].iter().all(|&c| c == 0) {
-        let dc = (block[0] + 32) >> 6;
-        block.fill(dc);
-        return;
+/// `normAdjust4x4( m, i, j )` for every position.
+const NORM_4X4: [[i16; 16]; 6] = {
+    let mut table = [[0; 16]; 6];
+    let mut at = 0;
+    while at < 6 * 16 {
+        let (m, pos) = (at / 16, at % 16);
+        table[m][pos] = NORM_ADJUST_4X4[m][norm_class_4x4(pos)];
+        at += 1;
     }
-    // Rows.
-    for i in 0..4 {
-        let r = i * 4;
-        let (d0, d1, d2, d3) = (block[r], block[r + 1], block[r + 2], block[r + 3]);
+    table
+};
 
-        let e0 = d0 + d2;
-        let e1 = d0 - d2;
-        let e2 = (d1 >> 1) - d3;
-        let e3 = d1 + (d3 >> 1);
-
-        block[r] = e0 + e3;
-        block[r + 1] = e1 + e2;
-        block[r + 2] = e1 - e2;
-        block[r + 3] = e0 - e3;
-    }
-
-    // Columns, then the common rounding shift.
-    for j in 0..4 {
-        let (f0, f1, f2, f3) = (block[j], block[j + 4], block[j + 8], block[j + 12]);
-
-        let g0 = f0 + f2;
-        let g1 = f0 - f2;
-        let g2 = (f1 >> 1) - f3;
-        let g3 = f1 + (f3 >> 1);
-
-        block[j] = (g0 + g3 + 32) >> 6;
-        block[j + 4] = (g1 + g2 + 32) >> 6;
-        block[j + 8] = (g1 - g2 + 32) >> 6;
-        block[j + 12] = (g0 - g3 + 32) >> 6;
-    }
-}
-
-/// The 4x4 Hadamard transform applied to Intra_16x16 luma DC coefficients,
-/// followed by their dequantisation. Spec 8.5.10.
-///
-/// Intra_16x16 macroblocks are flat enough that coding each sub-block's DC
-/// independently wastes bits, so the sixteen DC values get their own second
-/// transform stage. This runs before the per-block [`inverse_4x4`], and its
-/// outputs are written into position 0 of each sub-block.
-pub fn dequant_luma_dc(dc: &mut [i32; 16], qp: u8, weight_scale: &[u8; 16]) {
-    hadamard_4x4(dc);
-
-    let qp = qp as usize;
-    let scale = level_scale_4x4(weight_scale, qp % 6, 0);
-    let shift = qp / 6;
-
-    if qp >= 36 {
-        let shift = shift - 6;
-        for v in dc.iter_mut() {
-            *v = (*v * scale) << shift;
-        }
-    } else {
-        let shift = 6 - shift;
-        let round = 1 << (shift - 1);
-        for v in dc.iter_mut() {
-            *v = (*v * scale + round) >> shift;
-        }
-    }
-}
-
-/// Separable 4x4 Hadamard, in place. Its own function because the DC stage
-/// uses it unscaled, unlike [`inverse_4x4`]'s butterflies.
-fn hadamard_4x4(block: &mut [i32; 16]) {
-    for i in 0..4 {
-        let r = i * 4;
-        let (d0, d1, d2, d3) = (block[r], block[r + 1], block[r + 2], block[r + 3]);
-
-        let s0 = d0 + d3;
-        let s1 = d1 + d2;
-        let s2 = d1 - d2;
-        let s3 = d0 - d3;
-
-        block[r] = s0 + s1;
-        block[r + 1] = s3 + s2;
-        block[r + 2] = s0 - s1;
-        block[r + 3] = s3 - s2;
-    }
-
-    for j in 0..4 {
-        let (d0, d1, d2, d3) = (block[j], block[j + 4], block[j + 8], block[j + 12]);
-
-        let s0 = d0 + d3;
-        let s1 = d1 + d2;
-        let s2 = d1 - d2;
-        let s3 = d0 - d3;
-
-        block[j] = s0 + s1;
-        block[j + 4] = s3 + s2;
-        block[j + 8] = s0 - s1;
-        block[j + 12] = s3 - s2;
-    }
-}
-
-/// The 2x2 Hadamard for chroma DC coefficients, plus dequantisation.
-/// Spec 8.5.11.
-///
-/// 4:2:0 chroma is 8x8 per macroblock, so four 4x4 blocks, so four DC values.
-pub fn dequant_chroma_dc(dc: &mut [i32; 4], qp: u8, weight_scale: &[u8; 16]) {
-    let (c0, c1, c2, c3) = (dc[0], dc[1], dc[2], dc[3]);
-    dc[0] = c0 + c1 + c2 + c3;
-    dc[1] = c0 - c1 + c2 - c3;
-    dc[2] = c0 + c1 - c2 - c3;
-    dc[3] = c0 - c1 - c2 + c3;
-
-    let qp = qp as usize;
-    let scale = level_scale_4x4(weight_scale, qp % 6, 0);
-    for v in dc.iter_mut() {
-        // Single form, unlike the luma DC case: the left shift is applied
-        // before the `>> 5`, so there is no fractional-scale branch.
-        *v = ((*v * scale) << (qp / 6)) >> 5;
-    }
-}
-
-/// `normAdjust8x8`, spec table 8-16 / equation 8-320.
-///
-/// Six position classes rather than the 4x4 transform's three, for the same
-/// reason: the 8x8 basis functions have six distinct norms.
-const NORM_ADJUST_8X8: [[i32; 6]; 6] = [
+/// The matrix v of equation 8-318, by `qP % 6`: `normAdjust8x8` for its six
+/// classes of positions.
+const NORM_ADJUST_8X8: [[i16; 6]; 6] = [
     [20, 18, 32, 19, 25, 24],
     [22, 19, 35, 21, 28, 26],
     [26, 23, 42, 24, 33, 31],
@@ -240,161 +68,401 @@ const NORM_ADJUST_8X8: [[i32; 6]; 6] = [
     [36, 32, 58, 34, 46, 43],
 ];
 
-/// Flat 8x8 weight scale, the counterpart to [`FLAT_WEIGHT_SCALE_4X4`].
+/// The column of [`NORM_ADJUST_8X8`] for a position, equation 8-317. The
+/// conditions stand in the standard's order.
+const fn pos_class_8x8(pos: usize) -> usize {
+    let (i, j) = (pos / 8, pos % 8);
+    if i % 4 == 0 && j % 4 == 0 {
+        0
+    } else if i % 2 == 1 && j % 2 == 1 {
+        1
+    } else if i % 4 == 2 && j % 4 == 2 {
+        2
+    } else if (i % 4 == 0 && j % 2 == 1) || (i % 2 == 1 && j % 4 == 0) {
+        3
+    } else if (i % 4 == 0 && j % 4 == 2) || (i % 4 == 2 && j % 4 == 0) {
+        4
+    } else {
+        5
+    }
+}
+
+/// `normAdjust8x8( m, i, j )` for every position.
+const NORM_8X8: [[i16; 64]; 6] = {
+    let mut table = [[0; 64]; 6];
+    let mut at = 0;
+    while at < 6 * 64 {
+        let (m, pos) = (at / 64, at % 64);
+        table[m][pos] = NORM_ADJUST_8X8[m][pos_class_8x8(pos)];
+        at += 1;
+    }
+    table
+};
+
+/// `Flat_4x4_16` of 7.4.2.1.1: the weights in force when a stream has no
+/// scaling matrix.
+pub const FLAT_WEIGHT_SCALE_4X4: [u8; 16] = [16; 16];
+
+/// `Flat_8x8_16` of 7.4.2.1.1.
 pub const FLAT_WEIGHT_SCALE_8X8: [u8; 64] = [16; 64];
 
-/// Spec Table 7-4 `Default_8x8_Intra`. The spec prints it in scan order; this is
-/// the same list laid out in raster order.
-pub const DEFAULT_SCALING_LIST_8X8_INTRA: [u8; 64] = [
-    6, 10, 13, 16, 18, 23, 25, 27, 10, 11, 16, 18, 23, 25, 27, 29, 13, 16, 18, 23, 25, 27, 29, 31,
-    16, 18, 23, 25, 27, 29, 31, 33, 18, 23, 25, 27, 29, 31, 33, 36, 23, 25, 27, 29, 31, 33, 36, 38,
-    25, 27, 29, 31, 33, 36, 38, 40, 27, 29, 31, 33, 36, 38, 40, 42,
-];
+/// Table 7-3, `Default_4x4_Intra`. The table lists it in zig-zag order, this
+/// is the block it stands for (8.5.6).
+pub const DEFAULT_SCALING_LIST_4X4_INTRA: [u8; 16] = from_zigzag_4x4(&[
+    6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42,
+]);
 
-/// Spec Table 7-4 `Default_8x8_Inter`. The spec prints it in scan order; this is
-/// the same list laid out in raster order.
-pub const DEFAULT_SCALING_LIST_8X8_INTER: [u8; 64] = [
-    9, 13, 15, 17, 19, 21, 22, 24, 13, 13, 17, 19, 21, 22, 24, 25, 15, 17, 19, 21, 22, 24, 25, 27,
-    17, 19, 21, 22, 24, 25, 27, 28, 19, 21, 22, 24, 25, 27, 28, 30, 21, 22, 24, 25, 27, 28, 30, 32,
-    22, 24, 25, 27, 28, 30, 32, 33, 24, 25, 27, 28, 30, 32, 33, 35,
-];
+/// Table 7-3, `Default_4x4_Inter`, as a block.
+pub const DEFAULT_SCALING_LIST_4X4_INTER: [u8; 16] = from_zigzag_4x4(&[
+    10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34,
+]);
 
-/// The 8x8 position-class rule, spec equation 8-319.
-///
-/// A `const fn` over the raster index rather than a table, because the rule is
-/// short and the derivation is the documentation.
-#[inline]
-fn pos_class_8x8(pos: usize) -> usize {
-    let (i, j) = (pos / 8, pos % 8);
-    match (i % 4, j % 4, i % 2, j % 2) {
-        (0, 0, _, _) => 0,
-        (_, _, 1, 1) => 1,
-        (2, 2, _, _) => 2,
-        (0, _, _, 1) | (_, 0, 1, _) => 3,
-        (0, 2, _, _) | (2, 0, _, _) => 4,
-        _ => 5,
+/// Table 7-4, `Default_8x8_Intra`, as a block (8.5.7).
+pub const DEFAULT_SCALING_LIST_8X8_INTRA: [u8; 64] = from_zigzag_8x8(&[
+    6, 10, 10, 13, 11, 13, 16, 16, 16, 16, 18, 18, 18, 18, 18, 23, //
+    23, 23, 23, 23, 23, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, //
+    27, 27, 27, 27, 29, 29, 29, 29, 29, 29, 29, 31, 31, 31, 31, 31, //
+    31, 33, 33, 33, 33, 33, 36, 36, 36, 36, 38, 38, 38, 40, 40, 42,
+]);
+
+/// Table 7-4, `Default_8x8_Inter`, as a block.
+pub const DEFAULT_SCALING_LIST_8X8_INTER: [u8; 64] = from_zigzag_8x8(&[
+    9, 13, 13, 15, 13, 15, 17, 17, 17, 17, 19, 19, 19, 19, 19, 21, //
+    21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 24, 24, 24, 24, //
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 27, 27, 27, 27, 27, //
+    27, 28, 28, 28, 28, 28, 30, 30, 30, 30, 32, 32, 32, 33, 33, 35,
+]);
+
+const fn from_zigzag_4x4(list: &[u8; 16]) -> [u8; 16] {
+    let mut block = [0; 16];
+    let mut k = 0;
+    while k < 16 {
+        block[ZIGZAG_4X4[k]] = list[k];
+        k += 1;
     }
+    block
 }
 
-/// Dequantise an 8x8 residual block. Spec 8.5.13.1.
-///
-/// The branch threshold is qP 36 rather than the 4x4 transform's 24, because
-/// the 8x8 transform carries six more bits of headroom.
-pub fn dequant_8x8(block: &mut [i32; 64], qp: u8, weight_scale: &[u8; 64]) {
-    let qp = qp as usize;
-    let (m, shift) = (qp % 6, qp / 6);
-    let flat = *weight_scale == FLAT_WEIGHT_SCALE_8X8;
-    let scale_at = |pos: usize| {
-        let norm = NORM_ADJUST_8X8[m][pos_class_8x8(pos)];
-        if flat {
-            16 * norm
-        } else {
-            weight_scale[pos] as i32 * norm
-        }
-    };
+const fn from_zigzag_8x8(list: &[u8; 64]) -> [u8; 64] {
+    let mut block = [0; 64];
+    let mut k = 0;
+    while k < 64 {
+        block[ZIGZAG_8X8[k]] = list[k];
+        k += 1;
+    }
+    block
+}
 
-    if qp >= 36 {
-        let shift = shift - 6;
-        for (pos, c) in block.iter_mut().enumerate() {
-            *c = (*c * scale_at(pos)) << shift;
+/// Stores a scaled coefficient, which the standard allows no more than 16
+/// bits. One that a faulty stream makes larger becomes the nearest value.
+#[inline(always)]
+fn saturate(value: i32) -> i16 {
+    value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+/// `( c * LevelScale ) << shift`, for the equations that shift left.
+#[inline(always)]
+fn scale_up(level: i16, level_scale: i16, shift: usize) -> i16 {
+    saturate((i32::from(level) * i32::from(level_scale)) << shift)
+}
+
+/// `( c * LevelScale + 2^( shift - 1 ) ) >> shift`, for the equations that
+/// shift right.
+#[inline(always)]
+fn scale_down(level: i16, level_scale: i16, shift: usize) -> i16 {
+    let product = i32::from(level) * i32::from(level_scale);
+    saturate((product + (1 << (shift - 1))) >> shift)
+}
+
+/// The loop of the two scaling processes: `LevelScale` is weight times norm
+/// (equations 8-313 and 8-316), at most 255 * 58. `unity` is the qP at which
+/// the equations neither shift left nor right.
+#[inline(always)]
+fn scale_block<const N: usize>(
+    block: &mut [i16; N],
+    qp: u8,
+    unity: usize,
+    norm: &[i16; N],
+    weight_scale: &[u8; N],
+) {
+    let period = usize::from(qp) / 6;
+    let coefficients = block.iter_mut().zip(norm.iter().zip(weight_scale));
+    if usize::from(qp) >= unity {
+        let shift = period - unity / 6;
+        for (c, (&norm, &weight)) in coefficients {
+            *c = scale_up(*c, norm * i16::from(weight), shift);
         }
     } else {
-        let shift = 6 - shift;
-        let round = 1 << (shift - 1);
-        for (pos, c) in block.iter_mut().enumerate() {
-            *c = (*c * scale_at(pos) + round) >> shift;
+        let shift = unity / 6 - period;
+        for (c, (&norm, &weight)) in coefficients {
+            *c = scale_down(*c, norm * i16::from(weight), shift);
         }
     }
 }
 
-/// The 8x8 inverse integer transform, in place. Spec 8.5.13.2.
+/// Scaling process for residual 4x4 blocks, 8.5.12.1.
 ///
-/// High profile only, which is what the test camera emits on both streams, so
-/// this is not optional for our target. Structurally the same as
-/// [`inverse_4x4`]: a separable butterfly network over rows then columns, with
-/// a shared `(x + 32) >> 6` at the end. The `>> 2` terms here play the role
-/// the `>> 1` terms play in the 4x4 case.
-pub fn inverse_8x8(block: &mut [i32; 64]) {
-    // Same DC-only shortcut as inverse_4x4: a lone DC coefficient produces
-    // a flat residual block.
-    if block[1..].iter().all(|&c| c == 0) {
-        let dc = (block[0] + 32) >> 6;
-        block.fill(dc);
+/// `skip_dc` leaves element (0, 0) as it is (equation 8-335), for the blocks
+/// whose DC coefficient comes scaled from [`dequant_luma_dc`] or
+/// [`dequant_chroma_dc`].
+#[inline]
+pub fn dequant_4x4(block: &mut [i16; 16], qp: u8, weight_scale: &[u8; 16], skip_dc: bool) {
+    let dc = block[0];
+    scale_block(block, qp, 24, &NORM_4X4[usize::from(qp) % 6], weight_scale);
+    if skip_dc {
+        block[0] = dc;
+    }
+}
+
+/// Scaling process for residual 8x8 blocks, 8.5.13.1.
+#[inline]
+pub fn dequant_8x8(block: &mut [i16; 64], qp: u8, weight_scale: &[u8; 64]) {
+    scale_block(block, qp, 36, &NORM_8X8[usize::from(qp) % 6], weight_scale);
+}
+
+/// `LevelScale4x4( qP % 6, 0, 0 )`, which the two DC processes use for all
+/// their values.
+#[inline]
+fn dc_level_scale(qp: u8, weight_scale: &[u8; 16]) -> i16 {
+    i16::from(weight_scale[0]) * NORM_4X4[usize::from(qp) % 6][0]
+}
+
+/// Scaling and transformation process for the DC coefficients of an
+/// `Intra_16x16` macroblock, 8.5.10.
+///
+/// `dc` is the array c on entry and dcY on return: element (i, j) belongs to
+/// the 4x4 block in row i and column j of the macroblock.
+pub fn dequant_luma_dc(dc: &mut [i16; 16], qp: u8, weight_scale: &[u8; 16]) {
+    hadamard_4x4(dc);
+    let level_scale = dc_level_scale(qp, weight_scale);
+    let period = usize::from(qp) / 6;
+    if period >= 6 {
+        for f in dc {
+            *f = scale_up(*f, level_scale, period - 6);
+        }
+    } else {
+        for f in dc {
+            *f = scale_down(*f, level_scale, 6 - period);
+        }
+    }
+}
+
+/// Equation 8-320: the array times the same matrix of ones and minus ones
+/// from the left and from the right.
+fn hadamard_4x4(block: &mut [i16; 16]) {
+    /// Multiplies a column of four values by the matrix.
+    fn product([c0, c1, c2, c3]: [i16; 4]) -> [i16; 4] {
+        let (a, b) = (c0.wrapping_add(c1), c2.wrapping_add(c3));
+        let (c, d) = (c0.wrapping_sub(c1), c2.wrapping_sub(c3));
+        [
+            a.wrapping_add(b), // 1  1  1  1
+            a.wrapping_sub(b), // 1  1 -1 -1
+            c.wrapping_sub(d), // 1 -1 -1  1
+            c.wrapping_add(d), // 1 -1  1 -1
+        ]
+    }
+    side_by_side(block, product);
+    transpose::<4, 16>(block);
+    side_by_side(block, product);
+    transpose::<4, 16>(block);
+}
+
+/// Scaling and transformation process for chroma DC coefficients with
+/// `ChromaArrayType` 1, 8.5.11.
+pub fn dequant_chroma_dc(dc: &mut [i16; 4], qp: u8, weight_scale: &[u8; 16]) {
+    // Equation 8-324: [1 1; 1 -1] times c times [1 1; 1 -1].
+    let [c00, c01, c10, c11] = *dc;
+    let (top, top_difference) = (c00.wrapping_add(c01), c00.wrapping_sub(c01));
+    let (bottom, bottom_difference) = (c10.wrapping_add(c11), c10.wrapping_sub(c11));
+    let f = [
+        top.wrapping_add(bottom),
+        top_difference.wrapping_add(bottom_difference),
+        top.wrapping_sub(bottom),
+        top_difference.wrapping_sub(bottom_difference),
+    ];
+
+    // Equation 8-326.
+    let level_scale = i32::from(dc_level_scale(qp, weight_scale));
+    let period = usize::from(qp) / 6;
+    *dc = f.map(|f| saturate(((i32::from(f) * level_scale) << period) >> 5));
+}
+
+/// The one-dimensional transform of 8.5.12.2, equations 8-338 to 8-345.
+#[inline(always)]
+fn transform_4([d0, d1, d2, d3]: [i16; 4]) -> [i16; 4] {
+    let e0 = d0.wrapping_add(d2);
+    let e1 = d0.wrapping_sub(d2);
+    let e2 = (d1 >> 1).wrapping_sub(d3);
+    let e3 = d1.wrapping_add(d3 >> 1);
+    [
+        e0.wrapping_add(e3),
+        e1.wrapping_add(e2),
+        e1.wrapping_sub(e2),
+        e0.wrapping_sub(e3),
+    ]
+}
+
+/// The one-dimensional transform of 8.5.13.2, equations 8-358 to 8-381.
+#[inline(always)]
+fn transform_8([d0, d1, d2, d3, d4, d5, d6, d7]: [i16; 8]) -> [i16; 8] {
+    let e0 = d0.wrapping_add(d4);
+    let e1 = d5.wrapping_sub(d3).wrapping_sub(d7).wrapping_sub(d7 >> 1);
+    let e2 = d0.wrapping_sub(d4);
+    let e3 = d1.wrapping_add(d7).wrapping_sub(d3).wrapping_sub(d3 >> 1);
+    let e4 = (d2 >> 1).wrapping_sub(d6);
+    let e5 = d7.wrapping_sub(d1).wrapping_add(d5).wrapping_add(d5 >> 1);
+    let e6 = d2.wrapping_add(d6 >> 1);
+    let e7 = d3.wrapping_add(d5).wrapping_add(d1).wrapping_add(d1 >> 1);
+
+    let f0 = e0.wrapping_add(e6);
+    let f1 = e1.wrapping_add(e7 >> 2);
+    let f2 = e2.wrapping_add(e4);
+    let f3 = e3.wrapping_add(e5 >> 2);
+    let f4 = e2.wrapping_sub(e4);
+    let f5 = (e3 >> 2).wrapping_sub(e5);
+    let f6 = e0.wrapping_sub(e6);
+    let f7 = e7.wrapping_sub(e1 >> 2);
+
+    [
+        f0.wrapping_add(f7),
+        f2.wrapping_add(f5),
+        f4.wrapping_add(f3),
+        f6.wrapping_add(f1),
+        f6.wrapping_sub(f1),
+        f4.wrapping_sub(f3),
+        f2.wrapping_sub(f5),
+        f0.wrapping_sub(f7),
+    ]
+}
+
+/// Runs `transform` on every column of a block. The columns do not depend on
+/// each other, so the compiler works on all of them at once.
+#[inline(always)]
+fn side_by_side<const N: usize, const AREA: usize>(
+    block: &mut [i16; AREA],
+    transform: impl Fn([i16; N]) -> [i16; N],
+) {
+    let input = *block;
+    for column in 0..N {
+        let mut d = [0; N];
+        for (row, d) in d.iter_mut().enumerate() {
+            *d = input[row * N + column];
+        }
+        let transformed = transform(d);
+        for (row, &value) in transformed.iter().enumerate() {
+            block[row * N + column] = value;
+        }
+    }
+}
+
+/// Exchanges rows and columns.
+///
+/// An element's place in the array is its row number followed by its column
+/// number, in binary. Interleaving the two halves of the array moves the top
+/// bit of every place to the bottom, so after as many steps as a row number
+/// has bits, row and column have changed places.
+#[inline(always)]
+fn transpose<const N: usize, const AREA: usize>(block: &mut [i16; AREA]) {
+    let mut other = [0; AREA];
+    for step in 0..N.trailing_zeros() {
+        if step % 2 == 0 {
+            interleave_halves(block, &mut other);
+        } else {
+            interleave_halves(&other, block);
+        }
+    }
+    if N.trailing_zeros() % 2 == 1 {
+        *block = other;
+    }
+}
+
+/// One step of [`transpose`]: takes one element of the first half, one of the
+/// second half, and so on.
+///
+/// A function call on purpose. Alone, the loop becomes two instructions for
+/// eight pairs. Inlined, the compiler sees that several steps in a row only
+/// rename places, and moves every element on its own, which takes longer.
+#[inline(never)]
+fn interleave_halves<const AREA: usize>(from: &[i16; AREA], to: &mut [i16; AREA]) {
+    let (first, second) = from.split_at(AREA / 2);
+    for (pair, (&a, &b)) in to.as_chunks_mut().0.iter_mut().zip(first.iter().zip(second)) {
+        *pair = [a, b];
+    }
+}
+
+/// Transformation process for residual 4x4 blocks, 8.5.12.2: scaled
+/// coefficients in, residual samples out.
+///
+/// The rows come first and the columns second. The order matters, because the
+/// shifts inside [`transform_4`] round.
+pub fn inverse_4x4(block: &mut [i16; 16]) {
+    if let Some(residual) = only_dc(block) {
+        block.fill(residual);
         return;
     }
-    for i in 0..8 {
-        let r = i * 8;
-        butterfly_8(block, r, 1);
-    }
-    for j in 0..8 {
-        butterfly_8(block, j, 8);
-        // The rounding shift belongs to the second pass only.
-        for k in 0..8 {
-            let idx = j + k * 8;
-            block[idx] = (block[idx] + 32) >> 6;
-        }
+    transpose::<4, 16>(block);
+    side_by_side(block, transform_4);
+    transpose::<4, 16>(block);
+    side_by_side(block, transform_4);
+    for h in block {
+        *h = round(*h);
     }
 }
 
-/// One 8-point inverse butterfly over `block[base + k * step]`.
-#[inline]
-fn butterfly_8(block: &mut [i32; 64], base: usize, step: usize) {
-    let d = |k: usize| block[base + k * step];
-    let (d0, d1, d2, d3, d4, d5, d6, d7) = (d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7));
-
-    let a0 = d0 + d4;
-    let a2 = d0 - d4;
-    let a4 = (d2 >> 1) - d6;
-    let a6 = (d6 >> 1) + d2;
-
-    let b0 = a0 + a6;
-    let b2 = a2 + a4;
-    let b4 = a2 - a4;
-    let b6 = a0 - a6;
-
-    let a1 = -d3 + d5 - d7 - (d7 >> 1);
-    let a3 = d1 + d7 - d3 - (d3 >> 1);
-    let a5 = -d1 + d7 + d5 + (d5 >> 1);
-    let a7 = d3 + d5 + d1 + (d1 >> 1);
-
-    let b1 = (a7 >> 2) + a1;
-    let b3 = a3 + (a5 >> 2);
-    let b5 = (a3 >> 2) - a5;
-    let b7 = a7 - (a1 >> 2);
-
-    block[base] = b0 + b7;
-    block[base + step] = b2 + b5;
-    block[base + 2 * step] = b4 + b3;
-    block[base + 3 * step] = b6 + b1;
-    block[base + 4 * step] = b6 - b1;
-    block[base + 5 * step] = b4 - b3;
-    block[base + 6 * step] = b2 - b5;
-    block[base + 7 * step] = b0 - b7;
+/// Transformation process for residual 8x8 blocks, 8.5.13.2, as
+/// [`inverse_4x4`].
+pub fn inverse_8x8(block: &mut [i16; 64]) {
+    if let Some(residual) = only_dc(block) {
+        block.fill(residual);
+        return;
+    }
+    transpose::<8, 64>(block);
+    side_by_side(block, transform_8);
+    transpose::<8, 64>(block);
+    side_by_side(block, transform_8);
+    for m in block {
+        *m = round(*m);
+    }
 }
 
-/// Add a decoded residual block to prediction samples, with clipping.
-///
-/// `dst` is a window into a picture plane, so `stride` is the plane's stride
-/// rather than 4.
-pub fn add_residual_4x4(dst: &mut [u8], offset: usize, stride: usize, block: &[i32; 16]) {
-    for i in 0..4 {
+/// Equations 8-354 and 8-406.
+#[inline(always)]
+fn round(h: i16) -> i16 {
+    h.wrapping_add(32) >> 6
+}
+
+/// The residual of every sample of a block that has no coefficient but the
+/// first one. Both transforms copy that coefficient to all positions.
+#[inline(always)]
+fn only_dc<const AREA: usize>(block: &[i16; AREA]) -> Option<i16> {
+    let mut ac = *block;
+    ac[0] = 0;
+    let any = ac.iter().fold(0, |any, &c| any | c);
+    (any == 0).then(|| round(block[0]))
+}
+
+/// Adds a residual block to the prediction, with the clipping of `Clip1`
+/// (equations 8-299, 8-302, 8-303 and 8-308). `offset` is the first sample of
+/// the block in the plane `dst`.
+#[inline(always)]
+fn add_residual<const N: usize>(dst: &mut [u8], offset: usize, stride: usize, block: &[i16]) {
+    for (i, residual) in block.as_chunks::<N>().0.iter().enumerate() {
         let row = offset + i * stride;
-        let samples = &mut dst[row..row + 4];
-        for (sample, &residual) in samples.iter_mut().zip(&block[i * 4..i * 4 + 4]) {
-            *sample = (i32::from(*sample) + residual).clamp(0, 255) as u8;
+        for (sample, &residual) in dst[row..row + N].iter_mut().zip(residual) {
+            // A residual is an `i16` shifted right by 6.
+            *sample = (i16::from(*sample) + residual).clamp(0, 255) as u8;
         }
     }
 }
 
-/// The 8x8 counterpart of [`add_residual_4x4`].
-pub fn add_residual_8x8(dst: &mut [u8], offset: usize, stride: usize, block: &[i32; 64]) {
-    for i in 0..8 {
-        let row = offset + i * stride;
-        let samples = &mut dst[row..row + 8];
-        for (sample, &residual) in samples.iter_mut().zip(&block[i * 8..i * 8 + 8]) {
-            *sample = (i32::from(*sample) + residual).clamp(0, 255) as u8;
-        }
-    }
+/// [`add_residual`] for a 4x4 block.
+pub fn add_residual_4x4(dst: &mut [u8], offset: usize, stride: usize, block: &[i16; 16]) {
+    add_residual::<4>(dst, offset, stride, block);
+}
+
+/// [`add_residual`] for an 8x8 block.
+pub fn add_residual_8x8(dst: &mut [u8], offset: usize, stride: usize, block: &[i16; 64]) {
+    add_residual::<8>(dst, offset, stride, block);
 }
 
 #[cfg(test)]
@@ -407,11 +475,11 @@ mod tests {
     #[test]
     fn dc_only_block_is_flat() {
         for dc in [-512, -64, -1, 0, 1, 64, 512] {
-            let mut block = [0i32; 16];
+            let mut block = [0i16; 16];
             block[0] = dc;
             inverse_4x4(&mut block);
 
-            let expected = (dc + 32) >> 6;
+            let expected: i16 = (dc + 32) >> 6;
             assert!(
                 block.iter().all(|&v| v == expected),
                 "dc {dc} gave {block:?}, expected all {expected}"
@@ -419,100 +487,269 @@ mod tests {
         }
     }
 
-    /// The transform is linear on even coefficients, so superposition must
-    /// hold there. This catches butterfly wiring mistakes a DC-only test
-    /// cannot see, because it exercises every basis function.
-    ///
-    /// Odd coefficients are excluded deliberately: the `>> 1` terms make the
-    /// integer transform only piecewise linear on them, which is by design.
-    /// Reference butterflies written out without the DC-only shortcut, so the
-    /// fast path is checked against the full transform rather than against
-    /// the formula the fast path was derived from.
-    fn full_inverse_4x4(block: &mut [i32; 16]) {
-        for i in 0..4 {
-            let r = i * 4;
-            let (d0, d1, d2, d3) = (block[r], block[r + 1], block[r + 2], block[r + 3]);
-            let e0 = d0 + d2;
-            let e1 = d0 - d2;
-            let e2 = (d1 >> 1) - d3;
-            let e3 = d1 + (d3 >> 1);
-            block[r] = e0 + e3;
-            block[r + 1] = e1 + e2;
-            block[r + 2] = e1 - e2;
-            block[r + 3] = e0 - e3;
-        }
-        for j in 0..4 {
-            let (f0, f1, f2, f3) = (block[j], block[j + 4], block[j + 8], block[j + 12]);
-            let g0 = f0 + f2;
-            let g1 = f0 - f2;
-            let g2 = (f1 >> 1) - f3;
-            let g3 = f1 + (f3 >> 1);
-            block[j] = (g0 + g3 + 32) >> 6;
-            block[j + 4] = (g1 + g2 + 32) >> 6;
-            block[j + 8] = (g1 - g2 + 32) >> 6;
-            block[j + 12] = (g0 - g3 + 32) >> 6;
+    /// A damaged stream can hold levels far past what the spec allows. They
+    /// must go through every step without a panic (tests are built with
+    /// overflow checks), at every QP and with the largest weights.
+    #[test]
+    fn impossible_levels_do_not_overflow() {
+        for level in [i16::MIN, -(1 << 14) - 1, 1 << 14, i16::MAX] {
+            for qp in 0..=51 {
+                for other in [level, level.wrapping_neg(), !level, 0] {
+                    let mut small: [i16; 16] =
+                        std::array::from_fn(|i| if i % 3 == 0 { level } else { other });
+                    let mut dc = small;
+                    let mut chroma = [level, other, level, other];
+                    let mut large: [i16; 64] = std::array::from_fn(|i| small[i % 16]);
+                    let mut unscaled = (small, large);
+                    dequant_luma_dc(&mut dc, qp, &[255; 16]);
+                    dequant_chroma_dc(&mut chroma, qp, &[255; 16]);
+                    dequant_4x4(&mut small, qp, &[255; 16], false);
+                    dequant_8x8(&mut large, qp, &[255; 64]);
+                    inverse_4x4(&mut small);
+                    inverse_8x8(&mut large);
+                    inverse_4x4(&mut unscaled.0);
+                    inverse_8x8(&mut unscaled.1);
+                    // Whatever came out, adding it must work too.
+                    let mut plane = [0u8; 64];
+                    add_residual_4x4(&mut plane, 0, 8, &small);
+                    add_residual_4x4(&mut plane, 0, 8, &unscaled.0);
+                    add_residual_8x8(&mut plane, 0, 8, &large);
+                    add_residual_8x8(&mut plane, 0, 8, &unscaled.1);
+                }
+            }
         }
     }
 
-    fn full_inverse_8x8(block: &mut [i32; 64]) {
-        for i in 0..8 {
-            let r = i * 8;
-            let d = |k: usize| block[r + k];
-            let (d0, d1, d2, d3, d4, d5, d6, d7) =
-                (d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7));
-            let a0 = d0 + d4;
-            let a2 = d0 - d4;
-            let a4 = (d2 >> 1) - d6;
-            let a6 = (d6 >> 1) + d2;
-            let b0 = a0 + a6;
-            let b2 = a2 + a4;
-            let b4 = a2 - a4;
-            let b6 = a0 - a6;
-            let a1 = -d3 + d5 - d7 - (d7 >> 1);
-            let a3 = d1 + d7 - d3 - (d3 >> 1);
-            let a5 = -d1 + d7 + d5 + (d5 >> 1);
-            let a7 = d3 + d5 + d1 + (d1 >> 1);
-            let b1 = (a7 >> 2) + a1;
-            let b3 = a3 + (a5 >> 2);
-            let b5 = (a3 >> 2) - a5;
-            let b7 = a7 - (a1 >> 2);
-            block[r] = b0 + b7;
-            block[r + 1] = b2 + b5;
-            block[r + 2] = b4 + b3;
-            block[r + 3] = b6 + b1;
-            block[r + 4] = b6 - b1;
-            block[r + 5] = b4 - b3;
-            block[r + 6] = b2 - b5;
-            block[r + 7] = b0 - b7;
+    /// The transforms of 8.5.12.2 and 8.5.13.2 as the standard writes them:
+    /// an array per set of intermediate values, 32 bits wide, no shortcut.
+    ///
+    /// Returns `None` for coefficients that make any of them leave the range
+    /// the standard allows for 8-bit video.
+    mod as_written {
+        const RANGE: std::ops::RangeInclusive<i32> = -(1 << 15)..=(1 << 15) - 1;
+
+        /// A transformed row or column, and the values on the way to it.
+        type Row<const N: usize> = ([i32; N], Vec<i32>);
+
+        /// One row or column of the 4x4 transform.
+        fn row_4(d: [i32; 4]) -> Row<4> {
+            let e = [d[0] + d[2], d[0] - d[2], (d[1] >> 1) - d[3], d[1] + (d[3] >> 1)];
+            let f = [e[0] + e[3], e[1] + e[2], e[1] - e[2], e[0] - e[3]];
+            (f, e.to_vec())
         }
-        for j in 0..8 {
-            let d = |k: usize| block[j + k * 8];
-            let (d0, d1, d2, d3, d4, d5, d6, d7) =
-                (d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7));
-            let a0 = d0 + d4;
-            let a2 = d0 - d4;
-            let a4 = (d2 >> 1) - d6;
-            let a6 = (d6 >> 1) + d2;
-            let b0 = a0 + a6;
-            let b2 = a2 + a4;
-            let b4 = a2 - a4;
-            let b6 = a0 - a6;
-            let a1 = -d3 + d5 - d7 - (d7 >> 1);
-            let a3 = d1 + d7 - d3 - (d3 >> 1);
-            let a5 = -d1 + d7 + d5 + (d5 >> 1);
-            let a7 = d3 + d5 + d1 + (d1 >> 1);
-            let b1 = (a7 >> 2) + a1;
-            let b3 = a3 + (a5 >> 2);
-            let b5 = (a3 >> 2) - a5;
-            let b7 = a7 - (a1 >> 2);
-            block[j] = (b0 + b7 + 32) >> 6;
-            block[j + 8] = (b2 + b5 + 32) >> 6;
-            block[j + 16] = (b4 + b3 + 32) >> 6;
-            block[j + 24] = (b6 + b1 + 32) >> 6;
-            block[j + 32] = (b6 - b1 + 32) >> 6;
-            block[j + 40] = (b4 - b3 + 32) >> 6;
-            block[j + 48] = (b2 - b5 + 32) >> 6;
-            block[j + 56] = (b0 - b7 + 32) >> 6;
+
+        /// One row or column of the 8x8 transform.
+        fn row_8(d: [i32; 8]) -> Row<8> {
+            let e = [
+                d[0] + d[4],
+                -d[3] + d[5] - d[7] - (d[7] >> 1),
+                d[0] - d[4],
+                d[1] + d[7] - d[3] - (d[3] >> 1),
+                (d[2] >> 1) - d[6],
+                -d[1] + d[7] + d[5] + (d[5] >> 1),
+                d[2] + (d[6] >> 1),
+                d[3] + d[5] + d[1] + (d[1] >> 1),
+            ];
+            let f = [
+                e[0] + e[6],
+                e[1] + (e[7] >> 2),
+                e[2] + e[4],
+                e[3] + (e[5] >> 2),
+                e[2] - e[4],
+                (e[3] >> 2) - e[5],
+                e[0] - e[6],
+                e[7] - (e[1] >> 2),
+            ];
+            let g = [
+                f[0] + f[7],
+                f[2] + f[5],
+                f[4] + f[3],
+                f[6] + f[1],
+                f[6] - f[1],
+                f[4] - f[3],
+                f[2] - f[5],
+                f[0] - f[7],
+            ];
+            (g, [e, f].concat())
+        }
+
+        fn two_passes<const N: usize>(
+            coefficients: &[i16],
+            transform: fn([i32; N]) -> Row<N>,
+        ) -> Option<Vec<i16>> {
+            let mut block: Vec<i32> = coefficients.iter().map(|&c| i32::from(c)).collect();
+            let mut in_range = true;
+            for i in 0..N {
+                let (out, inside) = transform(std::array::from_fn(|j| block[i * N + j]));
+                in_range &= inside.iter().chain(&out).all(|v| RANGE.contains(v));
+                for (j, v) in out.into_iter().enumerate() {
+                    block[i * N + j] = v;
+                }
+            }
+            for j in 0..N {
+                let (out, inside) = transform(std::array::from_fn(|i| block[i * N + j]));
+                in_range &= inside.iter().all(|v| RANGE.contains(v));
+                // The last sums have to leave room for the rounding term.
+                in_range &= out.iter().all(|&v| RANGE.contains(&v) && RANGE.contains(&(v + 32)));
+                for (i, v) in out.into_iter().enumerate() {
+                    block[i * N + j] = v;
+                }
+            }
+            in_range.then(|| block.iter().map(|&v| ((v + 32) >> 6) as i16).collect())
+        }
+
+        pub fn inverse_4x4(coefficients: &[i16; 16]) -> Option<Vec<i16>> {
+            two_passes(coefficients, row_4)
+        }
+
+        pub fn inverse_8x8(coefficients: &[i16; 64]) -> Option<Vec<i16>> {
+            two_passes(coefficients, row_8)
+        }
+    }
+
+    /// Pseudo-random numbers (xorshift), so that every run checks the same.
+    struct Random(u32);
+
+    impl Random {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+
+        /// A block with about one coefficient in `sparsity` not zero, each
+        /// below `limit` in size.
+        fn block<const AREA: usize>(&mut self, sparsity: u32, limit: i32) -> [i16; AREA] {
+            std::array::from_fn(|_| {
+                if self.next().is_multiple_of(sparsity) {
+                    (self.next() as i32 % limit) as i16
+                } else {
+                    0
+                }
+            })
+        }
+    }
+
+    /// Wrapping 16-bit arithmetic must give what the standard's formulas give
+    /// for every block it allows, up to the largest coefficients.
+    #[test]
+    fn the_transforms_match_the_formulas_on_every_allowed_block() {
+        let mut random = Random(0x2645_1234);
+        let mut allowed = [0; 2];
+        for round in 0..20_000u32 {
+            let sparsity = [1, 2, 6, 20][round as usize % 4];
+            let limit = [16, 300, 2500, 8000, 32768][round as usize % 5];
+            let small: [i16; 16] = random.block(sparsity, limit);
+            if let Some(expected) = as_written::inverse_4x4(&small) {
+                let mut block = small;
+                inverse_4x4(&mut block);
+                assert_eq!(block[..], expected[..], "4x4 {small:?}");
+                allowed[0] += 1;
+            }
+            let large: [i16; 64] = random.block(sparsity, limit);
+            if let Some(expected) = as_written::inverse_8x8(&large) {
+                let mut block = large;
+                inverse_8x8(&mut block);
+                assert_eq!(block[..], expected[..], "8x8 {large:?}");
+                allowed[1] += 1;
+            }
+        }
+        assert!(allowed.iter().all(|&n| n > 5_000), "too few blocks were compared: {allowed:?}");
+    }
+
+    /// The scaling equations with 64-bit numbers, for every QP, against levels
+    /// up to the largest whose result the standard allows.
+    #[test]
+    fn scaling_matches_the_equations_up_to_the_largest_levels() {
+        let mut random = Random(77);
+        /// Equations 8-321, 8-322, 8-336, 8-337, 8-356 and 8-357, which only
+        /// differ in the QP where the shift changes direction.
+        fn scaled(c: i16, level_scale: i64, qp: u8, unity: i64) -> i64 {
+            let shift = i64::from(qp) / 6 - unity / 6;
+            let product = i64::from(c) * level_scale;
+            if shift >= 0 {
+                product << shift
+            } else {
+                (product + (1 << (-shift - 1))) >> -shift
+            }
+        }
+        let fits = |v: i64| (-32768..=32767).contains(&v);
+        for qp in 0..=51u8 {
+            let m = usize::from(qp) % 6;
+            for limit in [4, 60, 1000, 32768] {
+                let weights: [u8; 64] = std::array::from_fn(|_| 1 + (random.next() % 255) as u8);
+                let weights_4x4: [u8; 16] = weights[..16].try_into().unwrap();
+
+                let levels: [i16; 64] = random.block(1, limit);
+                let mut block = levels;
+                dequant_8x8(&mut block, qp, &weights);
+                for pos in 0..64 {
+                    let level_scale =
+                        i64::from(weights[pos]) * i64::from(NORM_ADJUST_8X8[m][pos_class_8x8(pos)]);
+                    let expected = scaled(levels[pos], level_scale, qp, 36);
+                    assert!(!fits(expected) || i64::from(block[pos]) == expected, "8x8 qp {qp}");
+                }
+
+                let levels: [i16; 16] = random.block(1, limit);
+                let mut block = levels;
+                dequant_4x4(&mut block, qp, &weights_4x4, false);
+                for pos in 0..16 {
+                    let level_scale =
+                        i64::from(weights[pos]) * i64::from(NORM_ADJUST_4X4[m][norm_class_4x4(pos)]);
+                    let expected = scaled(levels[pos], level_scale, qp, 24);
+                    assert!(!fits(expected) || i64::from(block[pos]) == expected, "4x4 qp {qp}");
+                }
+
+                // One coefficient alone gives the same f everywhere, up to
+                // its sign.
+                let level_scale = i64::from(weights[0]) * i64::from(NORM_ADJUST_4X4[m][0]);
+                let mut dc = [0i16; 16];
+                dc[0] = levels[0];
+                dequant_luma_dc(&mut dc, qp, &weights_4x4);
+                let expected = scaled(levels[0], level_scale, qp, 36);
+                assert!(!fits(expected) || dc.iter().all(|&v| i64::from(v) == expected));
+
+                // Equation 8-326.
+                let mut dc = [levels[0], 0, 0, 0];
+                dequant_chroma_dc(&mut dc, qp, &weights_4x4);
+                let expected = ((i64::from(levels[0]) * level_scale) << (qp / 6)) >> 5;
+                assert!(!fits(expected) || dc.iter().all(|&v| i64::from(v) == expected));
+            }
+        }
+    }
+
+    /// Equations 8-320 and 8-324, multiplied out.
+    #[test]
+    fn the_dc_transforms_are_the_matrix_products_of_the_standard() {
+        const M4: [[i32; 4]; 4] = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
+        const M2: [[i32; 2]; 2] = [[1, 1], [1, -1]];
+        let mut random = Random(5);
+        for _ in 0..200 {
+            let c: [i16; 16] = random.block(1, 500);
+            let mut f = c;
+            hadamard_4x4(&mut f);
+            for i in 0..4 {
+                for j in 0..4 {
+                    let expected: i32 = (0..16)
+                        .map(|at| M4[i][at / 4] * i32::from(c[at]) * M4[at % 4][j])
+                        .sum();
+                    assert_eq!(i32::from(f[i * 4 + j]), expected, "luma f{i}{j}");
+                }
+            }
+
+            let c: [i16; 4] = random.block(1, 500);
+            // Weight 16 and qP 6 make the scale 10 * 16 * 2 / 32, which is 10.
+            let mut dc = c;
+            dequant_chroma_dc(&mut dc, 6, &[16; 16]);
+            for i in 0..2 {
+                for j in 0..2 {
+                    let f: i32 = (0..4)
+                        .map(|at| M2[i][at / 2] * i32::from(c[at]) * M2[at % 2][j])
+                        .sum();
+                    assert_eq!(i32::from(dc[i * 2 + j]), f * 10, "chroma f{i}{j}");
+                }
+            }
         }
     }
 
@@ -522,19 +759,17 @@ mod tests {
     #[test]
     fn dc_only_fast_path_matches_full_transform_for_every_dc() {
         for dc in -2048..=2047 {
-            let mut fast = [0i32; 16];
+            let mut fast = [0i16; 16];
             fast[0] = dc;
-            let mut full = fast;
+            let full = as_written::inverse_4x4(&fast).expect("in range");
             inverse_4x4(&mut fast);
-            full_inverse_4x4(&mut full);
-            assert_eq!(fast, full, "4x4 dc {dc}");
+            assert_eq!(fast[..], full[..], "4x4 dc {dc}");
 
-            let mut fast = [0i32; 64];
+            let mut fast = [0i16; 64];
             fast[0] = dc;
-            let mut full = fast;
+            let full = as_written::inverse_8x8(&fast).expect("in range");
             inverse_8x8(&mut fast);
-            full_inverse_8x8(&mut full);
-            assert_eq!(fast, full, "8x8 dc {dc}");
+            assert_eq!(fast[..], full[..], "8x8 dc {dc}");
         }
     }
 
@@ -542,33 +777,40 @@ mod tests {
     fn flat_weight_scale_fast_path_matches_generic_dequant() {
         for qp in 0..=51u8 {
             for skip_dc in [false, true] {
-                let mut fast = [3i32, -7, 2, 11, 5, -1, 8, 16, -4, 6, 0, 9, -13, 4, 7, -2];
-                let mut generic = fast;
+                let mut fast = [3i16, -7, 2, 11, 5, -1, 8, 16, -4, 6, 0, 9, -13, 4, 7, -2];
+                let mut generic = fast.map(i32::from);
                 dequant_4x4(&mut fast, qp, &FLAT_WEIGHT_SCALE_4X4, skip_dc);
                 // Generic path via the same formula with a non-flat branch
-                // forced: compute directly from level_scale_4x4.
+                // forced: compute directly from the weight and the norm.
                 let q = qp as usize;
                 let (m, sh) = (q % 6, q / 6);
                 let start = usize::from(skip_dc);
                 for (pos, value) in generic.iter_mut().enumerate().skip(start) {
-                    let s = level_scale_4x4(&FLAT_WEIGHT_SCALE_4X4, m, pos);
+                    let s = i32::from(FLAT_WEIGHT_SCALE_4X4[pos]) * i32::from(NORM_4X4[m][pos]);
                     *value = if qp >= 24 {
                         (*value * s) << (sh - 4)
                     } else {
                         (*value * s + (1 << (4 - sh - 1))) >> (4 - sh)
                     };
+                    *value = (*value).clamp(-32768, 32767);
                 }
-                assert_eq!(fast, generic, "4x4 qp {qp} skip_dc {skip_dc}");
+                assert_eq!(fast.map(i32::from), generic, "4x4 qp {qp} skip_dc {skip_dc}");
             }
         }
     }
 
+    /// The transform is linear on even coefficients, so superposition must
+    /// hold there. This catches butterfly wiring mistakes a DC-only test
+    /// cannot see, because it exercises every basis function.
+    ///
+    /// Odd coefficients are excluded deliberately: the `>> 1` terms make the
+    /// integer transform only piecewise linear on them, which is by design.
     #[test]
     fn even_coefficients_superpose() {
-        let a: [i32; 16] = [
+        let a: [i16; 16] = [
             80, -16, 32, 4, -8, 24, 0, -12, 16, 8, -4, 20, 0, -28, 12, 36,
         ];
-        let b: [i32; 16] = [
+        let b: [i16; 16] = [
             -24, 40, -8, 16, 12, -20, 28, 4, -32, 0, 24, -8, 20, 16, -12, 8,
         ];
 
@@ -577,7 +819,7 @@ mod tests {
         let mut tb = b;
         inverse_4x4(&mut tb);
 
-        let mut sum = [0i32; 16];
+        let mut sum = [0i16; 16];
         for i in 0..16 {
             sum[i] = a[i] + b[i];
         }
@@ -599,7 +841,7 @@ mod tests {
     /// dimension, so applying it twice must scale by 16.
     #[test]
     fn hadamard_4x4_is_involutive_up_to_scale() {
-        let original: [i32; 16] = [5, -3, 8, 1, 0, 7, -2, 4, 9, -6, 3, -1, 2, 5, -8, 6];
+        let original: [i16; 16] = [5, -3, 8, 1, 0, 7, -2, 4, 9, -6, 3, -1, 2, 5, -8, 6];
         let mut block = original;
         hadamard_4x4(&mut block);
         hadamard_4x4(&mut block);
@@ -616,7 +858,7 @@ mod tests {
     fn dequant_step_grows_with_qp() {
         let mut previous = 0;
         for qp in 0..=51u8 {
-            let mut block = [0i32; 16];
+            let mut block = [0i16; 16];
             block[0] = 1;
             dequant_4x4(&mut block, qp, &FLAT_WEIGHT_SCALE_4X4, false);
             assert!(
@@ -633,11 +875,11 @@ mod tests {
     #[test]
     fn dequant_doubles_every_six_qp() {
         for qp in 24..=45u8 {
-            let mut low = [0i32; 16];
+            let mut low = [0i16; 16];
             low[5] = 3;
             dequant_4x4(&mut low, qp, &FLAT_WEIGHT_SCALE_4X4, false);
 
-            let mut high = [0i32; 16];
+            let mut high = [0i16; 16];
             high[5] = 3;
             dequant_4x4(&mut high, qp + 6, &FLAT_WEIGHT_SCALE_4X4, false);
 
@@ -647,7 +889,7 @@ mod tests {
 
     #[test]
     fn dequant_skip_dc_leaves_position_zero_alone() {
-        let mut block = [7i32; 16];
+        let mut block = [7i16; 16];
         dequant_4x4(&mut block, 30, &FLAT_WEIGHT_SCALE_4X4, true);
         assert_eq!(block[0], 7);
         assert_ne!(block[1], 7);
@@ -656,11 +898,11 @@ mod tests {
     #[test]
     fn dc_only_8x8_block_is_flat() {
         for dc in [-512, -64, -1, 0, 1, 64, 512] {
-            let mut block = [0i32; 64];
+            let mut block = [0i16; 64];
             block[0] = dc;
             inverse_8x8(&mut block);
 
-            let expected = (dc + 32) >> 6;
+            let expected: i16 = (dc + 32) >> 6;
             assert!(
                 block.iter().all(|&v| v == expected),
                 "dc {dc} did not give a flat {expected}"
@@ -673,11 +915,11 @@ mod tests {
     /// linearity only holds where neither shift truncates.
     #[test]
     fn even_coefficients_superpose_8x8() {
-        let mut a = [0i32; 64];
-        let mut b = [0i32; 64];
+        let mut a = [0i16; 64];
+        let mut b = [0i16; 64];
         for i in 0..64 {
-            a[i] = ((i as i32 % 7) - 3) * 8;
-            b[i] = ((i as i32 % 5) - 2) * 16;
+            a[i] = ((i as i16 % 7) - 3) * 8;
+            b[i] = ((i as i16 % 5) - 2) * 16;
         }
 
         let mut ta = a;
@@ -685,7 +927,7 @@ mod tests {
         let mut tb = b;
         inverse_8x8(&mut tb);
 
-        let mut sum = [0i32; 64];
+        let mut sum = [0i16; 64];
         for i in 0..64 {
             sum[i] = a[i] + b[i];
         }
@@ -699,6 +941,47 @@ mod tests {
                 sum[i]
             );
         }
+    }
+
+    /// The norm of a position is the product of a row's and a column's, so a
+    /// mixed class is the geometric mean of the two it is made of. And six
+    /// steps of qP double the scale, so each step is a sixth of an octave.
+    #[test]
+    fn the_norm_tables_have_the_proportions_of_the_transforms() {
+        let mean = |a: i16, b: i16| f64::from(a * b).sqrt();
+        for v in NORM_ADJUST_4X4 {
+            assert!((f64::from(v[2]) - mean(v[0], v[1])).abs() < 0.6, "4x4 {v:?}");
+        }
+        for v in NORM_ADJUST_8X8 {
+            for (mixed, a, b) in [(3, 0, 1), (4, 0, 2), (5, 1, 2)] {
+                assert!((f64::from(v[mixed]) - mean(v[a], v[b])).abs() < 0.9, "8x8 {v:?}");
+            }
+        }
+        for m in 0..6 {
+            let growth = 2f64.powf(m as f64 / 6.0);
+            let close = |v: i16, first: i16| (f64::from(v) / f64::from(first) / growth - 1.0).abs();
+            assert!((0..3).all(|c| close(NORM_ADJUST_4X4[m][c], NORM_ADJUST_4X4[0][c]) < 0.06));
+            assert!((0..6).all(|c| close(NORM_ADJUST_8X8[m][c], NORM_ADJUST_8X8[0][c]) < 0.06));
+        }
+    }
+
+    /// The default lists weigh horizontal and vertical detail alike, and finer
+    /// detail never less than coarser.
+    #[test]
+    fn the_default_scaling_lists_are_symmetric_and_never_fall() {
+        fn check(block: &[u8], n: usize) {
+            for i in 0..n {
+                for j in 0..n {
+                    let here = block[i * n + j];
+                    assert_eq!(here, block[j * n + i], "({i}, {j})");
+                    assert!(j == 0 || block[i * n + j - 1] <= here, "({i}, {j})");
+                }
+            }
+        }
+        check(&DEFAULT_SCALING_LIST_4X4_INTRA, 4);
+        check(&DEFAULT_SCALING_LIST_4X4_INTER, 4);
+        check(&DEFAULT_SCALING_LIST_8X8_INTRA, 8);
+        check(&DEFAULT_SCALING_LIST_8X8_INTER, 8);
     }
 
     /// Every 8x8 raster position must land in exactly one of the six classes,
@@ -722,11 +1005,11 @@ mod tests {
     #[test]
     fn dequant_8x8_doubles_every_six_qp() {
         for qp in 36..=45u8 {
-            let mut low = [0i32; 64];
+            let mut low = [0i16; 64];
             low[9] = 3;
             dequant_8x8(&mut low, qp, &FLAT_WEIGHT_SCALE_8X8);
 
-            let mut high = [0i32; 64];
+            let mut high = [0i16; 64];
             high[9] = 3;
             dequant_8x8(&mut high, qp + 6, &FLAT_WEIGHT_SCALE_8X8);
 
@@ -738,7 +1021,7 @@ mod tests {
     fn dequant_8x8_step_grows_with_qp() {
         let mut previous = 0;
         for qp in 0..=51u8 {
-            let mut block = [0i32; 64];
+            let mut block = [0i16; 64];
             block[0] = 1;
             dequant_8x8(&mut block, qp, &FLAT_WEIGHT_SCALE_8X8);
             assert!(
@@ -753,7 +1036,7 @@ mod tests {
     #[test]
     fn add_residual_clips_both_ends() {
         let mut plane = vec![250u8; 32];
-        let mut block = [20i32; 16];
+        let mut block = [20i16; 16];
         block[0] = -300;
         add_residual_4x4(&mut plane, 0, 8, &block);
 

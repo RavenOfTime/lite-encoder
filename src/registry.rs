@@ -35,11 +35,12 @@ pub fn support(container: Container, codec: Codec) -> Support {
             read: codec.matroska_id().is_some(),
             write: codec.matroska_id().is_some(),
         },
-        // H.264 or H.265 video and AAC audio, both directions; see
+        // H.264, H.265, AV1 or VP9 video and AAC or Opus audio, both
+        // directions; see
         // `mux::Mp4Muxer` / `demux::Mp4Demuxer`.
         Container::Mp4 => Support {
-            read: matches!(codec, Codec::H264 | Codec::H265 | Codec::Aac),
-            write: matches!(codec, Codec::H264 | Codec::H265 | Codec::Aac),
+            read: is_in_mp4(codec),
+            write: is_in_mp4(codec),
         },
         // H.264 or H.265 read only; see `demux::TsDemuxer`. TS write is
         // not planned.
@@ -47,7 +48,16 @@ pub fn support(container: Container, codec: Codec) -> Support {
             read: matches!(codec, Codec::H264 | Codec::H265),
             write: false,
         },
+        // Raw pictures only, which are not a `Codec`; see
+        // `writes_raw_video`.
+        Container::Y4m => Support::default(),
     }
+}
+
+/// Whether this build can write decoded pictures into `container`; see
+/// `mux::Y4mWriter`. Raw video is never read.
+pub fn writes_raw_video(container: Container) -> bool {
+    container == Container::Y4m
 }
 
 pub fn can_read(container: Container, codec: Codec) -> bool {
@@ -56,6 +66,13 @@ pub fn can_read(container: Container, codec: Codec) -> bool {
 
 pub fn can_write(container: Container, codec: Codec) -> bool {
     support(container, codec).write
+}
+
+fn is_in_mp4(codec: Codec) -> bool {
+    matches!(
+        codec,
+        Codec::H264 | Codec::H265 | Codec::Av1 | Codec::Vp9 | Codec::Aac | Codec::Opus
+    )
 }
 
 #[cfg(test)]
@@ -97,8 +114,20 @@ mod tests {
         assert!(can_write(Container::Mp4, Codec::H264));
         assert!(can_read(Container::Mp4, Codec::H265));
         assert!(can_write(Container::Mp4, Codec::H265));
-        assert!(!can_read(Container::Mp4, Codec::Av1));
+        for codec in [Codec::Av1, Codec::Vp9, Codec::Opus] {
+            assert!(can_read(Container::Mp4, codec) && can_write(Container::Mp4, codec));
+        }
         assert!(can_write(Container::Mp4, Codec::Aac));
+    }
+
+    #[test]
+    fn y4m_holds_raw_video_and_no_codec() {
+        for codec in Codec::ALL {
+            assert_eq!(support(Container::Y4m, *codec), Support::default());
+        }
+        for container in Container::ALL {
+            assert_eq!(writes_raw_video(*container), *container == Container::Y4m);
+        }
     }
 
     #[test]

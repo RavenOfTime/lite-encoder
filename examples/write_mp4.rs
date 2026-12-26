@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<_, _>>()?;
 
     let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
-    let mut mux = Mp4Muxer::new(file, tracks)?;
+    let mut mux = Mp4Muxer::new_seekable(file, tracks)?;
 
     while let Some(pkt) = demux.read_packet()? {
         mux.write_packet(&Packet {

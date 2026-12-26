@@ -2,9 +2,11 @@
 //!
 //! Generated data, not written by hand. The values were transcribed
 //! mechanically from the openh264 reference decoder (Cisco Systems,
-//! BSD-2-Clause). They are the standard's tables rather than any
+//! BSD-2-Clause), as those of `super::cabac_tables` were. They are the standard's tables rather than any
 //! implementation's invention, but the provenance is recorded here because
 //! the transcription came from that code.
+//!
+//! openh264's licence is in `THIRD-PARTY-NOTICES.md`.
 //!
 //! Do not edit by hand. The tests in `super::cavlc` guard against corruption:
 //! no code may be the start of another, and each table must use up the code

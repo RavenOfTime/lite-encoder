@@ -1,7 +1,7 @@
 //! MPEG-TS read: packetize the camera fixture into a synthetic single-program
 //! transport stream, demux it back, and prove `-c copy` can carry it into MKV.
 //!
-//! There is no `TsMuxer` (TS write is out of scope, see `todo.md`), so unlike
+//! There is no `TsMuxer` yet, so unlike
 //! `tests/mkv_remux.rs`/`tests/mp4_remux.rs` this test cannot round-trip
 //! through the crate's own muxer. Instead it packetizes the fixture into TS
 //! bytes itself, following ISO/IEC 13818-1 closely enough for `TsDemuxer` to

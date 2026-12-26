@@ -9,7 +9,7 @@
 #[cfg(feature = "av1")]
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -20,12 +20,14 @@ use lite_encoder::demux::{
 };
 use lite_encoder::media::{Codec, Colour, Packet, Rotation, Track, TrackId, TrackKind};
 #[cfg(feature = "av1")]
-use lite_encoder::media::{Decoder, Display};
-use lite_encoder::mux::{MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
+use lite_encoder::media::Display;
+use lite_encoder::mux::{FragmentOptions, FragmentedMp4Muxer, MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
 use lite_encoder::probe::{self, Container};
 use lite_encoder::{registry, remux, Error};
 
 use crate::args::{Command, CodecSpec, ProbeArgs, TranscodeArgs};
+use crate::raw::transcode_to_raw;
+use crate::video::VideoDecoder;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
@@ -55,7 +57,7 @@ impl Failure {
     /// from [`EXIT_ERROR`] on purpose: a script can tell "your file is broken"
     /// apart from "liteenc cannot do this", and only the second is worth
     /// retrying with different flags.
-    fn unsupported(message: impl Into<String>) -> Self {
+    pub fn unsupported(message: impl Into<String>) -> Self {
         Failure::new(EXIT_UNSUPPORTED, message)
     }
 }
@@ -96,11 +98,14 @@ fn print_formats() {
             ("read", registry::can_read as fn(Container, Codec) -> bool),
             ("write", registry::can_write),
         ] {
-            let codecs: Vec<&str> = Codec::ALL
+            let mut codecs: Vec<&str> = Codec::ALL
                 .iter()
                 .filter(|c| supported(*container, **c))
                 .map(|c| c.name())
                 .collect();
+            if direction == "write" && registry::writes_raw_video(*container) {
+                codecs.push("rawvideo");
+            }
             let codecs = if codecs.is_empty() {
                 "-".to_string()
             } else {
@@ -110,15 +115,16 @@ fn print_formats() {
         }
     }
     println!();
-    println!("decode: h264");
+    let decoders: Vec<&str> = VideoDecoder::CODECS.iter().map(|c| c.name()).collect();
+    println!("decode: {}", decoders.join(" "));
     println!("encode: {}", encoders_in_this_build());
 }
 
 fn encoders_in_this_build() -> &'static str {
     if cfg!(feature = "av1") {
-        "av1"
+        "av1 rawvideo"
     } else {
-        "none (rebuild with --features av1 for AV1 encode)"
+        "rawvideo (rebuild with --features av1 for AV1 encode)"
     }
 }
 
@@ -280,7 +286,7 @@ fn format_timestamp(d: Duration) -> String {
     )
 }
 
-fn format_size(bytes: u64) -> String {
+pub fn format_size(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 20 => format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64),
         b if b >= 1 << 10 => format!("{:.1} KiB", b as f64 / (1u64 << 10) as f64),
@@ -294,6 +300,7 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     // Both of these are settled before the input is read, so refusing to
     // clobber a file costs nothing and never happens halfway through a job.
     let out_container = output_container(&args)?;
+    check_raw_video(args.video, out_container)?;
     check_output_free(&args)?;
 
     let data = read_input(&args.input)?;
@@ -337,6 +344,13 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
         (CodecSpec::To(Codec::Av1), CodecSpec::Copy) => {
             transcode_to_av1(&mut *demuxer, tracks, out_container, &args, input_frame_rate)
         }
+        (CodecSpec::RawVideo, CodecSpec::Copy) => transcode_to_raw(
+            demuxer,
+            || open_demuxer(in_container, &data, input_frame_rate),
+            in_container != Container::AnnexB,
+            &tracks,
+            &args,
+        ),
         (CodecSpec::To(codec), _) => Err(Failure::unsupported(format!(
             "no {} encoder in this build; encoders: {}",
             codec.name(),
@@ -346,6 +360,7 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
             "no {} encoder in this build; audio streams can only be copied",
             codec.name()
         ))),
+        (_, CodecSpec::RawVideo) => unreachable!("only -c:v takes rawvideo"),
     }
 }
 
@@ -379,7 +394,7 @@ fn copy(
     }
     let keep: Vec<TrackId> = out_tracks.iter().map(|t| t.id).collect();
 
-    let mut output = Output::new(out_container, create_output(args)?, out_tracks)?;
+    let mut output = Output::new(out_container, create_output(args)?, out_tracks, args.fragmented)?;
     let need_filter =
         args.no_audio || reframes.iter().any(|(_, r)| *r != Reframe::None);
     let packets = if !need_filter {
@@ -437,7 +452,9 @@ fn retarget(mut track: Track, out_container: Container) -> Result<(Track, Refram
                     Ok((track, Reframe::ToHvcc(complete)))
                 }
             }
-            Container::AnnexB | Container::MpegTs => Ok((track, Reframe::None)),
+            Container::AnnexB | Container::MpegTs | Container::Y4m => {
+                Ok((track, Reframe::None))
+            }
         };
     }
     if track.codec != Codec::H264 {
@@ -455,9 +472,9 @@ fn retarget(mut track: Track, out_container: Container) -> Result<(Track, Refram
                 Ok((track, Reframe::ToAvcc))
             }
         }
-        // Neither is a container this build writes; `check_writable` has
-        // already rejected them by the time we get here.
-        Container::AnnexB | Container::MpegTs => Ok((track, Reframe::None)),
+        // None is a container this build writes packets to; `check_writable`
+        // has already rejected them by the time we get here.
+        Container::AnnexB | Container::MpegTs | Container::Y4m => Ok((track, Reframe::None)),
     }
 }
 
@@ -507,18 +524,12 @@ fn transcode_to_av1(
     input_frame_rate: u32,
 ) -> Result<(), Failure> {
     use lite_encoder::codec::av1::segment::file_encoder;
-    use lite_encoder::codec::h264::decoder::Frontend;
 
     let video = tracks
         .iter()
         .find(|t| matches!(t.kind, TrackKind::Video { .. }))
         .ok_or_else(|| Failure::unsupported("no video stream to encode"))?;
-    if video.codec != Codec::H264 {
-        return Err(Failure::unsupported(format!(
-            "cannot decode {}; this build decodes h264 only",
-            video.codec.name()
-        )));
-    }
+    VideoDecoder::check(video)?;
     let TrackKind::Video {
         width,
         height,
@@ -529,9 +540,7 @@ fn transcode_to_av1(
     };
     check_writable(out_container, Codec::Av1)?;
 
-    // An AVCC source keeps its parameter sets out of band, so they have to go
-    // back in front of every keyframe before the decoder sees them.
-    let source = SourceFraming::of(video)?;
+    let mut decoder = VideoDecoder::new(video)?;
 
     for track in &tracks {
         warn_unsupported_rotation(track);
@@ -539,7 +548,6 @@ fn transcode_to_av1(
     let rotation = display.rotation;
     let (encoded_width, encoded_height) = rotation.turned_size(width, height);
 
-    let mut decoder = Frontend::new();
     let mut encoder = file_encoder(
         video.id,
         encoded_width,
@@ -573,7 +581,7 @@ fn transcode_to_av1(
     let kept: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
 
     let video_id = video.id;
-    let mut output = Output::new(out_container, create_output(args)?, out_tracks)?;
+    let mut output = Output::new(out_container, create_output(args)?, out_tracks, args.fragmented)?;
     let mut held = VecDeque::new();
     let mut packets = 0u64;
     while let Some(pkt) = demuxer.read_packet()? {
@@ -583,8 +591,7 @@ fn transcode_to_av1(
             }
             continue;
         }
-        let unit = source.to_annexb(&pkt)?;
-        for frame in decoder.decode_access_unit(&unit, pkt.pts)? {
+        for frame in decoder.decode(&pkt)? {
             let encoded = encoder.encode(&frame.rotated(rotation))?;
             packets += write_video(&mut output, &mut held, encoded)?;
         }
@@ -604,47 +611,6 @@ fn transcode_to_av1(
     Ok(())
 }
 
-/// How a source track's H.264 packets are framed, and how to get Annex B —
-/// the only framing the decoder accepts — back out of them.
-#[cfg(feature = "av1")]
-struct SourceFraming {
-    /// `None` when the packets are already Annex B.
-    avcc: Option<AvccSource>,
-}
-
-#[cfg(feature = "av1")]
-struct AvccSource {
-    length_size: usize,
-    parameter_sets: Vec<u8>,
-}
-
-#[cfg(feature = "av1")]
-impl SourceFraming {
-    fn of(track: &Track) -> Result<Self, Failure> {
-        if !avcc::is_avcc_record(&track.extra_data) {
-            return Ok(SourceFraming { avcc: None });
-        }
-        Ok(SourceFraming {
-            avcc: Some(AvccSource {
-                length_size: avcc::nal_length_size(&track.extra_data)?,
-                parameter_sets: avcc::annexb_parameter_sets(&track.extra_data)?,
-            }),
-        })
-    }
-
-    fn to_annexb(&self, pkt: &Packet) -> Result<Vec<u8>, Failure> {
-        let Some(source) = &self.avcc else {
-            return Ok(pkt.data.to_vec());
-        };
-        let mut unit = Vec::with_capacity(pkt.data.len() + source.parameter_sets.len() + 16);
-        if pkt.keyframe {
-            unit.extend_from_slice(&source.parameter_sets);
-        }
-        unit.extend_from_slice(&avcc::access_unit_to_annexb(&pkt.data, source.length_size)?);
-        Ok(unit)
-    }
-}
-
 // ------------------------------------------------------------------- plumbing
 
 /// The muxers, behind one type so the packet loop and `finalize` do not care
@@ -656,16 +622,35 @@ enum Output {
     Mkv(MkvMuxer<BufWriter<File>>),
     Webm(WebmMuxer<BufWriter<File>>),
     Mp4(Mp4Muxer<BufWriter<File>>),
+    FragmentedMp4(FragmentedMp4Muxer<BufWriter<File>>),
 }
 
 impl Output {
-    fn new(container: Container, file: File, tracks: Vec<Track>) -> Result<Self, Failure> {
+    fn new(
+        container: Container,
+        mut file: File,
+        tracks: Vec<Track>,
+        fragmented: bool,
+    ) -> Result<Self, Failure> {
+        if fragmented && container != Container::Mp4 {
+            return Err(Failure::unsupported(format!(
+                "`-movflags` is for MP4 output, not {container}"
+            )));
+        }
+        // A pipe can't go back to fill in sizes.
+        let can_seek = file.stream_position().is_ok();
         let out = BufWriter::new(file);
         Ok(match container {
             Container::Matroska => Output::Mkv(MkvMuxer::new(out, tracks)?),
             Container::WebM => Output::Webm(WebmMuxer::new(out, tracks)?),
+            Container::Mp4 if fragmented => Output::FragmentedMp4(FragmentedMp4Muxer::new(
+                out,
+                tracks,
+                FragmentOptions::default(),
+            )?),
+            Container::Mp4 if can_seek => Output::Mp4(Mp4Muxer::new_seekable(out, tracks)?),
             Container::Mp4 => Output::Mp4(Mp4Muxer::new(out, tracks)?),
-            Container::AnnexB | Container::MpegTs => {
+            Container::AnnexB | Container::MpegTs | Container::Y4m => {
                 return Err(Failure::unsupported(format!(
                     "this build cannot write {container}; run `liteenc formats`"
                 )))
@@ -678,6 +663,7 @@ impl Output {
             Output::Mkv(m) => m.finalize(),
             Output::Webm(m) => m.finalize(),
             Output::Mp4(m) => m.finalize(),
+            Output::FragmentedMp4(m) => m.finalize(),
         }
     }
 }
@@ -688,6 +674,7 @@ impl Muxer for Output {
             Output::Mkv(m) => m.write_packet(pkt),
             Output::Webm(m) => m.write_packet(pkt),
             Output::Mp4(m) => m.write_packet(pkt),
+            Output::FragmentedMp4(m) => m.write_packet(pkt),
         }
     }
 
@@ -696,6 +683,7 @@ impl Muxer for Output {
             Output::Mkv(m) => Muxer::flush(m),
             Output::Webm(m) => Muxer::flush(m),
             Output::Mp4(m) => Muxer::flush(m),
+            Output::FragmentedMp4(m) => Muxer::flush(m),
         }
     }
 }
@@ -735,6 +723,11 @@ fn open_demuxer(
         }
         Container::Mp4 => Box::new(Mp4Demuxer::from_bytes(data.clone())?),
         Container::MpegTs => Box::new(TsDemuxer::new(data)?),
+        Container::Y4m => {
+            return Err(Failure::unsupported(
+                "this build writes .y4m files but cannot read them",
+            ))
+        }
     })
 }
 
@@ -772,6 +765,21 @@ fn output_container(args: &TranscodeArgs) -> Result<Container, Failure> {
     })
 }
 
+/// Raw video and YUV4MPEG2 only go together: no other container here holds
+/// raw pictures, and it holds nothing else.
+fn check_raw_video(video: CodecSpec, container: Container) -> Result<(), Failure> {
+    match (video == CodecSpec::RawVideo, registry::writes_raw_video(container)) {
+        (true, false) => Err(Failure::unsupported(format!(
+            "this build cannot write rawvideo into {container}; \
+             name the output .y4m, or add -f y4m after the input"
+        ))),
+        (false, true) => Err(Failure::unsupported(
+            "a .y4m file only holds raw video; add -c:v rawvideo",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Refuse to silently drop a picture or sound track, and report tracks
 /// that are neither picture nor sound.
 fn check_skipped(demuxer: &dyn Demuxer, no_audio: bool) -> Result<(), Failure> {
@@ -792,7 +800,7 @@ fn check_skipped(demuxer: &dyn Demuxer, no_audio: bool) -> Result<(), Failure> {
             }
             SkippedKind::Video => {
                 return Err(Failure::unsupported(format!(
-                    "cannot read the {} video track; MP4 input has to be H.264 or H.265",
+                    "cannot read the {} video track; MP4 input has to be H.264, H.265, AV1 or VP9",
                     track.format
                 )));
             }
@@ -802,7 +810,7 @@ fn check_skipped(demuxer: &dyn Demuxer, no_audio: bool) -> Result<(), Failure> {
 }
 
 /// Says on stderr that a track asks for a turn that cannot be carried.
-fn warn_unsupported_rotation(track: &Track) {
+pub fn warn_unsupported_rotation(track: &Track) {
     if let TrackKind::Video { display, .. } = track.kind {
         if display.rotation == Rotation::Unsupported {
             eprintln!(
@@ -852,7 +860,7 @@ fn check_output_free(args: &TranscodeArgs) -> Result<(), Failure> {
     Ok(())
 }
 
-fn create_output(args: &TranscodeArgs) -> Result<File, Failure> {
+pub fn create_output(args: &TranscodeArgs) -> Result<File, Failure> {
     File::create(&args.output).map_err(|e| {
         Failure::new(
             EXIT_ERROR,

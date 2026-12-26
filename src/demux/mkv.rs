@@ -3,9 +3,9 @@
 //! Reads `SimpleBlock`s (any number of tracks) and `BlockGroup`/`Block`
 //! elements inside known-size `Cluster`s, under an unknown-size `Segment`
 //! (our muxers never know the final size up front, so the reader has to
-//! accept that shape too). ffmpeg writes a picture into a `BlockGroup` when
-//! it needs a `BlockDuration` or `ReferenceBlock`, so ignoring those loses
-//! real packets. Laced blocks and non-default `TimestampScale` are out of
+//! accept that shape too). ffmpeg writes a packet into a `BlockGroup` when it
+//! has something to add to it, such as a `BlockDuration`, so ignoring those
+//! loses real packets. Laced blocks and non-default `TimestampScale` are out of
 //! scope — the whole file is parsed into memory rather than streamed, which
 //! matches the "cheap remux" scope this reader exists for.
 
@@ -800,8 +800,8 @@ mod tests {
         ebml::write_uint(&mut cluster, id::TIMESTAMP, 100);
         let simple = block_body(0, 0x80, &[1, 2, 3]);
         ebml::write_bytes(&mut cluster, id::SIMPLE_BLOCK, &simple);
-        // ffmpeg wraps a non-key picture in a BlockGroup carrying a
-        // BlockDuration and a ReferenceBlock.
+        // A picture in a BlockGroup, for its BlockDuration. The ReferenceBlock
+        // says that it is not a key picture.
         let grouped = block_body(40, 0x00, &[4, 5]);
         let mut group = Vec::new();
         ebml::write_bytes(&mut group, id::BLOCK, &grouped);

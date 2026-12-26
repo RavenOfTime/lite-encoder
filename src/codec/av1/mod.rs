@@ -71,6 +71,11 @@ impl Default for Av1Settings {
     }
 }
 
+/// The lowest quantizer index the rate controller may use. From index 2 up,
+/// the luma DC and AC quantizers differ, so no segment can become lossless;
+/// 4 leaves some room and still looks the same as the source.
+const MIN_QUANTIZER: u8 = 4;
+
 impl Av1Settings {
     /// Builds the rav1e configuration these settings describe.
     ///
@@ -85,6 +90,12 @@ impl Av1Settings {
         // 100 floors output around ~2 Mbit/s on 1080p and ignores a 1 Mbit/s
         // camera match request.
         let quantizer = if bitrate > 0 { 255 } else { 100 };
+        // `min_quantizer` is the best quality the rate controller may pick.
+        // With no floor, a high bitrate drives small or simple pictures to
+        // quantizer index 1 with no per-plane offsets. A segment one step
+        // below that has index 0, which AV1 defines as lossless. rav1e does
+        // not write lossless blocks, so decoders reject the frame.
+        let min_quantizer = if bitrate > 0 { MIN_QUANTIZER } else { 0 };
         EncoderConfig {
             width: width as usize,
             height: height as usize,
@@ -93,6 +104,7 @@ impl Av1Settings {
             time_base: Rational::new(1, fps),
             speed_settings: SpeedSettings::from_preset(self.speed),
             quantizer,
+            min_quantizer,
             bitrate,
             low_latency: self.low_latency,
             tiles: self.tiles,
@@ -542,6 +554,17 @@ mod tests {
         let packets = enc.flush().unwrap();
         assert!(!packets.is_empty());
         assert_eq!(packets[0].pts, Duration::from_millis(40));
+    }
+
+    #[test]
+    fn bitrate_mode_keeps_the_quantizer_above_lossless() {
+        let settings = Av1Settings::default();
+        let config = settings.encoder_config(352, 288, 25, 4_000_000);
+        assert!(config.min_quantizer >= 2, "{}", config.min_quantizer);
+        assert_eq!(config.quantizer, 255);
+        // Constant quality never moves the quantizer, so it needs no floor.
+        let config = settings.encoder_config(352, 288, 25, 0);
+        assert_eq!((config.min_quantizer, config.quantizer), (0, 100));
     }
 
     #[test]

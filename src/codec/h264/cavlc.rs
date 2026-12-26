@@ -457,7 +457,7 @@ pub(super) fn decode_block(
     bits: &mut Bits<'_>,
     nc: i32,
     max: usize,
-    out: &mut [i32],
+    out: &mut [i16],
 ) -> Result<u8, Error> {
     debug_assert_eq!(out.len(), max);
     out.fill(0);
@@ -530,7 +530,8 @@ pub(super) fn decode_block(
         if position < 0 || position as usize >= max {
             return invalid("coefficient position outside block");
         }
-        out[position as usize] = value;
+        // 8.5.12.1 allows no level past 16 bits.
+        out[position as usize] = value as i16;
         let run = if zeros_left > 0 && i < total - 1 {
             i32::from(bits.run_before(zeros_left as u8)?)
         } else {
@@ -749,7 +750,7 @@ impl Entropy for Cavlc<'_> {
                 for k in 0..4u8 {
                     let luma_blk = blk * 4 + k;
                     let nc = Self::luma_nc(&self.counts, state, addr, luma_blk);
-                    let mut levels = [0i32; 16];
+                    let mut levels = [0i16; 16];
                     let total = decode_block(&mut self.bits, nc, 16, &mut levels)?;
                     self.counts[addr][luma_blk as usize] = total;
                     any |= total > 0;
@@ -986,7 +987,7 @@ mod tests {
         let mut bits = Bits::new(&data, 0)?;
         let mut out = vec![0; max];
         let total = decode_block(&mut bits, nc, max, &mut out)?;
-        Ok((out, total))
+        Ok((out.into_iter().map(i32::from).collect(), total))
     }
 
     /// Every code in every table is found by the lookup with its right length.
@@ -1093,7 +1094,7 @@ mod tests {
         assert!(bits.run_before(7).is_err());
     }
 
-    /// The worked examples from the brief, all with nC 0 and max 16.
+    /// Examples worked out by hand, all with nC 0 and max 16.
     #[test]
     fn worked_examples_decode_to_their_coefficients() {
         let check = |bits: &str, expected: &[i32]| {
@@ -1437,6 +1438,7 @@ mod tests {
                     }
                 }
             }
+            let out: Vec<i32> = out.into_iter().map(i32::from).collect();
             assert_eq!(out, expected, "round {round} nc {nc} max {max} total {total} ones {ones}");
         }
     }

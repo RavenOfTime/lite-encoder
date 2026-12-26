@@ -13,12 +13,11 @@
 //! quarter-sample accuracy: half-sample positions come from a six-tap filter
 //! `(1, -5, 20, 20, -5, 1)`, and quarter positions from averaging a full and a
 //! half position. Chroma resolves to eighth-sample accuracy with plain
-//! bilinear weights. This is where a real decoder spends most of its time, and
-//! in ffmpeg it is the single largest body of hand-written assembly.
+//! bilinear weights. This is where a real decoder spends most of its time.
 //!
-//! Filters run block-at-a-time: the source patch is gathered once, the
-//! fractional position is resolved once, and each arm loops over in-bounds
-//! patch samples. The spec's own per-sample wording is kept under
+//! Filters run a block at a time in 16-bit arithmetic, over rows whose width
+//! is known when the code is compiled, so the compiler turns them into vector
+//! instructions by itself. The spec's own per-sample wording is kept under
 //! `#[cfg(test)]` and the block paths are checked against it.
 
 /// Explicit weighting for one reference and one plane. Spec 8.4.2.3.2.
@@ -60,18 +59,27 @@ impl WeightTable {
 
 /// Applies `weight` to predicted samples in place.
 pub fn apply_weight(samples: &mut [u8], weight: Weight) {
-    if weight.log2_denom >= 1 {
-        let log2_denom = i32::from(weight.log2_denom);
-        let round = 1 << (log2_denom - 1);
+    // Every weight and offset the syntax allows keeps the sums inside 16
+    // bits, which vectorises twice as wide as 32: 255 * -128 - 128 is
+    // exactly `i16::MIN`. Anything else takes the general path.
+    let fits = weight.log2_denom <= 7
+        && (-128..=127).contains(&weight.weight)
+        && (-128..=127).contains(&weight.offset);
+    if fits {
+        let (w, offset) = (weight.weight as i16, weight.offset as i16);
+        let shift = weight.log2_denom;
+        let round = if shift >= 1 { 1i16 << (shift - 1) } else { 0 };
         for sample in samples {
-            let v = (i32::from(*sample) * weight.weight + round) >> log2_denom;
-            *sample = clip1(v + weight.offset);
+            let v = (i16::from(*sample) * w + round) >> shift;
+            *sample = (v + offset).clamp(0, 255) as u8;
         }
-    } else {
-        for sample in samples {
-            let v = i32::from(*sample) * weight.weight;
-            *sample = clip1(v + weight.offset);
-        }
+        return;
+    }
+    let shift = i32::from(weight.log2_denom);
+    let round = if shift >= 1 { 1 << (shift - 1) } else { 0 };
+    for sample in samples {
+        let v = (i32::from(*sample) * weight.weight + round) >> shift;
+        *sample = clip1(v + weight.offset);
     }
 }
 
@@ -84,13 +92,14 @@ pub struct Plane<'a> {
     pub stride: usize,
 }
 
+#[cfg(test)]
 impl Plane<'_> {
     /// Fetch a sample, clamping coordinates into the picture.
     ///
     /// Spec 8.4.2.2.1 requires exactly this: motion vectors may point outside
     /// the reference picture, and the edge sample is repeated when they do.
     /// Encoders rely on it, so it is a decoding rule rather than a safety net.
-    #[inline]
+    /// Only the per-sample definitions use this; [`Source`] clamps by rows.
     fn at(&self, x: i32, y: i32) -> i32 {
         let x = x.clamp(0, self.width as i32 - 1) as usize;
         let y = y.clamp(0, self.height as i32 - 1) as usize;
@@ -117,6 +126,17 @@ pub fn average(a: &mut [u8], b: &[u8]) {
 /// Both must have the same length.
 pub fn implicit_average(a: &mut [u8], b: &[u8], w0: i32, w1: i32) {
     debug_assert_eq!(a.len(), b.len());
+    // Implicit weights always add up to 64 and stay in -64..=128, so the sum
+    // is at most 255 * 128 + 32 and fits 16 bits, which vectorises twice as
+    // wide as 32.
+    if (-64..=128).contains(&w0) && w0 + w1 == 64 {
+        let (w0, w1) = (w0 as i16, w1 as i16);
+        for (sample, &other) in a.iter_mut().zip(b.iter()) {
+            let v = (i16::from(*sample) * w0 + i16::from(other) * w1 + 32) >> 6;
+            *sample = v.clamp(0, 255) as u8;
+        }
+        return;
+    }
     for (sample, &other) in a.iter_mut().zip(b.iter()) {
         let v = (i32::from(*sample) * w0 + i32::from(other) * w1 + 32) >> 6;
         *sample = clip1(v);
@@ -127,7 +147,7 @@ pub fn implicit_average(a: &mut [u8], b: &[u8], w0: i32, w1: i32) {
 ///
 /// Kept unnormalised because the centre position applies it twice and rounds
 /// only once at the end, at a different shift.
-#[inline]
+#[cfg(test)]
 fn tap6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
     a - 5 * b + 20 * c + 20 * d - 5 * e + f
 }
@@ -180,88 +200,245 @@ fn centre(p: &Plane, x: i32, y: i32) -> i32 {
 }
 
 /// Round and clip a single-pass six-tap result to a sample. Spec 8-247.
-#[inline]
+#[cfg(test)]
 fn round_half(v: i32) -> i32 {
     clip1((v + 16) >> 5) as i32
 }
 
 /// Round and clip the double-pass centre result. Spec 8-248.
-#[inline]
+#[cfg(test)]
 fn round_centre(v: i32) -> i32 {
     clip1((v + 512) >> 10) as i32
 }
 
 /// The six-tap filter reaches two samples back and three forward, so a
-/// `bw` by `bh` block is predicted from a `bw + 5` by `bh + 5` patch.
+/// `bw` by `bh` block is predicted from `bw + 5` by `bh + 5` samples.
 const MARGIN: usize = 5;
 
-/// The largest patch any luma partition needs: a 16x16 block plus the margin.
+/// The largest patch any partition needs: a 16x16 luma block plus the margin.
 const MAX_PATCH: usize = (16 + MARGIN) * (16 + MARGIN);
 
-/// The largest horizontal-intermediate buffer: one row per patch row, one
-/// column per output column.
-const MAX_ROWS: usize = (16 + MARGIN) * 16;
+/// The source samples of one block with the filter's margin around them:
+/// either straight out of the reference picture, or a copy with the picture's
+/// edge samples repeated when the block hangs over an edge.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    data: &'a [u8],
+    stride: usize,
+}
 
-/// Copies the source patch out of the reference, clamping to its edges.
-///
-/// Gathering once is the whole point of the block-at-a-time structure. Every
-/// fractional position reads overlapping taps, and the centre position reads
-/// thirty-six source samples for each sample it produces; done per output
-/// sample that is thirty-six clamped loads, and done per block it is one.
-#[inline]
-fn gather(p: &Plane, x0: i32, y0: i32, pw: usize, ph: usize, out: &mut [u8]) {
-    // The common case by far: the patch lies wholly inside the reference, so
-    // no coordinate needs clamping and each row is one copy.
-    if x0 >= 0 && y0 >= 0 && (x0 as usize + pw) <= p.width && (y0 as usize + ph) <= p.height {
-        for j in 0..ph {
-            let start = (y0 as usize + j) * p.stride + x0 as usize;
-            out[j * pw..(j + 1) * pw].copy_from_slice(&p.data[start..start + pw]);
+impl<'a> Source<'a> {
+    /// The `pw` by `ph` samples whose top-left is `(x0, y0)`, which may lie
+    /// outside the picture. `patch` holds the copy when one is needed.
+    #[inline]
+    fn new(p: &Plane<'a>, x0: i32, y0: i32, pw: usize, ph: usize, patch: &'a mut [u8]) -> Self {
+        // The common case by far: the samples lie wholly inside the
+        // reference, so they are read where they are.
+        if x0 >= 0 && y0 >= 0 && x0 as usize + pw <= p.width && y0 as usize + ph <= p.height {
+            return Source {
+                data: &p.data[y0 as usize * p.stride + x0 as usize..],
+                stride: p.stride,
+            };
         }
-        return;
+        for (j, row) in patch.chunks_exact_mut(pw).take(ph).enumerate() {
+            let y = (y0 + j as i32).clamp(0, p.height as i32 - 1) as usize;
+            let line = &p.data[y * p.stride..][..p.width];
+            for (i, sample) in row.iter_mut().enumerate() {
+                *sample = line[(x0 + i as i32).clamp(0, p.width as i32 - 1) as usize];
+            }
+        }
+        Source {
+            data: patch,
+            stride: pw,
+        }
     }
-    for j in 0..ph {
-        let y = (y0 + j as i32).clamp(0, p.height as i32 - 1) as usize;
-        let row = y * p.stride;
-        for i in 0..pw {
-            let x = (x0 + i as i32).clamp(0, p.width as i32 - 1) as usize;
-            out[j * pw + i] = p.data[row + x];
+
+    /// `len` samples of row `r`, from column `c`.
+    #[inline(always)]
+    fn row(&self, r: usize, c: usize, len: usize) -> &'a [u8] {
+        &self.data[r * self.stride + c..][..len]
+    }
+}
+
+/// `out` as rows of `W` samples.
+#[cfg(test)]
+fn rows_mut<const W: usize>(out: &mut [u8], bh: usize) -> &mut [[u8; W]] {
+    &mut out.as_chunks_mut::<W>().0[..bh]
+}
+
+/// The six-tap filter `(1, -5, 20, 20, -5, 1)` over samples, unrounded. The
+/// result lies in -2550..=10710, so 16 bits hold it with room for the
+/// rounding.
+#[inline(always)]
+fn tap6_16(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) -> i16 {
+    let outer = i16::from(a) + i16::from(f);
+    let middle = i16::from(b) + i16::from(e);
+    let inner = i16::from(c) + i16::from(d);
+    outer - 5 * middle + 20 * inner
+}
+
+/// Rounds and clips a single-pass six-tap result to a sample. Spec 8-247.
+#[inline(always)]
+fn round_half_16(v: i16) -> u8 {
+    ((v + 16) >> 5).clamp(0, 255) as u8
+}
+
+/// Half-sample positions between two columns (`b`, `s`), from patch row
+/// `first` on.
+#[inline(always)]
+fn half_horizontal<const W: usize>(src: Source<'_>, first: usize, out: &mut [[u8; W]]) {
+    for (r, out) in out.iter_mut().enumerate() {
+        let s = src.row(first + r, 0, W + MARGIN);
+        for i in 0..W {
+            out[i] = round_half_16(tap6_16(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]));
         }
     }
 }
 
-/// Copies a block of full samples, for the integer-vector case.
-#[inline]
-fn copy_block(p: &Plane, x0: i32, y0: i32, bw: usize, bh: usize, out: &mut [u8]) {
-    if x0 >= 0 && y0 >= 0 && (x0 as usize + bw) <= p.width && (y0 as usize + bh) <= p.height {
-        for j in 0..bh {
-            let start = (y0 as usize + j) * p.stride + x0 as usize;
-            out[j * bw..(j + 1) * bw].copy_from_slice(&p.data[start..start + bw]);
+/// Half-sample positions between two rows (`h`, `m`), of patch column
+/// `first` on.
+#[inline(always)]
+fn half_vertical<const W: usize>(src: Source<'_>, first: usize, out: &mut [[u8; W]]) {
+    for (r, out) in out.iter_mut().enumerate() {
+        let s: [&[u8]; 6] = std::array::from_fn(|k| src.row(r + k, first, W));
+        for i in 0..W {
+            out[i] = round_half_16(tap6_16(s[0][i], s[1][i], s[2][i], s[3][i], s[4][i], s[5][i]));
         }
-        return;
     }
-    for j in 0..bh {
-        for i in 0..bw {
-            out[j * bw + i] = p.at(x0 + i as i32, y0 + j as i32) as u8;
+}
+
+/// The centre position `j`: the six-tap filter over unrounded horizontal
+/// results, rounded once at the end. Spec 8-246 and 8-248.
+#[inline(always)]
+fn half_both<const W: usize>(src: Source<'_>, out: &mut [[u8; W]]) {
+    let mut rows = [[0i16; W]; 16 + MARGIN];
+    let rows = &mut rows[..out.len() + MARGIN];
+    for (r, row) in rows.iter_mut().enumerate() {
+        let s = src.row(r, 0, W + MARGIN);
+        for i in 0..W {
+            row[i] = tap6_16(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]);
         }
+    }
+    for (out, rows) in out.iter_mut().zip(rows.array_windows::<6>()) {
+        for i in 0..W {
+            // Two filtered values still add up inside 16 bits; the products
+            // do not.
+            let outer = i32::from(rows[0][i] + rows[5][i]);
+            let middle = i32::from(rows[1][i] + rows[4][i]);
+            let inner = i32::from(rows[2][i] + rows[3][i]);
+            let v = outer - 5 * middle + 20 * inner;
+            out[i] = clip1((v + 512) >> 10);
+        }
+    }
+}
+
+/// Averages `out` with the full samples from patch position `(r0, c0)` on.
+#[inline(always)]
+fn average_full<const W: usize>(src: Source<'_>, r0: usize, c0: usize, out: &mut [[u8; W]]) {
+    for (r, out) in out.iter_mut().enumerate() {
+        average(out, src.row(r0 + r, c0, W));
+    }
+}
+
+/// [`luma_block`] for a width known only at run time, into a flat buffer.
+#[cfg(test)]
+fn predict_luma(
+    reference: &Plane,
+    x0: i32,
+    y0: i32,
+    mv: (i32, i32),
+    bw: usize,
+    bh: usize,
+    out: &mut [u8],
+) {
+    match bw {
+        16 => luma_block(reference, x0, y0, mv, rows_mut::<16>(out, bh)),
+        12 => luma_block(reference, x0, y0, mv, rows_mut::<12>(out, bh)),
+        8 => luma_block(reference, x0, y0, mv, rows_mut::<8>(out, bh)),
+        4 => luma_block(reference, x0, y0, mv, rows_mut::<4>(out, bh)),
+        _ => unreachable!("a luma partition is a whole number of 4x4 blocks wide"),
     }
 }
 
 /// Predict one luma block from a reference plane. Spec 8.4.2.2.1.
 ///
 /// `x0`, `y0` are the block's position in the *current* picture, and `mv` is
-/// in quarter-sample units. `out` receives `bw * bh` samples with stride `bw`.
+/// in quarter-sample units. `out` has one entry per row, at most 16.
 ///
 /// The sixteen fractional positions are the spec's lettered grid: `(0, 0)` is
 /// the full sample `G`, `(2, 2)` is the centre `j`, and the rest are half
 /// positions or averages of two positions.
 ///
 /// The fractional position is fixed for the whole block, so it is resolved
-/// once here rather than per sample, and each arm runs its own loop over
-/// source samples already gathered into a patch. The spec's own wording is
-/// per sample — `half_h`, `half_v` and `centre` say it that way, and the
-/// tests check this against them — but evaluating it that way re-reads and
-/// re-filters the same taps for every neighbouring output.
-pub fn predict_luma(
+/// once, and each filter is a plain loop over a row of known width, which the
+/// compiler vectorises. The spec's own wording is per sample — `half_h`,
+/// `half_v` and `centre` say it that way, and the tests check this against
+/// them.
+pub fn luma_block<const W: usize>(
+    reference: &Plane,
+    x0: i32,
+    y0: i32,
+    mv: (i32, i32),
+    out: &mut [[u8; W]],
+) {
+    // Arithmetic shift, not division: motion vectors are signed and the spec
+    // floors toward negative infinity.
+    let base_x = x0 + (mv.0 >> 2);
+    let base_y = y0 + (mv.1 >> 2);
+    let bh = out.len();
+    let mut patch = [0u8; MAX_PATCH];
+
+    if mv.0 & 3 == 0 && mv.1 & 3 == 0 {
+        let src = Source::new(reference, base_x, base_y, W, bh, &mut patch);
+        for (r, out) in out.iter_mut().enumerate() {
+            out.copy_from_slice(src.row(r, 0, W));
+        }
+        return;
+    }
+
+    // The margin puts the full sample `G` two rows down and two columns along.
+    let (left, top) = (base_x - 2, base_y - 2);
+    let src = Source::new(reference, left, top, W + MARGIN, bh + MARGIN, &mut patch);
+    let mut second = [[0u8; W]; 16];
+    let second = &mut second[..bh];
+
+    match (mv.0 & 3, mv.1 & 3) {
+        // Between two columns: the half position, or its average with the
+        // full sample on the nearer side.
+        (2, 0) => return half_horizontal(src, 2, out),
+        (x, 0) => {
+            half_horizontal(src, 2, out);
+            return average_full(src, 2, if x == 1 { 2 } else { 3 }, out);
+        }
+        // The same between two rows.
+        (0, 2) => return half_vertical(src, 2, out),
+        (0, y) => {
+            half_vertical(src, 2, out);
+            return average_full(src, if y == 1 { 2 } else { 3 }, 2, out);
+        }
+        (2, 2) => return half_both(src, out),
+        // Beside the centre: its average with the nearest half position.
+        (2, y) => {
+            half_both(src, out);
+            half_horizontal(src, if y == 1 { 2 } else { 3 }, second);
+        }
+        (x, 2) => {
+            half_both(src, out);
+            half_vertical(src, if x == 1 { 2 } else { 3 }, second);
+        }
+        // Diagonal quarter positions: the average of the two adjacent half
+        // positions, never involving the centre.
+        (x, y) => {
+            half_horizontal(src, if y == 1 { 2 } else { 3 }, out);
+            half_vertical(src, if x == 1 { 2 } else { 3 }, second);
+        }
+    }
+    average(out.as_flattened_mut(), second.as_flattened());
+}
+
+/// [`chroma_block`] for a width known only at run time, into a flat buffer.
+#[cfg(test)]
+fn predict_chroma(
     reference: &Plane,
     x0: i32,
     y0: i32,
@@ -270,240 +447,104 @@ pub fn predict_luma(
     bh: usize,
     out: &mut [u8],
 ) {
-    let (mvx, mvy) = mv;
-    // Arithmetic shift, not division: motion vectors are signed and the spec
-    // floors toward negative infinity.
-    let base_x = x0 + (mvx >> 2);
-    let base_y = y0 + (mvy >> 2);
-    let xfrac = (mvx & 3) as usize;
-    let yfrac = (mvy & 3) as usize;
-
-    if xfrac == 0 && yfrac == 0 {
-        copy_block(reference, base_x, base_y, bw, bh, out);
-        return;
-    }
-
-    let (pw, ph) = (bw + MARGIN, bh + MARGIN);
-    let mut patch = [0u8; MAX_PATCH];
-    gather(
-        reference,
-        base_x - 2,
-        base_y - 2,
-        pw,
-        ph,
-        &mut patch[..pw * ph],
-    );
-
-    // Patch coordinates of output sample `(i, j)`: the margin puts the full
-    // sample `G` two rows down and two columns along.
-    let full = |i: usize, j: usize| patch[(j + 2) * pw + (i + 2)] as i32;
-    // Horizontal six-tap over patch row `r`, aligned to output column `i`.
-    let horizontal = |r: usize, i: usize| {
-        let b = r * pw + i;
-        tap6(
-            patch[b] as i32,
-            patch[b + 1] as i32,
-            patch[b + 2] as i32,
-            patch[b + 3] as i32,
-            patch[b + 4] as i32,
-            patch[b + 5] as i32,
-        )
-    };
-    // Vertical six-tap over patch column `c`, aligned to output row `j`.
-    let vertical = |j: usize, c: usize| {
-        tap6(
-            patch[j * pw + c] as i32,
-            patch[(j + 1) * pw + c] as i32,
-            patch[(j + 2) * pw + c] as i32,
-            patch[(j + 3) * pw + c] as i32,
-            patch[(j + 4) * pw + c] as i32,
-            patch[(j + 5) * pw + c] as i32,
-        )
-    };
-
-    // The centre position filters vertically over unrounded horizontal
-    // intermediates, so those are computed once for the whole patch and
-    // shared down each column instead of six times per output sample.
-    let needs_centre = matches!((xfrac, yfrac), (2, 1) | (2, 2) | (2, 3) | (1, 2) | (3, 2));
-    let mut rows = [0i32; MAX_ROWS];
-    if needs_centre {
-        for r in 0..ph {
-            for i in 0..bw {
-                rows[r * bw + i] = horizontal(r, i);
-            }
-        }
-    }
-    let centre_at = |rows: &[i32], i: usize, j: usize| {
-        tap6(
-            rows[j * bw + i],
-            rows[(j + 1) * bw + i],
-            rows[(j + 2) * bw + i],
-            rows[(j + 3) * bw + i],
-            rows[(j + 4) * bw + i],
-            rows[(j + 5) * bw + i],
-        )
-    };
-
-    // One loop per fractional position, so the sixteen-way decision is taken
-    // once for the block rather than once per sample.
-    macro_rules! fill {
-        ($value:expr) => {
-            for j in 0..bh {
-                for i in 0..bw {
-                    let f = $value;
-                    out[j * bw + i] = clip1(f(i, j));
-                }
-            }
-        };
-    }
-
-    match (xfrac, yfrac) {
-        (1, 0) => fill!(|i, j| (full(i, j) + round_half(horizontal(j + 2, i)) + 1) >> 1),
-        (2, 0) => fill!(|i, j| round_half(horizontal(j + 2, i))),
-        (3, 0) => fill!(|i, j| (full(i + 1, j) + round_half(horizontal(j + 2, i)) + 1) >> 1),
-
-        (0, 1) => fill!(|i, j| (full(i, j) + round_half(vertical(j, i + 2)) + 1) >> 1),
-        (0, 2) => fill!(|i, j| round_half(vertical(j, i + 2))),
-        (0, 3) => fill!(|i, j| (full(i, j + 1) + round_half(vertical(j, i + 2)) + 1) >> 1),
-
-        (2, 2) => fill!(|i, j| round_centre(centre_at(&rows, i, j))),
-        (1, 2) => fill!(|i, j| {
-            (round_half(vertical(j, i + 2)) + round_centre(centre_at(&rows, i, j)) + 1) >> 1
-        }),
-        (3, 2) => fill!(|i, j| {
-            (round_centre(centre_at(&rows, i, j)) + round_half(vertical(j, i + 3)) + 1) >> 1
-        }),
-        (2, 1) => fill!(|i, j| {
-            (round_half(horizontal(j + 2, i)) + round_centre(centre_at(&rows, i, j)) + 1) >> 1
-        }),
-        (2, 3) => fill!(|i, j| {
-            (round_centre(centre_at(&rows, i, j)) + round_half(horizontal(j + 3, i)) + 1) >> 1
-        }),
-
-        // Diagonal quarter positions: average of the two adjacent half
-        // positions, never involving the centre.
-        (1, 1) => {
-            fill!(
-                |i, j| (round_half(horizontal(j + 2, i)) + round_half(vertical(j, i + 2)) + 1) >> 1
-            )
-        }
-        (3, 1) => {
-            fill!(
-                |i, j| (round_half(horizontal(j + 2, i)) + round_half(vertical(j, i + 3)) + 1) >> 1
-            )
-        }
-        (1, 3) => {
-            fill!(
-                |i, j| (round_half(vertical(j, i + 2)) + round_half(horizontal(j + 3, i)) + 1) >> 1
-            )
-        }
-        (3, 3) => {
-            fill!(
-                |i, j| (round_half(vertical(j, i + 3)) + round_half(horizontal(j + 3, i)) + 1) >> 1
-            )
-        }
-
-        _ => unreachable!("the integer position returned early"),
+    match bw {
+        8 => chroma_block(reference, x0, y0, mv, rows_mut::<8>(out, bh)),
+        6 => chroma_block(reference, x0, y0, mv, rows_mut::<6>(out, bh)),
+        4 => chroma_block(reference, x0, y0, mv, rows_mut::<4>(out, bh)),
+        2 => chroma_block(reference, x0, y0, mv, rows_mut::<2>(out, bh)),
+        _ => unreachable!("a chroma partition is a whole number of 2x2 blocks wide"),
     }
 }
-
-/// The bilinear filter reads one sample past the block on each axis.
-const CHROMA_MARGIN: usize = 1;
-
-/// The largest patch any chroma partition needs: an 8x8 block plus the margin.
-const MAX_CHROMA_PATCH: usize = (8 + CHROMA_MARGIN) * (8 + CHROMA_MARGIN);
 
 /// Predict one chroma block for 4:2:0. Spec 8.4.2.2.2.
 ///
 /// `mv` is the *luma* motion vector in quarter-sample units. Chroma is half
 /// resolution in both axes, so the same vector addresses eighth-sample
 /// positions in the chroma plane, which is why no scaling appears here and the
-/// fractional mask is 7 rather than 3.
-///
-/// As with [`predict_luma`], the source patch is gathered once — here `bw + 1`
-/// by `bh + 1`, since bilinear only reaches one sample past the block — the
-/// weights are fixed for the whole block, and each output sample is four
-/// in-bounds patch reads rather than four clamped loads against the reference.
-pub fn predict_chroma(
+/// fractional mask is 7 rather than 3. `out` has one entry per row, at most 8.
+pub fn chroma_block<const W: usize>(
     reference: &Plane,
     x0: i32,
     y0: i32,
     mv: (i32, i32),
-    bw: usize,
-    bh: usize,
-    out: &mut [u8],
+    out: &mut [[u8; W]],
 ) {
-    let (mvx, mvy) = mv;
     // Arithmetic shift: motion vectors are signed and the spec floors toward
     // negative infinity, same as the luma path.
-    let base_x = x0 + (mvx >> 3);
-    let base_y = y0 + (mvy >> 3);
-    let xfrac = mvx & 7;
-    let yfrac = mvy & 7;
+    let base_x = x0 + (mv.0 >> 3);
+    let base_y = y0 + (mv.1 >> 3);
+    let (xfrac, yfrac) = ((mv.0 & 7) as u16, (mv.1 & 7) as u16);
+    let bh = out.len();
+    let mut patch = [0u8; 9 * 9];
 
     if xfrac == 0 && yfrac == 0 {
-        copy_block(reference, base_x, base_y, bw, bh, out);
+        let src = Source::new(reference, base_x, base_y, W, bh, &mut patch);
+        for (r, out) in out.iter_mut().enumerate() {
+            out.copy_from_slice(src.row(r, 0, W));
+        }
         return;
     }
 
-    let (pw, ph) = (bw + CHROMA_MARGIN, bh + CHROMA_MARGIN);
-    let mut patch = [0u8; MAX_CHROMA_PATCH];
-    gather(reference, base_x, base_y, pw, ph, &mut patch[..pw * ph]);
-
+    // Bilinear over eighths, spec 8-266, which reaches one sample past the
+    // block. The weights add up to 64 and the inputs are samples, so the sum
+    // fits 16 bits and the rounded result is already in 0..=255.
+    let src = Source::new(reference, base_x, base_y, W + 1, bh + 1, &mut patch);
     let w_a = (8 - xfrac) * (8 - yfrac);
     let w_b = xfrac * (8 - yfrac);
     let w_c = (8 - xfrac) * yfrac;
     let w_d = xfrac * yfrac;
-
-    for j in 0..bh {
-        for i in 0..bw {
-            let a = patch[j * pw + i] as i32;
-            let b = patch[j * pw + i + 1] as i32;
-            let c = patch[(j + 1) * pw + i] as i32;
-            let d = patch[(j + 1) * pw + i + 1] as i32;
-
-            // Bilinear over eighths, spec 8-266. Weights sum to 64 and the
-            // inputs are samples, so the rounded result is already in 0..=255.
-            out[j * bw + i] = ((w_a * a + w_b * b + w_c * c + w_d * d + 32) >> 6) as u8;
+    for (r, out) in out.iter_mut().enumerate() {
+        let upper = src.row(r, 0, W + 1);
+        let lower = src.row(r + 1, 0, W + 1);
+        for i in 0..W {
+            let sum = w_a * u16::from(upper[i])
+                + w_b * u16::from(upper[i + 1])
+                + w_c * u16::from(lower[i])
+                + w_d * u16::from(lower[i + 1]);
+            out[i] = ((sum + 32) >> 6) as u8;
         }
     }
 }
 
 // -- Motion vector prediction ---------------------------------------------
 
-/// One neighbouring partition's motion state, for the predictor.
+/// The motion of one neighbouring partition, as clause 8.4.1.3.2 derives it.
 ///
-/// `ref_idx` is `-2` for a neighbour that does not exist — outside the
-/// picture, in another slice, or not yet decoded — and `-1` for a neighbour
-/// that exists but is intra coded. Both carry a zero vector, but spec
-/// 8.4.1.3.1's rule that lets the left neighbour stand in for both upper
-/// ones applies only when the upper neighbours are truly missing, not when
-/// they are merely intra coded. Collapsing the two sentinels predicts the
-/// wrong vector beside an intra-coded macroblock.
+/// A partition outside the picture or slice, or not decoded yet, and one that
+/// does not use the list both have a zero vector and reference index -1. Only
+/// the first kind counts as missing in clause 8.4.1.3.1, where the left
+/// neighbour replaces two missing upper ones, so `available` keeps the two
+/// apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Neighbour {
     pub mv: (i32, i32),
+    /// The reference index in the list being predicted, or -1.
     pub ref_idx: i8,
+    pub available: bool,
 }
 
 impl Neighbour {
-    /// The ref index of a neighbour that does not exist: `PART_NOT_AVAILABLE`.
-    pub const NOT_AVAILABLE: i8 = -2;
-    /// The ref index of a neighbour that exists but is intra coded, which
-    /// is also `NO_REF` in the stored macroblock state.
-    pub const NO_REF: i8 = -1;
-
-    /// A neighbour that does not exist in the picture or slice.
+    /// A partition that does not exist or cannot be used yet.
     pub const UNAVAILABLE: Neighbour = Neighbour {
         mv: (0, 0),
-        ref_idx: Self::NOT_AVAILABLE,
+        ref_idx: -1,
+        available: false,
     };
 
-    /// A neighbour that exists but is intra coded: present, with no motion.
+    /// A partition that is there but intra coded, or without the list.
     pub const INTRA: Neighbour = Neighbour {
-        mv: (0, 0),
-        ref_idx: Self::NO_REF,
+        available: true,
+        ..Self::UNAVAILABLE
     };
+
+    /// A partition that uses the list.
+    pub const fn moving(mv: (i32, i32), ref_idx: i8) -> Self {
+        Self {
+            mv,
+            ref_idx,
+            available: true,
+        }
+    }
 }
 
 /// Which partition of a macroblock is being predicted.
@@ -553,31 +594,20 @@ pub fn predict_mv(
         _ => {}
     }
 
-    // When both upper neighbours are missing but the left one is present, the
-    // left neighbour stands in for all three, which makes the median trivially
-    // equal to it. Spec 8.4.1.3.1. "Missing" is the unavailable sentinel
-    // only: an intra-coded upper neighbour exists and contributes a zero
-    // vector to the median even though it carries no motion of its own.
-    let (b, c) = if b.ref_idx == Neighbour::NOT_AVAILABLE
-        && c.ref_idx == Neighbour::NOT_AVAILABLE
-        && a.ref_idx != Neighbour::NOT_AVAILABLE
-    {
-        (a, a)
-    } else {
-        (b, c)
+    // Clause 8.4.1.3.1: along the top edge of a picture or slice only the
+    // left neighbour is there, and it stands in for the other two.
+    let (b, c) = match (a.available, b.available || c.available) {
+        (true, false) => (a, a),
+        _ => (b, c),
     };
 
-    // If exactly one neighbour references the same picture, it wins outright;
-    // the median is only a fallback for the ambiguous cases.
-    let matches = [a, b, c].map(|n| n.ref_idx == ref_idx);
-    if matches.iter().filter(|&&m| m).count() == 1 {
-        return if matches[0] {
-            a.mv
-        } else if matches[1] {
-            b.mv
-        } else {
-            c.mv
-        };
+    // A single neighbour with the same reference decides alone.
+    let [from_a, from_b, from_c] = [a, b, c].map(|n| n.ref_idx == ref_idx);
+    match (from_a, from_b, from_c) {
+        (true, false, false) => return a.mv,
+        (false, true, false) => return b.mv,
+        (false, false, true) => return c.mv,
+        _ => {}
     }
 
     (
@@ -759,7 +789,7 @@ mod tests {
         }
         let p = plane(&data, w, h);
 
-        for (bw, bh) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
+        for (bw, bh) in [(16, 16), (16, 8), (12, 16), (12, 4), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
             for (x0, y0) in [
                 (8, 8),
                 (0, 0),
@@ -815,8 +845,7 @@ mod tests {
     /// Chroma counterpart of [`block_interpolation_matches_the_per_sample_definition`].
     ///
     /// Eighth-sample vectors instead of quarter, and the partitions chroma
-    /// actually sees (the inter path predicts 4x4 blocks; 8x8 covers a whole
-    /// chroma macroblock). Noise and edge-hanging positions for the same
+    /// actually sees, which are the luma ones at half size. Noise and edge-hanging positions for the same
     /// reasons as the luma test.
     #[test]
     fn chroma_block_interpolation_matches_the_per_sample_definition() {
@@ -831,7 +860,7 @@ mod tests {
         }
         let p = plane(&data, w, h);
 
-        for (bw, bh) in [(8, 8), (8, 4), (4, 8), (4, 4)] {
+        for (bw, bh) in [(8, 8), (8, 4), (6, 8), (6, 2), (4, 8), (4, 4), (2, 4), (2, 2)] {
             for (x0, y0) in [
                 (4, 4),
                 (0, 0),
@@ -1066,7 +1095,7 @@ mod tests {
     // -- Motion vector prediction ----------------------------------------
 
     fn n(mv: (i32, i32), ref_idx: i8) -> Neighbour {
-        Neighbour { mv, ref_idx }
+        Neighbour::moving(mv, ref_idx)
     }
 
     #[test]

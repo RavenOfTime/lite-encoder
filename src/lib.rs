@@ -2,14 +2,15 @@
 //!
 //! Demux, decode, encode, and mux through one pipeline. Codecs are implemented
 //! in Rust where we own correctness; containers and encoders are added behind
-//! the same traits, prioritized in [`README.md`] and `todo.md`.
-//!
-//! Today: pure-Rust H.264 decode, optional AV1 encode (rav1e), WebM mux,
-//! Annex B elementary read for benches. Demuxers, remux/copy, and the CLI are
-//! on the roadmap.
+//! the same traits. `README.md` has the table of what works today: decoders
+//! for H.264, H.265, VP9, AAC, MP3, Opus and FLAC, encoders for FLAC and (with
+//! the feature `av1`, through rav1e) AV1, readers and writers for the usual
+//! containers, scaling, resampling, and the program `liteenc`.
 
+pub mod audio;
 pub mod codec;
 pub mod demux;
+pub mod filter;
 pub mod media;
 pub mod mux;
 pub mod probe;

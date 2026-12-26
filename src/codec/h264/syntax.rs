@@ -91,125 +91,101 @@ fn b_mb_skip_flag_bins<F: FnMut(usize) -> u32>(mut bin: F, inc: usize) -> bool {
     bin(24 + inc) == 1
 }
 
-/// `mb_type`, spec 9.3.3.1.1.3 and tables 9-34 to 9-39.
-///
-/// Returns `None` only if the decoded value falls outside the type tables,
-/// which a conforming stream cannot do.
+/// One bin of a syntax element whose bins can come from either decoding
+/// process: `DecodeTerminate` for `ctxIdx` 276 (9.3.3.2.4), `DecodeDecision`
+/// for every other one.
+fn decode_bin(d: &mut ArithDecoder<'_>, cx: &mut ContextState, ctx: usize) -> u32 {
+    if ctx == TERMINATE {
+        u32::from(d.decode_terminate())
+    } else {
+        u32::from(d.decode_decision(&mut cx[ctx]))
+    }
+}
+
+/// `mb_type` in an I or P slice: the bin strings of 9.3.2.5 with the contexts
+/// of tables 9-39 and 9-41.
 pub fn decode_mb_type(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
     c: &MbContext,
     slice: SliceKind,
 ) -> Option<MbType> {
-    match slice {
-        SliceKind::I => mb::mb_type(SliceKind::I, decode_intra_mb_type(d, cx, Some(c))),
-        SliceKind::P => {
-            // One bin separates the inter types from the intra ones.
-            if d.decode_decision(&mut cx[14]) == 0 {
-                let value = if d.decode_decision(&mut cx[15]) == 0 {
-                    // P_L0_16x16 or P_8x8.
-                    3 * d.decode_decision(&mut cx[16]) as u32
-                } else {
-                    // P_L0_L0_8x16 or P_L0_L0_16x8, in that order, which is
-                    // why this subtracts rather than adds.
-                    2 - d.decode_decision(&mut cx[17]) as u32
-                };
-                mb::mb_type(SliceKind::P, value)
-            } else {
-                // The intra suffix is the I-slice tree with its own context
-                // bank and without the neighbour-derived first bin: in a P
-                // slice the neighbours are usually inter, so the statistic
-                // that bin carries in an I slice is not there.
-                let value = decode_intra_mb_type(d, cx, None);
-                mb::mb_type(SliceKind::I, value)
-            }
+    let mut bin = |ctx: usize| decode_bin(d, cx, ctx);
+    let value = match slice {
+        SliceKind::I => {
+            let first = 3 + i_mb_type_neighbours(c);
+            intra_mb_type_bins(&mut bin, first, &IntraMbTypeCtx::I_SLICE)
         }
-    }
-}
-
-/// The intra `mb_type` tree, shared by I slices and the intra suffix of P
-/// slices.
-///
-/// `c` is `Some` only for an I slice, where the first bin takes a
-/// neighbour-derived context; the suffix form uses a single fixed context.
-fn decode_intra_mb_type(
-    d: &mut ArithDecoder<'_>,
-    cx: &mut ContextState,
-    c: Option<&MbContext>,
-) -> u32 {
-    let ctx = match c {
-        Some(c) => {
-            // condTermFlagN counts neighbours that are *not* I_NxN, since a
-            // run of I_NxN macroblocks makes another one likely.
-            let not_nxn = |mb: Option<&MbInfo>| {
-                usize::from(mb.is_some_and(|m| m.is_intra() && !m.is_intra_nxn()))
-            };
-            let inc = not_nxn(c.mb_a()) + not_nxn(c.mb_b());
-            if d.decode_decision(&mut cx[3 + inc]) == 0 {
-                return 0;
-            }
-            IntraMbTypeCtx::I_SLICE
-        }
-        None => {
-            let mut bin = |ctx: usize| {
-                if ctx == TERMINATE {
-                    u32::from(d.decode_terminate())
-                } else {
-                    u32::from(d.decode_decision(&mut cx[ctx]))
-                }
-            };
-            if bin(17) == 0 {
-                return 0;
-            }
-            return intra_mb_type_tail_bins(&mut bin, 17);
-        }
+        SliceKind::P => p_mb_type_bins(&mut bin),
     };
-
-    // I_PCM is signalled by the terminate bin rather than a context, because
-    // what follows it is raw bytes and the arithmetic decoder has to stop.
-    if d.decode_terminate() == 1 {
-        return 25;
-    }
-
-    let mut value = 1 + 12 * d.decode_decision(&mut cx[ctx.luma]) as u32;
-    if d.decode_decision(&mut cx[ctx.chroma_first]) == 1 {
-        value += 4;
-        if d.decode_decision(&mut cx[ctx.chroma_second]) == 1 {
-            value += 4;
-        }
-    }
-    value += 2 * d.decode_decision(&mut cx[ctx.mode_first]) as u32;
-    value += d.decode_decision(&mut cx[ctx.mode_second]) as u32;
-    value
+    mb::mb_type(slice, value)
 }
 
-/// Context index the bin closure uses for the terminate bin of a tree.
-const TERMINATE: usize = usize::MAX;
+/// `ctxIdxInc` for the first bin of `mb_type` in an I slice: 9.3.3.1.1.3 counts
+/// the neighbours that are available and are not `I_NxN`.
+fn i_mb_type_neighbours(c: &MbContext) -> usize {
+    let counts = |mb: Option<&MbInfo>| usize::from(mb.is_some_and(|m| !m.is_intra_nxn()));
+    counts(c.mb_a()) + counts(c.mb_b())
+}
 
-/// The intra `mb_type` tree after its first bin, over a bin source.
+/// `ctxIdx` of the bin that tells `I_PCM` from `I_16x16`, table 9-39. It has no
+/// adapting context: 9.3.3.2.4 decodes it with `DecodeTerminate`.
+const TERMINATE: usize = 276;
+
+/// Table 9-36: the bin strings of the intra macroblock types, returning the
+/// row's value.
 ///
-/// `base` is the intra tree's `ctxIdxOffset`: 17 for the P-slice suffix and
-/// 32 for the B-slice suffix. The bank layout is the same for both, with the
-/// first chroma increment shared by its two bins and likewise the mode pair.
-fn intra_mb_type_tail_bins<F: FnMut(usize) -> u32>(bin: &mut F, base: usize) -> u32 {
-    // I_PCM is signalled by the terminate bin rather than a context, because
-    // what follows it is raw bytes and the arithmetic decoder has to stop.
+/// An I slice codes `mb_type` with it, and P and B slices the part behind
+/// their prefix (9.3.2.5). `first` is the context of bin 0, `ctx` holds those
+/// of bins 2 to 6.
+fn intra_mb_type_bins<F: FnMut(usize) -> u32>(
+    bin: &mut F,
+    first: usize,
+    ctx: &IntraMbTypeCtx,
+) -> u32 {
+    const I_NXN: u32 = 0;
+    const I_16X16_0_0_0: u32 = 1;
+    const I_PCM: u32 = 25;
+
+    if bin(first) == 0 {
+        return I_NXN;
+    }
     if bin(TERMINATE) == 1 {
-        return 25;
+        return I_PCM;
     }
-    let mut value = 1 + 12 * bin(base + 1);
-    if bin(base + 2) == 1 {
-        value += 4;
-        if bin(base + 2) == 1 {
-            value += 4;
-        }
-    }
-    value += 2 * bin(base + 3);
-    value += bin(base + 3);
-    value
+    // The rest of a row spells the three numbers of the name
+    // `I_16x16_<mode>_<chroma>_<luma>`, last one first: one bin for luma, then
+    // 0, 1 0 or 1 1 for a chroma of 0, 1 or 2, then two bins for the mode.
+    let luma = bin(ctx.luma);
+    let chroma = if bin(ctx.chroma_first) == 0 {
+        0
+    } else {
+        1 + bin(ctx.chroma_second)
+    };
+    let mode = 2 * bin(ctx.mode_first) + bin(ctx.mode_second);
+    I_16X16_0_0_0 + mode + 4 * chroma + 12 * luma
 }
 
-/// `mb_type` in a B slice, spec 9.3.3.1.1.3 and table 9-36.
+/// Table 9-37, P slice: the prefix at `ctxIdxOffset` 14, and for an intra
+/// macroblock the suffix at 17.
+fn p_mb_type_bins<F: FnMut(usize) -> u32>(bin: &mut F) -> u32 {
+    const PREFIX: usize = 14;
+    const SUFFIX: usize = 17;
+    /// The value of the row for each b1 and b2, when b0 is 0.
+    const VALUE: [[u32; 2]; 2] = [[0, 3], [2, 1]];
+    const FIRST_INTRA: u32 = 5;
+
+    if bin(PREFIX) == 1 {
+        return FIRST_INTRA
+            + intra_mb_type_bins(bin, SUFFIX, &IntraMbTypeCtx::suffix(SUFFIX));
+    }
+    let b1 = bin(PREFIX + 1);
+    // Table 9-41: (b1 != 1) ? 2 : 3.
+    let b2 = bin(PREFIX + if b1 != 1 { 2 } else { 3 });
+    VALUE[b1 as usize][b2 as usize]
+}
+
+/// `mb_type` in a B slice, spec 9.3.3.1.1.3 and table 9-37.
 ///
 /// Returns `None` only if the decoded value falls outside the type table.
 pub fn decode_b_mb_type(
@@ -239,48 +215,75 @@ fn decode_b_mb_type_value(
     cx: &mut ContextState,
     neighbours: usize,
 ) -> u32 {
-    let mut bin = |ctx: usize| {
-        if ctx == TERMINATE {
-            u32::from(d.decode_terminate())
-        } else {
-            u32::from(d.decode_decision(&mut cx[ctx]))
-        }
-    };
-    b_mb_type_bins(&mut bin, neighbours)
+    b_mb_type_bins(&mut |ctx| decode_bin(d, cx, ctx), neighbours)
 }
 
-/// The B-slice `mb_type` tree over a bin source, returning the table value.
+/// Table 9-37, B slice: the prefix at `ctxIdxOffset` 27, and for an intra
+/// macroblock the suffix at 32. Returns the value of the row.
 fn b_mb_type_bins<F: FnMut(usize) -> u32>(bin: &mut F, neighbours: usize) -> u32 {
-    if bin(27 + neighbours) == 0 {
+    const PREFIX: usize = 27;
+    const SUFFIX: usize = 32;
+    const FIRST_INTRA: u32 = 23;
+
+    /// What the rows with b0 and b1 equal to 1 say for one b2 b3 b4 b5.
+    #[derive(Clone, Copy)]
+    enum Row {
+        /// The bin string ends here.
+        Value(u32),
+        /// One bin follows. Zero is this value, one the next.
+        OneMore(u32),
+        /// The prefix of the intra macroblock types.
+        Intra,
+    }
+    use Row::{Intra, OneMore, Value};
+    /// Indexed by b2 b3 b4 b5, read as a number with b2 at the top.
+    const ROWS: [Row; 16] = [
+        Value(3),    // 1 1 0 0 0 0
+        Value(4),    // 1 1 0 0 0 1
+        Value(5),    // 1 1 0 0 1 0
+        Value(6),    // 1 1 0 0 1 1
+        Value(7),    // 1 1 0 1 0 0
+        Value(8),    // 1 1 0 1 0 1
+        Value(9),    // 1 1 0 1 1 0
+        Value(10),   // 1 1 0 1 1 1
+        OneMore(12), // 1 1 1 0 0 0 and 0 or 1
+        OneMore(14), // 1 1 1 0 0 1 and 0 or 1
+        OneMore(16), // 1 1 1 0 1 0 and 0 or 1
+        OneMore(18), // 1 1 1 0 1 1 and 0 or 1
+        OneMore(20), // 1 1 1 1 0 0 and 0 or 1
+        Intra,       // 1 1 1 1 0 1
+        Value(11),   // 1 1 1 1 1 0
+        Value(22),   // 1 1 1 1 1 1
+    ];
+
+    if bin(PREFIX + neighbours) == 0 {
         return 0;
     }
-    if bin(30) == 0 {
-        return 1 + bin(32);
+    let b1 = bin(PREFIX + 3);
+    // Table 9-41: (b1 != 0) ? 4 : 5.
+    let b2 = bin(PREFIX + if b1 != 0 { 4 } else { 5 });
+    if b1 == 0 {
+        return 1 + b2;
     }
-    let mut v = 0u32;
-    for i in 0..4 {
-        let ctx = if i == 0 { 31 } else { 32 };
-        v = (v << 1) | bin(ctx);
+    let mut row = b2;
+    for _ in 3..=5 {
+        row = 2 * row + bin(PREFIX + 5);
     }
-    match v {
-        0..=7 => 3 + v,
-        8..=12 => 2 * v + bin(32) - 4,
-        13 => {
-            if bin(32) == 0 {
-                23
-            } else {
-                23 + intra_mb_type_tail_bins(bin, 32)
-            }
+    match ROWS[row as usize & 15] {
+        Value(value) => value,
+        OneMore(value) => value + bin(PREFIX + 5),
+        Intra => {
+            FIRST_INTRA + intra_mb_type_bins(bin, SUFFIX, &IntraMbTypeCtx::suffix(SUFFIX))
         }
-        14 => 11,
-        15 => 22,
-        _ => unreachable!("four bins give a value below sixteen"),
     }
 }
 
-/// Context indices for the `I_16x16` part of the I-slice `mb_type` tree.
+/// Context indices for the `I_16x16` part of the intra `mb_type` tree, from
+/// tables 9-39 and 9-41.
 ///
-/// Spec table 9-39 assigns these for `ctxIdxOffset` 3. The I-slice bank
+/// Whether a mode bin is bin 4, 5 or 6 depends on b3, and so does its context.
+/// Table 9-41 undoes exactly that, so each part of the row has one context of
+/// its own whatever b3 was. The I-slice bank
 /// gives the two chroma bins separate contexts, unlike the P and B suffixes
 /// whose bins share one index above their base. Writing the indices out
 /// rather than deriving them from a base is deliberate — the arithmetic that
@@ -307,23 +310,37 @@ impl IntraMbTypeCtx {
         mode_first: 9,
         mode_second: 10,
     };
+
+    /// `ctxIdxOffset` 17 of a P slice and 32 of a B slice, with increments 1,
+    /// 2, 2, 3 and 3.
+    const fn suffix(offset: usize) -> Self {
+        Self {
+            luma: offset + 1,
+            chroma_first: offset + 2,
+            chroma_second: offset + 2,
+            mode_first: offset + 3,
+            mode_second: offset + 3,
+        }
+    }
 }
 
 /// `sub_mb_type` for a P slice, spec table 9-38. Contexts 21..23.
 pub fn decode_sub_mb_type(d: &mut ArithDecoder<'_>, cx: &mut ContextState) -> Option<SubMbType> {
-    let value = if d.decode_decision(&mut cx[21]) == 1 {
-        0
-    } else if d.decode_decision(&mut cx[22]) == 0 {
-        1
-    } else if d.decode_decision(&mut cx[23]) == 1 {
-        2
-    } else {
-        3
-    };
-    mb::sub_mb_type(value)
+    mb::sub_mb_type(p_sub_mb_type_bins(|ctx| decode_bin(d, cx, ctx)))
 }
 
-/// `sub_mb_type` for a B slice, spec table 9-37 and 7-18. Contexts 36..39.
+/// Table 9-38, P slice, at `ctxIdxOffset` 21: each bin has its own context.
+fn p_sub_mb_type_bins<F: FnMut(usize) -> u32>(mut bin: F) -> u32 {
+    if bin(21) == 1 {
+        return 0;
+    }
+    if bin(22) == 0 {
+        return 1;
+    }
+    3 - bin(23)
+}
+
+/// `sub_mb_type` for a B slice, spec table 9-38 and 7-18. Contexts 36..39.
 pub fn decode_b_sub_mb_type(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -333,24 +350,29 @@ pub fn decode_b_sub_mb_type(
     mb::b_sub_mb_type(value)
 }
 
+/// Table 9-38, B slice, at `ctxIdxOffset` 36.
 fn b_sub_mb_type_bins<F: FnMut(usize) -> u32>(mut bin: F) -> u32 {
     if bin(36) == 0 {
         return 0;
     }
-    if bin(37) == 0 {
-        return 1 + bin(39);
+    let b1 = bin(37);
+    // Table 9-41: (b1 != 0) ? 2 : 3. Every later bin has increment 3.
+    let b2 = bin(if b1 != 0 { 38 } else { 39 });
+    let (first, more_bins) = if b1 == 0 {
+        (1 + b2, 0)
+    } else if b2 == 0 {
+        (3, 2)
+    } else if bin(39) == 0 {
+        (7, 2)
+    } else {
+        (11, 1)
+    };
+    // Within each group of rows the last bins count up from its first value.
+    let mut above = 0;
+    for _ in 0..more_bins {
+        above = 2 * above + bin(39);
     }
-    if bin(38) == 0 {
-        let x = bin(39);
-        let y = bin(39);
-        return 3 + 2 * x + y;
-    }
-    if bin(39) == 0 {
-        let x = bin(39);
-        let y = bin(39);
-        return 7 + 2 * x + y;
-    }
-    11 + bin(39)
+    first + above
 }
 
 /// `transform_size_8x8_flag`, spec 9.3.3.1.1.10. Contexts 399..401.
@@ -474,25 +496,44 @@ fn self_or(c: &MbContext, n: BlockRef, luma_so_far: u8) -> bool {
     info.mb_type == MbType::IPcm || info.luma_8x8_coded(n.blk)
 }
 
-/// `mb_qp_delta`, spec 9.3.3.1.1.5. Contexts 60..63.
+/// `mb_qp_delta`, spec 9.3.2.7 and 9.3.3.1.1.5. Contexts 60..63.
 ///
-/// The binarisation is unary over a zig-zag of the signed range: 0, 1, -1, 2,
-/// -2 and so on, so small corrections in either direction are short.
+/// `previous_was_nonzero` is the `ctxIdxInc` of the first bin: whether the
+/// macroblock before this one in the slice had an `mb_qp_delta` other than 0.
 pub fn decode_mb_qp_delta(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
     previous_was_nonzero: bool,
 ) -> i32 {
-    let mut inc = usize::from(previous_was_nonzero);
+    mb_qp_delta_bins(|ctx| decode_bin(d, cx, ctx), 60 + usize::from(previous_was_nonzero))
+}
+
+/// The U binarization (9.3.2.1) of the value table 9-3 maps `mb_qp_delta` to.
+/// `first` is the context of bin 0.
+fn mb_qp_delta_bins<F: FnMut(usize) -> u32>(bin: F, first: usize) -> i32 {
+    /// 7.4.5 allows -26 to 25 for 8-bit video, and -26 is mapped to 52.
+    const LARGEST: u32 = 52;
+    signed_from_mapped(unary_bins(bin, LARGEST, [first, 62, 63]))
+}
+
+/// The U binarization, 9.3.2.1: as many ones as the value says, then a zero.
+///
+/// `ctx` holds the contexts of bin 0, bin 1 and all later ones. `largest` is
+/// the largest value the syntax element can have. Its zero is in the stream
+/// too, unlike with TU. A damaged stream can go on with ones, and gets
+/// `largest + 1`.
+fn unary_bins<F: FnMut(usize) -> u32>(mut bin: F, largest: u32, ctx: [usize; 3]) -> u32 {
     let mut value = 0;
-    // Two full quantiser ranges is the widest a conforming delta can be; the
-    // bound is a guard against a corrupt stream, not part of the syntax.
-    while value < 104 && d.decode_decision(&mut cx[60 + inc]) == 1 {
-        inc = 2 + (inc >> 1);
+    while value <= largest && bin(ctx[value.min(2) as usize]) == 1 {
         value += 1;
     }
-    let magnitude = (value + 1) / 2;
-    if value % 2 == 1 {
+    value
+}
+
+/// Table 9-3: 0, 1, 2, 3, 4 stand for 0, 1, -1, 2, -2, and so on.
+fn signed_from_mapped(mapped: u32) -> i32 {
+    let magnitude = mapped.div_ceil(2) as i32;
+    if mapped % 2 == 1 {
         magnitude
     } else {
         -magnitude
@@ -500,9 +541,6 @@ pub fn decode_mb_qp_delta(
 }
 
 /// `ref_idx`, spec 9.3.3.1.1.6. Contexts 54..59 for either list.
-///
-/// `blk` is the 4x4 luma block at the partition's top-left corner. `list`
-/// selects which reference list's neighbours supply the context.
 pub fn decode_ref_idx(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -510,17 +548,15 @@ pub fn decode_ref_idx(
     list: usize,
     blk: u8,
 ) -> u8 {
-    let mut inc = ref_idx_ctx_inc(c, list, blk);
+    ref_idx_bins(|ctx| decode_bin(d, cx, ctx), 54 + ref_idx_ctx_inc(c, list, blk))
+}
 
-    let mut value = 0;
-    // Unbounded unary. After the first bin the context collapses to one of
-    // two, since how far past reference 1 an index runs carries no useful
-    // neighbour statistic.
-    while value < 32 && d.decode_decision(&mut cx[54 + inc]) == 1 {
-        inc = (inc >> 2) + 4;
-        value += 1;
-    }
-    value
+/// The U binarization (9.3.2.1) of `ref_idx`. `first` is the context of bin 0.
+fn ref_idx_bins<F: FnMut(usize) -> u32>(bin: F, first: usize) -> u8 {
+    /// The largest `num_ref_idx_active_minus1` (7.4.3). A damaged stream gets
+    /// an index that no list has.
+    const LARGEST: u32 = 31;
+    unary_bins(bin, LARGEST, [first, 58, 59]) as u8
 }
 
 /// `ctxIdxInc` for `ref_idx`, spec 9.3.3.1.1.6.
@@ -540,13 +576,8 @@ fn ref_idx_ctx_inc(c: &MbContext, list: usize, blk: u8) -> usize {
         + 2 * refers_away(c.state.neighbours.luma_4x4_b(c.addr, blk))
 }
 
-/// One component of `mvd`, spec 9.3.3.1.1.7. Contexts 40..46 and 47..53 for
-/// either list.
-///
-/// `comp` is 0 for horizontal and 1 for vertical; the two have separate
-/// context banks because vertical motion in real footage is rarer and its
-/// differences are distributed differently. `list` selects which reference
-/// list's neighbours supply the context.
+/// One component of `mvd`, spec 9.3.2.3 and 9.3.3.1.1.7. Contexts 40..46 for
+/// the horizontal component and 47..53 for the vertical one.
 pub fn decode_mvd(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -555,50 +586,54 @@ pub fn decode_mvd(
     blk: u8,
     comp: usize,
 ) -> i32 {
-    let base = if comp == 0 { 40 } else { 47 };
+    /// Table 9-34: UEG3 with `signedValFlag` 1 and `uCoff` 9.
+    const U_COFF: u32 = 9;
+    const K: u32 = 3;
+    /// Table 9-39: `ctxIdxInc` of bins 1 to 8.
+    const INC: [u8; 8] = [3, 4, 5, 6, 6, 6, 6, 6];
 
-    // The context is the size of the neighbouring differences, not of the
-    // vectors. A region moving fast but uniformly still codes cheaply, which
-    // is the point: what is expensive is motion that disagrees with itself.
-    let abs_mvd = |n: Option<BlockRef>| {
+    let offset = [40, 47][comp];
+    if d.decode_decision(&mut cx[offset + mvd_ctx_inc(c, list, blk, comp)]) == 0 {
+        return 0;
+    }
+    let mut magnitude = 1 + d.decode_truncated_unary(U_COFF - 1, cx, |bin| {
+        offset + usize::from(INC[bin as usize & 7])
+    });
+    if magnitude == U_COFF {
+        magnitude += d.decode_exp_golomb_bypass(K);
+    }
+    let magnitude = magnitude as i32;
+    if d.decode_bypass() == 1 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// `ctxIdxInc` for the first bin of `mvd`, spec 9.3.3.1.1.7: how large the
+/// coded differences of the blocks to the left and above are together.
+///
+/// Every block with nothing coded for this list and component holds a
+/// difference of 0 (see [`MbInfo::mvd`]), which covers direct blocks and the
+/// list a block does not use.
+fn mvd_ctx_inc(c: &MbContext, list: usize, blk: u8, comp: usize) -> usize {
+    let abs_mvd_comp = |n: Option<BlockRef>| {
         n.map_or(0, |n| {
             let info = c.info(n);
             if info.is_intra() || info.is_skipped() {
                 0
             } else {
-                i32::from(info.mvd[list][n.blk as usize][comp].abs())
+                u32::from(info.mvd[list][usize::from(n.blk)][comp].unsigned_abs())
             }
         })
     };
-    let sum = abs_mvd(c.state.neighbours.luma_4x4_a(c.addr, blk))
-        + abs_mvd(c.state.neighbours.luma_4x4_b(c.addr, blk));
-    let inc = match sum {
+    let neighbours = &c.state.neighbours;
+    let sum = abs_mvd_comp(neighbours.luma_4x4_a(c.addr, blk))
+        + abs_mvd_comp(neighbours.luma_4x4_b(c.addr, blk));
+    match sum {
         0..=2 => 0,
         3..=32 => 1,
         _ => 2,
-    };
-
-    if d.decode_decision(&mut cx[base + inc]) == 0 {
-        return 0;
-    }
-
-    // UEG3: a unary prefix of up to nine bins, then an Exp-Golomb escape.
-    let mut magnitude = 1;
-    let mut ctx = base + 3;
-    while magnitude < 9 && d.decode_decision(&mut cx[ctx]) == 1 {
-        if magnitude < 4 {
-            ctx += 1;
-        }
-        magnitude += 1;
-    }
-    if magnitude >= 9 {
-        magnitude += d.decode_exp_golomb_bypass(3) as i32;
-    }
-
-    if d.decode_bypass() == 1 {
-        -magnitude
-    } else {
-        magnitude
     }
 }
 
@@ -801,28 +836,6 @@ mod tests {
         let state = state_with(&[(4, left), (1, above)]);
         let c = context(&state, &cur, 5);
         assert_eq!(mvd_ctx_inc(&c, 0, 0, 0), 2);
-    }
-
-    /// Mirrors the increment computed inside [`decode_mvd`], so the threshold
-    /// boundaries can be checked without a bitstream.
-    fn mvd_ctx_inc(c: &MbContext, list: usize, blk: u8, comp: usize) -> usize {
-        let abs_mvd = |n: Option<BlockRef>| {
-            n.map_or(0, |n| {
-                let info = c.info(n);
-                if info.is_intra() || info.is_skipped() {
-                    0
-                } else {
-                    i32::from(info.mvd[list][n.blk as usize][comp].abs())
-                }
-            })
-        };
-        let sum = abs_mvd(c.state.neighbours.luma_4x4_a(c.addr, blk))
-            + abs_mvd(c.state.neighbours.luma_4x4_b(c.addr, blk));
-        match sum {
-            0..=2 => 0,
-            3..=32 => 1,
-            _ => 2,
-        }
     }
 
     /// A direct neighbour has no reference index in the stream, so it does
@@ -1035,6 +1048,203 @@ mod tests {
         );
     }
 
+    /// `ctxIdx` of one bin of `mb_type` or `sub_mb_type`, straight from table
+    /// 9-39, with the entries table 9-41 decides. `first` is the increment of
+    /// bin 0.
+    fn table_9_39(offset: usize, first: usize, bins: &[u8], bin_idx: usize) -> usize {
+        let b = |k: usize| bins[k];
+        let inc = match (offset, bin_idx) {
+            (3 | 27, 0) => first,
+            (14 | 17 | 21 | 32 | 36, 0) => 0,
+            (3 | 17 | 32, 1) => return 276,
+            (3, 2) => 3,
+            (3, 3) => 4,
+            (3, 4) => if b(3) != 0 { 5 } else { 6 },
+            (3, 5) => if b(3) != 0 { 6 } else { 7 },
+            (3, _) => 7,
+            (14, 1) => 1,
+            (14, 2) => if b(1) != 1 { 2 } else { 3 },
+            (17 | 32, 2) => 1,
+            (17 | 32, 3) => 2,
+            (17 | 32, 4) => if b(3) != 0 { 2 } else { 3 },
+            (17 | 32, _) => 3,
+            (21, k) => k,
+            (27, 1) => 3,
+            (27, 2) => if b(1) != 0 { 4 } else { 5 },
+            (27, _) => 5,
+            (36, 1) => 1,
+            (36, 2) => if b(1) != 0 { 2 } else { 3 },
+            (36, _) => 3,
+            _ => unreachable!("offset {offset} bin {bin_idx}"),
+        };
+        offset + inc
+    }
+
+    /// Feeds one row of a table to a tree. The tree must ask for exactly the
+    /// bins of the row, each with the context of table 9-39.
+    ///
+    /// `parts` are the prefix and suffix of the bin string with their
+    /// `ctxIdxOffset`.
+    fn check_row(
+        parts: &[(usize, &str)],
+        first: usize,
+        value: u32,
+        tree: impl Fn(&mut dyn FnMut(usize) -> u32) -> u32,
+    ) {
+        let mut row = Vec::new();
+        for &(offset, bins) in parts {
+            let bins: Vec<u8> = bins.bytes().map(|b| b - b'0').collect();
+            for (k, &bin) in bins.iter().enumerate() {
+                row.push((table_9_39(offset, first, &bins, k), u32::from(bin)));
+            }
+        }
+        let mut asked = 0;
+        let got = tree(&mut |ctx| {
+            let (expected, bin) = row[asked];
+            assert_eq!(ctx, expected, "context of bin {asked} of {parts:?}");
+            asked += 1;
+            bin
+        });
+        assert_eq!(asked, row.len(), "{parts:?} was not read to its end");
+        assert_eq!(got, value, "value of {parts:?}");
+    }
+
+    /// Table 9-36, one string per `mb_type` from 0.
+    const TABLE_9_36: [&str; 26] = [
+        "0", "100000", "100001", "100010", "100011", "1001000", "1001001", "1001010", "1001011",
+        "1001100", "1001101", "1001110", "1001111", "101000", "101001", "101010", "101011",
+        "1011000", "1011001", "1011010", "1011011", "1011100", "1011101", "1011110", "1011111",
+        "11",
+    ];
+
+    #[test]
+    fn the_i_slice_types_match_table_9_36() {
+        for (value, bins) in (0..).zip(TABLE_9_36) {
+            for first in 0..=2 {
+                check_row(&[(3, bins)], first, value, |mut bin| {
+                    intra_mb_type_bins(&mut bin, 3 + first, &IntraMbTypeCtx::I_SLICE)
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn the_p_slice_types_match_table_9_37() {
+        for (value, bins) in [(0, "000"), (1, "011"), (2, "010"), (3, "001")] {
+            check_row(&[(14, bins)], 0, value, |mut bin| p_mb_type_bins(&mut bin));
+        }
+        for (value, suffix) in (5..).zip(TABLE_9_36) {
+            check_row(&[(14, "1"), (17, suffix)], 0, value, |mut bin| {
+                p_mb_type_bins(&mut bin)
+            });
+        }
+    }
+
+    #[test]
+    fn the_b_slice_types_match_table_9_37() {
+        const ROWS: [&str; 23] = [
+            "0", "100", "101", "110000", "110001", "110010", "110011", "110100", "110101",
+            "110110", "110111", "111110", "1110000", "1110001", "1110010", "1110011", "1110100",
+            "1110101", "1110110", "1110111", "1111000", "1111001", "111111",
+        ];
+        for first in 0..=2 {
+            for (value, bins) in (0..).zip(ROWS) {
+                check_row(&[(27, bins)], first, value, |mut bin| {
+                    b_mb_type_bins(&mut bin, first)
+                });
+            }
+            for (value, suffix) in (23..).zip(TABLE_9_36) {
+                check_row(&[(27, "111101"), (32, suffix)], first, value, |mut bin| {
+                    b_mb_type_bins(&mut bin, first)
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn the_sub_macroblock_types_match_table_9_38() {
+        for (value, bins) in (0..).zip(["1", "00", "011", "010"]) {
+            check_row(&[(21, bins)], 0, value, |bin| p_sub_mb_type_bins(bin));
+        }
+        const B_ROWS: [&str; 13] = [
+            "0", "100", "101", "11000", "11001", "11010", "11011", "111000", "111001", "111010",
+            "111011", "11110", "11111",
+        ];
+        for (value, bins) in (0..).zip(B_ROWS) {
+            check_row(&[(36, bins)], 0, value, |bin| b_sub_mb_type_bins(bin));
+        }
+    }
+
+    /// Every `mb_qp_delta` and `ref_idx` there is, as a U bin string. The zero
+    /// that ends it belongs to the largest value too.
+    #[test]
+    fn unary_values_end_with_a_zero_bin() {
+        /// Feeds that many ones and a zero to a tree, and returns its value.
+        fn check<T>(
+            ones: usize,
+            first: usize,
+            later: [usize; 2],
+            tree: impl Fn(&mut dyn FnMut(usize) -> u32) -> T,
+        ) -> T {
+            let mut asked = Vec::new();
+            let value = tree(&mut |ctx| {
+                asked.push(ctx);
+                u32::from(asked.len() <= ones)
+            });
+            let mut expected = vec![first];
+            expected.extend((1..=ones).map(|bin| later[usize::from(bin > 1)]));
+            assert_eq!(asked, expected, "contexts for {ones} ones");
+            value
+        }
+
+        let in_table_9_3_order = (0..=52).filter(|&mapped| mapped != 51);
+        let mut seen = Vec::new();
+        for mapped in in_table_9_3_order {
+            for first in [60, 61] {
+                let delta = check(mapped, first, [62, 63], |bin| mb_qp_delta_bins(bin, first));
+                assert_eq!(delta.unsigned_abs() as usize, mapped.div_ceil(2));
+                assert_eq!(delta > 0, mapped % 2 == 1);
+                seen.push(delta);
+            }
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, (-26..=25).collect::<Vec<_>>());
+
+        for index in 0..=31 {
+            for first in 54..=57 {
+                let got = check(index, first, [58, 59], |bin| ref_idx_bins(bin, first));
+                assert_eq!(usize::from(got), index);
+            }
+        }
+        // A stream of ones ends as well, at a value that is refused later.
+        assert_eq!(ref_idx_bins(|_| 1, 54), 32);
+        assert!(mb_qp_delta_bins(|_| 1, 60).abs() <= 27);
+    }
+
+    /// 9.3.3.1.1.3 for `ctxIdxOffset` 3: `I_NxN` and missing neighbours do not
+    /// count, the other intra types do.
+    #[test]
+    fn i_nxn_neighbours_do_not_raise_the_i_slice_type_context() {
+        let cur = intra_16x16();
+        let nxn = MbInfo::new(MbType::IntraNxN, 26);
+        let pcm = MbInfo::new(MbType::IPcm, 26);
+        for (left, above, expected) in [
+            (None, None, 0),
+            (Some(nxn), Some(nxn), 0),
+            (Some(pcm), Some(nxn), 1),
+            (Some(nxn), Some(intra_16x16()), 1),
+            (Some(intra_16x16()), Some(pcm), 2),
+        ] {
+            let mbs: Vec<_> = [(4, left), (1, above)]
+                .into_iter()
+                .filter_map(|(addr, mb)| Some((addr, mb?)))
+                .collect();
+            let state = state_with(&mbs);
+            assert_eq!(i_mb_type_neighbours(&context(&state, &cur, 5)), expected);
+        }
+    }
+
     fn b_sub_mb_type_bins_result(bins: &[u32]) -> (u32, Vec<usize>) {
         let mut asked = Vec::new();
         let mut index = 0;
@@ -1113,18 +1323,10 @@ mod tests {
     /// small corrections in either direction are short.
     #[test]
     fn the_quantiser_delta_binarisation_alternates_sign() {
-        let mapped = |value: i32| {
-            let magnitude = (value + 1) / 2;
-            if value % 2 == 1 {
-                magnitude
-            } else {
-                -magnitude
-            }
-        };
-        assert_eq!(mapped(0), 0);
-        assert_eq!(mapped(1), 1);
-        assert_eq!(mapped(2), -1);
-        assert_eq!(mapped(3), 2);
-        assert_eq!(mapped(4), -2);
+        assert_eq!(signed_from_mapped(0), 0);
+        assert_eq!(signed_from_mapped(1), 1);
+        assert_eq!(signed_from_mapped(2), -1);
+        assert_eq!(signed_from_mapped(3), 2);
+        assert_eq!(signed_from_mapped(4), -2);
     }
 }

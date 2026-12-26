@@ -69,7 +69,9 @@ impl Frontend {
     /// newer set with the same ID, as H.264 requires.
     pub fn parse_access_unit(&mut self, access_unit: &[u8]) -> Result<Vec<Slice>, Error> {
         let mut slices = Vec::new();
-        for bytes in annexb::nal_units(access_unit) {
+        // Two start codes in a row leave an empty unit between them, which
+        // `RefNal` does not accept.
+        for bytes in annexb::nal_units(access_unit).filter(|bytes| !bytes.is_empty()) {
             let nal = RefNal::new(bytes, &[], true);
             let kind = nal
                 .header()
@@ -439,6 +441,18 @@ mod tests {
             num_slice_groups_minus1: 1,
         });
         assert!(validate_pps(&pps).unwrap_err().to_string().contains("FMO"));
+    }
+
+    #[test]
+    fn empty_nal_units_are_skipped() {
+        // Two start codes with nothing, or only padding, between them.
+        for start in [&[0, 0, 1, 0, 0, 1][..], &[0, 0, 1, 0, 0, 0, 1], &[0, 0, 0, 1]] {
+            assert!(Frontend::new().parse_access_unit(start).unwrap().is_empty());
+        }
+        let mut padded = vec![0, 0, 1];
+        padded.extend_from_slice(CAMERA_FIXTURE);
+        let unit = annexb::access_units(&padded)[0];
+        assert!(!Frontend::new().parse_access_unit(unit).unwrap().is_empty());
     }
 
     #[test]

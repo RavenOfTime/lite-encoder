@@ -1,0 +1,308 @@
+//! WAV writing: plain RIFF with `WAVE_FORMAT_PCM` for up to two channels of
+//! up to 16 bits, `WAVE_FORMAT_EXTENSIBLE` (with a channel mask) for
+//! anything else, and RF64 once the file passes the 4 GB that RIFF's 32-bit
+//! sizes can hold.
+//!
+//! The header is written first with sizes of zero and a 36-byte `JUNK`
+//! chunk; [`WavWriter::finish`] patches the sizes, and for RF64 turns the
+//! `JUNK` chunk into the `ds64` chunk that holds the 64-bit sizes.
+
+use std::io::{Seek, SeekFrom, Write};
+
+use crate::demux::wav::{
+    FloatBlock, PcmBlock, WavFormat, FORMAT_EXTENSIBLE, FORMAT_IEEE_FLOAT, FORMAT_PCM,
+    SUBFORMAT_GUID_TAIL,
+};
+use crate::Error;
+
+fn bad(message: impl Into<String>) -> Error {
+    Error::Mux(message.into())
+}
+
+/// Speaker masks for 1 to 8 channels in FLAC's default channel orders, used
+/// when the format gives none.
+const DEFAULT_MASKS: [u32; 8] = [0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x70F, 0x63F];
+
+/// Body length of the `ds64` chunk this writer reserves: RIFF size, data
+/// size and sample count (8 bytes each), then an empty table (4 bytes).
+const DS64_LEN: u32 = 28;
+
+/// Writes a WAV file to a seekable output.
+pub struct WavWriter<W: Write + Seek> {
+    output: W,
+    format: WavFormat,
+    /// Offset of the RIFF header, so the writer can start mid-stream.
+    start: u64,
+    /// Offset of the `data` chunk's size field.
+    data_size_at: u64,
+    data_bytes: u64,
+    /// Largest RIFF size before switching to RF64.
+    rf64_threshold: u64,
+}
+
+impl<W: Write + Seek> WavWriter<W> {
+    /// Writes the header for `format`: integer samples of 8, 16, 24 or 32
+    /// bits, or float samples of 32 or 64 bits.
+    pub fn new(mut output: W, format: WavFormat) -> Result<Self, Error> {
+        let bits = format.bits_per_sample;
+        let supported = if format.float {
+            matches!(bits, 32 | 64)
+        } else {
+            matches!(bits, 8 | 16 | 24 | 32)
+        };
+        if !supported {
+            return Err(bad(format!(
+                "cannot write {bits}-bit {} WAV",
+                if format.float { "float" } else { "integer" }
+            )));
+        }
+        if format.channels == 0 || format.sample_rate == 0 {
+            return Err(bad("WAV needs at least one channel and a sample rate"));
+        }
+        let block_align = u16::try_from(format.block_align())
+            .map_err(|_| bad("too many channels for a WAV block align"))?;
+        let extensible = format.channels > 2 || bits > 16 || format.float;
+
+        let start = output.stream_position()?;
+        let mut header = Vec::with_capacity(80);
+        header.extend_from_slice(b"RIFF\0\0\0\0WAVE");
+        header.extend_from_slice(b"JUNK");
+        header.extend_from_slice(&DS64_LEN.to_le_bytes());
+        header.extend_from_slice(&[0; DS64_LEN as usize]);
+        header.extend_from_slice(b"fmt ");
+        header.extend_from_slice(&(if extensible { 40u32 } else { 16 }).to_le_bytes());
+        let tag = if extensible {
+            FORMAT_EXTENSIBLE
+        } else {
+            FORMAT_PCM
+        };
+        header.extend_from_slice(&tag.to_le_bytes());
+        header.extend_from_slice(&format.channels.to_le_bytes());
+        header.extend_from_slice(&format.sample_rate.to_le_bytes());
+        let byte_rate = u64::from(format.sample_rate) * u64::from(block_align);
+        header.extend_from_slice(&(byte_rate.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+        header.extend_from_slice(&block_align.to_le_bytes());
+        header.extend_from_slice(&bits.to_le_bytes());
+        if extensible {
+            let valid_bits = if format.valid_bits == 0 || format.valid_bits > bits {
+                bits
+            } else {
+                format.valid_bits
+            };
+            let mask = format.channel_mask.unwrap_or_else(|| {
+                DEFAULT_MASKS
+                    .get(usize::from(format.channels) - 1)
+                    .copied()
+                    .unwrap_or(0)
+            });
+            header.extend_from_slice(&22u16.to_le_bytes());
+            header.extend_from_slice(&valid_bits.to_le_bytes());
+            header.extend_from_slice(&mask.to_le_bytes());
+            let subformat = if format.float {
+                FORMAT_IEEE_FLOAT
+            } else {
+                FORMAT_PCM
+            };
+            header.extend_from_slice(&subformat.to_le_bytes());
+            header.extend_from_slice(&SUBFORMAT_GUID_TAIL);
+        }
+        header.extend_from_slice(b"data\0\0\0\0");
+        output.write_all(&header)?;
+        Ok(WavWriter {
+            output,
+            format,
+            start,
+            data_size_at: start + header.len() as u64 - 4,
+            data_bytes: 0,
+            rf64_threshold: u64::from(u32::MAX),
+        })
+    }
+
+    fn check_block(&self, channels: u16, sample_rate: u32, bits: u8, float: bool) -> Result<(), Error> {
+        let f = &self.format;
+        if channels != f.channels
+            || sample_rate != f.sample_rate
+            || u16::from(bits) != f.bits_per_sample
+            || float != f.float
+        {
+            return Err(bad("block does not match the WAV writer's format"));
+        }
+        Ok(())
+    }
+
+    /// Writes integer samples; the block must match the format.
+    pub fn write_block(&mut self, block: &PcmBlock) -> Result<(), Error> {
+        self.check_block(block.channels, block.sample_rate, block.bits_per_sample, false)?;
+        let bits = u32::from(block.bits_per_sample);
+        let (low, high) = crate::codec::flac::sample_range(bits);
+        let width = (bits / 8) as usize;
+        let mut bytes = Vec::with_capacity(block.samples.len() * width);
+        for &s in &block.samples {
+            if !(low..=high).contains(&i64::from(s)) {
+                return Err(bad(format!("sample {s} does not fit in {bits} bits")));
+            }
+            if width == 1 {
+                bytes.push((s + 128) as u8);
+            } else {
+                bytes.extend_from_slice(&s.to_le_bytes()[..width]);
+            }
+        }
+        self.write_data(&bytes)
+    }
+
+    /// Writes float samples; the block must match the format.
+    pub fn write_float(&mut self, block: &FloatBlock) -> Result<(), Error> {
+        self.check_block(block.channels, block.sample_rate, block.bits_per_sample, true)?;
+        let mut bytes = Vec::with_capacity(block.samples.len() * usize::from(block.bits_per_sample / 8));
+        for &s in &block.samples {
+            if block.bits_per_sample == 32 {
+                bytes.extend_from_slice(&(s as f32).to_le_bytes());
+            } else {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        self.write_data(&bytes)
+    }
+
+    fn write_data(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if !bytes.len().is_multiple_of(self.format.block_align()) {
+            return Err(bad("block does not hold a whole number of sample frames"));
+        }
+        self.output.write_all(bytes)?;
+        self.data_bytes += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Pads the data to an even length, fills in the sizes and returns the
+    /// output, positioned at the end of the file.
+    pub fn finish(mut self) -> Result<W, Error> {
+        if self.data_bytes % 2 == 1 {
+            self.output.write_all(&[0])?;
+        }
+        let end = self.output.stream_position()?;
+        let riff_size = end - self.start - 8;
+        let frames = self.data_bytes / self.format.block_align() as u64;
+        if riff_size > self.rf64_threshold {
+            self.output.seek(SeekFrom::Start(self.start))?;
+            let mut head = Vec::with_capacity(12 + 8 + DS64_LEN as usize);
+            head.extend_from_slice(b"RF64");
+            head.extend_from_slice(&u32::MAX.to_le_bytes());
+            head.extend_from_slice(b"WAVE");
+            head.extend_from_slice(b"ds64");
+            head.extend_from_slice(&DS64_LEN.to_le_bytes());
+            head.extend_from_slice(&riff_size.to_le_bytes());
+            head.extend_from_slice(&self.data_bytes.to_le_bytes());
+            head.extend_from_slice(&frames.to_le_bytes());
+            head.extend_from_slice(&0u32.to_le_bytes());
+            self.output.write_all(&head)?;
+            self.output.seek(SeekFrom::Start(self.data_size_at))?;
+            self.output.write_all(&u32::MAX.to_le_bytes())?;
+        } else {
+            self.output.seek(SeekFrom::Start(self.start + 4))?;
+            self.output.write_all(&(riff_size as u32).to_le_bytes())?;
+            self.output.seek(SeekFrom::Start(self.data_size_at))?;
+            self.output.write_all(&(self.data_bytes as u32).to_le_bytes())?;
+        }
+        self.output.seek(SeekFrom::Start(end))?;
+        self.output.flush()?;
+        Ok(self.output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demux::wav::{WavBlock, WavReader};
+    use std::io::Cursor;
+
+    fn format(channels: u16, bits: u16, float: bool) -> WavFormat {
+        WavFormat {
+            channels,
+            sample_rate: 48_000,
+            bits_per_sample: bits,
+            valid_bits: bits,
+            float,
+            channel_mask: None,
+        }
+    }
+
+    fn format_tag(file: &[u8]) -> u16 {
+        // RIFF header (12), JUNK chunk (8 + 28), fmt chunk header (8).
+        u16::from_le_bytes([file[56], file[57]])
+    }
+
+    fn write_ints(format: WavFormat, samples: &[i32], threshold: Option<u64>) -> Vec<u8> {
+        let mut writer = WavWriter::new(Cursor::new(Vec::new()), format.clone()).unwrap();
+        if let Some(threshold) = threshold {
+            writer.rf64_threshold = threshold;
+        }
+        writer
+            .write_block(&PcmBlock {
+                samples: samples.to_vec(),
+                channels: format.channels,
+                sample_rate: format.sample_rate,
+                bits_per_sample: format.bits_per_sample as u8,
+            })
+            .unwrap();
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn read_ints(file: &[u8]) -> Vec<i32> {
+        let mut reader = WavReader::new(file).unwrap();
+        let mut out = Vec::new();
+        while let Some(block) = reader.read_block().unwrap() {
+            let WavBlock::Int(block) = block else {
+                panic!("float block");
+            };
+            out.extend(block.samples);
+        }
+        out
+    }
+
+    #[test]
+    fn header_kind_follows_channels_and_bits() {
+        let stereo16 = write_ints(format(2, 16, false), &[1, -1], None);
+        assert_eq!(&stereo16[0..4], b"RIFF");
+        assert_eq!(format_tag(&stereo16), FORMAT_PCM);
+        let stereo24 = write_ints(format(2, 24, false), &[1, -1], None);
+        assert_eq!(format_tag(&stereo24), FORMAT_EXTENSIBLE);
+        let reader = WavReader::new(&stereo24[..]).unwrap();
+        assert!(reader.is_extensible());
+        assert_eq!(reader.format().channel_mask, Some(0x3));
+        let six = write_ints(format(6, 16, false), &[0; 6], None);
+        assert_eq!(format_tag(&six), FORMAT_EXTENSIBLE);
+        assert_eq!(WavReader::new(&six[..]).unwrap().format().channel_mask, Some(0x3F));
+        assert_eq!(
+            u32::from_le_bytes(stereo16[4..8].try_into().unwrap()) as usize,
+            stereo16.len() - 8
+        );
+    }
+
+    #[test]
+    fn rf64_past_the_threshold() {
+        let samples: Vec<i32> = (0..301).map(|i| i * 100 - 15_000).collect();
+        let file = write_ints(format(1, 16, false), &samples, Some(100));
+        assert_eq!(&file[0..4], b"RF64");
+        assert_eq!(&file[12..16], b"ds64");
+        let reader = WavReader::new(&file[..]).unwrap();
+        assert!(reader.is_rf64());
+        assert_eq!(read_ints(&file), samples);
+        // Odd data length: padded.
+        assert_eq!(file.len() % 2, 0);
+    }
+
+    #[test]
+    fn out_of_range_and_mismatched_blocks_are_refused() {
+        let mut writer = WavWriter::new(Cursor::new(Vec::new()), format(1, 8, false)).unwrap();
+        let block = |samples: Vec<i32>, bits| PcmBlock {
+            samples,
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: bits,
+        };
+        assert!(writer.write_block(&block(vec![128], 8)).is_err());
+        assert!(writer.write_block(&block(vec![1], 16)).is_err());
+        assert!(WavWriter::new(Cursor::new(Vec::new()), format(1, 12, false)).is_err());
+        assert!(WavWriter::new(Cursor::new(Vec::new()), format(1, 16, true)).is_err());
+    }
+}

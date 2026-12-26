@@ -643,7 +643,7 @@ Regression coverage:
   and all four picture CRCs, with and without loop filters
   (`tests/hevc_decode.rs`).
 - Unit test: the uniform tile spacing formula splits three CTBs into
-  widths and heights of 1 and 2 (`codec::h265::decoder::tables`).
+  widths and heights of 1 and 2 (`codec::h265::decoder::tiles`).
 
 Regenerate it with:
 
@@ -675,8 +675,7 @@ Regression coverage:
   and both picture CRCs (`tests/hevc_decode.rs`).
 - Unit test: scaling DC differs from the list's first entry, and the
   chroma QP table at 29, 30, 43 and 44
-  (`codec::h265::decoder::tables`,
-  `codec::h265::decoder::syntax`).
+  (`codec::h265::decoder::scaling`).
 - Damage tests: removing one of three slices reports missing CTBs;
   removing the first slice is refused (`tests/hevc_decode.rs`).
 
@@ -714,3 +713,426 @@ ffmpeg -f lavfi -i testsrc2=s=64x64:r=25 -frames:v 1 -pix_fmt yuv420p -c:v libx2
   -x265-params "log-level=error:keyint=1:lossless=1" \
   tests/fixtures/x265-hevc-lossless-64x64.hevc
 ```
+
+# AAC fixtures
+
+Three short AAC-LC streams in ADTS, made with FFmpeg's native AAC encoder
+(FFmpeg n8.1), each next to the samples FFmpeg's float AAC decoder gives for
+it. The decoder tests compare our output with those samples.
+
+| Fixture | Content | Channels | Rate | Frames | Samples per channel | Size on disk |
+|---|---|---|---|---|---|---|
+| `aac-stereo-48k.aac` | Chirp and clicks at 96 kb/s: M/S, intensity stereo, noise substitution, short windows | 2 | 48 000 | 25 | 25 600 | 6 448 bytes |
+| `aac-51-48k.aac` | Pink noise at 192 kb/s: 5.1 elements, short windows, TNS in a short window | 6 | 48 000 | 25 | 25 600 | 12 117 bytes |
+| `aac-mono-8k.aac` | 440 Hz sine at 16 kb/s: short windows at 8 kHz | 1 | 8 000 | 5 | 5 120 | 1 478 bytes |
+
+Each `aac-*.f32-every16` file holds every 16th sample (positions 0, 16, 32,
+... of the interleaved output) of FFmpeg's float decode of the fixture
+beside it, as 32-bit float little-endian. FFmpeg trims nothing here
+(`-flags2 +skip_manual`), so the first frame's 1024 samples, which overlap
+with silence, are included.
+
+Regression coverage:
+
+- Default `cargo test`: every sample at those positions within 2^-14 of
+  FFmpeg's, and the sample count exactly; a CRC-protected copy decodes the
+  same; damaged and cut frames (`tests/aac_decode.rs`).
+
+Regenerate them with:
+
+```console
+ffmpeg -f lavfi -i "aevalsrc=0.4*sin(2*PI*(300+2000*t)*t)+0.3*lt(mod(t\,0.25)\,0.002):s=48000:d=0.5" \
+  -af aformat=channel_layouts=stereo -c:a aac -b:a 96k tests/fixtures/aac-stereo-48k.aac
+ffmpeg -f lavfi -i "anoisesrc=d=0.5:c=pink:a=0.2:r=48000" -af aformat=channel_layouts=5.1 \
+  -c:a aac -b:a 192k tests/fixtures/aac-51-48k.aac
+ffmpeg -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=8000:d=0.5" -c:a aac -b:a 16k tests/fixtures/aac-mono-8k.aac
+for f in aac-stereo-48k aac-51-48k aac-mono-8k; do
+  ffmpeg -flags2 +skip_manual -i tests/fixtures/$f.aac -f f32le - | python3 -c \
+    "import sys, array; a = array.array('f', sys.stdin.buffer.read()); sys.stdout.buffer.write(a[::16].tobytes())" \
+    > tests/fixtures/$f.f32-every16
+done
+```
+
+# FLAC and WAV fixtures
+
+Five half-second files made with ffmpeg 8.1, 78 078 bytes in all. The FLAC
+files keep ffmpeg's VORBIS_COMMENT block and a 100-byte PADDING block, so
+the reader's skipping of other metadata blocks is covered too.
+
+| File | Contents | Size |
+|---|---|---|
+| `flac-s16-stereo-c8.flac` | 16-bit stereo, 22.05 kHz, level 8: LPC subframes, right/side stereo | 13 789 |
+| `flac-s24-51.flac` | 24-bit 5.1, 8 kHz, independent channels, LPC | 19 613 |
+| `flac-s16-mono8k-bs256.flac` | 16-bit mono, 8 kHz, block size 256 (16 frames) | 4 550 |
+| `wav-s24-ext-stereo.wav` | 24-bit stereo, 8 kHz, `WAVE_FORMAT_EXTENSIBLE`, mask 0x3 | 24 068 |
+| `wav-f32-mono.wav` | 32-bit float mono, 8 kHz, `WAVE_FORMAT_IEEE_FLOAT` | 16 058 |
+
+Regression coverage (`tests/flac_wav.rs`): each file decodes to the MD5 of
+ffmpeg's `ffmpeg -i FILE -f s32le -` output (`-f f64le` for the float WAV);
+the integer ones round-trip through `FlacEncoder`; the FLAC files are also
+damaged on purpose (flipped bits, a changed STREAMINFO MD5, a metadata
+length past the end, cuts) to check each gives an error and none panics.
+
+Regenerate them with:
+
+```console
+M="-fflags +bitexact -metadata_header_padding 100"
+ffmpeg -f lavfi -i "aevalsrc=0.5*sin(2*PI*(200+900*t)*t)+0.0003*random(0)|0.4*sin(2*PI*(200+900*t)*t+0.3)+0.0003*random(1):s=22050:d=0.5" \
+  -af aformat=sample_fmts=s16 -c:a flac -compression_level 8 $M tests/fixtures/flac-s16-stereo-c8.flac
+ffmpeg -f lavfi -i "aevalsrc=0.02*sin(2*PI*220*t)|0.02*sin(2*PI*330*t)|0.015*sin(2*PI*440*t)|0.01*sin(2*PI*55*t)|0.015*sin(2*PI*660*t+1)|0.012*sin(2*PI*550*t+2):s=8000:d=0.5" \
+  -af "aformat=sample_fmts=s32:channel_layouts=5.1" -c:a flac -bits_per_raw_sample 24 $M tests/fixtures/flac-s24-51.flac
+ffmpeg -f lavfi -i "aevalsrc=0.6*sin(2*PI*(300+600*t)*t)+0.001*random(0):s=8000:d=0.5" \
+  -af aformat=sample_fmts=s16 -c:a flac -frame_size 256 $M tests/fixtures/flac-s16-mono8k-bs256.flac
+ffmpeg -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*660*t):s=8000:d=0.5" \
+  -af aformat=sample_fmts=s32 -c:a pcm_s24le -fflags +bitexact tests/fixtures/wav-s24-ext-stereo.wav
+ffmpeg -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):s=8000:d=0.5" \
+  -af aformat=sample_fmts=flt -c:a pcm_f32le -fflags +bitexact tests/fixtures/wav-f32-mono.wav
+```
+
+`random()` starts from a fixed seed, so a new run with ffmpeg 8.1 gives the
+same bytes. If another version differs, update the expected MD5s in
+`tests/flac_wav.rs` from the `md5sum` of ffmpeg's output.
+
+# H.265 P and B fixtures
+
+Five short H.265 Annex B streams with P and B pictures, made with ffmpeg 8.1
+(libx265 and libkvazaar), 71 472 bytes in all. Expected values are ffmpeg's
+CRC-32 over each cropped output picture, Y rows then Cb then Cr, in output
+order.
+
+| File | Pictures | Covers | Size |
+|---|---|---|---|
+| `x265-hevc-pb-176x144.hevc` | 12 | B pyramid, TMVP, merge, AMVP, motion past the picture edges | 15 369 |
+| `x265-hevc-weighted-176x144.hevc` | 12 | explicit weights in P and B slices, nonzero luma offsets and chroma weights | 10 644 |
+| `kvazaar-hevc-pb-amp-176x144.hevc` | 10 | AMP and SMP partitions, 5 merge candidates, bi-prediction | 21 872 |
+| `x265-hevc-pb-crop-170x138.hevc` | 10 | conformance window (coded 176x144) with motion past the right and bottom edges of the coded picture | 14 874 |
+| `x265-hevc-cra-rasl-176x144.hevc` | 5: 1 RASL skipped, 4 output | starts at a CRA; its RASL picture is `SkippedRasl` | 8 713 |
+
+CRC-32 per output picture:
+
+| File | CRCs |
+|---|---|
+| `x265-hevc-pb-176x144.hevc` | `389d553f 4a191a1c 7332d8b7 cb8c4713 0b861844 a2acac05 7fca994b 39f2805e e101f964 d1c89352 31626f95 0e233ae6` |
+| same, loop filters off | `1b2c978b 42d1ab66 02732982 142844a2 2b8dd201 71ad5963 567b9795 2919865f cadc6831 65d2e748 e427eb89 dddde8e9` |
+| `x265-hevc-weighted-176x144.hevc` | `c4519db4 19b7a9d1 2b27250b c0bf60d6 57c7e0cb e54a2369 6ea6665d 0d58ca18 4b921253 f39014c7 6e0c62dd 3cf1be71` |
+| `kvazaar-hevc-pb-amp-176x144.hevc` | `50f7345f 99b5e307 81091ee1 720207dc 81e94cd7 f12ec02b f813c7b0 f067dced 08385f9c 625402a7` |
+| `x265-hevc-pb-crop-170x138.hevc` | `0083668f 26507971 5066dcaf 3782df73 7b32b50b 275aa53f f7ac49c4 bc61dd64 9b833ab9 82d1a635` |
+| `x265-hevc-cra-rasl-176x144.hevc` | `98def0fa 2e5746aa 26f7e5de 3c4ea483` |
+
+The existing `x265-hevc-352x288.hevc` now decodes in full: its 25 CRCs are
+`c5d788ed 0c0387bf e11275b0 acea7215 263c623a 3026da37 1359009e 81a06143
+193a34a8 06e34002 7b55cc1f 2c365592 d4e6041f 0f1a7a49 ee20a973 df44236e
+d27c5a43 11b8b3d9 729b09a3 ce2b5924 4f59d8cd f2411b2d 08e13fa6 5f5cfe00
+98896abd`, from the Annex B file and from the packets of
+`x265-hevc-aac-352x288.mp4`.
+
+Regression coverage (`tests/hevc_decode.rs`):
+
+- Every picture of every fixture above, in output order, with the sizes,
+  strides and CRCs; the first fixture also with loop filters off.
+- The CRA fixture gives exactly one `SkippedRasl` and its order counts put
+  the four output pictures in order.
+- Removing the P picture with order count 8 from `x265-hevc-pb-176x144.hevc`
+  gives no error and no panic, and the pictures before the gap keep their
+  CRCs.
+- A P or B slice of `x265-hevc-352x288.hevc` cut in half is an error; the
+  IDR decodes again afterwards, and the CRA and its trailing pictures decode
+  to their CRCs.
+
+Regenerate them with:
+
+```console
+ffmpeg -f lavfi -i testsrc2=s=176x144:r=25,scroll=h=0.02:v=0.01 -frames:v 12 -pix_fmt yuv420p -c:v libx265 \
+  -x265-params "log-level=error:merange=64" tests/fixtures/x265-hevc-pb-176x144.hevc
+ffmpeg -f lavfi -i testsrc2=s=176x144:r=25,scroll=h=0.02:v=0.01,fade=in:0:6,fade=out:6:6 -frames:v 12 -pix_fmt yuv420p \
+  -c:v libx265 -x265-params "log-level=error:weightp=1:weightb=1:bframes=3" tests/fixtures/x265-hevc-weighted-176x144.hevc
+ffmpeg -f lavfi -i testsrc2=s=176x144:r=25,scroll=h=0.02:v=0.01 -frames:v 10 -pix_fmt yuv420p -c:v libkvazaar \
+  -kvazaar-params "gop=8,smp=1,amp=1,bipred=1" tests/fixtures/kvazaar-hevc-pb-amp-176x144.hevc
+ffmpeg -f lavfi -i testsrc2=s=170x138:r=25,scroll=h=0.03:v=0.02 -frames:v 10 -pix_fmt yuv420p -c:v libx265 \
+  -x265-params "log-level=error:merange=100:bframes=2" tests/fixtures/x265-hevc-pb-crop-170x138.hevc
+# The CRA fixture: a 20-picture open-GOP stream, cut so it starts at its second CRA.
+ffmpeg -f lavfi -i testsrc2=s=176x144:r=25,scroll=h=0.02:v=0.01 -frames:v 20 -pix_fmt yuv420p -c:v libx265 \
+  -x265-params "log-level=error:keyint=8:min-keyint=8:open-gop=1:scenecut=0:bframes=3" opengop.hevc
+# then keep the bytes from the VPS before the second CRA (NAL type 21) to the end
+```
+
+The CRCs are the zlib CRC-32 of each picture in ffmpeg's raw output, cut
+into pictures of `w*h + 2*ceil(w/2)*ceil(h/2)` bytes (add
+`-skip_loop_filter all` before `-i` for the loop-filters-off list):
+
+```console
+ffmpeg -i FILE -noautoscale -fps_mode passthrough -f rawvideo -pix_fmt yuv420p -
+```
+
+## `x265-hevc-ctb16-hash-128x96.hevc`
+
+Deterministic four-picture stream with coding tree blocks of 16x16, the
+smallest there are, sample adaptive offset, and a decoded picture hash SEI
+message with each picture. It covers the order of the loop filters where the
+chroma part of a coding tree block is only 8x8.
+
+The expected values are the checksums in the stream. ffmpeg 8.1 does not
+reproduce them for two of the four pictures (with `hash=1`, which is MD5,
+`ffmpeg -v verbose -err_detect crccheck` says so itself), so don't take CRCs
+for this file from ffmpeg.
+
+| Property | Expected value |
+|---|---|
+| Container | Annex B elementary stream |
+| Pictures | **4** |
+| Display size | **128x96**, no cropping |
+| Size on disk | 2 061 bytes |
+
+Regression coverage:
+
+- Default `cargo test`: decodes all pictures and compares the three planes'
+  checksums with the coded ones (`tests/hevc_picture_hash.rs`).
+
+Regenerate it with:
+
+```console
+ffmpeg -f lavfi -i testsrc2=s=128x96:r=25 -frames:v 4 -pix_fmt yuv420p -c:v libx265 -crf 30 \
+  -x265-params "log-level=error:ctu=16:max-tu-size=16:hash=3:info=0:pools=1:frame-threads=1" \
+  tests/fixtures/x265-hevc-ctb16-hash-128x96.hevc
+```
+
+## `x265-hevc-constrained-scaling-128x96.hevc`
+
+Deterministic five-picture stream with I, P and B pictures,
+`constrained_intra_pred_flag`, the default scaling lists, chroma QP offsets in
+the PPS (4 and -3), and a decoded picture hash SEI message with each picture.
+Intra blocks between inter blocks must not be predicted from them, and inter
+blocks use other scaling matrices than intra blocks.
+
+| Property | Expected value |
+|---|---|
+| Container | Annex B elementary stream |
+| Pictures | **5** |
+| Display size | **128x96**, no cropping |
+| Size on disk | 3 096 bytes |
+
+Regression coverage:
+
+- Default `cargo test`: decodes all pictures and compares the three planes'
+  checksums with the coded ones (`tests/hevc_picture_hash.rs`).
+
+Regenerate it with:
+
+```console
+ffmpeg -f lavfi -i testsrc2=s=128x96:r=25 -frames:v 5 -pix_fmt yuv420p -c:v libx265 -crf 27 \
+  -x265-params "log-level=error:hash=3:info=0:pools=1:frame-threads=1:constrained-intra=1:scaling-list=default:cbqpoffs=4:crqpoffs=-3:bframes=2:ctu=32:rect=1:amp=1:b-intra=1" \
+  tests/fixtures/x265-hevc-constrained-scaling-128x96.hevc
+```
+
+# VP9 fixtures
+
+Eight short VP9 profile 0 streams in IVF, made with ffmpeg 8.1 (libvpx-vp9),
+86 766 bytes in all. Expected values are the CRC-32 of each picture of
+ffmpeg's decode, cropped to the frame size.
+
+| File | Contents | Packets | Size |
+|---|---|---|---|
+| `vp9-key-176x144.ivf` | 176x144, every frame a key frame | 3 | 12 167 |
+| `vp9-key-66x50.ivf` | 66x50 (not a multiple of 8), key frames, `-sharpness 4` | 2 | 2 659 |
+| `vp9-lossless-64x64.ivf` | 64x64, one lossless key frame (WHT) | 1 | 2 254 |
+| `vp9-inter-176x144.ivf` | 176x144, key frames at packets 0 and 3, inter frames between | 6 | 10 388 |
+| `vp9-altref-128x96.ivf` | 128x96, six hidden frames in superframes, compound prediction | 26 | 11 245 |
+| `vp9-lowdelay-130x98.ivf` | 130x98 (not a multiple of 8), backward adaptation | 8 | 5 147 |
+| `vp9-errres-96x80.ivf` | 96x80, error resilient | 6 | 4 411 |
+| `vp9-aq-switch-176x144.ivf` | 176x144, segmentation in inter frames, motion vector precision changes | 8 | 38 495 |
+
+| File | Picture CRCs |
+|---|---|
+| `vp9-key-176x144.ivf` | `b9ea8886`, `ffbc2f9f`, `d5a93a52` |
+| `vp9-key-66x50.ivf` | `ede2e20e`, `63f17d4a` |
+| `vp9-lossless-64x64.ivf` | `f94d3681` |
+| `vp9-inter-176x144.ivf` | `b9ea8886`, `510562d9`, `607ab10f`, `dc0e864d`, `ee69a054`, `c7685ccf` |
+| `vp9-altref-128x96.ivf` | `e5bf7c1b`, `60bc76d5`, `b066e979`, `5e97a8a7`, `afe2b391`, `2ae815d2`, `41c65c09`, `4827b11c`, `a5be4f80`, `2be7b3f0`, `07da57fc`, `408e0269`, `8c2895e3`, `30781b7e`, `ad0dc67d`, `740597dd`, `42c72a5b`, `a26940ca`, `9e20e40d`, `994d2412`, `e9e9a158`, `c28b7b75`, `e58166af`, `5653e1d3`, `a2cd1e6e`, `60590d8c` |
+| `vp9-lowdelay-130x98.ivf` | `04d30b31`, `3aadcb1f`, `17826bb3`, `5487d739`, `bdbb7bd0`, `80bef7c7`, `2bff55fc`, `b58d91ad` |
+| `vp9-errres-96x80.ivf` | `9eacb199`, `c3fb83ea`, `0b36787c`, `3a7796e6`, `6f0953ad`, `3a2badae` |
+| `vp9-aq-switch-176x144.ivf` | `e1b05e04`, `ea0a8a44`, `0259a483`, `79eb1684`, `2c04776c`, `e20d135d`, `70eda278`, `b6f775de` |
+
+Regression coverage (`tests/vp9_decode.rs`): every picture CRC above;
+`IvfReader` packet counts, times and key flags; superframes built from
+fixture packets, with only the last shown frame not marked as superseded; a
+repeated frame (`show_existing_frame`) that changes nothing after it. Some
+tests rewrite the header of a fixture's packet: references of another size
+(their CRCs are ffmpeg's for the same packets), references outside the
+scaling range, an intra-only frame that refreshes two slots, and
+`reset_frame_context` 2 and 3. A cut packet, a cut inter frame, a reference to
+an empty slot, a tile size past the end, a bad sync code and a profile 1
+header each give an error and no panic, and a good packet decodes after them.
+
+Regenerate them with:
+
+```console
+ffmpeg -f lavfi -i testsrc2=s=176x144:r=25 -frames:v 3 -pix_fmt yuv420p -c:v libvpx-vp9 -g 1 -keyint_min 1 -b:v 400k -f ivf tests/fixtures/vp9-key-176x144.ivf
+ffmpeg -f lavfi -i mandelbrot=s=66x50:r=25 -frames:v 2 -pix_fmt yuv420p -c:v libvpx-vp9 -g 1 -keyint_min 1 -b:v 200k -sharpness 4 -f ivf tests/fixtures/vp9-key-66x50.ivf
+ffmpeg -f lavfi -i testsrc2=s=64x64:r=25 -frames:v 1 -pix_fmt yuv420p -c:v libvpx-vp9 -lossless 1 -f ivf tests/fixtures/vp9-lossless-64x64.ivf
+ffmpeg -f lavfi -i testsrc2=s=176x144:r=25 -frames:v 6 -pix_fmt yuv420p -c:v libvpx-vp9 -g 3 -b:v 300k -f ivf tests/fixtures/vp9-inter-176x144.ivf
+ffmpeg -f lavfi -i mandelbrot=s=128x96:r=25:end_pts=40 -frames:v 26 -pix_fmt yuv420p -c:v libvpx-vp9 -b:v 80k -lag-in-frames 25 -auto-alt-ref 1 -g 60 -pass 1 -f null -
+ffmpeg -f lavfi -i mandelbrot=s=128x96:r=25:end_pts=40 -frames:v 26 -pix_fmt yuv420p -c:v libvpx-vp9 -b:v 80k -lag-in-frames 25 -auto-alt-ref 1 -g 60 -pass 2 -f ivf tests/fixtures/vp9-altref-128x96.ivf
+ffmpeg -f lavfi -i mandelbrot=s=130x98:r=25 -frames:v 8 -pix_fmt yuv420p -c:v libvpx-vp9 -b:v 90k -lag-in-frames 0 -g 30 -frame-parallel 0 -error-resilient 0 -f ivf tests/fixtures/vp9-lowdelay-130x98.ivf
+ffmpeg -f lavfi -i testsrc2=s=96x80:r=25 -frames:v 6 -pix_fmt yuv420p -c:v libvpx-vp9 -b:v 60k -lag-in-frames 0 -g 30 -deadline realtime -cpu-used 7 -error-resilient 1 -f ivf tests/fixtures/vp9-errres-96x80.ivf
+ffmpeg -f lavfi -i "life=s=176x144:mold=10:r=25:ratio=0.1:death_color=#C83232:life_color=#00ff00,scroll=h=0.01" -frames:v 8 -pix_fmt yuv420p -c:v libvpx-vp9 -b:v 200k -lag-in-frames 0 -g 30 -deadline good -cpu-used 0 -row-mt 0 -aq-mode 3 -f ivf tests/fixtures/vp9-aq-switch-176x144.ivf
+```
+
+libvpx output can change between versions; if a new run gives other bytes,
+take the CRCs from ffmpeg's raw output, cut into pictures of
+`w*h + 2*ceil(w/2)*ceil(h/2)` bytes:
+
+```console
+ffmpeg -i FILE -noautoscale -fps_mode passthrough -f rawvideo -pix_fmt yuv420p -
+```
+
+# Raw video output fixture
+
+One H.265 stream for the frame rate `liteenc -c:v rawvideo` writes. Every
+other clip that test uses is described above.
+
+| File | Contents | Pictures | Size |
+|---|---|---|---|
+| `x265-hevc-2997-64x64.hevc` | 64x64, B-frames; its SPS states 30000/1001 pictures per second, the only place a bare stream has to say it | 10 | 4 308 |
+
+Regression coverage (`tests/raw_video.rs`): the `.y4m` header says
+`F30000:1001`, `-r` before or after `-i` replaces it, and `-f y4m` writes the
+same format under another file name.
+
+Regenerate it with:
+
+```console
+ffmpeg -f lavfi -i testsrc2=s=64x64:r=30000/1001 -frames:v 10 -pix_fmt yuv420p -c:v libx265 \
+  -x265-params "log-level=error:bframes=2" tests/fixtures/x265-hevc-2997-64x64.hevc
+```
+
+# MPEG audio fixtures
+
+Three short MP3 and MP2 streams made with ffmpeg 8.1 from a two-tone
+`aevalsrc` sweep with clicks and noise, each next to the samples ffmpeg's
+float decoder (`mp3float`, `mp2float`) gives for it.
+
+| File | Contents | Frames | Samples per channel | Size |
+|---|---|---|---|---|
+| `mp3-stereo-44k.mp3` | Layer III at 96 kbit/s, 44.1 kHz, joint stereo (no frame uses mid/side): all four window types, `main_data_begin` up to 475 | 28, and an info frame | 32 256 | 9 135 |
+| `mp3-mono-22k.mp3` | MPEG-2 Layer III at 32 kbit/s, 22.05 kHz mono, all four window types | 29, and an info frame | 16 704 | 3 257 |
+| `mp2-stereo-48k.mp2` | Layer II at 192 kbit/s, 48 kHz stereo | 17 | 19 584 | 9 792 |
+
+Both MP3 files start with an ID3v2 tag, then an info frame that states the
+frame count and a delay of 576 samples, with a padding of 810 (stereo) and
+693 (mono).
+
+Each `.f32-every16` file holds every 16th sample (positions 0, 16, 32, ... of
+the interleaved output) of ffmpeg's decode of the fixture beside it, as
+32-bit float little-endian, with nothing trimmed.
+
+Regression coverage:
+
+- Default `cargo test`: every sample at those positions within 2^-14 of
+  ffmpeg's, and the sample count exactly; the info frame; the same streams
+  cut at the start, joined, rewritten as free format, given CRCs, and damaged
+  (`tests/mp3_decode.rs`). Mid/side and intensity stereo, mixed blocks, and
+  the bands of MPEG-2.5 are covered by the unit tests in `src/codec/mp3/`.
+
+Make the expected samples again with:
+
+```console
+for f in mp3-stereo-44k.mp3:mp3float mp3-mono-22k.mp3:mp3float mp2-stereo-48k.mp2:mp2float; do
+  file=${f%:*}
+  ffmpeg -flags2 +skip_manual -c:a ${f#*:} -i tests/fixtures/$file -f f32le - | python3 -c \
+    "import sys, array; a = array.array('f', sys.stdin.buffer.read()); sys.stdout.buffer.write(a[::16].tobytes())" \
+    > tests/fixtures/${file%.*}.f32-every16
+done
+```
+
+# MP4 container fixtures
+
+Four short MP4 files made with ffmpeg 8.1 from its own test sources, each
+with a `.csv` of what ffprobe says about every packet: stream, time in
+seconds, size, `K` for a key frame, and the CRC-32 of its bytes.
+
+| File | Contents | Packets | Size |
+|---|---|---|---|
+| `mp4-frag-h264-aac.mp4` | Fragmented, one `moof` for both tracks (`default-base-is-moof`), H.264 with B-frames in open GOPs of 20, AAC; ends with `mfra` | 50 + 95 | 22 647 |
+| `mp4-frag-separate.mp4` | Fragmented, one `moof` per track with absolute offsets (`base-data-offset`), H.264 with B-frames, AAC | 50 + 95 | 22 719 |
+| `mp4-av1-opus.mp4` | Plain, AV1 and Opus with a pre-skip of 312 samples | 40 + 81 | 20 003 |
+| `mp4-vp9.mp4` | Plain, VP9 profile 0 | 40 | 11 737 |
+
+Regression coverage:
+
+- Default `cargo test`, `tests/mp4_container.rs`: every packet of the four
+  files against its `.csv`; all MP4 fixtures written again with
+  `Mp4Muxer::new`, `Mp4Muxer::new_seekable` and `FragmentedMp4Muxer` and read
+  back; files of more than 4 GB, which are never stored; where fragments end.
+- `tests/mp4_fragments.rs`: files put together by hand, for the ways a
+  fragment can state its samples that ffmpeg doesn't use, and for damage.
+
+Make them again, in this folder, with:
+
+```console
+F="ffmpeg -y -fflags +bitexact"
+E="-pix_fmt yuv420p -flags:v +bitexact -flags:a +bitexact"
+$F -f lavfi -i testsrc2=s=128x96:r=25:d=2 -f lavfi -i "sine=f=440:r=48000:d=2" \
+  -c:v libx264 -preset medium -crf 34 -g 25 -bf 3 \
+  -x264-params "open-gop=1:keyint=20:min-keyint=20:scenecut=0" \
+  -c:a aac -b:a 24k -ac 1 $E \
+  -movflags frag_keyframe+empty_moov+default_base_moof+delay_moov mp4-frag-h264-aac.mp4
+$F -f lavfi -i testsrc2=s=128x96:r=25:d=2 -f lavfi -i "sine=f=440:r=48000:d=2" \
+  -c:v libx264 -preset medium -crf 34 -g 20 -bf 2 -c:a aac -b:a 24k -ac 1 $E \
+  -movflags frag_keyframe+empty_moov+separate_moof mp4-frag-separate.mp4
+$F -f lavfi -i testsrc2=s=128x96:r=25:d=1.6 -f lavfi -i "sine=f=440:r=48000:d=1.6" \
+  -c:v libsvtav1 -preset 8 -crf 50 -g 20 -c:a libopus -b:a 24k -ac 2 $E mp4-av1-opus.mp4
+$F -f lavfi -i testsrc2=s=128x96:r=25:d=1.6 \
+  -c:v libvpx-vp9 -b:v 0 -crf 50 -g 20 -pix_fmt yuv420p -flags:v +bitexact mp4-vp9.mp4
+for f in mp4-frag-h264-aac mp4-frag-separate mp4-av1-opus mp4-vp9; do
+  ffprobe -v error -show_entries packet=stream_index,pts_time,size,flags,data_hash \
+    -show_data_hash CRC32 -of csv=p=0 $f.mp4 > $f.csv
+done
+```
+
+# Opus fixtures
+
+Three short Opus files made with ffmpeg 8.1's libopus from a two-tone
+`aevalsrc` sweep with clicks and noise, and a stream that changes mode all the
+time. Each lies next to the samples libopus gives for it.
+
+| File | Contents | Packets | Samples per channel | Size |
+|---|---|---|---|---|
+| `opus-celt-stereo.webm` | CELT, stereo, 20 ms frames; pre-skip 312 | 31 | 29 760 | 12 104 |
+| `opus-hybrid-stereo.mka` | Hybrid, stereo, 20 ms frames; pre-skip 312 | 51 | 48 960 | 5 932 |
+| `opus-silk-mono.mka` | SILK, mono, 20 ms frames; pre-skip 312 | 51 | 48 960 | 2 619 |
+| `opus-switching.bit` | All three modes, all five bandwidths, frames of 2.5 to 60 ms, mono and stereo, in turn | 59 | 48 720 | 3 828 |
+
+`opus-switching.bit` was made with the encoder in RFC 6716's source code,
+from a made-up voice: pulses and noise through three resonances, with a tone
+moving between the sides. Six encoders take turns, with mode, bandwidth, frame
+size, channels and rate forced. It has redundant frames at the start and at
+the end of a change, changes without them (packets 38, 41, 45 and 51, each the
+first of another encoder), copies of earlier frames (in-band FEC), stereo
+frames without a side channel, and one frame that was not sent. It is laid out
+like the RFC's test vectors: for each packet its size and the encoder's final
+range, both 32-bit big-endian, then the packet.
+
+Each `.f32-every16` file holds every 16th sample (positions 0, 16, 32, ... of
+the interleaved output) of libopus's float decode of the fixture beside it, as
+32-bit float little-endian, with nothing trimmed.
+
+Regression coverage (`tests/opus_decode.rs`): every sample at those positions
+within 2^-20 of libopus's, the sample count, and the range decoder's final
+state after every packet. The 5 ms made up at each of the four changes without
+a redundant frame are not compared, because each decoder may do that its own
+way. The other tests put these packets together in new ways: 5.1 and 7.1
+streams, several frames in a packet, lost packets, and damage.
+
+Make the expected samples again with:
+
+```console
+for file in opus-celt-stereo.webm opus-hybrid-stereo.mka opus-silk-mono.mka; do
+  ffmpeg -flags2 +skip_manual -request_sample_fmt flt -c:a libopus -i tests/fixtures/$file -f f32le - | python3 -c \
+    "import sys, array; a = array.array('f', sys.stdin.buffer.read()); sys.stdout.buffer.write(a[::16].tobytes())" \
+    > tests/fixtures/${file%.*}.f32-every16
+done
+```
+
+`-request_sample_fmt flt` matters: without it, ffmpeg asks libopus for 16-bit
+samples. ffmpeg can't read `.bit` files. For the switching stream, its packets
+were first copied into a Matroska file.

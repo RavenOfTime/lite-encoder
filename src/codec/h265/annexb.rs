@@ -1,9 +1,7 @@
 //! H.265 Annex B access units, parameter sets and display order.
 //!
 //! Start codes come from [`crate::codec::h264::annexb::nal_units`], which
-//! splits NAL units without looking inside them. The rules for codec
-//! detection, access unit boundaries, parameter sets and keyframes are
-//! design decisions 1, 2, 4 and 7.
+//! splits NAL units without looking inside them.
 
 pub use crate::codec::h264::annexb::nal_units;
 
@@ -12,7 +10,8 @@ use crate::Error;
 
 use super::nal::{is_irap, is_vcl, NalHeader};
 use super::params::ParameterSets;
-use super::poc::{self, Picture, Placement};
+use super::decoder::dpb;
+use super::poc::{self, LongTermEntry, OutputInfo, Picture, Placement};
 use super::slice::parse_slice_header;
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
@@ -115,10 +114,8 @@ pub fn is_keyframe(unit: &[u8]) -> bool {
 /// one is left out; redefinitions with different bytes stay.
 ///
 /// The last parameter set before the first slice keeps any trailing zero
-/// byte that followed it in the stream. ffmpeg's raw demuxer extracts the
-/// first packet's parameter sets with their raw NAL sizes and its MP4 muxer
-/// keeps that zero on the last one, so keeping it here is what makes the
-/// `hvcC` record byte for byte ffmpeg's.
+/// byte that followed it in the stream, so that the `hvcC` record comes out
+/// the same, byte for byte, as the one ffmpeg writes for the same stream.
 pub fn parameter_sets(stream: &[u8]) -> Vec<u8> {
     let mut raw_nals: Vec<(&[u8], &[u8])> = Vec::new();
     let mut last_before_vcl: Option<usize> = None;
@@ -205,11 +202,12 @@ pub struct UnitPlacement {
 pub fn placements(units: &[&[u8]]) -> Result<Vec<UnitPlacement>, Error> {
     let mut sets = ParameterSets::new();
     let mut pictures: Vec<Picture> = Vec::new();
+    let mut infos: Vec<OutputInfo> = Vec::new();
     let mut unit_picture: Vec<Option<usize>> = Vec::with_capacity(units.len());
     let mut unit_eos: Vec<bool> = Vec::with_capacity(units.len());
 
     for (index, unit) in units.iter().enumerate() {
-        let mut picture: Option<Picture> = None;
+        let mut picture: Option<(Picture, OutputInfo)> = None;
         let mut has_eos = false;
         for nal in nal_units(unit) {
             let Some(header) = NalHeader::parse(nal) else {
@@ -250,16 +248,20 @@ pub fn placements(units: &[&[u8]]) -> Result<Vec<UnitPlacement>, Error> {
                                     pps.pps_seq_parameter_set_id
                                 ))
                             })?;
-                        picture = Some(Picture {
-                            nal_unit_type: header.nal_unit_type,
-                            temporal_id: header.temporal_id(),
-                            slice_pic_order_cnt_lsb: slice.slice_pic_order_cnt_lsb,
-                            pic_output_flag: slice.pic_output_flag != 0,
-                            first_after_eos: false,
-                            log2_max_pic_order_cnt_lsb_minus4: sps
-                                .log2_max_pic_order_cnt_lsb_minus4,
-                            first_in_stream: pictures.is_empty(),
-                        });
+                        let info = output_info(&slice, sps);
+                        picture = Some((
+                            Picture {
+                                nal_unit_type: header.nal_unit_type,
+                                temporal_id: header.temporal_id(),
+                                slice_pic_order_cnt_lsb: slice.slice_pic_order_cnt_lsb,
+                                pic_output_flag: slice.pic_output_flag != 0,
+                                first_after_eos: false,
+                                log2_max_pic_order_cnt_lsb_minus4: sps
+                                    .log2_max_pic_order_cnt_lsb_minus4,
+                                first_in_stream: pictures.is_empty(),
+                            },
+                            info,
+                        ));
                     }
                 }
                 36 => has_eos = true,
@@ -268,9 +270,10 @@ pub fn placements(units: &[&[u8]]) -> Result<Vec<UnitPlacement>, Error> {
         }
         unit_eos.push(has_eos);
         match picture {
-            Some(pic) => {
+            Some((pic, info)) => {
                 let picture_index = pictures.len();
                 pictures.push(pic);
+                infos.push(info);
                 unit_picture.push(Some(picture_index));
             }
             None => unit_picture.push(None),
@@ -297,7 +300,8 @@ pub fn placements(units: &[&[u8]]) -> Result<Vec<UnitPlacement>, Error> {
             .collect());
     }
 
-    let picture_placements: Vec<Placement> = poc::display_order(&pictures)?;
+    let mut picture_placements: Vec<Placement> = poc::display_order(&pictures)?;
+    poc::apply_output_process(&pictures, &mut picture_placements, &infos);
 
     let mut keys: Vec<(u64, i64)> = Vec::with_capacity(units.len());
     let mut last_key = (0u64, 0i64);
@@ -329,6 +333,43 @@ pub fn placements(units: &[&[u8]]) -> Result<Vec<UnitPlacement>, Error> {
             .unwrap_or(true);
     }
     Ok(out)
+}
+
+/// What the output process needs from a picture's first slice segment
+/// header and its SPS. A reference picture set that names an SPS entry
+/// that does not exist counts as empty here; decoding reports it.
+pub(super) fn output_info(slice: &super::slice::SliceHeader, sps: &super::params::Sps) -> OutputInfo {
+    let highest = usize::from(sps.sps_max_sub_layers_minus1);
+    let short_term_deltas = dpb::short_term_set(slice, sps)
+        .map(|set| {
+            set.delta_poc_s0
+                .iter()
+                .chain(&set.delta_poc_s1)
+                .map(|&delta| i64::from(delta))
+                .collect()
+        })
+        .unwrap_or_default();
+    let long_term = dpb::long_term_refs(slice, sps)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| LongTermEntry {
+                    lsb: entry.lsb,
+                    msb_cycle: entry.msb_cycle,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    OutputInfo {
+        no_output_of_prior_pics_flag: slice.no_output_of_prior_pics_flag != 0,
+        max_dec_pic_buffering: sps
+            .sps_max_dec_pic_buffering_minus1
+            .get(highest)
+            .map_or(1, |&value| value.saturating_add(1)),
+        max_num_reorder_pics: sps.sps_max_num_reorder_pics.get(highest).copied().unwrap_or(0),
+        short_term_deltas,
+        long_term,
+    }
 }
 
 /// Display position of each access unit, counted from 0.

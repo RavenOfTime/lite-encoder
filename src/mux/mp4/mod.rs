@@ -1,0 +1,726 @@
+//! MP4 (ISOBMFF) muxers: H.264, H.265, AV1 and VP9 video, AAC and Opus audio.
+//!
+//! [`Mp4Muxer`] writes a plain file: `ftyp`, the samples in `mdat`, then
+//! `moov` at [`Mp4Muxer::finalize`] — the sample table (`stts`/`stsz`/`stco`/
+//! `stss`) cannot be built until every sample's size, timestamp and chunk
+//! offset is known, so a file that was never finalized can't be played. Made
+//! with [`Mp4Muxer::new_seekable`] it writes each sample as it arrives and
+//! goes back only to fill in the size of `mdat`; made with [`Mp4Muxer::new`]
+//! it keeps every sample in memory, because then `out` can't go back.
+//!
+//! [`FragmentedMp4Muxer`] never goes back and never keeps more than one
+//! fragment, and what it has written so far can be played.
+//!
+//! H.264 video requires an `avcC` record in `extra_data` (see
+//! [`crate::codec::h264::avcc`]), H.265 an `hvcC` record and AV1 an `av1C`
+//! record. VP9 needs none. AAC's `extra_data` must be an `AudioSpecificConfig`
+//! (see [`crate::codec::aac::AudioSpecificConfig`]) and is written inside
+//! `esds`; Opus's must be an `OpusHead`, written as `dOps`.
+
+pub(crate) mod av1;
+mod boxes;
+mod fragment;
+pub(crate) mod opus;
+mod track;
+pub(crate) mod vp9;
+
+pub use fragment::{FragmentOptions, FragmentedMp4Muxer};
+
+use crate::media::{Packet, Track};
+use crate::Error;
+use boxes::{bx, Edit, SampleSummary, TrakHeader, MOVIE_TIMESCALE};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::time::Duration;
+use track::{Setup, TrackWriter};
+
+/// Most sample bytes one `mdat` can hold: its 32-bit size counts its header.
+const MAX_MDAT_PAYLOAD: u64 = u32::MAX as u64 - 8;
+
+struct Sample {
+    /// Where its bytes start in the file.
+    offset: u64,
+    size: u32,
+    /// Presentation time in the track's timescale.
+    pts_ticks: u64,
+    /// How long a sound packet lasts, in the same ticks; 0 for a picture.
+    length: u32,
+    keyframe: bool,
+}
+
+struct TrackBuf {
+    writer: TrackWriter,
+    samples: Vec<Sample>,
+    /// Earliest packet PTS on this track, in nanoseconds.
+    start: Option<Duration>,
+}
+
+/// Decode and composition timing for one track, in its own timescale.
+struct TrackTiming {
+    /// How long each sample lasts, in decode order: the `stts` deltas.
+    deltas: Vec<u32>,
+    /// Sum of the `stts` deltas: the track's media duration.
+    stts_duration: u64,
+    /// Largest `dts - pts` over the track, or 0 when none is positive.
+    shift: u64,
+    /// Per-sample composition offsets, `pts + shift - dts`.
+    offsets: Vec<u32>,
+}
+
+impl TrackTiming {
+    fn has_composition_offsets(&self) -> bool {
+        self.offsets.iter().any(|&offset| offset != 0)
+    }
+}
+
+impl TrackBuf {
+    fn timing(&self) -> Result<TrackTiming, Error> {
+        let mut dts: Vec<u64> = self.samples.iter().map(|s| s.pts_ticks).collect();
+        dts.sort_unstable();
+        let mut deltas = Vec::with_capacity(dts.len());
+        for pair in dts.windows(2) {
+            deltas.push(
+                u32::try_from(pair[1] - pair[0])
+                    .map_err(|_| Error::Mux("sample duration overflows u32".into()))?,
+            );
+        }
+        // The last sample has no next timestamp to derive a duration from.
+        // A sound packet's length is known; a picture repeats the one before.
+        if let Some(last) = self.samples.last() {
+            deltas.push(if self.writer.is_audio() {
+                last.length
+            } else {
+                deltas.last().copied().unwrap_or(0)
+            });
+        }
+        let stts_duration = deltas.iter().map(|&delta| u64::from(delta)).sum();
+        let shift = self
+            .samples
+            .iter()
+            .zip(&dts)
+            .map(|(sample, &dts)| dts.saturating_sub(sample.pts_ticks))
+            .max()
+            .unwrap_or(0);
+        let mut offsets = Vec::with_capacity(self.samples.len());
+        for (sample, &dts) in self.samples.iter().zip(&dts) {
+            let offset = sample
+                .pts_ticks
+                .checked_add(shift)
+                .and_then(|t| t.checked_sub(dts))
+                .ok_or_else(|| Error::Mux("composition offset overflows".into()))?;
+            offsets.push(
+                u32::try_from(offset)
+                    .map_err(|_| Error::Mux("composition offset overflows u32".into()))?,
+            );
+        }
+        Ok(TrackTiming {
+            deltas,
+            stts_duration,
+            shift,
+            offsets,
+        })
+    }
+
+    /// When this track starts to be heard or seen: its first packet, or after
+    /// the samples that only warm up its decoder.
+    fn audible_start(&self) -> Option<Duration> {
+        let pre_skip = Duration::from_secs(u64::from(self.writer.pre_skip()))
+            / self.writer.timescale;
+        self.start.map(|start| start.saturating_add(pre_skip))
+    }
+}
+
+/// Writes a plain MP4 file. See the [module documentation](self).
+pub struct Mp4Muxer<W: Write> {
+    out: W,
+    /// How to move `out`, when [`Self::new_seekable`] made this muxer. The
+    /// samples are written as they arrive then, and kept in `mdats` otherwise.
+    seek: Option<fn(&mut W, SeekFrom) -> io::Result<u64>>,
+    /// Where in `out` the file starts.
+    origin: u64,
+    tracks: Vec<TrackBuf>,
+    /// Packet bytes of each `mdat` in arrival order, kept as `Bytes` so
+    /// cloning is cheap. Empty lists when they have been written already.
+    mdats: Vec<Vec<bytes::Bytes>>,
+    /// Where in the file the last `mdat` starts, and the next sample goes.
+    mdat_start: u64,
+    position: u64,
+    finalized: bool,
+}
+
+impl<W: Write + Seek> Mp4Muxer<W> {
+    /// A muxer that writes each sample to `out` as it arrives, and goes back
+    /// only to fill in the size of `mdat`. It keeps no packets, only a few
+    /// bytes about each.
+    ///
+    /// The file starts where `out` is now, and holds the same bytes that
+    /// [`Self::new`] writes.
+    pub fn new_seekable(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        let mut muxer = Self::new(out, tracks)?;
+        muxer.origin = muxer.out.stream_position()?;
+        muxer.seek = Some(|out, to| out.seek(to));
+        let ftyp = muxer.ftyp();
+        muxer.out.write_all(&ftyp)?;
+        muxer.write_mdat_header(0)?;
+        Ok(muxer)
+    }
+}
+
+impl<W: Write> Mp4Muxer<W> {
+    /// A muxer for an `out` that can't go back, such as a pipe: it keeps
+    /// every packet in memory until [`Self::finalize`].
+    pub fn new(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        if tracks.is_empty() {
+            return Err(Error::Mux("an MP4 file needs at least one track".into()));
+        }
+        let mut bufs = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            bufs.push(TrackBuf {
+                writer: TrackWriter::new(track)?,
+                samples: Vec::new(),
+                start: None,
+            });
+        }
+        let mut muxer = Mp4Muxer {
+            out,
+            seek: None,
+            origin: 0,
+            tracks: bufs,
+            mdats: vec![Vec::new()],
+            mdat_start: 0,
+            position: 0,
+            finalized: false,
+        };
+        muxer.mdat_start = muxer.ftyp().len() as u64;
+        muxer.position = muxer.mdat_start + 8;
+        Ok(muxer)
+    }
+
+    fn ftyp(&self) -> Vec<u8> {
+        boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), false)
+    }
+
+    /// Store a sample: in `out` after [`Self::new_seekable`], else in memory
+    /// until [`Self::finalize`].
+    pub fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
+        if self.finalized {
+            return Err(Error::Mux("muxer already finalized".into()));
+        }
+        let index = self
+            .tracks
+            .iter()
+            .position(|t| t.writer.track.id == pkt.track)
+            .ok_or_else(|| Error::Mux(format!("unknown track {:?}", pkt.track)))?;
+        let buf = &mut self.tracks[index];
+        if buf.samples.len() >= u32::MAX as usize {
+            return Err(Error::Mux("a track holds at most 4294967295 packets".into()));
+        }
+        let prepared = buf.writer.prepare(pkt)?;
+        let size = prepared.data.len() as u64;
+        if size > MAX_MDAT_PAYLOAD {
+            return Err(Error::Mux(format!(
+                "a packet of {size} bytes is too large for an MP4 file"
+            )));
+        }
+        // An `mdat` has a 32-bit size. When this sample doesn't fit, close it
+        // and start another: a file may have several, and nothing that is
+        // written already moves.
+        if self.position - self.mdat_start - 8 + size > MAX_MDAT_PAYLOAD {
+            self.finish_mdat()?;
+            self.mdat_start = self.position;
+            self.position += 8;
+            self.mdats.push(Vec::new());
+            if self.seek.is_some() {
+                self.write_mdat_header(0)?;
+            }
+        }
+        if self.seek.is_some() {
+            self.out.write_all(&prepared.data)?;
+        } else if let Some(mdat) = self.mdats.last_mut() {
+            mdat.push(prepared.data);
+        }
+
+        let buf = &mut self.tracks[index];
+        buf.start = Some(match buf.start {
+            Some(start) => start.min(pkt.pts),
+            None => pkt.pts,
+        });
+        buf.samples.push(Sample {
+            offset: self.position,
+            size: size as u32, // at most `MAX_MDAT_PAYLOAD`
+            pts_ticks: prepared.pts,
+            length: prepared.length,
+            keyframe: pkt.keyframe,
+        });
+        self.position += size;
+        Ok(())
+    }
+
+    fn write_mdat_header(&mut self, size: u32) -> Result<(), Error> {
+        self.out.write_all(&size.to_be_bytes())?;
+        self.out.write_all(b"mdat")?;
+        Ok(())
+    }
+
+    /// Fill in the size of the last `mdat` when its samples are written
+    /// already. Until then it is 0, which means "to the end of the file".
+    fn finish_mdat(&mut self) -> Result<(), Error> {
+        let Some(seek) = self.seek else {
+            return Ok(());
+        };
+        // `write_packet` keeps this within 32 bits.
+        let size = (self.position - self.mdat_start) as u32;
+        seek(&mut self.out, SeekFrom::Start(self.origin + self.mdat_start))?;
+        self.out.write_all(&size.to_be_bytes())?;
+        seek(&mut self.out, SeekFrom::Start(self.origin + self.position))?;
+        Ok(())
+    }
+
+    /// No-op: nothing can be played before [`Self::finalize`].
+    pub fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Write what is still missing, `moov` last, and report the total byte
+    /// count.
+    pub fn finalize(mut self) -> Result<u64, Error> {
+        let moov = self.moov()?;
+        if self.seek.is_some() {
+            self.finish_mdat()?;
+        } else {
+            let ftyp = self.ftyp();
+            self.out.write_all(&ftyp)?;
+            for mdat in std::mem::take(&mut self.mdats) {
+                let payload: usize = mdat.iter().map(bytes::Bytes::len).sum();
+                // `write_packet` keeps this within 32 bits.
+                self.write_mdat_header((payload + 8) as u32)?;
+                for data in &mdat {
+                    self.out.write_all(data)?;
+                }
+            }
+        }
+        self.out.write_all(&moov)?;
+        self.out.flush()?;
+        self.finalized = true;
+        Ok(self.position + moov.len() as u64)
+    }
+
+    fn moov(&self) -> Result<Vec<u8>, Error> {
+        let file_start = self
+            .tracks
+            .iter()
+            .filter_map(TrackBuf::audible_start)
+            .min()
+            .unwrap_or(Duration::ZERO);
+        let mut traks = Vec::new();
+        let mut duration = 0;
+        for (i, t) in self.tracks.iter().enumerate() {
+            let timing = t.timing()?;
+            let empty = empty_edit_ms(t.audible_start(), file_start)?;
+            let pre_skip = t.writer.pre_skip();
+            let played = playing_time(&timing, pre_skip, t.writer.timescale)?;
+            let total = empty
+                .checked_add(played)
+                .ok_or_else(|| Error::Mux("track duration overflows".into()))?;
+            duration = duration.max(total);
+
+            // An optional leading empty edit for a track that starts after the
+            // file, then the normal entry. Its `media_time` is the shift that
+            // moved every composition time into place, plus the samples that
+            // only warm up the decoder.
+            let media_time = timing
+                .shift
+                .checked_add(u64::from(pre_skip))
+                .and_then(|time| i64::try_from(time).ok())
+                .ok_or_else(|| Error::Mux("edit list media_time overflows".into()))?;
+            let mut edits = Vec::new();
+            if empty > 0 {
+                edits.push(Edit {
+                    duration: empty,
+                    media_time: -1,
+                });
+            }
+            let is_opus = matches!(t.writer.setup, Setup::Opus(_));
+            if empty > 0 || timing.has_composition_offsets() || media_time != 0 || is_opus {
+                edits.push(Edit {
+                    duration: played,
+                    media_time,
+                });
+            }
+            let header = TrakHeader {
+                id: (i + 1) as u32,
+                movie_duration: total,
+                media_duration: timing.stts_duration,
+                edits,
+            };
+            let entry = boxes::sample_entry(&t.writer, &summary(t, &timing))?;
+            traks.extend_from_slice(&boxes::trak_box(
+                &t.writer,
+                &header,
+                &entry,
+                &sample_tables(t, &timing),
+            ));
+        }
+        let mut b = boxes::mvhd_box(duration, self.tracks.len() as u32 + 1);
+        b.extend_from_slice(&traks);
+        Ok(bx(b"moov", &b))
+    }
+}
+
+/// How long the track plays after its first `pre_skip` ticks, in the movie
+/// timescale. Rounded to the nearest, or up when there is a `pre_skip`: then
+/// the edit list always applies, and must not end before the last sample.
+fn playing_time(timing: &TrackTiming, pre_skip: u32, timescale: u32) -> Result<u64, Error> {
+    let ticks = timing.stts_duration.saturating_sub(u64::from(pre_skip));
+    let scaled = u128::from(ticks) * u128::from(MOVIE_TIMESCALE);
+    let timescale = u128::from(timescale);
+    let movie = if pre_skip > 0 {
+        scaled.div_ceil(timescale)
+    } else {
+        (scaled + timescale / 2) / timescale
+    };
+    u64::try_from(movie).map_err(|_| Error::Mux("track duration overflows".into()))
+}
+
+fn empty_edit_ms(track_start: Option<Duration>, file_start: Duration) -> Result<u64, Error> {
+    let Some(start) = track_start else {
+        return Ok(0);
+    };
+    let diff = start.saturating_sub(file_start).as_nanos();
+    let ms = diff
+        .checked_add(500_000)
+        .ok_or_else(|| Error::Mux("edit list duration overflows".into()))?
+        / 1_000_000;
+    u64::try_from(ms).map_err(|_| Error::Mux("edit list duration overflows".into()))
+}
+
+fn summary(t: &TrackBuf, timing: &TrackTiming) -> SampleSummary {
+    let total_bytes: u128 = t.samples.iter().map(|s| u128::from(s.size)).sum();
+    let duration = u128::from(timing.stts_duration);
+    let timescale = u128::from(t.writer.timescale);
+    // A byte count times 8 and a 32-bit rate stays far below 128 bits.
+    let bitrate = (total_bytes * 8 * timescale).checked_div(duration).unwrap_or(0);
+    SampleSummary {
+        bitrate: u32::try_from(bitrate).unwrap_or(u32::MAX),
+        count: t.samples.len() as u64,
+        milliseconds: u64::try_from(duration * 1000 / timescale).unwrap_or(u64::MAX),
+    }
+}
+
+/// Everything in `stbl` after `stsd`.
+fn sample_tables(t: &TrackBuf, timing: &TrackTiming) -> Vec<u8> {
+    let mut b = bx(b"stts", &stts_body(&timing.deltas));
+    if timing.has_composition_offsets() {
+        b.extend_from_slice(&bx(b"ctts", &ctts_body(&timing.offsets)));
+    }
+    b.extend_from_slice(&bx(b"stsc", &stsc_body(t.samples.len())));
+    b.extend_from_slice(&bx(b"stsz", &stsz_body(&t.samples)));
+    b.extend_from_slice(&chunk_offset_box(&t.samples));
+    // Every sound packet is a sync sample, which is what no `stss` means.
+    if !t.writer.is_audio() {
+        if let Some(stss) = stss_body(&t.samples) {
+            b.extend_from_slice(&bx(b"stss", &stss));
+        }
+    }
+    if matches!(t.writer.setup, Setup::Opus(_)) {
+        let shortest = t.samples.iter().map(|s| s.length).min();
+        let distance = opus::roll_packets(shortest.unwrap_or(opus::USUAL_PACKET));
+        for group_box in boxes::roll_group_boxes(distance, t.samples.len() as u32, 1) {
+            b.extend_from_slice(&group_box);
+        }
+    }
+    b
+}
+
+/// `sample_count, sample_delta` pairs, compressed into runs of equal deltas.
+fn stts_body(deltas: &[u32]) -> Vec<u8> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &delta in deltas {
+        match runs.last_mut() {
+            Some((count, d)) if *d == delta => *count += 1,
+            _ => runs.push((1, delta)),
+        }
+    }
+
+    let mut b = Vec::new();
+    b.extend_from_slice(&0u32.to_be_bytes());
+    b.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+    for (count, delta) in runs {
+        b.extend_from_slice(&count.to_be_bytes());
+        b.extend_from_slice(&delta.to_be_bytes());
+    }
+    b
+}
+
+/// `sample_count, sample_offset` pairs, version 0, compressed into runs of
+/// equal offsets.
+fn ctts_body(offsets: &[u32]) -> Vec<u8> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &offset in offsets {
+        match runs.last_mut() {
+            Some((count, o)) if *o == offset => *count += 1,
+            _ => runs.push((1, offset)),
+        }
+    }
+
+    let mut b = Vec::new();
+    b.extend_from_slice(&0u32.to_be_bytes()); // version 0, flags 0
+    b.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+    for (count, offset) in runs {
+        b.extend_from_slice(&count.to_be_bytes());
+        b.extend_from_slice(&offset.to_be_bytes());
+    }
+    b
+}
+
+/// One sample per chunk, so a single entry covers every chunk.
+fn stsc_body(sample_count: usize) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&0u32.to_be_bytes());
+    if sample_count == 0 {
+        b.extend_from_slice(&0u32.to_be_bytes());
+        return b;
+    }
+    b.extend_from_slice(&1u32.to_be_bytes()); // entry_count
+    b.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
+    b.extend_from_slice(&1u32.to_be_bytes()); // samples_per_chunk
+    b.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
+    b
+}
+
+fn stsz_body(samples: &[Sample]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&0u32.to_be_bytes());
+    b.extend_from_slice(&0u32.to_be_bytes()); // sample_size=0: sizes vary, listed below
+    b.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    for s in samples {
+        b.extend_from_slice(&s.size.to_be_bytes());
+    }
+    b
+}
+
+/// `stco`, or `co64` when an offset doesn't fit in 32 bits. One sample per
+/// chunk, so a chunk's offset is exactly its sample's offset.
+fn chunk_offset_box(samples: &[Sample]) -> Vec<u8> {
+    // Samples are stored in the order they came, so the last has the largest
+    // offset.
+    let last = samples.last().map_or(0, |s| s.offset);
+    let is_wide = last > u64::from(u32::MAX);
+    let mut b = Vec::new();
+    b.extend_from_slice(&0u32.to_be_bytes());
+    b.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    for s in samples {
+        if is_wide {
+            b.extend_from_slice(&s.offset.to_be_bytes());
+        } else {
+            b.extend_from_slice(&(s.offset as u32).to_be_bytes());
+        }
+    }
+    bx(if is_wide { b"co64" } else { b"stco" }, &b)
+}
+
+/// `None` when every sample is a sync sample: an absent `stss` means exactly
+/// that, per spec, so an all-keyframe track (a still-image-only clip, or a
+/// single-sample file) needs no box at all.
+fn stss_body(samples: &[Sample]) -> Option<Vec<u8>> {
+    if samples.iter().all(|s| s.keyframe) {
+        return None;
+    }
+    let mut b = Vec::new();
+    b.extend_from_slice(&0u32.to_be_bytes());
+    let keyframes: Vec<u32> = samples
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.keyframe)
+        .map(|(i, _)| (i + 1) as u32)
+        .collect();
+    b.extend_from_slice(&(keyframes.len() as u32).to_be_bytes());
+    for k in keyframes {
+        b.extend_from_slice(&k.to_be_bytes());
+    }
+    Some(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::{Codec, Colour, Display, PixelAspect, Rotation, TrackId, TrackKind};
+    use std::time::Duration;
+
+    fn h264_track() -> Track {
+        Track {
+            id: TrackId(1),
+            codec: Codec::H264,
+            kind: TrackKind::Video {
+                width: 1920,
+                height: 1080,
+                display: Display::default(),
+            },
+            extra_data: vec![1, 0x64, 0, 0x1f, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68],
+        }
+    }
+
+    fn pkt(ms: u64, key: bool, data: &[u8]) -> Packet {
+        Packet {
+            track: TrackId(1),
+            pts: Duration::from_millis(ms),
+            keyframe: key,
+            data: bytes::Bytes::copy_from_slice(data),
+        }
+    }
+
+    fn avcc_extra(aspect: Option<(u16, u16)>) -> Vec<u8> {
+        use crate::codec::h264::{annexb::test_sps::sps_stream_with_aspect, avcc};
+        let mut sets =
+            sps_stream_with_aspect(Some((false, Some((1, 1, 1)))), aspect);
+        sets.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE]);
+        avcc::parameter_set_record(&sets).unwrap()
+    }
+
+    fn video_track_with_aspect(
+        aspect: PixelAspect,
+        extra_data: Vec<u8>,
+    ) -> Track {
+        Track {
+            id: TrackId(1),
+            codec: Codec::H264,
+            kind: TrackKind::Video {
+                width: 352,
+                height: 288,
+                display: Display {
+                    rotation: Rotation::None,
+                    colour: Colour::default(),
+                    pixel_aspect: aspect,
+                },
+            },
+            extra_data,
+        }
+    }
+
+    fn demuxed_pixel_aspect(bytes: &[u8]) -> PixelAspect {
+        use crate::demux::{Demuxer, Mp4Demuxer};
+        let demux = Mp4Demuxer::new(bytes).unwrap();
+        match &demux.tracks()[0].kind {
+            TrackKind::Video { display, .. } => display.pixel_aspect,
+            TrackKind::Audio { .. } => panic!("expected video"),
+        }
+    }
+
+    fn m_bytes(tracks: Vec<Track>, packets: &[(u64, bool, &[u8])]) -> Vec<u8> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct Shared(Rc<RefCell<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Shared(Rc::new(RefCell::new(Vec::new())));
+        let mut m = Mp4Muxer::new(sink.clone(), tracks).unwrap();
+        for &(ms, key, data) in packets {
+            m.write_packet(&pkt(ms, key, data)).unwrap();
+        }
+        m.finalize().unwrap();
+        let bytes = sink.0.borrow().clone();
+        bytes
+    }
+
+    #[test]
+    fn box_layout_is_ftyp_then_mdat_then_moov() {
+        let out = m_bytes(
+            vec![h264_track()],
+            &[(0, true, &[1, 2, 3]), (40, false, &[4, 5])],
+        );
+        assert_eq!(&out[4..8], b"ftyp");
+        let ftyp_size = u32::from_be_bytes(out[0..4].try_into().unwrap()) as usize;
+        assert_eq!(&out[ftyp_size + 4..ftyp_size + 8], b"mdat");
+    }
+
+    #[test]
+    fn rejects_non_h264_tracks() {
+        let t = Track {
+            id: TrackId(1),
+            codec: Codec::Av1,
+            kind: TrackKind::Video {
+                width: 640,
+                height: 480,
+                display: Display::default(),
+            },
+            extra_data: vec![1],
+        };
+        assert!(Mp4Muxer::new(Vec::new(), vec![t]).is_err());
+    }
+
+    #[test]
+    fn rejects_h264_tracks_without_avcc_extra_data() {
+        let t = Track {
+            id: TrackId(1),
+            codec: Codec::H264,
+            kind: TrackKind::Video {
+                width: 640,
+                height: 480,
+                display: Display::default(),
+            },
+            extra_data: vec![],
+        };
+        assert!(Mp4Muxer::new(Vec::new(), vec![t]).is_err());
+    }
+
+    #[test]
+    fn tracks_are_required() {
+        assert!(Mp4Muxer::new(Vec::new(), vec![]).is_err());
+    }
+
+    #[test]
+    fn mp4_round_trips_keep_16_11_and_40_33_pixel_aspects() {
+        for aspect in [
+            PixelAspect::new(16, 11).unwrap(),
+            PixelAspect::new(40, 33).unwrap(),
+        ] {
+            let track = video_track_with_aspect(aspect, h264_track().extra_data);
+            let out = m_bytes(vec![track], &[(0, true, &[1, 2, 3])]);
+            assert!(out.windows(4).any(|w| w == b"pasp"));
+            assert_eq!(demuxed_pixel_aspect(&out), aspect);
+        }
+    }
+
+    #[test]
+    fn a_square_track_with_a_non_square_sps_gets_pasp_1_1() {
+        let track = video_track_with_aspect(
+            PixelAspect::SQUARE,
+            avcc_extra(Some((16, 11))),
+        );
+        let out = m_bytes(vec![track], &[(0, true, &[1, 2, 3])]);
+        let pasp = out
+            .windows(4)
+            .position(|w| w == b"pasp")
+            .expect("pasp box present");
+        assert_eq!(
+            u32::from_be_bytes(out[pasp + 4..pasp + 8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_be_bytes(out[pasp + 8..pasp + 12].try_into().unwrap()),
+            1
+        );
+        assert_eq!(demuxed_pixel_aspect(&out), PixelAspect::SQUARE);
+    }
+
+    #[test]
+    fn a_square_track_with_a_square_or_silent_sps_gets_no_pasp() {
+        for aspect in [Some((1, 1)), None] {
+            let track =
+                video_track_with_aspect(PixelAspect::SQUARE, avcc_extra(aspect));
+            let out = m_bytes(vec![track], &[(0, true, &[1, 2, 3])]);
+            assert!(
+                !out.windows(4).any(|w| w == b"pasp"),
+                "unexpected pasp for {aspect:?} SPS"
+            );
+        }
+    }
+}

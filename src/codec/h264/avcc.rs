@@ -93,8 +93,7 @@ pub fn parameter_set_record(annexb_extra_data: &[u8]) -> Result<Vec<u8>, Error> 
 /// Whether `extra_data` is an `avcC` configuration record rather than Annex B
 /// parameter sets.
 ///
-/// One byte decides it, the same way ffmpeg's H.264 parser does:
-/// `configurationVersion` is 1, while Annex B extra data always opens with a
+/// One byte decides it (ISO/IEC 14496-15): `configurationVersion` is 1, while Annex B extra data always opens with a
 /// three- or four-byte start code, so its first byte is zero.
 pub fn is_avcc_record(extra_data: &[u8]) -> bool {
     extra_data.len() >= MIN_RECORD_LEN && extra_data[0] == 1

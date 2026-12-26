@@ -222,7 +222,7 @@ mod tests {
     }
 
     fn neighbour(mv: (i32, i32), ref_idx: i8) -> Neighbour {
-        Neighbour { mv, ref_idx }
+        Neighbour::moving(mv, ref_idx)
     }
 
     /// The fixtures only cover the corner rule, because x264 always sets
