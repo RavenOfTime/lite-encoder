@@ -16,6 +16,7 @@
 //! faster, and contexts of their own for the significance map.
 
 use super::cabac::{ArithDecoder, ContextState};
+use super::quarter::{Quarter, Scale};
 
 /// Zig-zag scan for a 4x4 block, spec table 8-13.
 ///
@@ -202,13 +203,7 @@ pub fn decode_coefficients(
     cat: BlockCat,
     out: &mut [i16],
 ) {
-    // One copy of the loops per way of picking contexts, so the choice is not
-    // made again for every coefficient.
-    match cat {
-        BlockCat::Luma8x8 => decode_block::<false>(d, contexts, BlockCat::Luma8x8, out),
-        BlockCat::ChromaDc => decode_block::<false>(d, contexts, BlockCat::ChromaDc, out),
-        _ => decode_block::<false>(d, contexts, cat, out),
-    }
+    decode_all::<false>(d, contexts, cat, out);
 }
 
 /// As [`decode_coefficients`], for a block of a field macroblock. The scan
@@ -219,23 +214,76 @@ pub fn decode_field_coefficients(
     cat: BlockCat,
     out: &mut [i16],
 ) {
-    match cat {
-        BlockCat::Luma8x8 => decode_block::<true>(d, contexts, BlockCat::Luma8x8, out),
-        BlockCat::ChromaDc => decode_block::<true>(d, contexts, BlockCat::ChromaDc, out),
-        _ => decode_block::<true>(d, contexts, cat, out),
-    }
+    decode_all::<true>(d, contexts, cat, out);
 }
 
 #[inline(always)]
-fn decode_block<const FIELD: bool>(
+fn decode_all<const FIELD: bool>(
     d: &mut ArithDecoder<'_>,
     contexts: &mut ContextState,
     cat: BlockCat,
     out: &mut [i16],
 ) {
-    let max = cat.max_coeffs();
-    debug_assert_eq!(out.len(), max);
+    debug_assert_eq!(out.len(), cat.max_coeffs());
     out.fill(0);
+    let put = |position: usize, level| out[position] = level;
+    // One copy of the loops per way of picking contexts, so the choice is not
+    // made again for every coefficient.
+    match cat {
+        BlockCat::Luma8x8 => decode_block::<FIELD>(d, contexts, BlockCat::Luma8x8, put),
+        BlockCat::ChromaDc => decode_block::<FIELD>(d, contexts, BlockCat::ChromaDc, put),
+        _ => decode_block::<FIELD>(d, contexts, cat, put),
+    };
+}
+
+/// Decodes the coefficients of a 4x4 or 8x8 block of a field or frame
+/// macroblock into the block of `quarter` that starts at `first`, as `scale`
+/// says. The block has to be all zeroes before.
+///
+/// Returns the last position of the scan that has one: 0 if there is nothing
+/// but a DC coefficient.
+pub fn decode_scaled<const N: usize>(
+    d: &mut ArithDecoder<'_>,
+    contexts: &mut ContextState,
+    cat: BlockCat,
+    field: bool,
+    scale: &Scale<'_, N>,
+    first: usize,
+    quarter: &mut Quarter,
+) -> usize {
+    // With this known the loops are for one kind of block only.
+    let cat = if N == 64 { BlockCat::Luma8x8 } else { cat };
+    debug_assert!(N == 64 || cat != BlockCat::Luma8x8);
+    let skipped = usize::from(cat.is_ac());
+    let put = |position, level| scale.put(quarter, first, skipped + position, level);
+    skipped
+        + if field {
+            decode_block::<true>(d, contexts, cat, put)
+        } else {
+            decode_block::<false>(d, contexts, cat, put)
+        }
+}
+
+/// Decodes the levels of a block and hands them to `put`, each with its
+/// position in the scan. Returns the last of those positions.
+#[inline(always)]
+fn decode_block<const FIELD: bool>(
+    d: &mut ArithDecoder<'_>,
+    contexts: &mut ContextState,
+    cat: BlockCat,
+    put: impl FnMut(usize, i16),
+) -> usize {
+    d.locally(|d| decode_levels::<FIELD>(d, contexts, cat, put))
+}
+
+#[inline(always)]
+fn decode_levels<const FIELD: bool>(
+    d: &mut ArithDecoder<'_>,
+    contexts: &mut ContextState,
+    cat: BlockCat,
+    mut put: impl FnMut(usize, i16),
+) -> usize {
+    let max = cat.max_coeffs();
 
     // Pass one: the significance map, as the list of non-zero positions.
     //
@@ -307,8 +355,9 @@ fn decode_block<const FIELD: bool>(
         // Whatever the input, the binarisation bounds a level. One past 16
         // bits is not allowed (8.5.12.1), so nothing valid is cut off.
         debug_assert!(level.abs() < 1 << 20, "{cat:?} decoded level {level}");
-        out[usize::from(pos)] = level as i16;
+        put(usize::from(pos), level as i16);
     }
+    usize::from(positions[(count - 1) & 63])
 }
 
 /// `ctxIdxInc` for `significant_coeff_flag` at scan position `i`.

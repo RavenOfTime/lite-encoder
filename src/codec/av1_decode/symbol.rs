@@ -8,6 +8,7 @@ use crate::Error;
 const BELOW: u32 = 48;
 
 /// Reads the symbols of one tile.
+#[derive(Clone)]
 pub struct SymbolDecoder<'a> {
     data: &'a [u8],
     /// Bytes put into the window. It goes on counting past the end of the
@@ -70,32 +71,80 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// `read_symbol()` (8.2.6).
+    ///
+    /// Most symbols are hard to foresee, and a branch that the processor
+    /// guesses wrong costs more than all the rest. So nothing here branches
+    /// on a symbol of up to four values, by far the most frequent ones.
     #[inline]
     pub fn symbol<const M: usize>(&mut self, cdf: &mut Cdf<M>) -> usize {
-        self.read(&mut cdf.0)
+        self.symbol_here(cdf)
     }
 
+    /// The same without a function call, for the busiest loop.
     #[inline(always)]
-    fn read(&mut self, cdf: &mut [u16]) -> usize {
-        let n = cdf.len() - 1;
+    pub fn symbol_here<const M: usize>(&mut self, cdf: &mut Cdf<M>) -> usize {
+        let cdf = &mut cdf.0;
+        let symbol = match M {
+            3 => usize::from(self.read_flag(cdf[0])),
+            4 | 5 => self.read_few(cdf),
+            _ => self.read(cdf),
+        };
+        if self.adapt {
+            adapt(cdf, symbol);
+        }
+        symbol
+    }
+
+    /// The part of the range that is left for the symbols after one with the
+    /// CDF value `c`, when there are `after` of them.
+    #[inline(always)]
+    fn edge(&self, c: u16, after: usize) -> u32 {
+        (((self.range >> 8) * u32::from((32768 - c) >> 6)) >> 1) + 4 * after as u32
+    }
+
+    /// One of many symbols.
+    #[inline(always)]
+    fn read<const M: usize>(&mut self, cdf: &[u16; M]) -> usize {
+        let n = M - 1;
         let value = (self.window >> BELOW) as u32;
-        let scale = self.range >> 8;
         let mut low = self.range;
         let mut high = low;
         let mut symbol = 0;
         for (i, &c) in cdf[..n].iter().enumerate() {
             high = low;
-            low = (scale * ((32768 - u32::from(c)) >> 6)) >> 1;
-            low += 4 * (n - i - 1) as u32;
+            low = self.edge(c, n - i - 1);
             symbol = i;
             if value >= low {
                 break;
             }
         }
         self.renormalize(low, high);
-        if self.adapt {
-            adapt(cdf, symbol);
+        symbol
+    }
+
+    /// One of three or four symbols.
+    #[inline(always)]
+    fn read_few<const M: usize>(&mut self, cdf: &[u16; M]) -> usize {
+        let n = M - 1;
+        let value = (self.window >> BELOW) as u32;
+        // Symbol i has the range from edges[i + 1] to edges[i].
+        let mut edges = [0; 5];
+        edges[0] = self.range;
+        for i in 0..n - 1 {
+            edges[i + 1] = self.edge(cdf[i], n - i - 1);
         }
+        let symbol = edges[1..n].iter().map(|&edge| usize::from(value < edge)).sum::<usize>() & 3;
+        self.renormalize(edges[symbol + 1], edges[symbol]);
+        symbol
+    }
+
+    /// One of two symbols, of which `first` is the CDF.
+    #[inline(always)]
+    fn read_flag(&mut self, first: u16) -> bool {
+        let edge = self.edge(first, 1);
+        let symbol = ((self.window >> BELOW) as u32) < edge;
+        let (low, high) = if symbol { (0, edge) } else { (edge, self.range) };
+        self.renormalize(low, high);
         symbol
     }
 
@@ -108,16 +157,7 @@ impl<'a> SymbolDecoder<'a> {
     /// `read_bool()` (8.2.3).
     #[inline]
     pub fn bit(&mut self) -> u32 {
-        let value = (self.window >> BELOW) as u32;
-        // The general formula with a CDF of 1 << 14.
-        let middle = (((self.range >> 8) * 256) >> 1) + 4;
-        if value >= middle {
-            self.renormalize(middle, self.range);
-            0
-        } else {
-            self.renormalize(0, middle);
-            1
-        }
+        u32::from(self.read_flag(1 << 14))
     }
 
     /// `read_literal()` (8.2.5).
@@ -127,10 +167,7 @@ impl<'a> SymbolDecoder<'a> {
 
     /// `read_symbol()` for a two-symbol CDF that is made for one use.
     pub fn flag_with(&mut self, first: u16) -> bool {
-        let adapt = std::mem::replace(&mut self.adapt, false);
-        let symbol = self.read(&mut [first, 32768, 0]);
-        self.adapt = adapt;
-        symbol != 0
+        self.read_flag(first)
     }
 
     /// `SymbolMaxBits`: bits of data left, or the number of zeros read past
@@ -164,19 +201,45 @@ impl<'a> SymbolDecoder<'a> {
 /// The adaptation at the end of `read_symbol()`: every value moves towards
 /// what would have made the symbol certain, fast at first.
 #[inline(always)]
-fn adapt(cdf: &mut [u16], symbol: usize) {
-    let n = cdf.len() - 1;
+fn adapt<const M: usize>(cdf: &mut [u16; M], symbol: usize) {
+    let n = M - 1;
     let count = cdf[n];
-    let rate = 3 + u32::from(count > 15) + u32::from(count > 31) + n.ilog2().min(2);
-    for (i, value) in cdf[..n - 1].iter_mut().enumerate() {
-        if i < symbol {
-            *value -= *value >> rate;
-        } else {
-            *value += (32768 - *value) >> rate;
+    // The count is 32 at most.
+    let rate = (3 + n.ilog2().min(2) + u32::from(count >> 4)) & 7;
+    if n == 2 {
+        let (up, down) = ((32768 - cdf[0]) >> rate, cdf[0] >> rate);
+        cdf[0] = if symbol == 0 { cdf[0] + up } else { cdf[0] - down };
+    } else {
+        // Four values at once in a large number. The ones before the symbol
+        // go down. The rest, and those after the last value that counts, go
+        // up. This does no harm: the last value is 32768 already, and the
+        // counter is set below.
+        let (fours, rest) = cdf.as_chunks_mut::<4>();
+        for (i, four) in fours.iter_mut().enumerate() {
+            let before = symbol.saturating_sub(4 * i).min(4) as u32;
+            let up = u64::MAX.checked_shl(16 * before).unwrap_or(0);
+            let all = four.iter().rev().fold(0, |all, &value| all << 16 | u64::from(value));
+            // How far it is to 32768, or to 0.
+            let far = (((ONES << 15) & up) - (all & up)) | (all & !up);
+            // Without the bits that come from the next value.
+            let step = (far >> rate) & (ONES * u64::from(u16::MAX >> rate));
+            let all = all + (step & up) - (step & !up);
+            *four = std::array::from_fn(|k| (all >> (16 * k)) as u16);
+        }
+        let first = 4 * fours.len();
+        for (i, value) in rest.iter_mut().enumerate().take((n - 1).saturating_sub(first)) {
+            if first + i < symbol {
+                *value -= *value >> rate;
+            } else {
+                *value += (32768 - *value) >> rate;
+            }
         }
     }
     cdf[n] = count + u16::from(count < 32);
 }
+
+/// A one in each quarter.
+const ONES: u64 = 0x0001_0001_0001_0001;
 
 #[cfg(test)]
 mod tests {
@@ -273,23 +336,24 @@ mod tests {
     #[test]
     fn adaptation_slows_down_with_use_and_with_more_symbols() {
         // rate = 3 + (count > 15) + (count > 31) + min(log2(n), 2).
-        let first_after = |n: usize, count: u16| {
-            let mut cdf: Vec<u16> = (1..=n).map(|i| (32768 * i / n) as u16).collect();
+        fn first_after<const M: usize>(count: u16) -> (u16, u16) {
+            let n = M - 1;
+            let mut cdf: [u16; M] = std::array::from_fn(|i| (32768 * (i + 1) / n) as u16);
             cdf[0] = 8192;
-            cdf.push(count);
+            cdf[n] = count;
             adapt(&mut cdf, 0);
             (cdf[0] - 8192, cdf[n])
-        };
+        }
         let step = |rate: u32| 24576u16 >> rate;
-        assert_eq!(first_after(2, 0), (step(4), 1));
-        assert_eq!(first_after(3, 0), (step(4), 1));
-        assert_eq!(first_after(4, 0), (step(5), 1));
-        assert_eq!(first_after(16, 0), (step(5), 1));
-        assert_eq!(first_after(2, 15), (step(4), 16));
-        assert_eq!(first_after(2, 16), (step(5), 17));
-        assert_eq!(first_after(2, 31), (step(5), 32));
-        assert_eq!(first_after(2, 32), (step(6), 32));
-        assert_eq!(first_after(8, 32), (step(7), 32));
+        assert_eq!(first_after::<3>(0), (step(4), 1));
+        assert_eq!(first_after::<4>(0), (step(4), 1));
+        assert_eq!(first_after::<5>(0), (step(5), 1));
+        assert_eq!(first_after::<17>(0), (step(5), 1));
+        assert_eq!(first_after::<3>(15), (step(4), 16));
+        assert_eq!(first_after::<3>(16), (step(5), 17));
+        assert_eq!(first_after::<3>(31), (step(5), 32));
+        assert_eq!(first_after::<3>(32), (step(6), 32));
+        assert_eq!(first_after::<9>(32), (step(7), 32));
     }
 
     #[test]
@@ -305,9 +369,18 @@ mod tests {
             let mut fast = SymbolDecoder::new(&data, true);
             let mut a = [Cdf([4000, 9000, 20000, 32768, 0]); 2];
             let mut b = [Cdf([30000, 32768, 0]); 2];
+            let mut c = [Cdf([9000, 20000, 32768, 0]); 2];
+            let mut d = [Cdf([700, 9000, 11000, 20000, 25000, 32768, 0]); 2];
+            let mut e = [Cdf::<14>(std::array::from_fn(|i| ((i as u16 + 1) % 14) * 2520)); 2];
+            e.iter_mut().for_each(|e| e.0[12] = 32768);
+            let mut f = [Cdf::<17>(std::array::from_fn(|i| ((i as u16 + 1) % 17) << 11)); 2];
             while direct.max_bits > -14 {
                 assert_eq!(direct.symbol(&mut a[0].0), fast.symbol(&mut a[1]));
                 assert_eq!(direct.symbol(&mut b[0].0), usize::from(fast.flag(&mut b[1])));
+                assert_eq!(direct.symbol(&mut c[0].0), fast.symbol(&mut c[1]));
+                assert_eq!(direct.symbol(&mut d[0].0), fast.symbol(&mut d[1]));
+                assert_eq!(direct.symbol(&mut e[0].0), fast.symbol(&mut e[1]));
+                assert_eq!(direct.symbol(&mut f[0].0), fast.symbol(&mut f[1]));
                 assert_eq!(direct.symbol(&mut [1 << 14, 1 << 15, 0]) as u32, fast.bit());
                 assert_eq!(direct.symbol(&mut [700, 1 << 15, 0]) != 0, fast.flag_with(700));
                 assert_eq!((direct.range, direct.max_bits), (fast.range, fast.max_bits()));
@@ -315,6 +388,7 @@ mod tests {
             }
             assert_eq!(a[0], a[1]);
             assert_eq!(b[0], b[1]);
+            assert_eq!((c[0], d[0], e[0], f[0]), (c[1], d[1], e[1], f[1]));
         }
     }
 

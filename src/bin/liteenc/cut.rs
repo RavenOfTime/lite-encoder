@@ -5,10 +5,11 @@
 //! the part. [`CutDemuxer`] then leaves out all others, so that the rest of
 //! `liteenc` sees a shorter input with the times it had.
 //!
-//! No demuxer here can jump to a time, so everything in front of the part is
-//! read, but pictures in front of the last key picture are not decoded. Sound
-//! is, because some decoders remember more than the last packet; it takes
-//! little time, and the samples are exactly those of a whole conversion.
+//! Every packet in front of the part is looked at, but in the containers that
+//! list them (MP4, Matroska) only the bytes that say something are read.
+//! Pictures in front of the last key picture are not decoded. Sound is,
+//! because some decoders remember more than the last packet; it takes little
+//! time, and the samples are exactly those of a whole conversion.
 
 use std::ops::Range;
 use std::time::Duration;
@@ -21,7 +22,7 @@ use lite_encoder::audio::{
 use lite_encoder::codec::h264::{annexb, avcc};
 use lite_encoder::codec::h265::hvcc;
 use lite_encoder::codec::h265::nal::NalHeader;
-use lite_encoder::demux::{Audible, Demuxer, SkippedTrack};
+use lite_encoder::demux::{Audible, Demuxer, PacketInfo, SkippedTrack};
 use lite_encoder::filter::Fps;
 use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
 use lite_encoder::probe::Container;
@@ -29,6 +30,7 @@ use lite_encoder::Error;
 
 use crate::frame_rate::Times;
 use crate::run::Failure;
+use crate::say::caution;
 
 /// What is done with the packets of a track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,23 @@ pub enum Use {
         /// meant to be heard.
         trims: bool,
     },
+}
+
+/// A track that goes into the output.
+pub struct Wanted {
+    pub track: Track,
+    pub usage: Use,
+    /// The number of its input.
+    pub input: usize,
+}
+
+/// How the times of several inputs go together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joined {
+    /// The time where the output starts, unless it is cut.
+    pub start: Duration,
+    /// The part of each input that is wanted.
+    pub parts: Vec<Range<Duration>>,
 }
 
 /// What ends the output early, next to the time it is to end at.
@@ -56,7 +75,7 @@ pub struct Limits {
 pub struct Window {
     /// What the output has at its start and what comes behind its end.
     pub from: Duration,
-    to: Duration,
+    pub to: Duration,
     /// How much earlier than `from` a picture may be and still count as one
     /// from then, since containers round times.
     slack: Duration,
@@ -73,6 +92,8 @@ pub struct Window {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Needed {
     id: TrackId,
+    /// What is seen or heard of it.
+    part: Range<Duration>,
     /// By their number in the track.
     packets: Range<usize>,
     /// Copied pictures before this are left out as well.
@@ -125,15 +146,31 @@ impl Window {
         !self.tracks.is_empty()
     }
 
-    /// The times that a picture in the output can have.
-    pub fn shown(&self) -> Range<Duration> {
-        self.from.saturating_sub(self.slack)..self.to.saturating_sub(self.slack)
+    /// The times of a track that are seen or heard.
+    fn part(&self, track: TrackId) -> Range<Duration> {
+        let needed = self.tracks.iter().find(|needed| needed.id == track);
+        needed.map_or(self.from..self.to, |needed| needed.part.clone())
     }
 
-    /// Until when the last picture is shown, at least and at most.
-    pub fn held_to(&self) -> Range<Duration> {
-        let at_least = if self.has_more { self.to } else { Duration::ZERO };
-        at_least..self.to
+    /// The same for a track of which `part` is wanted, whatever the output is
+    /// cut to.
+    fn within(&self, part: &Range<Duration>) -> Range<Duration> {
+        self.from.max(part.start)..self.to.min(part.end)
+    }
+
+    /// The times that a picture of a track can have in the output.
+    pub fn shown(&self, track: TrackId) -> Range<Duration> {
+        self.rounded(self.part(track))
+    }
+
+    fn rounded(&self, part: Range<Duration>) -> Range<Duration> {
+        part.start.saturating_sub(self.slack)..part.end.saturating_sub(self.slack)
+    }
+
+    /// Until when the last picture of a track is shown, at least and at most.
+    pub fn held_to(&self, track: TrackId) -> Range<Duration> {
+        let end = self.part(track).end;
+        (if self.has_more { end } else { Duration::ZERO })..end
     }
 
     /// The times of all pictures of a track, those that are left out as well.
@@ -141,16 +178,20 @@ impl Window {
         self.times.iter().find(|(id, _)| *id == track).map(|(_, times)| times)
     }
 
-    /// Find `cut`, which counts from the first thing that is seen or heard, in
-    /// the input. `tracks` go into the output.
+    /// Find `cut` in the input, for the tracks that go into the output. It counts
+    /// from the first thing that is seen or heard, or from where several inputs
+    /// start together.
     pub fn find(
         demuxer: &mut dyn Demuxer,
         cut: Range<Duration>,
         container: Container,
-        tracks: &[(Track, Use)],
+        tracks: &[Wanted],
+        joined: Option<Joined>,
         limits: Limits,
     ) -> Result<Self, Failure> {
-        let (start, all) = look_through(demuxer)?;
+        let (first, all) = look_through(demuxer)?;
+        let everything = Joined { start: first, parts: vec![Duration::ZERO..Duration::MAX] };
+        let Joined { start, mut parts } = joined.unwrap_or(everything);
         let mut window = Window {
             from: start.saturating_add(cut.start),
             to: start.saturating_add(cut.end),
@@ -165,7 +206,7 @@ impl Window {
         let notes_of = |id: TrackId| all.iter().find(|(t, _)| t.id == id).map_or(&[][..], |t| &t.1);
 
         let is_video = |track: &Track| matches!(track.kind, TrackKind::Video { .. });
-        let last = tracks.iter().flat_map(|(track, _)| notes_of(track.id)).map(|note| note.end);
+        let last = tracks.iter().flat_map(|wanted| notes_of(wanted.track.id)).map(|note| note.end);
         let last = last.max().unwrap_or_default();
         if last.saturating_add(window.slack) < window.from {
             return Err(Failure::usage(format!(
@@ -178,34 +219,41 @@ impl Window {
         // Copied pictures decide where everything starts, unless those in front
         // can be hidden.
         let wanted = window.from;
-        for (track, _) in tracks.iter().filter(|(t, u)| is_video(t) && *u != Use::Decode) {
+        for Wanted { track, input, .. } in
+            tracks.iter().filter(|w| is_video(&w.track) && w.usage != Use::Decode)
+        {
             let notes = notes_of(track.id);
-            if limits.can_hide && window.first_shown(notes).is_some() {
+            let part = window.within(&parts[*input]);
+            if limits.can_hide && window.first_shown(notes, &part).is_some() {
                 continue;
             }
-            if let Some(key) = window.last_before(notes, |note| note.is_key) {
-                window.from = window.from.min(notes[key].pts);
+            if let Some(key) = window.last_before(notes, &part, |note| note.is_key) {
+                // The sound from the same input starts with it.
+                let key = notes[key].pts;
+                window.from = window.from.min(key);
+                parts[*input].start = parts[*input].start.min(key);
             }
         }
         if window.from < start {
-            eprintln!(
+            caution!(
                 "{:.3} s of pictures at the start are not to be shown, but the output cannot \
                  say so",
                 start.saturating_sub(window.from).as_secs_f64()
             );
         } else if window.from < wanted {
-            eprintln!(
+            caution!(
                 "starting at {:.3} s in place of {:.3} s: copied pictures have to start with a \
                  key picture",
                 (window.from.saturating_sub(start)).as_secs_f64(),
                 cut.start.as_secs_f64()
             );
         }
-        window.limit(limits, tracks, notes_of, |id| demuxer.audible(id).to);
-        for (track, usage) in tracks {
-            let mut needed = window.needed(track, *usage, notes_of(track.id));
+        window.limit(limits, tracks, &parts, notes_of, |id| demuxer.audible(id).to);
+        for Wanted { track, usage, input } in tracks {
+            let part = window.within(&parts[*input]);
+            let mut needed = window.needed(track, *usage, notes_of(track.id), part);
             if is_video(track) && *usage != Use::Decode && window.from == wanted {
-                needed.hidden_until = window.first_shown(notes_of(track.id));
+                needed.hidden_until = window.first_shown(notes_of(track.id), &needed.part);
             }
             window.tracks.push(needed);
             if is_video(track) {
@@ -222,30 +270,34 @@ impl Window {
     fn limit<'a>(
         &mut self,
         limits: Limits,
-        tracks: &[(Track, Use)],
+        tracks: &[Wanted],
+        parts: &[Range<Duration>],
         notes_of: impl Fn(TrackId) -> &'a [Note],
         heard_to: impl Fn(TrackId) -> Option<Duration>,
     ) {
         let is_video = |track: &Track| matches!(track.kind, TrackKind::Video { .. });
         if limits.shortest && tracks.len() > 1 {
-            let end = |track: &Track| {
+            let end = |Wanted { track, input, .. }: &Wanted| {
                 let notes = notes_of(track.id);
+                let part = &parts[*input];
                 let end = notes.iter().map(|note| note.end).max()?;
                 let first = notes.iter().map(|note| note.pts).min()?;
                 if !is_video(track) {
-                    return Some(heard_to(track.id).map_or(end, |to| to.min(end)));
+                    return Some(heard_to(track.id).map_or(end, |to| to.min(end)).min(part.end));
                 }
                 // The last picture is shown as long as the others.
                 let steps = u32::try_from(notes.len() - 1).unwrap_or(u32::MAX).max(1);
-                Some(end + (end - first) / steps)
+                Some((end + (end - first) / steps).min(part.end))
             };
-            let first = tracks.iter().filter_map(|(track, _)| end(track)).min();
+            let first = tracks.iter().filter_map(end).min();
             self.to = first.map_or(self.to, |end| end.min(self.to));
         }
-        let Some((video, usage)) = tracks.iter().find(|(track, _)| is_video(track)) else {
+        let Some(Wanted { track: video, usage, input }) =
+            tracks.iter().find(|wanted| is_video(&wanted.track))
+        else {
             return;
         };
-        let shown = self.shown();
+        let shown = self.rounded(self.within(&parts[*input]));
         let mut times: Vec<Duration> = notes_of(video.id).iter().map(|note| note.pts).collect();
         times.sort_unstable();
         if let Some((count, rate)) = limits.pictures {
@@ -259,12 +311,14 @@ impl Window {
                 self.most_copied = count;
             }
         }
-        self.has_more = times.last().is_some_and(|last| *last >= self.shown().end);
+        let shown = self.rounded(self.within(&parts[*input]));
+        self.has_more = times.last().is_some_and(|last| *last >= shown.end);
     }
 
-    /// The time of the first picture that is shown.
-    fn first_shown(&self, notes: &[Note]) -> Option<Duration> {
-        let shown = self.shown();
+    /// The time of the first picture that is shown, with `part` of its track
+    /// wanted.
+    fn first_shown(&self, notes: &[Note], part: &Range<Duration>) -> Option<Duration> {
+        let shown = self.rounded(part.clone());
         notes.iter().map(|note| note.pts).filter(|time| shown.contains(time)).min()
     }
 
@@ -273,13 +327,19 @@ impl Window {
         self.tracks.iter().find(|needed| needed.id == track)?.hidden_until
     }
 
-    /// The number of the last packet of its kind that is not after the start.
-    fn last_before(&self, notes: &[Note], wanted: impl Fn(&Note) -> bool) -> Option<usize> {
-        let is_before = |note: &Note| note.pts <= self.from.saturating_add(self.slack);
+    /// The number of the last packet of its kind that is not after the start of
+    /// `part`.
+    fn last_before(
+        &self,
+        notes: &[Note],
+        part: &Range<Duration>,
+        wanted: impl Fn(&Note) -> bool,
+    ) -> Option<usize> {
+        let is_before = |note: &Note| note.pts <= part.start.saturating_add(self.slack);
         notes.iter().rposition(|note| wanted(note) && is_before(note))
     }
 
-    fn needed(&self, track: &Track, usage: Use, notes: &[Note]) -> Needed {
+    fn needed(&self, track: &Track, usage: Use, notes: &[Note], part: Range<Duration>) -> Needed {
         let is_video = matches!(track.kind, TrackKind::Video { .. });
         // The pictures that others build on come before them, whatever their
         // time. So all up to the last that is shown are needed. A packet of
@@ -288,14 +348,14 @@ impl Window {
         let is_counted = !is_video && (usage == Use::Decode || slices);
         let more = if is_counted { MAX_JITTER } else { Duration::ZERO };
         let is_before_end = |note: &Note| {
-            note.pts.saturating_add(self.slack) < self.to.saturating_add(more)
+            note.pts.saturating_add(self.slack) < part.end.saturating_add(more)
         };
         let end = notes.iter().rposition(is_before_end).map_or(0, |last| last + 1);
         let mut shown_from = Duration::ZERO;
         let start = match (is_video, usage) {
-            (true, Use::Decode) => self.last_before(notes, |note| note.is_entry),
+            (true, Use::Decode) => self.last_before(notes, &part, |note| note.is_entry),
             (true, Use::Copy { .. }) => {
-                let key = self.last_before(notes, |note| note.is_key);
+                let key = self.last_before(notes, &part, |note| note.is_key);
                 // Pictures that come behind a key picture and are shown before
                 // it may need some from before it.
                 shown_from = key.map_or(Duration::ZERO, |key| notes[key].pts);
@@ -303,7 +363,7 @@ impl Window {
             }
             (false, Use::Copy { trims }) if !slices => {
                 let extra = if trims { warm_up(track.codec) } else { 0 };
-                self.last_before(notes, |_| true).map(|first| first.saturating_sub(extra))
+                self.last_before(notes, &part, |_| true).map(|first| first.saturating_sub(extra))
             }
             (false, _) => None,
         };
@@ -317,6 +377,7 @@ impl Window {
         }
         Needed {
             id: track.id,
+            part,
             packets: start..end,
             shown_from,
             hidden_until: None,
@@ -330,7 +391,16 @@ impl Window {
 fn look_through(demuxer: &mut dyn Demuxer) -> Result<(Duration, Vec<Noted>), Error> {
     let mut all: Vec<Noted> =
         demuxer.tracks().iter().map(|track| (track.clone(), Vec::new())).collect();
-    while let Some(packet) = demuxer.read_packet()? {
+    let tracks: Vec<Track> = demuxer.tracks().to_vec();
+    // Of pictures only those where decoding might start, of sound what doesn't
+    // always have the same length.
+    let mut tells = |info: &PacketInfo| {
+        tracks.iter().find(|track| track.id == info.track).is_some_and(|track| match track.codec {
+            Codec::H264 | Codec::H265 => info.keyframe,
+            codec => !codec.is_video() && codec != Codec::Aac,
+        })
+    };
+    while let Some(packet) = demuxer.read_packet_if(&mut tells)? {
         if let Some((track, notes)) = all.iter_mut().find(|(t, _)| t.id == packet.track) {
             notes.push(Note {
                 pts: packet.pts,
@@ -348,8 +418,51 @@ fn look_through(demuxer: &mut dyn Demuxer) -> Result<(Duration, Vec<Noted>), Err
     Ok((start, all))
 }
 
+/// How much there is of an input: from the first thing that is seen or heard to
+/// the last packet, and how many pictures if there is a track of them.
+pub fn reach(demuxer: &mut dyn Demuxer) -> Result<(Duration, Option<usize>), Error> {
+    let (start, all) = look_through(demuxer)?;
+    let last = all.iter().flat_map(|(_, notes)| notes).map(|note| note.pts).max();
+    let pictures = all.iter().filter(|(track, _)| track.codec.is_video());
+    let pictures = pictures.map(|(_, notes)| notes.len()).max();
+    Ok((last.unwrap_or_default().saturating_sub(start), pictures))
+}
+
+/// From the first thing that is seen or heard in an input to the last.
+pub fn extent(demuxer: &mut dyn Demuxer) -> Result<Range<Duration>, Error> {
+    let (start, all) = look_through(demuxer)?;
+    let end = |(track, notes): &Noted| {
+        let end = notes.iter().map(|note| note.end).max()?;
+        let to = demuxer.audible(track.id).to;
+        Some(to.map_or(end, |to| to.min(end)))
+    };
+    let end = all.iter().filter_map(end).max().unwrap_or_default();
+    Ok(start..end.max(start))
+}
+
+/// The same with the time that the last picture is seen, which is as long as
+/// the others are on average.
+pub fn play_time(demuxer: &mut dyn Demuxer) -> Result<Range<Duration>, Error> {
+    let (start, all) = look_through(demuxer)?;
+    let end = |(track, notes): &Noted| {
+        let last = notes.iter().map(|note| note.end).max()?;
+        let to = demuxer.audible(track.id).to.unwrap_or(Duration::MAX);
+        if !track.codec.is_video() {
+            return Some(last.min(to));
+        }
+        let first = notes.iter().map(|note| note.pts).min()?;
+        let each = match u32::try_from(notes.len() - 1) {
+            Ok(0) | Err(_) => Duration::from_secs(1) / crate::args::DEFAULT_FRAME_RATE,
+            Ok(count) => (last - first) / count,
+        };
+        Some((last + each).min(to))
+    };
+    let end = all.iter().filter_map(end).max().unwrap_or_default();
+    Ok(start..end.max(start))
+}
+
 /// How long the sound in a packet is.
-fn length(track: &Track, packet: &Packet) -> Duration {
+pub fn length(track: &Track, packet: &Packet) -> Duration {
     let samples = packet_frames(track, &packet.data).unwrap_or(0);
     match decoded_rate(track) {
         0 => Duration::ZERO,
@@ -362,7 +475,7 @@ fn length(track: &Track, packet: &Packet) -> Duration {
 fn warm_up(codec: Codec) -> usize {
     match codec {
         // The second half of each packet's sound comes with the next.
-        Codec::Aac => 1,
+        Codec::Aac | Codec::Vorbis => 1,
         // A packet can use bits left over by those before it.
         Codec::Mp3 => 2,
         // 80 ms of the usual 20 ms packets (RFC 7845, 4.2).
@@ -425,6 +538,7 @@ fn nal_units(data: &[u8], length: Option<usize>) -> Vec<&[u8]> {
 /// The packets of a [`Window`].
 pub struct CutDemuxer {
     input: Box<dyn Demuxer>,
+    /// The part of tracks that aren't needed, if somebody asks.
     window: Range<Duration>,
     tracks: Vec<Place>,
 }
@@ -453,18 +567,18 @@ impl CutDemuxer {
 }
 
 impl Place {
+    /// Whether any of the next packet is needed.
+    fn needs(&self, pts: Duration) -> bool {
+        let Needed { packets, shown_from, slices, .. } = &self.needed;
+        *slices || (packets.contains(&self.next) && pts >= *shown_from)
+    }
+
     /// The packet, or what is left of it, if it is needed.
-    fn take(
-        &mut self,
-        track: Option<&Track>,
-        packet: Packet,
-        window: &Range<Duration>,
-    ) -> Option<Packet> {
-        let number = self.next;
+    fn take(&mut self, track: Option<&Track>, packet: Packet) -> Option<Packet> {
+        let is_needed = self.needs(packet.pts);
         self.next += 1;
-        let is_needed = self.needed.packets.contains(&number);
         if !self.needed.slices {
-            return Some(packet).filter(|p| is_needed && p.pts >= self.needed.shown_from);
+            return is_needed.then_some(packet);
         }
         let Some(&Track { codec: Codec::Pcm(format), kind: TrackKind::Audio { channels, .. }, .. }) =
             track
@@ -481,7 +595,7 @@ impl Place {
             let number = u64::try_from(clock.sample_at(time)).unwrap_or(0);
             number.clamp(first, clock.count())
         };
-        let (from, to) = (place(window.start), place(window.end));
+        let (from, to) = (place(self.needed.part.start), place(self.needed.part.end));
         let bytes = |number: u64| (number - first) as usize * width;
         let data: Bytes = packet.data.slice(bytes(from)..bytes(to));
         (!data.is_empty()).then(|| Packet { pts: clock.time(from), data, ..packet })
@@ -494,16 +608,30 @@ impl Demuxer for CutDemuxer {
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
+        self.read_packet_if(&mut |_| true)
+    }
+
+    fn read_packet_if(
+        &mut self,
+        wants: &mut dyn FnMut(&PacketInfo) -> bool,
+    ) -> Result<Option<Packet>, Error> {
         // Nothing behind the last needed packet is read.
         while self.tracks.iter().any(|place| place.next < place.needed.packets.end) {
-            let Some(packet) = self.input.read_packet()? else {
+            // Samples can only be cut out of a packet that is there.
+            let mut is_wanted = |info: &PacketInfo| {
+                let place = self.tracks.iter().find(|place| place.needed.id == info.track);
+                place.is_some_and(|place| {
+                    place.needs(info.pts) && (place.needed.slices || wants(info))
+                })
+            };
+            let Some(packet) = self.input.read_packet_if(&mut is_wanted)? else {
                 break;
             };
             let Some(place) = self.tracks.iter_mut().find(|p| p.needed.id == packet.track) else {
                 continue;
             };
             let track = self.input.tracks().iter().find(|track| track.id == packet.track);
-            if let Some(packet) = place.take(track, packet, &self.window) {
+            if let Some(packet) = place.take(track, packet) {
                 return Ok(Some(packet));
             }
         }
@@ -515,13 +643,15 @@ impl Demuxer for CutDemuxer {
     }
 
     fn audible(&self, track: TrackId) -> Audible {
-        if self.tracks.iter().any(|place| place.needed.id == track && place.needed.slices) {
-            return Audible::ALL;
-        }
+        let part = match self.tracks.iter().find(|place| place.needed.id == track) {
+            Some(place) if place.needed.slices => return Audible::ALL,
+            Some(place) => &place.needed.part,
+            None => &self.window,
+        };
         let Audible { from, to } = self.input.audible(track);
-        let to = to.map_or(self.window.end, |to| to.min(self.window.end));
+        let to = to.map_or(part.end, |to| to.min(part.end));
         Audible {
-            from: from.max(self.window.start),
+            from: from.max(part.start),
             to: (to != Duration::MAX).then_some(to),
         }
     }
@@ -596,8 +726,11 @@ mod tests {
         let cut = |times: &[u64], from, to| {
             let sound = || Sound(track(codec, &[]), times.to_vec(), 0);
             let range = Duration::from_millis(from)..Duration::from_millis(to);
-            let uses = [(track(codec, &[]), Use::Copy { trims: true })];
-            let window = Window::find(&mut sound(), range, Container::Wav, &uses, Limits::default()).ok().unwrap();
+            let usage = Use::Copy { trims: true };
+            let wanted = [Wanted { track: track(codec, &[]), usage, input: 0 }];
+            let limits = Limits::default();
+            let window = Window::find(&mut sound(), range, Container::Wav, &wanted, None, limits);
+            let window = window.ok().unwrap();
             let mut demuxer = CutDemuxer::new(Box::new(sound()), &window);
             assert_eq!(demuxer.audible(TrackId(1)), Audible::ALL);
             let mut out = Vec::new();

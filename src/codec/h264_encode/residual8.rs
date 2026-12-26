@@ -5,7 +5,7 @@ use super::cost::ssd;
 use super::macroblock::Counts;
 use super::residual::{pays, Costs, LumaCoded, ResidualCoder};
 use super::intra8::Samples8x8;
-use super::transform8::{add, difference, forward, inverse, legal, Square, SCAN};
+use super::transform8::{add, difference, forward, inverse, Square, SCAN};
 use super::trellis::{optimise, Pending};
 
 /// The levels of one coded 8x8 block and what they cost.
@@ -115,8 +115,7 @@ impl ResidualCoder {
         for (i, at) in places(mask) {
             levels[at / 8][at % 8] = block.levels[i];
         }
-        q.restore(&levels, c);
-        let legal = legal(c);
+        let legal = q.restore(&levels, c);
         inverse(c);
         Some(Coded8x8 { legal, ..coded })
     }

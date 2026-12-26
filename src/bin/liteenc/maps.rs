@@ -10,11 +10,15 @@ use crate::run::Failure;
 pub struct Map {
     /// Whether it takes away what others before it chose.
     removes: bool,
+    input: usize,
     kind: Option<Kind>,
     /// The number among those of its kind, or among all.
     number: Option<usize>,
     /// Whether it may be that there is none.
     is_optional: bool,
+    /// The name of what comes out of a filter, such as `[out]`, in place of all
+    /// that.
+    label: Option<String>,
     text: String,
 }
 
@@ -31,14 +35,30 @@ impl Map {
         let wrong = || {
             format!("`{text}` is not like 0, 0:2, 0:v, 0:a:1, with a `-` in front or a `?` behind")
         };
+        if let Some(label) = text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            return Ok(Map {
+                removes: false,
+                input: 0,
+                kind: None,
+                number: None,
+                is_optional: false,
+                label: Some(label.trim().to_string()),
+                text: text.to_string(),
+            });
+        }
         let (rest, removes) = text.strip_prefix('-').map_or((text, false), |rest| (rest, true));
         let (rest, is_optional) = rest.strip_suffix('?').map_or((rest, false), |rest| (rest, true));
         let mut fields = rest.split(':');
-        let input = fields.next().and_then(number).ok_or_else(wrong)?;
-        if input != 0 {
-            return Err(format!("`{text}` is for input {input}, and there is only input 0"));
-        }
         let mut next = fields.next();
+        // Without a number, `a` and `v:0` are those of the first input.
+        let input = match next.and_then(number) {
+            Some(input) => {
+                next = fields.next();
+                input
+            }
+            None if matches!(next, Some("v" | "V" | "a" | "s" | "d" | "t")) => 0,
+            None => return Err(wrong()),
+        };
         let kind = match next {
             Some("v" | "V") => Some(Kind::Video),
             Some("a") => Some(Kind::Audio),
@@ -52,7 +72,23 @@ impl Map {
         if fields.next().is_some() {
             return Err(wrong());
         }
-        Ok(Map { removes, kind, number, is_optional, text: text.to_string() })
+        Ok(Map { removes, input, kind, number, is_optional, label: None, text: text.to_string() })
+    }
+
+    /// A stream that a filter takes, such as `0:v`.
+    pub fn of_stream(text: &str) -> Option<Self> {
+        Map::new(text).ok().filter(|map| !map.removes && !map.is_optional && map.label.is_none())
+    }
+
+    /// The first stream that this stands for.
+    pub fn first(&self, inputs: &[&[Kind]]) -> Result<Stream, Failure> {
+        let kinds = inputs.get(self.input).copied().unwrap_or_default();
+        let is_it = |kind: &Kind| self.kind.is_none_or(|wanted| *kind == wanted);
+        let mut of_kind = (0..kinds.len()).filter(|&n| is_it(&kinds[n]));
+        let found = of_kind.nth(self.number.unwrap_or(0));
+        found.map(|number| (self.input, number)).ok_or_else(|| {
+            Failure::usage(format!("`-filter_complex`: there is no stream `[{}]`", self.text))
+        })
     }
 }
 
@@ -71,22 +107,57 @@ pub fn kinds(demuxer: &dyn Demuxer) -> Vec<Kind> {
     let skipped = demuxer.skipped().iter().map(|track| match track.kind {
         SkippedKind::Video => Kind::Video,
         SkippedKind::Audio => Kind::Audio,
-        SkippedKind::Other => Kind::Other,
+        SkippedKind::Chapters | SkippedKind::Other => Kind::Other,
     });
     read.chain(skipped).collect()
 }
 
-/// The numbers of the streams that go into the output, in its order. `None`
-/// when that is not up to `maps`: there is none, or none found anything.
-pub fn choose(maps: &[Map], kinds: &[Kind]) -> Result<Option<Vec<usize>>, Failure> {
-    let mut chosen: Option<Vec<usize>> = None;
+/// Whether the covers of an input go into the output. For ffmpeg they are among
+/// the pictures.
+pub fn takes_covers(maps: &[Map], input: usize) -> bool {
+    let mut takes = maps.is_empty();
+    for map in maps.iter().filter(|map| map.input == input && map.number.is_none() && map.label.is_none()) {
+        if matches!(map.kind, None | Some(Kind::Video)) {
+            takes = !map.removes;
+        }
+    }
+    takes
+}
+
+/// A stream: the number of its input, and its own number there.
+pub type Stream = (usize, usize);
+
+/// Something that a `-map` chooses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    Stream(usize, usize),
+    /// What a filter gives that name.
+    Label(String),
+}
+
+/// The streams that go into the output, in its order, out of those of `inputs`.
+/// `None` when that is not up to `maps`: there is none, or none found anything.
+pub fn choose(maps: &[Map], inputs: &[&[Kind]]) -> Result<Option<Vec<Choice>>, Failure> {
+    let mut chosen: Option<Vec<Choice>> = None;
     for map in maps {
+        if let Some(label) = &map.label {
+            chosen.get_or_insert_default().push(Choice::Label(label.clone()));
+            continue;
+        }
+        let (input, text) = (map.input, &map.text);
+        let Some(kinds) = inputs.get(input) else {
+            let last = inputs.len() - 1;
+            return Err(Failure::usage(match last {
+                0 => format!("`-map {text}` is for input {input}, and there is only input 0"),
+                _ => format!("`-map {text}` is for input {input}, and the last is input {last}"),
+            }));
+        };
         let of_kind = (0..kinds.len()).filter(|&n| map.kind.is_none_or(|kind| kinds[n] == kind));
-        let found: Vec<usize> = match map.number {
+        let of_kind = of_kind.map(|n| Choice::Stream(input, n));
+        let found: Vec<Choice> = match map.number {
             Some(number) => of_kind.skip(number).take(1).collect(),
             None => of_kind.collect(),
         };
-        let text = &map.text;
         if map.removes {
             let Some(chosen) = &mut chosen else {
                 return Err(Failure::usage(format!(
@@ -103,7 +174,7 @@ pub fn choose(maps: &[Map], kinds: &[Kind]) -> Result<Option<Vec<usize>>, Failur
             }
             let count = |kind| kinds.iter().filter(|&&k| k == kind).count();
             return Err(Failure::usage(format!(
-                "`-map {text}` finds nothing: the input has {} video, {} audio and {} other \
+                "`-map {text}` finds nothing: input {input} has {} video, {} audio and {} other \
                  streams. A `?` behind it lets that pass",
                 count(Kind::Video),
                 count(Kind::Audio),
@@ -111,9 +182,9 @@ pub fn choose(maps: &[Map], kinds: &[Kind]) -> Result<Option<Vec<usize>>, Failur
             )));
         }
         let chosen = chosen.get_or_insert_default();
-        if let Some(twice) = found.iter().find(|n| chosen.contains(n)) {
+        if let Some(Choice::Stream(_, twice)) = found.iter().find(|n| chosen.contains(n)) {
             return Err(Failure::unsupported(format!(
-                "`-map {text}` chooses stream 0:{twice} again; each goes into the output once"
+                "`-map {text}` chooses stream {input}:{twice} again; each goes into the output once"
             )));
         }
         chosen.extend(found);
@@ -133,9 +204,27 @@ mod tests {
     const KINDS: [Kind; 6] =
         [Kind::Video, Kind::Audio, Kind::Video, Kind::Audio, Kind::Audio, Kind::Other];
 
+    fn numbers(chosen: Option<Vec<Choice>>) -> Option<Vec<Stream>> {
+        let stream = |choice| match choice {
+            Choice::Stream(input, number) => (input, number),
+            Choice::Label(label) => panic!("{label} is no stream"),
+        };
+        Some(chosen?.into_iter().map(stream).collect())
+    }
+
     fn chosen(maps: &[&str]) -> Result<Option<Vec<usize>>, String> {
         let maps: Result<Vec<Map>, String> = maps.iter().map(|text| Map::new(text)).collect();
-        choose(&maps?, &KINDS).map_err(|failure| failure.message)
+        let chosen = choose(&maps?, &[&KINDS]).map_err(|failure| failure.message)?;
+        Ok(numbers(chosen).map(|streams| streams.into_iter().map(|(_, n)| n).collect()))
+    }
+
+    #[test]
+    fn streams_of_the_first_input_need_no_number() {
+        assert_eq!(Map::new("a").unwrap().kind, Some(Kind::Audio));
+        let map = Map::new("v:1?").unwrap();
+        assert_eq!((map.input, map.kind, map.number), (0, Some(Kind::Video), Some(1)));
+        assert!(map.is_optional);
+        assert!(Map::new("x").is_err() && Map::new("").is_err());
     }
 
     #[test]
@@ -162,6 +251,31 @@ mod tests {
     }
 
     #[test]
+    fn outputs_of_filters_go_by_their_names() {
+        let maps = ["[v]", "0:a:0", "[a b]"].map(|text| Map::new(text).unwrap());
+        let label = |name: &str| Choice::Label(name.into());
+        let chosen = choose(&maps, &[&KINDS]).map_err(|failure| failure.message);
+        assert_eq!(chosen, Ok(Some(vec![label("v"), Choice::Stream(0, 1), label("a b")])));
+        assert!(Map::of_stream("[v]").is_none() && Map::of_stream("-0:v").is_none());
+        assert!(takes_covers(&[Map::new("0").unwrap()], 0) && !takes_covers(&maps, 0));
+    }
+
+    #[test]
+    fn streams_are_chosen_from_several_inputs() {
+        let chosen = |maps: &[&str]| {
+            let maps: Vec<Map> = maps.iter().map(|text| Map::new(text).unwrap()).collect();
+            choose(&maps, &[&KINDS, &[Kind::Audio], &[Kind::Other, Kind::Video]])
+                .map(numbers)
+                .map_err(|failure| failure.message)
+        };
+        assert_eq!(chosen(&["2:v", "0:a:1", "1"]), Ok(Some(vec![(2, 1), (0, 3), (1, 0)])));
+        assert_eq!(chosen(&["0:v", "1", "-1:a", "1:v?"]), Ok(Some(vec![(0, 0), (0, 2)])));
+        assert!(chosen(&["1:v"]).unwrap_err().contains("input 1 has 0 video, 1 audio"));
+        assert!(chosen(&["3:v?"]).unwrap_err().contains("the last is input 2"));
+        assert!(chosen(&["1:a", "1:0"]).unwrap_err().contains("stream 1:0 again"));
+    }
+
+    #[test]
     fn what_cannot_be_chosen_is_refused() {
         for (maps, reason) in [
             (&["0:v:2"][..], "2 video, 3 audio and 1 other"),
@@ -171,14 +285,13 @@ mod tests {
             (&["0:a", "-0:a"], "leave nothing"),
             (&["1:0"], "only input 0"),
             (&[""], "`` is not like"),
-            (&["a"], "`a` is not like"),
             (&["0:x"], "`0:x` is not like"),
             (&["0:a:-1"], "is not like"),
             (&["0:a:+1"], "is not like"),
             (&["0:a:1:2"], "is not like"),
             (&["0:1:2"], "is not like"),
             (&["0:"], "is not like"),
-            (&["[out]"], "is not like"),
+            (&["[out"], "is not like"),
             (&["99999999999999999999"], "is not like"),
         ] {
             let error = chosen(maps).unwrap_err();

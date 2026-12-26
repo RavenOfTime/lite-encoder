@@ -11,7 +11,7 @@ use crate::{Error, Result};
 pub const MAX_SIDE: u32 = 16384;
 
 /// How a picture's samples are stored. Names and layouts are ffmpeg's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PixelFormat {
     /// Three planes, chroma halved both ways.
     Yuv420p,
@@ -24,6 +24,7 @@ pub enum PixelFormat {
     /// A Y plane only.
     Gray,
     Rgb24,
+    Bgr24,
     Rgba,
     Bgra,
     /// As `Yuv420p` with 10-bit samples, each two bytes, low byte first.
@@ -52,13 +53,14 @@ pub(crate) struct Place {
 }
 
 impl PixelFormat {
-    pub const ALL: [PixelFormat; 9] = [
+    pub const ALL: [PixelFormat; 10] = [
         PixelFormat::Yuv420p,
         PixelFormat::Yuv422p,
         PixelFormat::Yuv444p,
         PixelFormat::Nv12,
         PixelFormat::Gray,
         PixelFormat::Rgb24,
+        PixelFormat::Bgr24,
         PixelFormat::Rgba,
         PixelFormat::Bgra,
         PixelFormat::Yuv420p10,
@@ -73,6 +75,7 @@ impl PixelFormat {
             PixelFormat::Nv12 => "nv12",
             PixelFormat::Gray => "gray",
             PixelFormat::Rgb24 => "rgb24",
+            PixelFormat::Bgr24 => "bgr24",
             PixelFormat::Rgba => "rgba",
             PixelFormat::Bgra => "bgra",
             PixelFormat::Yuv420p10 => "yuv420p10le",
@@ -100,7 +103,11 @@ impl PixelFormat {
             | PixelFormat::Yuv444p
             | PixelFormat::Yuv420p10 => 3,
             PixelFormat::Nv12 => 2,
-            PixelFormat::Gray | PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => 1,
+            PixelFormat::Gray
+            | PixelFormat::Rgb24
+            | PixelFormat::Bgr24
+            | PixelFormat::Rgba
+            | PixelFormat::Bgra => 1,
         }
     }
 
@@ -112,7 +119,9 @@ impl PixelFormat {
             | PixelFormat::Nv12
             | PixelFormat::Yuv420p10 => Family::Yuv,
             PixelFormat::Gray => Family::Gray,
-            PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => Family::Rgb,
+            PixelFormat::Rgb24 | PixelFormat::Bgr24 | PixelFormat::Rgba | PixelFormat::Bgra => {
+                Family::Rgb
+            }
         }
     }
 
@@ -144,6 +153,7 @@ impl PixelFormat {
             PixelFormat::Nv12 if channel == 0 => (0, 0, 1),
             PixelFormat::Nv12 => (1, channel - 1, 2),
             PixelFormat::Rgb24 => (0, channel, 3),
+            PixelFormat::Bgr24 => (0, 2 - channel, 3),
             PixelFormat::Rgba => (0, channel, 4),
             PixelFormat::Bgra => (0, [2, 1, 0, 3][channel], 4),
         };
@@ -165,7 +175,7 @@ impl PixelFormat {
             (PixelFormat::Nv12, 1..) => (2 * half_width, half_height),
             (PixelFormat::Yuv420p10, 0) => (2 * width, height),
             (PixelFormat::Yuv420p10, 1..) => (2 * half_width, half_height),
-            (PixelFormat::Rgb24, _) => (3 * width, height),
+            (PixelFormat::Rgb24 | PixelFormat::Bgr24, _) => (3 * width, height),
             (PixelFormat::Rgba | PixelFormat::Bgra, _) => (4 * width, height),
             (PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Nv12, 0)
             | (PixelFormat::Yuv444p | PixelFormat::Gray, _) => (width, height),

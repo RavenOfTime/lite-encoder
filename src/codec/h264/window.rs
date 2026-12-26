@@ -35,19 +35,20 @@
 //!   always wait, whatever the slices say.
 //! - **Holes.** Macroblocks no slice claimed are painted grey when their row
 //!   is finished, and a row is finished even if nothing was decoded in it.
+//!
+//! # Interlaced video
+//!
+//! A frame of macroblock pairs is decoded and filtered two rows at a time, and
+//! what is said above about rows goes for the rows of pairs. Its field
+//! macroblocks have every other line, so they reach twice as far up: intra
+//! prediction reads the last two lines above, and filtering loads eight and
+//! changes six. For simplicity that is what all interlaced pictures get.
 
 use std::time::Duration;
 
 use super::neighbour::Neighbourhood;
 use super::picture::{ColocatedMb, Cropping, PictureWriter, MB_LINES};
 use crate::media::Frame;
-
-/// Lines kept above the first row: as many as the filter loads across a
-/// macroblock edge. (For chroma it loads more than it needs.)
-const ABOVE: usize = 4;
-
-/// The last lines of a row that filtering the next row can still change.
-const UNSETTLED: [usize; 3] = [3, 1, 1];
 
 /// Macroblock rows of a picture in the making, in 4:2:0 planar 8-bit.
 #[derive(Debug, Clone)]
@@ -61,10 +62,12 @@ pub struct Window<const INTERLACED: bool = false> {
     first_row: usize,
     /// How many rows are held.
     rows: usize,
-    /// The filtered version of the line above the first row, while the
-    /// unfiltered one is in its place.
+    /// How many rows are decoded before moving on: 2 for macroblock pairs.
+    step: usize,
+    /// The filtered version of the lines above the first row that intra
+    /// prediction reads, while the unfiltered ones are in their place.
     filtered: [Vec<u8>; 3],
-    /// The unfiltered last line of the first row, while that row is filtered.
+    /// The unfiltered last lines of the first row, while that row is filtered.
     unfiltered: [Vec<u8>; 3],
 }
 
@@ -79,8 +82,27 @@ impl Window {
 }
 
 impl<const INTERLACED: bool> Window<INTERLACED> {
+    /// Lines kept above the first row: as many as the filter loads across a
+    /// macroblock edge. (For chroma it loads more than it needs.)
+    const ABOVE: usize = if INTERLACED { 8 } else { 4 };
+
+    /// How many of those intra prediction reads.
+    const PREDICTED_FROM: usize = if INTERLACED { 2 } else { 1 };
+
+    /// The last lines of a row that filtering the next row can still change.
+    const UNSETTLED: [usize; 3] = if INTERLACED { [6, 2, 2] } else { [3, 1, 1] };
+
     /// A window on the first macroblock row.
     pub fn sliding(width_mbs: usize, height_mbs: usize) -> Self {
+        Self::with_step(width_mbs, height_mbs, 1)
+    }
+
+    /// The same for a frame of macroblock pairs, on the first row of those.
+    pub fn sliding_in_pairs(width_mbs: usize, height_mbs: usize) -> Self {
+        Self::with_step(width_mbs, height_mbs, 2)
+    }
+
+    fn with_step(width_mbs: usize, height_mbs: usize, step: usize) -> Self {
         let strides = MB_LINES.map(|lines| width_mbs * lines);
         let planes = |lines: [usize; 3]| {
             std::array::from_fn(|plane| vec![128; lines[plane] * strides[plane]])
@@ -88,13 +110,21 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
         Self {
             width_mbs,
             height_mbs,
-            planes: planes(std::array::from_fn(|plane| ABOVE + MB_LINES[plane])),
+            planes: planes(MB_LINES.map(|lines| Self::ABOVE + step * lines)),
             strides,
             first_row: 0,
-            rows: 1.min(height_mbs),
-            filtered: planes([1; 3]),
-            unfiltered: planes([1; 3]),
+            rows: step.min(height_mbs),
+            step,
+            filtered: planes([Self::PREDICTED_FROM; 3]),
+            unfiltered: planes([Self::PREDICTED_FROM; 3]),
         }
+    }
+
+    /// How many rows [`Self::slide`] moves on by. Constant for progressive
+    /// video.
+    #[inline(always)]
+    pub fn step(&self) -> usize {
+        if INTERLACED { self.step } else { 1 }
     }
 
     /// Goes back to the first row, for a new picture. Whatever samples the
@@ -102,7 +132,7 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     /// anything reads it.
     pub fn begin_picture(&mut self) {
         self.first_row = 0;
-        self.rows = 1.min(self.height_mbs);
+        self.rows = self.step().min(self.height_mbs);
     }
 
     pub fn first_row(&self) -> usize {
@@ -118,7 +148,7 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     pub fn grow(&mut self) {
         self.rows = self.height_mbs - self.first_row;
         for (plane, samples) in self.planes.iter_mut().enumerate() {
-            let lines = ABOVE + self.rows * MB_LINES[plane];
+            let lines = Self::ABOVE + self.rows * MB_LINES[plane];
             if samples.len() < lines * self.strides[plane] {
                 samples.resize(lines * self.strides[plane], 128);
             }
@@ -128,7 +158,7 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     /// The line of the window that holds line `y` of the picture.
     #[inline(always)]
     pub fn line(&self, plane: usize, y: usize) -> usize {
-        y + ABOVE - self.first_row * MB_LINES[plane]
+        y + Self::ABOVE - self.first_row * MB_LINES[plane]
     }
 
     /// The index of sample `(x, y)` of the picture in its plane.
@@ -137,37 +167,43 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
         self.line(plane, y) * self.strides[plane] + x
     }
 
-    /// Keeps the unfiltered last line of the first row, which the next row
+    /// Keeps the unfiltered last lines of the first row, which the next row
     /// predicts from. Call before that row is filtered.
     pub fn keep_unfiltered(&mut self) {
         for (plane, size) in MB_LINES.into_iter().enumerate() {
-            let at = self.at(plane, 0, (self.first_row + 1) * size - 1);
-            self.unfiltered[plane].copy_from_slice(&self.planes[plane][at..][..self.strides[plane]]);
+            let end = (self.first_row + self.step()) * size;
+            let at = self.at(plane, 0, end - Self::PREDICTED_FROM);
+            let kept = &mut self.unfiltered[plane];
+            let len = kept.len();
+            kept.copy_from_slice(&self.planes[plane][at..][..len]);
         }
     }
 
-    /// Puts the filtered line above the first row in place. Call before that
+    /// Puts the filtered lines above the first row in place. Call before that
     /// row is filtered.
     pub fn restore_filtered(&mut self) {
-        for plane in 0..3 {
-            let at = (ABOVE - 1) * self.strides[plane];
-            self.planes[plane][at..][..self.strides[plane]].copy_from_slice(&self.filtered[plane]);
+        for (plane, filtered) in self.filtered.iter().enumerate() {
+            let at = (Self::ABOVE - Self::PREDICTED_FROM) * self.strides[plane];
+            self.planes[plane][at..][..filtered.len()].copy_from_slice(filtered);
         }
     }
 
     /// Moves on by one row, after the first one was filtered and handed on.
     /// Its last lines move above the new first row, the unfiltered version of
-    /// the very last one in its place.
+    /// the very last ones in their place.
     pub fn slide(&mut self) {
+        let step = self.step();
         for (plane, samples) in self.planes.iter_mut().enumerate() {
             let stride = self.strides[plane];
-            let lines = MB_LINES[plane] * stride..(MB_LINES[plane] + ABOVE) * stride;
-            samples.copy_within(lines, 0);
-            let last = &mut samples[(ABOVE - 1) * stride..][..stride];
-            self.filtered[plane].copy_from_slice(last);
-            last.copy_from_slice(&self.unfiltered[plane]);
+            let first = step * MB_LINES[plane];
+            samples.copy_within(first * stride..(first + Self::ABOVE) * stride, 0);
+            let (filtered, unfiltered) = (&mut self.filtered[plane], &self.unfiltered[plane]);
+            let last = &mut samples[(Self::ABOVE - Self::PREDICTED_FROM) * stride..];
+            let last = &mut last[..filtered.len()];
+            filtered.copy_from_slice(last);
+            last.copy_from_slice(unfiltered);
         }
-        self.first_row += 1;
+        self.first_row += step;
     }
 
     /// Paints mid-grey into every macroblock of `row` that no slice claimed,
@@ -220,32 +256,38 @@ impl Finished {
 
     /// Hands on what is final once `row` is filtered: the last lines of the
     /// row above it, and all but the last lines of `row` itself. `motion` is
-    /// that of `row`.
+    /// that of `row`. `field_pairs` says for the pairs that start in it whether
+    /// they are field macroblocks, if there are any pairs.
     pub fn take_row<const INTERLACED: bool>(
         &mut self,
         window: &Window<INTERLACED>,
         row: usize,
         motion: impl Iterator<Item = ColocatedMb>,
+        field_pairs: impl Iterator<Item = bool>,
     ) {
+        let unsettled = Window::<INTERLACED>::UNSETTLED;
         if row > 0 {
             self.lines(window, |plane| {
                 let end = row * MB_LINES[plane];
-                end - UNSETTLED[plane]..end
+                end - unsettled[plane]..end
             });
             self.end_row();
         }
         if let Some(reference) = &mut self.reference {
             reference.motion(motion);
+            if INTERLACED {
+                reference.field_pairs(field_pairs);
+            }
         }
         self.lines(window, |plane| {
             let start = row * MB_LINES[plane];
-            start..start + MB_LINES[plane] - UNSETTLED[plane]
+            start..start + MB_LINES[plane] - unsettled[plane]
         });
         // Nothing comes below the last row to change it any more.
         if row + 1 == self.height_mbs {
             self.lines(window, |plane| {
                 let end = (row + 1) * MB_LINES[plane];
-                end - UNSETTLED[plane]..end
+                end - unsettled[plane]..end
             });
             self.end_row();
         }
@@ -307,13 +349,20 @@ impl FrameWriter {
     /// Takes the whole coded lines `samples` of a plane, the first of which is
     /// line `first` of the picture.
     fn lines(&mut self, plane: usize, first: usize, samples: &[u8]) {
-        let (left, width) = (self.left[plane], self.width[plane]);
-        let shown = self.top[plane]..self.top[plane] + self.height[plane];
+        let (left, width, coded) = (self.left[plane], self.width[plane], self.coded_width[plane]);
+        let (top, end) = (self.top[plane], first + samples.len() / coded);
+        let shown = first.max(top)..end.min(top + self.height[plane]);
+        if shown.is_empty() {
+            return;
+        }
+        let shown = &samples[(shown.start - first) * coded..(shown.end - first) * coded];
         let out = &mut self.planes[plane];
-        for (y, line) in (first..).zip(samples.chunks_exact(self.coded_width[plane])) {
-            if shown.contains(&y) {
-                out.extend_from_slice(&line[left..left + width]);
-            }
+        if width == coded {
+            out.extend_from_slice(shown);
+            return;
+        }
+        for line in shown.chunks_exact(coded) {
+            out.extend_from_slice(&line[left..left + width]);
         }
     }
 
@@ -332,12 +381,7 @@ impl FrameWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::h264::inter::Lines;
-    use crate::codec::h264::picture::Picture;
-
-    /// How many lines the pretend filter below changes above and below an
-    /// edge: as many as the real one can.
-    const REACH: [usize; 3] = UNSETTLED;
+    use crate::codec::h264::picture::{Picture, RefPicture, Structure};
 
     fn raw(plane: usize, x: usize, y: usize) -> u8 {
         (y * 7 + x * 3 + plane * 40) as u8 | 1
@@ -345,7 +389,7 @@ mod tests {
 
     /// Stands in for reconstruction: every sample of the row gets its raw
     /// value.
-    fn reconstruct(window: &mut Window, row: usize) {
+    fn reconstruct<const INTERLACED: bool>(window: &mut Window<INTERLACED>, row: usize) {
         for (plane, size) in MB_LINES.into_iter().enumerate() {
             for y in row * size..(row + 1) * size {
                 for x in 0..window.strides[plane] {
@@ -358,14 +402,16 @@ mod tests {
 
     /// Stands in for the filter, order included: every line it may touch is
     /// doubled and then gets the number of the row that is being filtered.
+    /// `row` is the first of a row of macroblock pairs.
     fn touch(sample: u8, row: usize) -> u8 {
         sample.wrapping_mul(2).wrapping_add(row as u8)
     }
 
-    fn filter(window: &mut Window, row: usize) {
+    fn filter<const INTERLACED: bool>(window: &mut Window<INTERLACED>, row: usize) {
         for (plane, size) in MB_LINES.into_iter().enumerate() {
-            let top = if row == 0 { 0 } else { row * size - REACH[plane] };
-            for y in top..(row + 1) * size {
+            let reach = Window::<INTERLACED>::UNSETTLED[plane];
+            let top = if row == 0 { 0 } else { row * size - reach };
+            for y in top..(row + window.step()) * size {
                 for x in 0..window.strides[plane] {
                     let at = window.at(plane, x, y);
                     window.planes[plane][at] = touch(window.planes[plane][at], row);
@@ -375,12 +421,19 @@ mod tests {
     }
 
     /// What reconstructing the whole picture and then filtering it gives.
-    fn expected(height_mbs: usize, plane: usize, x: usize, y: usize) -> u8 {
-        let size = MB_LINES[plane];
-        let row = y / size;
+    fn expected<const INTERLACED: bool>(
+        window: &Window<INTERLACED>,
+        plane: usize,
+        x: usize,
+        y: usize,
+    ) -> u8 {
+        let (size, step) = (MB_LINES[plane], window.step());
+        let row = y / size / step * step;
+        let next = row + step;
         let own = touch(raw(plane, x, y), row);
-        if row + 1 < height_mbs && y >= (row + 1) * size - REACH[plane] {
-            touch(own, row + 1)
+        let reach = Window::<INTERLACED>::UNSETTLED[plane];
+        if next < window.height_mbs && y >= next * size - reach {
+            touch(own, next)
         } else {
             own
         }
@@ -393,23 +446,27 @@ mod tests {
         })
     }
 
-    fn check(picture: &Picture, height_mbs: usize) {
-        for plane in 0..3 {
-            let lines = match plane {
-                0 => picture.luma(),
-                _ => picture.chroma(plane - 1),
-            };
-            let per_piece = 1 << lines.piece_shift();
-            for y in 0..lines.height() {
-                for x in 0..lines.width() {
-                    let sample = lines.piece(y / per_piece)[y % per_piece * lines.stride() + x];
-                    assert_eq!(sample, expected(height_mbs, plane, x, y), "{plane}: {x}, {y}");
+    /// Which macroblock pairs are said to be field macroblocks.
+    fn field_pairs(row: usize, step: usize) -> impl Iterator<Item = bool> {
+        let row_of_pairs = step == 2 && row.is_multiple_of(2);
+        (0..2).filter(move |_| row_of_pairs).map(move |x| (row / 2 + x) % 2 == 1)
+    }
+
+    fn check<const INTERLACED: bool>(picture: &Picture, window: &Window<INTERLACED>) {
+        let frame = RefPicture { picture, part: Structure::Frame };
+        for (plane, size) in MB_LINES.into_iter().enumerate() {
+            for y in 0..window.height_mbs * size {
+                for x in 0..window.strides[plane] {
+                    let sample = frame.sample(plane, x, y);
+                    assert_eq!(sample, expected(window, plane, x, y), "{plane}: {x}, {y}");
                 }
             }
         }
-        for y in 0..height_mbs {
+        for y in 0..window.height_mbs {
             for x in 0..2 {
                 assert_eq!(picture.motion(x, y).ref_id, [(y * 2 + x) as u32; 4]);
+                let is_field = window.step() == 2 && (y / 2 + x) % 2 == 1;
+                assert_eq!(picture.is_field_pair(x, y / 2), is_field, "{x}, {y}");
             }
         }
     }
@@ -419,39 +476,50 @@ mod tests {
     /// given away once the one below it is filtered.
     #[test]
     fn a_sliding_window_gives_the_same_picture_as_a_whole_one() {
-        const HEIGHT: usize = 5;
+        slides_like_a_whole_one::<false, 5>(Window::sliding(2, 5));
+        slides_like_a_whole_one::<true, 5>(Window::sliding(2, 5));
+        slides_like_a_whole_one::<true, 6>(Window::sliding_in_pairs(2, 6));
+    }
+
+    fn slides_like_a_whole_one<const INTERLACED: bool, const HEIGHT: usize>(
+        mut window: Window<INTERLACED>,
+    ) {
+        let step = window.step();
         let (picture, writer) = Picture::new(2, HEIGHT, &Default::default());
         let mut finished = Finished::new(2, HEIGHT, Cropping::default(), Some(writer));
-        let mut window = Window::sliding(2, HEIGHT);
         // What an earlier picture left behind must not matter.
         window.planes.iter_mut().for_each(|plane| plane.fill(99));
         window.begin_picture();
-        for row in 0..HEIGHT {
-            assert!(window.holds(row) && !window.holds(row + 1));
-            reconstruct(&mut window, row);
-            if row > 0 {
+        for first in (0..HEIGHT).step_by(step) {
+            let next = first + step;
+            assert!(window.holds(first) && window.holds(next - 1) && !window.holds(next));
+            (first..next).for_each(|row| reconstruct(&mut window, row));
+            // The macroblocks of a field have the last line but one above them.
+            for up in 1..=if first == 0 { 0 } else { step } {
                 for (plane, size) in MB_LINES.into_iter().enumerate() {
-                    let above = window.at(plane, 3, row * size - 1);
-                    let want = raw(plane, 3, row * size - 1);
-                    assert_eq!(window.planes[plane][above], want, "row {row}, plane {plane}");
+                    let above = window.at(plane, 3, first * size - up);
+                    let want = raw(plane, 3, first * size - up);
+                    assert_eq!(window.planes[plane][above], want, "row {first}, plane {plane}");
                 }
             }
             window.keep_unfiltered();
             window.restore_filtered();
-            filter(&mut window, row);
-            finished.take_row(&window, row, motion(row));
-            let there = if row + 1 == HEIGHT { HEIGHT } else { row };
-            assert_eq!(picture.rows_there(), there, "after row {row}");
-            if row + 1 < HEIGHT {
+            filter(&mut window, first);
+            for row in first..next {
+                finished.take_row(&window, row, motion(row), field_pairs(row, step));
+            }
+            let there = if next == HEIGHT { HEIGHT } else { next - 1 };
+            assert_eq!(picture.rows_there(), there, "after row {first}");
+            if next < HEIGHT {
                 window.slide();
             }
         }
-        check(&picture, HEIGHT);
+        check(&picture, &window);
         let frame = finished.into_frame(Duration::ZERO, 0);
         for plane in 0..3 {
             for (at, &sample) in frame.planes[plane].iter().enumerate() {
                 let (x, y) = (at % frame.strides[plane], at / frame.strides[plane]);
-                assert_eq!(sample, expected(HEIGHT, plane, x, y));
+                assert_eq!(sample, expected(&window, plane, x, y));
             }
         }
     }
@@ -463,13 +531,13 @@ mod tests {
         const HEIGHT: usize = 6;
         let (picture, writer) = Picture::new(2, HEIGHT, &Default::default());
         let mut finished = Finished::new(2, HEIGHT, Cropping::default(), Some(writer));
-        let mut window = Window::sliding(2, HEIGHT);
+        let mut window = Window::<false>::sliding(2, HEIGHT);
         for row in 0..2 {
             reconstruct(&mut window, row);
             window.keep_unfiltered();
             window.restore_filtered();
             filter(&mut window, row);
-            finished.take_row(&window, row, motion(row));
+            finished.take_row(&window, row, motion(row), field_pairs(row, 1));
             window.slide();
         }
         window.grow();
@@ -480,9 +548,9 @@ mod tests {
         window.restore_filtered();
         for row in 2..HEIGHT {
             filter(&mut window, row);
-            finished.take_row(&window, row, motion(row));
+            finished.take_row(&window, row, motion(row), field_pairs(row, 1));
         }
-        check(&picture, HEIGHT);
+        check(&picture, &window);
         // The next picture starts small again.
         window.begin_picture();
         assert!(window.holds(0) && !window.holds(1));
@@ -521,7 +589,7 @@ mod tests {
         let crop = Cropping::from_sps_offsets(2, 0, 3, 0, false);
         let mut finished = Finished::new(2, 2, crop, None);
         for row in 0..2 {
-            finished.take_row(&window, row, motion(row));
+            finished.take_row(&window, row, motion(row), field_pairs(row, 1));
         }
         let frame = finished.into_frame(Duration::from_millis(40), 3);
         assert_eq!((frame.width, frame.height), (28, 26));
@@ -533,5 +601,30 @@ mod tests {
         assert_eq!((frame.planes[2][0], frame.planes[2][1]), (200, 50));
         assert_eq!(frame.pts, Duration::from_millis(40));
         assert_eq!(frame.concealed_macroblocks, 3);
+    }
+
+    /// Lines cut off at the top and the bottom, more than a row of macroblocks
+    /// of them, with whole lines and with narrower ones.
+    #[test]
+    fn cropping_keeps_the_right_lines() {
+        let mut window = Window::whole(1, 3);
+        for row in 0..3 {
+            reconstruct(&mut window, row);
+        }
+        for left in [0, 1] {
+            let crop = Cropping::from_sps_offsets(left, 0, 9, 1, false);
+            let mut finished = Finished::new(1, 3, crop, None);
+            for row in 0..3 {
+                finished.take_row(&window, row, motion(row), field_pairs(row, 1));
+            }
+            let frame = finished.into_frame(Duration::ZERO, 0);
+            for (plane, scale) in [2, 1, 1].into_iter().enumerate() {
+                let columns = left as usize * scale..8 * scale;
+                let expected: Vec<u8> = (9 * scale..23 * scale)
+                    .flat_map(|y| columns.clone().map(move |x| raw(plane, x, y)))
+                    .collect();
+                assert!(frame.planes[plane] == expected, "left {left} plane {plane}");
+            }
+        }
     }
 }

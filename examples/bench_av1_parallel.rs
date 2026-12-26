@@ -43,6 +43,7 @@ fn shipping_settings() -> Av1Settings {
         low_latency: true,
         threads: 0,
         colour: lite_encoder::media::Colour::default(),
+        quantizer: Av1Settings::default().quantizer,
     }
 }
 

@@ -79,7 +79,8 @@ pub struct MbInfo {
     pub mv: [[[i16; 2]; 16]; 2],
     /// Coded motion vector difference per list and 4x4 luma block. Kept
     /// separately from `mv` because CABAC's context for the next `mvd` is the
-    /// magnitude of the neighbouring *differences*, not of the vectors.
+    /// magnitude of the neighbouring *differences*, not of the vectors. Zero
+    /// wherever none is coded: that is what those contexts count on.
     pub mvd: [[[i16; 2]; 16]; 2],
     /// Reference index per list and 8x8 partition. [`NO_REF`] on intra
     /// macroblocks and for any list a block does not use.
@@ -198,6 +199,12 @@ impl MbInfo {
     /// The largest pieces that surely share vectors and reference indices, and
     /// with those the reference pictures.
     pub fn motion_pieces(&self) -> MotionPieces {
+        if let MbType::PSkip
+        | MbType::Inter(Partitioning::P16x16)
+        | MbType::InterB { shape: Partitioning::P16x16, .. } = self.mb_type
+        {
+            return MotionPieces::Whole;
+        }
         // The differences are gathered rather than looked at one by one: that
         // takes a few vector instructions, and the answer is rarely known early.
         let (mut within, mut between) = (0, 0);
@@ -267,11 +274,7 @@ impl MbInfo {
         height: usize,
         mv: [i16; 2],
     ) {
-        for by in (y..y + height).step_by(4) {
-            for bx in (x..x + width).step_by(4) {
-                self.mv[list][super::neighbour::luma_4x4_index(bx, by) as usize] = mv;
-            }
-        }
+        fill_blocks(&mut self.mv[list], (x, y), (width, height), mv);
     }
 
     /// As [`Self::fill_motion`], for the coded difference.
@@ -284,11 +287,7 @@ impl MbInfo {
         height: usize,
         mvd: [i16; 2],
     ) {
-        for by in (y..y + height).step_by(4) {
-            for bx in (x..x + width).step_by(4) {
-                self.mvd[list][super::neighbour::luma_4x4_index(bx, by) as usize] = mvd;
-            }
-        }
+        fill_blocks(&mut self.mvd[list], (x, y), (width, height), mvd);
     }
 
     /// Sets the reference index across the 8x8 partitions a rectangle covers
@@ -310,6 +309,35 @@ impl MbInfo {
     }
 }
 
+/// Sets the 4x4 blocks of a rectangle of the macroblock to `value`.
+///
+/// The four blocks of a quarter are next to each other, so a rectangle of whole
+/// quarters is set a quarter at a time. Most rectangles are.
+#[inline]
+fn fill_blocks(
+    blocks: &mut [[i16; 2]; 16],
+    (x, y): (usize, usize),
+    (width, height): (usize, usize),
+    value: [i16; 2],
+) {
+    if (width, height) == (16, 16) {
+        *blocks = [value; 16];
+    } else if width >= 8 && height >= 8 {
+        let quarters = blocks.as_chunks_mut::<4>().0;
+        for by in (y..y + height).step_by(8) {
+            for bx in (x..x + width).step_by(8) {
+                quarters[usize::from(super::neighbour::luma_8x8_index(bx, by))] = [value; 4];
+            }
+        }
+    } else {
+        for by in (y..y + height).step_by(4) {
+            for bx in (x..x + width).step_by(4) {
+                blocks[usize::from(super::neighbour::luma_4x4_index(bx, by))] = value;
+            }
+        }
+    }
+}
+
 /// Decoded state for the macroblocks of the picture, alongside the
 /// availability map that says which of it may be read.
 ///
@@ -319,6 +347,9 @@ impl MbInfo {
 /// being decoded and the one above it. [`Self::slide`] moves on to the next
 /// row, and [`Self::grow`] makes room for the rest of the picture when a later
 /// slice can still write to the current one.
+///
+/// A frame of macroblock pairs is decoded two rows at a time, and then all of
+/// this goes for rows of pairs.
 ///
 /// The two are one type because they are never useful apart: a neighbour's
 /// state is meaningless without knowing whether the neighbour is available,
@@ -351,13 +382,31 @@ impl PictureState {
 impl<const INTERLACED: bool> PictureState<INTERLACED> {
     /// State that keeps the first row, and one row above it.
     pub fn sliding(width_mbs: usize, height_mbs: usize) -> Self {
-        Self {
-            neighbours: Neighbourhood::with_size(width_mbs, height_mbs),
-            mbs: vec![MbInfo::skipped(); 2 * width_mbs],
+        Self::around(Neighbourhood::with_size(width_mbs, height_mbs))
+    }
+
+    /// The same for a frame of macroblock pairs.
+    pub fn sliding_in_pairs(width_mbs: usize, height_mbs: usize) -> Self {
+        Self::around(Neighbourhood::with_pairs(width_mbs, height_mbs))
+    }
+
+    fn around(neighbours: Neighbourhood<INTERLACED>) -> Self {
+        let mut state = Self {
+            neighbours,
+            mbs: Vec::new(),
             swapped: false,
             first: 0,
             counts: None,
-        }
+        };
+        state.mbs = vec![MbInfo::skipped(); 2 * state.row_len()];
+        state
+    }
+
+    /// How many macroblocks are decoded before moving on.
+    #[inline(always)]
+    fn row_len(&self) -> usize {
+        let width = self.neighbours.width_mbs();
+        if self.neighbours.in_pairs() { 2 * width } else { width }
     }
 
     /// Starts a new picture at its first row, discarding all macroblock
@@ -378,15 +427,16 @@ impl<const INTERLACED: bool> PictureState<INTERLACED> {
     /// leaves no row to move on to.
     pub fn slide(&mut self) {
         self.swapped = !self.swapped;
-        self.first += self.neighbours.width_mbs();
+        self.first += self.row_len();
     }
 
     /// Makes room for every row from the first one kept to the last one of
     /// the picture.
     pub fn grow(&mut self) {
         if std::mem::take(&mut self.swapped) {
-            let (first, above) = self.mbs.split_at_mut(self.neighbours.width_mbs());
-            first.swap_with_slice(&mut above[..first.len()]);
+            let row = self.row_len();
+            let (first, above) = self.mbs.split_at_mut(row);
+            first.swap_with_slice(&mut above[..row]);
         }
         let needed = self.slot(self.neighbours.len());
         if self.mbs.len() < needed {
@@ -397,12 +447,12 @@ impl<const INTERLACED: bool> PictureState<INTERLACED> {
     /// Where the macroblock at `addr` is kept.
     #[inline(always)]
     fn slot(&self, addr: MbAddr) -> usize {
-        let width = self.neighbours.width_mbs();
-        let slot = addr + width - self.first;
+        let row = self.row_len();
+        let slot = addr + row - self.first;
         match self.swapped {
             false => slot,
-            true if slot < width => slot + width,
-            true => slot - width,
+            true if slot < row => slot + row,
+            true => slot - row,
         }
     }
 
@@ -495,7 +545,16 @@ impl<const INTERLACED: bool> PictureState<INTERLACED> {
             return super::inter::Neighbour::INTRA;
         }
         let [x, y] = info.mv[list][block.blk as usize].map(i32::from);
-        super::inter::Neighbour::moving((x, y), info.ref_idx_of_block(list, block.blk))
+        let ref_idx = info.ref_idx_of_block(list, block.blk);
+        // Between frame and field macroblocks, the vector is converted to lines
+        // of the current one, and the index to its list: that of a field
+        // macroblock has both fields of every frame.
+        let ((x, y), ref_idx) = match (cur.field, info.field) {
+            (true, false) if INTERLACED => ((x, y / 2), ref_idx * 2),
+            (false, true) if INTERLACED => ((x, y * 2), ref_idx >> 1),
+            _ => ((x, y), ref_idx),
+        };
+        super::inter::Neighbour::moving((x, y), ref_idx)
     }
 
     /// The intra prediction mode of a neighbouring 4x4 block, as spec 8.3.1.1
@@ -788,5 +847,34 @@ mod tests {
         state.begin_picture();
         state.put(1, 0, inter_mb());
         assert!(state.available(0, 1).is_none());
+    }
+
+    /// 8.4.1.3.1: a vector is measured in the lines of the macroblock that
+    /// predicts from it, and an index counts fields in a field macroblock.
+    #[test]
+    fn motion_is_converted_between_frame_and_field_macroblocks() {
+        let mut state = PictureState::<true>::sliding_in_pairs(2, 2);
+        for (pair, field) in [(0, false), (1, true)] {
+            state.neighbours.begin_pair(pair, 0);
+            state.neighbours.set_field(pair, field);
+            for addr in [pair, pair + 2] {
+                let mut info = inter_mb();
+                info.field = field;
+                info.ref_idx[0] = [3; 4];
+                info.fill_motion(0, 0, 0, 16, 16, [-7, -5]);
+                state.put(addr, 0, info);
+            }
+        }
+        let motion = |of: MbAddr, field: bool| {
+            let mut cur = inter_mb();
+            cur.field = field;
+            // Asked for by the other pair.
+            state.motion(Some(BlockRef { mb: of, blk: 6 }), 1 - of, &cur, 0)
+        };
+        let moving = super::super::inter::Neighbour::moving;
+        assert_eq!(motion(0, false), moving((-7, -5), 3));
+        assert_eq!(motion(0, true), moving((-7, -2), 6), "frame lines for a field");
+        assert_eq!(motion(1, true), moving((-7, -5), 3));
+        assert_eq!(motion(1, false), moving((-7, -10), 1), "field lines for a frame");
     }
 }

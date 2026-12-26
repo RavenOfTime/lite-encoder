@@ -3,8 +3,26 @@
 //! It decodes every frame of the Main, High and Professional profiles, at 8,
 //! 10 and 12 bits, but not the tile lists of large scale tile decoding.
 //!
-//! This file is the frame level: the wrapup of a frame (7.4), the reference
-//! slots (7.20, 7.21) and the output (7.18).
+//! This file is the frame level: the reference slots (7.20, 7.21), which
+//! picture is output (7.18), and the threads.
+//!
+//! # Several pictures at once
+//!
+//! Which pictures there are, what they refer to and which ones are shown
+//! follows from the headers alone. So the caller's thread reads the headers,
+//! keeps the slots and hands each picture to the worker threads as [`job`]s
+//! that start while the ones before them still run. They wait for the parts of
+//! other pictures they need (see [`picture`]).
+//!
+//! That a picture is damaged only comes out while its symbols are parsed, and
+//! then everything after it has to go on from the slots as they were before
+//! it. So every picture remembers that state ([`State`]) until then. When one
+//! fails, the later ones are cancelled and their units are read again from
+//! there.
+//!
+//! One thread takes the same way: each job then runs at once, and no unit is
+//! read before the one before it is finished. So the number of threads can't
+//! make a difference to what comes out, only to when.
 
 pub mod bits;
 mod cdef;
@@ -12,6 +30,7 @@ mod cdf;
 mod cdf_tables;
 mod deblock;
 mod filters;
+mod finish;
 mod frame;
 mod grain;
 mod grain_tables;
@@ -21,18 +40,23 @@ mod inter_info;
 mod inter_tables;
 mod intra;
 mod intrabc;
+mod job;
 mod lanes;
 mod masks;
 mod motion_field;
 mod mvpred;
 mod palette;
+mod picture;
+mod post_filter;
 mod qm_tables;
 mod quant_tables;
+mod reconstruct;
+mod records;
 mod residual;
 mod restoration;
 mod scan;
 pub mod sequence;
-mod stream;
+pub(crate) mod stream;
 mod superres;
 mod symbol;
 mod tables;
@@ -40,20 +64,20 @@ mod tables;
 mod testing;
 mod tile;
 mod transform;
+mod turns;
 mod warp;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::media::Colour;
 use crate::Error;
-use cdf::Cdfs;
-use frame::{Frame, Plane};
-use header::{FrameHeader, FrameType, HeaderOutcome, RestorationType, NUM_REF_FRAMES};
-use inter::References;
-use motion_field::SavedMv;
+use header::{FrameHeader, FrameType, HeaderOutcome, HeaderReader, NUM_REF_FRAMES};
+use job::{Coded, Factory, Job, Running};
+use picture::Picture;
 use sequence::SequenceHeader;
 use stream::{next_obu, Sink, StreamReader};
-use tile::{TileDecoder, Work};
 
 /// `MC_IDENTITY` (6.4.2).
 const MC_IDENTITY: u8 = 0;
@@ -80,24 +104,32 @@ pub struct Av1Frame {
     pub planes: [Vec<u16>; 3],
     /// Samples from one row to the next.
     pub strides: [usize; 3],
+    /// The time handed in with the unit that shows the picture.
+    pub pts: Duration,
 }
 
 /// Decodes AV1, one temporal unit at a time.
+///
+/// With threads, the pictures of a unit may come some calls of
+/// [`Self::decode`] later, and [`Self::flush`] gives the last ones. Their
+/// order and that of the errors between them is always the same.
 pub struct Av1Decoder {
     reader: StreamReader,
     slots: Slots,
-    workspace: Box<Workspace>,
     film_grain: bool,
+    /// Units that are being decoded, the oldest one first.
+    ///
+    /// Before `factory`, so that dropping the decoder cancels the jobs first
+    /// and then only waits for threads that are about to end.
+    units: VecDeque<Unit>,
+    /// What finished units gave that the caller has not got yet.
+    finished: VecDeque<Result<Vec<Av1Frame>, Error>>,
+    factory: Factory,
 }
 
 impl Default for Av1Decoder {
     fn default() -> Self {
-        Av1Decoder {
-            reader: StreamReader::default(),
-            slots: Slots::default(),
-            workspace: Box::default(),
-            film_grain: true,
-        }
+        Self::with_threads(1)
     }
 }
 
@@ -106,58 +138,66 @@ impl Default for Av1Decoder {
 /// [`header::RefSlot`].
 type Slots = [Option<Arc<Picture>>; NUM_REF_FRAMES];
 
-/// A frame that is decoded and filtered, before film grain.
-struct Picture {
+/// Everything that decoding a picture leaves behind for the next one.
+struct State {
     seq: Arc<SequenceHeader>,
-    header: Arc<FrameHeader>,
-    planes: [Plane; 3],
-    cdfs: Box<Cdfs>,
-    /// `SavedSegmentIds`, empty when they are all 0.
-    segment_ids: Vec<u8>,
-    /// `SavedMvs` and `SavedRefFrames`.
-    saved_mvs: Vec<SavedMv>,
+    headers: HeaderReader,
+    slots: Slots,
 }
 
-/// The buffers of a picture that nothing refers to any more.
-#[derive(Default)]
-struct Spare {
-    planes: [Vec<u16>; 3],
-    cdfs: Box<Cdfs>,
-    segment_ids: Vec<u8>,
-    saved_mvs: Vec<SavedMv>,
+/// A temporal unit that was handed in.
+struct Unit {
+    /// Kept in case it has to be read again, with [`Av1Decoder::film_grain`]
+    /// as it was.
+    data: Vec<u8>,
+    film_grain: bool,
+    pts: Duration,
+    /// What it decodes and shows, in order.
+    steps: Vec<Step>,
+    /// Whether an error was found in reading it, after all steps.
+    result: Result<(), Error>,
 }
 
-/// What decoding a frame works with. It lives on from frame to frame, and
-/// takes back the buffers of pictures, so that no frame has to allocate
-/// anything once there were a few of its size.
-#[derive(Default)]
-struct Workspace {
-    frame: Frame,
-    refs: References,
-    work: Work,
-    /// The CDFs every tile starts with, and those of the current tile.
-    cdfs: Box<Cdfs>,
-    tile_cdfs: Box<Cdfs>,
-    /// The CDFs after the tile `context_update_tile_id`, or those the frame
-    /// started with if it saves none.
-    saved_cdfs: Box<Cdfs>,
-    bands: [cdef::Band; 3],
-    borders: [restoration::Borders; 3],
-    /// A buffer for super-resolution, which can't work in place.
-    upscaled: Vec<u16>,
-    restoration: restoration::Buffers,
-    spares: Vec<Spare>,
+/// A picture that is decoded, shown or both.
+struct Step {
+    running: Running,
+    /// The state to go back to if it fails, until it is known that it does
+    /// not. It holds on to pictures that nothing else needs any more.
+    before: Option<State>,
 }
 
 impl Av1Decoder {
+    /// A decoder that uses only the caller's thread. Each unit gives its
+    /// pictures at once.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A decoder that keeps up to `threads` processors busy with several
+    /// pictures at once. 1 is the same as [`Self::new`], and 0 stands for all
+    /// processors there are.
+    pub fn with_threads(threads: usize) -> Self {
+        Av1Decoder {
+            reader: StreamReader::default(),
+            slots: Slots::default(),
+            film_grain: true,
+            units: VecDeque::new(),
+            finished: VecDeque::new(),
+            factory: Factory::new(threads),
+        }
     }
 
     /// A decoder that starts with the sequence header of an `av1C` box or a
     /// Matroska `CodecPrivate`, which may also hold none.
     pub fn with_config(av1c: &[u8]) -> Result<Self, Error> {
         let mut decoder = Self::default();
+        decoder.configure(av1c)?;
+        Ok(decoder)
+    }
+
+    /// Takes the sequence header from an `av1C` box, as [`Self::with_config`]
+    /// does, before the first unit.
+    pub fn configure(&mut self, av1c: &[u8]) -> Result<(), Error> {
         let Some((&[marker, _, _, _], mut obus)) = av1c.split_first_chunk() else {
             return tile::err("AV1 configuration is shorter than four bytes");
         };
@@ -167,10 +207,10 @@ impl Av1Decoder {
         while !obus.is_empty() {
             let obu = next_obu(&mut obus)?;
             if obu.obu_type == stream::OBU_SEQUENCE_HEADER {
-                decoder.reader.seq = Some(Arc::new(SequenceHeader::parse(obu.payload)?));
+                self.reader.seq = Some(Arc::new(SequenceHeader::parse(obu.payload)?));
             }
         }
-        Ok(decoder)
+        Ok(())
     }
 
     /// Whether pictures get their film grain, which is on from the start.
@@ -179,57 +219,171 @@ impl Av1Decoder {
     }
 
     /// Decodes a temporal unit: an IVF frame, or a sample of an MP4 or
-    /// Matroska file. Gives the picture it shows, if it shows one. After an
-    /// error, decoding can go on with the next unit: it starts from what the
-    /// last frame without an error left.
+    /// Matroska file. Gives the picture it shows, if it shows one. With
+    /// threads, this gives what earlier units show instead, or their error.
+    ///
+    /// After an error, decoding can go on with the next unit: it starts from
+    /// what the last frame without an error left. Of a unit with an error no
+    /// picture is given.
     pub fn decode(&mut self, temporal_unit: &[u8]) -> Result<Vec<Av1Frame>, Error> {
-        let mut unit = Unit {
-            slots: &mut self.slots,
-            workspace: &mut self.workspace,
-            film_grain: self.film_grain,
-            current: None,
-            shown: None,
-            out: Vec::new(),
-        };
-        let result = self.reader.read(temporal_unit, &mut unit);
-        unit.output();
-        let out = unit.out;
-        result.map(|()| out)
+        self.decode_packet(temporal_unit, Duration::ZERO)
     }
-}
 
-/// The decoding of one temporal unit.
-struct Unit<'a> {
-    slots: &'a mut Slots,
-    workspace: &'a mut Workspace,
-    film_grain: bool,
-    current: Option<Current>,
-    /// The picture to output, with its `spatial_id`.
-    shown: Option<(u32, Arc<Picture>)>,
-    out: Vec<Av1Frame>,
-}
+    /// The same as [`Self::decode`] for a unit with a time, which its pictures
+    /// keep however late they come.
+    pub fn decode_packet(
+        &mut self,
+        temporal_unit: &[u8],
+        pts: Duration,
+    ) -> Result<Vec<Av1Frame>, Error> {
+        self.start(temporal_unit.to_vec(), self.film_grain, pts);
+        for step in self.units.iter_mut().flat_map(|unit| &mut unit.steps) {
+            if step.running.is_sound() {
+                step.before = None;
+            }
+        }
+        // Every picture that is being worked on takes memory.
+        while self.steps_left() > self.factory.at_once() || self.is_oldest_done() {
+            self.finish_oldest();
+        }
+        self.take_finished()
+    }
 
-/// The frame whose tiles are being decoded.
-struct Current {
-    seq: Arc<SequenceHeader>,
-    header: Arc<FrameHeader>,
-    spatial_id: u32,
-}
-
-impl Unit<'_> {
-    /// Outputs the picture of the highest spatial layer (7.18).
-    fn output(&mut self) {
-        if let Some((_, picture)) = self.shown.take() {
-            self.out.push(picture.output(self.film_grain));
-            self.workspace.recycle(picture);
+    /// Gives what is left after the last unit. Call it until it gives no
+    /// picture any more. An error can come between two pictures here too.
+    pub fn flush(&mut self) -> Result<Vec<Av1Frame>, Error> {
+        loop {
+            let frames = self.take_finished()?;
+            if !frames.is_empty() || self.units.is_empty() {
+                return Ok(frames);
+            }
+            self.finish_oldest();
         }
     }
 
-    fn show(&mut self, spatial_id: u32, picture: Arc<Picture>) {
-        if self.shown.as_ref().is_none_or(|(id, _)| spatial_id >= *id) {
-            if let Some((_, hidden)) = self.shown.replace((spatial_id, picture)) {
-                self.workspace.recycle(hidden);
+    /// The pictures of all finished units up to the first with an error, or
+    /// that error.
+    fn take_finished(&mut self) -> Result<Vec<Av1Frame>, Error> {
+        let mut frames = Vec::new();
+        while let Some(result) = self.finished.pop_front() {
+            match result {
+                Ok(more) => frames.extend(more),
+                Err(error) if frames.is_empty() => return Err(error),
+                Err(error) => {
+                    self.finished.push_front(Err(error));
+                    break;
+                }
             }
+        }
+        Ok(frames)
+    }
+
+    /// How many pictures are being decoded.
+    fn steps_left(&self) -> usize {
+        // A unit without any is one too, so that they can't pile up.
+        self.units.iter().map(|unit| unit.steps.len().max(1)).sum()
+    }
+
+    fn is_oldest_done(&mut self) -> bool {
+        self.units
+            .front_mut()
+            .is_some_and(|unit| unit.steps.iter_mut().all(|step| step.running.is_done()))
+    }
+
+    /// Reads a unit and starts what is in it.
+    fn start(&mut self, data: Vec<u8>, film_grain: bool, pts: Duration) {
+        let mut reading = Reading {
+            slots: &mut self.slots,
+            factory: &self.factory,
+            film_grain,
+            planned: Vec::new(),
+            current: None,
+            shown: None,
+        };
+        let result = self.reader.read(&data, &mut reading);
+        reading.output();
+        let mut steps = Vec::new();
+        for Planned { work, output, before } in reading.planned {
+            let running = match work {
+                Work::Decode(job) => self.factory.decode(Job { output, ..*job }),
+                Work::Show(picture) => self.factory.show(picture, output),
+            };
+            steps.push(Step { before: (!running.is_sound()).then_some(before), running });
+        }
+        self.units.push_back(Unit { data, film_grain, pts, steps, result });
+    }
+
+    /// Waits for the oldest unit. If one of its pictures fails, everything
+    /// after that starts again from the state before it.
+    fn finish_oldest(&mut self) {
+        let Some(unit) = self.units.pop_front() else { return };
+        let mut frames = Vec::new();
+        for Step { running, before } in unit.steps {
+            match running.wait() {
+                Ok(frame) => {
+                    frames.extend(frame.map(|frame| Av1Frame { pts: unit.pts, ..frame }));
+                }
+                Err(error) => {
+                    self.finished.push_back(Err(error));
+                    // Without it a thread of ours has failed, not the picture.
+                    let Some(before) = before else { return };
+                    self.reader.seq = Some(before.seq);
+                    self.reader.headers = before.headers;
+                    self.slots = before.slots;
+                    // Dropping the tasks cancels them.
+                    for unit in std::mem::take(&mut self.units) {
+                        self.start(unit.data, unit.film_grain, unit.pts);
+                    }
+                    return;
+                }
+            }
+        }
+        self.finished.push_back(unit.result.map(|()| frames));
+    }
+}
+
+/// The reading of one temporal unit: what it plans to do.
+struct Reading<'a> {
+    slots: &'a mut Slots,
+    factory: &'a Factory,
+    film_grain: bool,
+    planned: Vec<Planned>,
+    current: Option<Current>,
+    /// Which of `planned` shows the picture to output, with its `spatial_id`.
+    shown: Option<(u32, usize)>,
+}
+
+/// A step before it starts.
+struct Planned {
+    work: Work,
+    /// Whether to output the picture, and whether with film grain.
+    output: Option<bool>,
+    before: State,
+}
+
+enum Work {
+    Decode(Box<Job>),
+    Show(Arc<Picture>),
+}
+
+/// The frame whose tiles are being read.
+struct Current {
+    job: Box<Job>,
+    spatial_id: u32,
+}
+
+impl Reading<'_> {
+    /// Outputs the picture of the highest spatial layer (7.18).
+    fn output(&mut self) {
+        if let Some((_, step)) = self.shown.take() {
+            self.planned[step].output = Some(self.film_grain);
+        }
+    }
+
+    /// The step planned last shows a picture.
+    fn show(&mut self, spatial_id: u32) {
+        if self.shown.is_none_or(|(id, _)| spatial_id >= id) {
+            self.shown = Some((spatial_id, self.planned.len() - 1));
         }
     }
 
@@ -244,31 +398,33 @@ impl Unit<'_> {
     fn store(&mut self, flags: u8, picture: &Arc<Picture>) {
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if flags >> i & 1 == 1 {
-                if let Some(old) = slot.replace(picture.clone()) {
-                    self.workspace.recycle(old);
-                }
+                *slot = Some(picture.clone());
             }
         }
     }
 }
 
-impl Sink for Unit<'_> {
+impl Sink for Reading<'_> {
     fn temporal_unit(&mut self) {
         self.output();
     }
 
     fn show_existing(
         &mut self,
+        seq: &Arc<SequenceHeader>,
         slot: usize,
         frame_type: FrameType,
         spatial_id: u32,
+        before: HeaderReader,
     ) -> Result<(), Error> {
         let picture = self.picture(slot)?;
+        let before = State { seq: seq.clone(), headers: before, slots: self.slots.clone() };
         if frame_type == FrameType::Key {
             // Loading (7.21) and then updating every slot (7.20).
             self.store(0xff, &picture);
         }
-        self.show(spatial_id, picture);
+        self.planned.push(Planned { work: Work::Show(picture), output: None, before });
+        self.show(spatial_id);
         Ok(())
     }
 
@@ -278,205 +434,49 @@ impl Sink for Unit<'_> {
         header: &Arc<FrameHeader>,
         spatial_id: u32,
     ) -> Result<(), Error> {
-        // Whatever a damaged frame has left.
-        self.workspace.release_references();
         let primary = match header.primary_ref_frame {
             Some(primary) => Some(self.picture(header.ref_frame_idx[primary])?),
             None => None,
         };
-        let workspace = &mut *self.workspace;
-        match &primary {
-            Some(primary) => workspace.cdfs.clone_from(&primary.cdfs),
-            None => workspace.cdfs = Cdfs::new(header.quant.base_q_idx),
-        }
-        workspace.cdfs.clear_counters();
-        if header.disable_frame_end_update_cdf {
-            workspace.saved_cdfs.clone_from(&workspace.cdfs);
-        }
-        // load_previous_segment_ids() (7.20).
-        workspace.refs.segment_ids.clear();
-        if let Some(primary) = primary.filter(|p| p.has_size_of(header)) {
-            if header.segmentation.enabled {
-                workspace.refs.segment_ids.extend_from_slice(&primary.segment_ids);
-            }
-        }
+        let mut references = Vec::new();
         if !header.frame_type.is_intra() {
-            let mut pictures = Vec::with_capacity(7);
             for &slot in &header.ref_frame_idx {
                 let picture = self.picture(slot)?;
                 if !picture.has_format_of(seq) {
                     return tile::err("AV1 reference has another sample format");
                 }
-                pictures.push(picture);
+                references.push(picture);
             }
-            self.workspace.refs.set_up(seq, header, pictures);
         }
-        self.workspace.start(seq, header);
-        self.current = Some(Current { seq: seq.clone(), header: header.clone(), spatial_id });
+        let (picture, writers) = self.factory.picture(seq, header);
+        let picture = Arc::new(picture);
+        let coded = Coded { picture, primary, references, tiles: Vec::new() };
+        let job = Job { coded, writers, output: None };
+        self.current = Some(Current { job: Box::new(job), spatial_id });
         Ok(())
     }
 
-    fn tile(&mut self, number: usize, data: &[u8]) -> Result<(), Error> {
-        let Some(Current { seq, header, .. }) = &self.current else {
+    fn tile(&mut self, _: usize, data: &[u8]) -> Result<(), Error> {
+        let Some(Current { job, .. }) = &mut self.current else {
             return tile::err("AV1 tile without a frame");
         };
-        let Workspace { frame, work, cdfs, tile_cdfs, saved_cdfs, refs, .. } =
-            &mut *self.workspace;
-        tile_cdfs.clone_from(cdfs);
-        TileDecoder::new(seq, header, frame, work, tile_cdfs, refs, number, data).decode()?;
-        if number == header.tiles.context_update_tile_id && !header.disable_frame_end_update_cdf {
-            saved_cdfs.clone_from(tile_cdfs);
-        }
+        job.coded.tiles.push(data.to_vec());
         Ok(())
     }
 
-    fn frame_end(&mut self) -> Result<(), Error> {
-        let Some(Current { seq, header, spatial_id }) = self.current.take() else {
+    fn frame_end(&mut self, before: HeaderReader) -> Result<(), Error> {
+        let Some(Current { job, spatial_id }) = self.current.take() else {
             return tile::err("AV1 frame ends before it starts");
         };
-        let picture = Arc::new(self.workspace.finish(seq, header));
-        self.workspace.release_references();
+        let picture = job.coded.picture.clone();
+        let seq = picture.seq.clone();
+        let before = State { seq, headers: before, slots: self.slots.clone() };
         self.store(picture.header.refresh_frame_flags, &picture);
+        self.planned.push(Planned { work: Work::Decode(job), output: None, before });
         if picture.header.show_frame {
-            self.show(spatial_id, picture);
-        } else {
-            self.workspace.recycle(picture);
+            self.show(spatial_id);
         }
         Ok(())
-    }
-}
-
-impl Workspace {
-    /// Takes the buffers of a picture back, if nothing else refers to it.
-    fn recycle(&mut self, picture: Arc<Picture>) {
-        if let Some(picture) = Arc::into_inner(picture) {
-            let Picture { planes, cdfs, segment_ids, saved_mvs, .. } = picture;
-            let planes = planes.map(|plane| plane.data);
-            self.spares.push(Spare { planes, cdfs, segment_ids, saved_mvs });
-        }
-    }
-
-    fn release_references(&mut self) {
-        for picture in self.refs.release().into_iter().flatten() {
-            self.recycle(picture);
-        }
-    }
-
-    /// Gets ready for the tiles of a frame.
-    fn start(&mut self, seq: &SequenceHeader, header: &FrameHeader) {
-        // The samples go into the buffers of the last spare picture. The
-        // rest of it is taken when the frame is finished.
-        let buffers = self.spares.last_mut().map(|spare| std::mem::take(&mut spare.planes));
-        self.frame.start(seq, header, buffers.unwrap_or_default());
-        self.work.start(header, seq.planes());
-    }
-
-    /// The decode frame wrapup process (7.4).
-    fn finish(&mut self, seq: Arc<SequenceHeader>, header: Arc<FrameHeader>) -> Picture {
-        let bit_depth = seq.bit_depth;
-        let frame = &mut self.frame;
-        deblock::deblock(frame, &header, bit_depth);
-        let is_restored = |i: usize| header.restoration.kind[i] != RestorationType::None;
-        let Spare { cdfs, mut segment_ids, mut saved_mvs, .. } =
-            self.spares.pop().unwrap_or_default();
-        // CDEF works on all planes at once, so what restoration needs from
-        // before it is taken from all of them first.
-        for i in (0..frame.plane_count).filter(|i| is_restored(*i)) {
-            self.borders[i].save(&frame.planes[i], frame.subsampling(i).1);
-        }
-        cdef::cdef(frame, &header, bit_depth, &mut self.bands);
-        for i in 0..frame.plane_count {
-            let (sub_x, sub_y) = frame.subsampling(i);
-            if header.size.uses_superres() {
-                let mut upscale = |plane: &mut Plane| {
-                    let buffer = std::mem::take(&mut self.upscaled);
-                    let new = superres::upscale(plane, &header.size, sub_x, bit_depth, buffer);
-                    self.upscaled = std::mem::replace(plane, new).data;
-                };
-                upscale(&mut frame.planes[i]);
-                if is_restored(i) {
-                    upscale(&mut self.borders[i].0);
-                }
-            }
-            if is_restored(i) {
-                restoration::restore(
-                    &mut frame.planes[i],
-                    &self.borders[i],
-                    &frame.restoration[i],
-                    header.restoration.unit_size[i] as usize,
-                    sub_y,
-                    bit_depth,
-                    &mut self.restoration,
-                );
-            }
-        }
-        motion_field::save(frame, &header, seq.order_hint_bits, &mut saved_mvs);
-        let segmentation = &header.segmentation;
-        let source = if segmentation.enabled && !segmentation.update_map {
-            &self.refs.segment_ids
-        } else {
-            &frame.segment_ids
-        };
-        segment_ids.clone_from(source);
-        Picture {
-            planes: std::mem::take(&mut frame.planes),
-            // The buffers change places.
-            cdfs: std::mem::replace(&mut self.saved_cdfs, cdfs),
-            segment_ids,
-            saved_mvs,
-            seq,
-            header,
-        }
-    }
-}
-
-impl Picture {
-    /// Whether a frame has as many 4x4 blocks each way as this one.
-    fn has_size_of(&self, header: &FrameHeader) -> bool {
-        let (own, other) = (&self.header.size, &header.size);
-        (own.mi_cols, own.mi_rows) == (other.mi_cols, other.mi_rows)
-    }
-
-    /// Whether the samples are of the kind `seq` says.
-    fn has_format_of(&self, seq: &SequenceHeader) -> bool {
-        let own = &self.seq;
-        (own.bit_depth, own.format()) == (seq.bit_depth, seq.format())
-    }
-
-    /// The output process (7.18): a copy, with film grain.
-    fn output(&self, film_grain: bool) -> Av1Frame {
-        let size = &self.header.size;
-        let strides = self.planes.each_ref().map(|plane| plane.width);
-        let mut planes = self.planes.each_ref().map(|plane| {
-            let mut samples = Vec::with_capacity(plane.width * plane.height);
-            for row in plane.data.chunks(plane.stride.max(1)).take(plane.height) {
-                samples.extend_from_slice(&row[..plane.width]);
-            }
-            samples
-        });
-        if let Some(params) = self.header.film_grain.as_ref().filter(|_| film_grain) {
-            let target = grain::Target {
-                planes: &mut planes,
-                strides,
-                plane_count: self.seq.planes(),
-                width: size.upscaled_width as usize,
-                height: size.height as usize,
-                sub_x: usize::from(self.seq.subsampling_x),
-                sub_y: usize::from(self.seq.subsampling_y),
-                bit_depth: self.seq.bit_depth,
-                is_identity: self.seq.colour.matrix == MC_IDENTITY,
-            };
-            grain::add_grain(target, params);
-        }
-        Av1Frame {
-            width: size.upscaled_width,
-            height: size.height,
-            bit_depth: self.seq.bit_depth,
-            format: self.seq.format(),
-            colour: self.seq.colour,
-            planes,
-            strides,
-        }
     }
 }
 
@@ -493,9 +493,11 @@ struct HeaderSink(Vec<HeaderOutcome>);
 impl Sink for HeaderSink {
     fn show_existing(
         &mut self,
+        _: &Arc<SequenceHeader>,
         slot: usize,
         frame_type: FrameType,
         _: u32,
+        _: HeaderReader,
     ) -> Result<(), Error> {
         self.0.push(HeaderOutcome::ShowExisting { slot, frame_type });
         Ok(())
@@ -515,7 +517,7 @@ impl Sink for HeaderSink {
         Ok(())
     }
 
-    fn frame_end(&mut self) -> Result<(), Error> {
+    fn frame_end(&mut self, _: HeaderReader) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -639,40 +641,6 @@ mod tests {
         let mut decoder = Av1Decoder::new();
         decoder.decode(testing::units(testing::DEFAULT)[0]).unwrap();
         assert!(decoder.decode(&show(0)).is_err());
-    }
-
-    #[test]
-    fn later_frames_start_from_the_cdfs_of_the_tile_the_header_names() {
-        let parts = testing::first_frame(testing::GRAIN);
-        assert_eq!(parts.tiles.len(), 2);
-        let decode = |change: &dyn Fn(&mut FrameHeader)| {
-            let mut header = (*parts.header).clone();
-            change(&mut header);
-            let (mut slots, mut workspace) = (Slots::default(), Workspace::default());
-            let mut unit = Unit {
-                slots: &mut slots,
-                workspace: &mut workspace,
-                film_grain: true,
-                current: None,
-                shown: None,
-                out: Vec::new(),
-            };
-            unit.frame(&parts.seq, &Arc::new(header), 0).unwrap();
-            for (i, tile) in parts.tiles.iter().enumerate() {
-                unit.tile(i, tile).unwrap();
-            }
-            let after = unit.workspace.tile_cdfs.clone();
-            unit.frame_end().unwrap();
-            (slots[0].take().unwrap().cdfs.clone(), after)
-        };
-        // The CDFs after the last tile are those of tile 1.
-        let (saved, last) = decode(&|header| header.tiles.context_update_tile_id = 1);
-        assert!(saved == last);
-        let (saved, last) = decode(&|header| header.tiles.context_update_tile_id = 0);
-        let start = Cdfs::new(parts.header.quant.base_q_idx);
-        assert!(saved != last && saved != start);
-        let (saved, _) = decode(&|header| header.disable_frame_end_update_cdf = true);
-        assert!(saved == start);
     }
 
     #[test]

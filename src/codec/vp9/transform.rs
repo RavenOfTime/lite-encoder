@@ -12,6 +12,7 @@
 //! same transforms as the spec writes them, and the tests compare the two.
 
 use super::tables::{ADST_ADST, ADST_DCT, COS64_LOOKUP, DCT_ADST, DCT_DCT, SINPI_1_9, SINPI_2_9, SINPI_3_9, SINPI_4_9};
+use crate::avx2::{self, Kernel};
 
 /// cos64( angle ), spec 8.7.1.1.
 const fn cos64(angle: i32) -> i32 {
@@ -367,7 +368,7 @@ fn transform_1d<const N: usize, const ADST: bool>(t: &mut T) {
 /// Transforms `LANES` rows or columns: `input[ k ]` holds value `k` of each
 /// of them. Values from `NONZERO` onwards are taken as 0, which leaves out
 /// most of the work.
-#[inline(never)]
+#[inline(always)]
 fn transform_lanes<const N: usize, const LANES: usize, const NONZERO: usize, const ADST: bool>(
     input: &[[i16; LANES]; N],
     output: &mut [[i16; LANES]; N],
@@ -488,15 +489,61 @@ fn add_transform<const N: usize, const LANES: usize, const ROW_ADST: bool, const
         transform_first::<N, LANES, ROW_ADST>(strip, out, cols);
         strip[..cols].fill([0; LANES]);
     }
-    // Column transforms, and the sum.
+    // Column transforms, and the sum. A register with 32 bytes has room for
+    // twice as many columns, if there are as many.
+    let between = &*between;
+    if N >= 16 && avx2::available() {
+        avx2::run(Columns::<N, LANES, COL_ADST> { dst, stride, between, rows });
+    } else {
+        add_columns::<N, LANES, LANES, COL_ADST>(dst, stride, between, rows);
+    }
+}
+
+/// The column transforms of a block with 16 or 32 columns, 16 at a time.
+struct Columns<'a, const N: usize, const STRIP: usize, const ADST: bool> {
+    dst: &'a mut [u8],
+    stride: usize,
+    between: &'a [[[i16; STRIP]; N]],
+    rows: usize,
+}
+
+impl<const N: usize, const STRIP: usize, const ADST: bool> Kernel for Columns<'_, N, STRIP, ADST> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Columns { dst, stride, between, rows } = self;
+        add_columns::<N, STRIP, 16, ADST>(dst, stride, between, rows);
+    }
+}
+
+/// Transforms the columns, `LANES` at a time, and adds the results to the block.
+/// `between` has the rows in strips of `STRIP`, of which the first `rows` are
+/// not all 0.
+#[inline(always)]
+fn add_columns<const N: usize, const STRIP: usize, const LANES: usize, const ADST: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    between: &[[[i16; STRIP]; N]],
+    rows: usize,
+) {
     let mut input = [[0i16; LANES]; N];
     let mut output = [[0i16; LANES]; N];
     for col in (0..N).step_by(LANES) {
-        let squares = input.as_chunks_mut::<LANES>().0;
-        for (square, strip) in squares.iter_mut().zip(&*between).take(rows.div_ceil(LANES)) {
-            transpose(&strip.as_chunks::<LANES>().0[col / LANES], square);
+        for (input, strip) in input.as_chunks_mut::<STRIP>().0.iter_mut().zip(between).take(rows.div_ceil(STRIP)) {
+            let squares = &strip.as_chunks::<STRIP>().0[col / STRIP..];
+            for (part, square) in squares.iter().enumerate().take(LANES / STRIP) {
+                let columns = transpose(square);
+                for (input, column) in input.iter_mut().zip(&columns) {
+                    input[STRIP * part..][..STRIP].copy_from_slice(column);
+                }
+            }
         }
-        transform_first::<N, LANES, COL_ADST>(&input, &mut output, rows);
+        if LANES == STRIP {
+            transform_first::<N, LANES, ADST>(&input, &mut output, rows);
+        } else {
+            transform_first_here::<N, LANES, ADST>(&input, &mut output, rows);
+        }
         for (row, values) in dst.chunks_mut(stride).zip(&output) {
             let pixels = row[col..].first_chunk_mut().expect("the block is inside the row");
             add_transformed_row::<N, LANES>(pixels, values);
@@ -517,7 +564,7 @@ fn add_transformed_row<const N: usize, const LANES: usize>(pixels: &mut [u8; LAN
 /// `transform_lanes` for values that are 0 from `nonzero` onwards, which is
 /// a power of two from 4 to `N`.
 #[inline(always)]
-fn transform_first<const N: usize, const LANES: usize, const ADST: bool>(
+fn transform_first_here<const N: usize, const LANES: usize, const ADST: bool>(
     input: &[[i16; LANES]; N],
     output: &mut [[i16; LANES]; N],
     nonzero: usize,
@@ -535,14 +582,43 @@ fn transform_first<const N: usize, const LANES: usize, const ADST: bool>(
     }
 }
 
+/// `transform_first_here` as a function of its own, which the rows and the
+/// columns of all transform types share.
+#[inline(never)]
+fn transform_first<const N: usize, const LANES: usize, const ADST: bool>(
+    input: &[[i16; LANES]; N],
+    output: &mut [[i16; LANES]; N],
+    nonzero: usize,
+) {
+    transform_first_here::<N, LANES, ADST>(input, output, nonzero);
+}
+
 /// Turns `LANES` rows of `LANES` values into columns.
 #[inline(always)]
-fn transpose<const LANES: usize>(from: &[[i16; LANES]; LANES], to: &mut [[i16; LANES]; LANES]) {
-    for (i, to) in to.iter_mut().enumerate() {
-        for (value, from) in to.iter_mut().zip(from) {
-            *value = from[i];
+fn transpose<const LANES: usize>(rows: &[[i16; LANES]; LANES]) -> [[i16; LANES]; LANES] {
+    // Interleaves the first half of the rows with the second. Row and column
+    // have as many bits in their number as this has to be done. By way of 32-bit
+    // numbers, since the compiler moves the values one by one otherwise.
+    let mut values = *rows;
+    for _ in 0..LANES.trailing_zeros() {
+        let mut mixed = [[0; LANES]; LANES];
+        for i in 0..LANES / 2 {
+            let (a, b) = (&values[i], &values[LANES / 2 + i]);
+            for half in 0..2 {
+                let from = LANES / 2 * half;
+                let mut pairs = [0u32; LANES];
+                for k in 0..LANES / 2 {
+                    pairs[k] = u32::from(a[from + k] as u16) | u32::from(b[from + k] as u16) << 16;
+                }
+                for k in 0..LANES / 2 {
+                    mixed[2 * i + half][2 * k] = pairs[k] as i16;
+                    mixed[2 * i + half][2 * k + 1] = (pairs[k] >> 16) as i16;
+                }
+            }
         }
+        values = mixed;
     }
+    values
 }
 
 /// The inverse Walsh-Hadamard transform (8.7.1.10).

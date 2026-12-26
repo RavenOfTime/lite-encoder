@@ -75,6 +75,23 @@ impl Block {
         }
     }
 
+    /// Whether what a block of this kind costs depends on a context that is
+    /// not the same in both sets.
+    fn changes_with(self, a: &Contexts, b: &Contexts) -> bool {
+        // How many contexts there are for either flag of a position.
+        let (significant, last) = match self {
+            Block::LumaDc | Block::Luma => (15, 15),
+            Block::LumaAc | Block::ChromaAc => (14, 14),
+            Block::ChromaDc => (3, 3),
+            Block::Luma8x8 => (15, 9),
+        };
+        let places = self.places();
+        a.differ(b, places.significant, significant)
+            || a.differ(b, places.last, last)
+            || a.differ(b, places.level, 5 + places.most_large + 1)
+            || !matches!(self, Block::Luma8x8) && a.differ(b, places.flag, 4)
+    }
+
     /// The contexts of `significant_coeff_flag` and
     /// `last_significant_coeff_flag` at a position, spec 9.3.3.1.3.
     #[inline(always)]
@@ -197,15 +214,15 @@ fn remembered(difference: Mv) -> [u8; 2] {
 }
 
 impl Hints {
-    pub(super) fn new(around: &Around, quantizer_changed: bool) -> Self {
+    pub(super) fn new(around: &Around<'_>, quantizer_changed: bool) -> Self {
         let both = |holds: &dyn Fn(&Record) -> bool, upper: usize| {
-            let is = |mb: &Option<Record>| usize::from(mb.as_ref().is_some_and(holds));
-            is(&around.left) + upper * is(&around.above)
+            let is = |mb: Option<&Record>| usize::from(mb.is_some_and(holds));
+            is(around.left) + upper * is(around.above)
         };
-        let pattern = |mb: &Option<Record>| mb.as_ref().map_or(0x0f, |mb| mb.pattern);
-        let far = |mb: &Option<Record>, list: usize, quarters: [usize; 2]| {
+        let pattern = |mb: Option<&Record>| mb.map_or(0x0f, |mb| mb.pattern);
+        let far = |mb: Option<&Record>, list: usize, quarters: [usize; 2]| {
             quarters.map(|i| {
-                mb.as_ref().is_some_and(|mb| mb.moves[list].references[i] > 0 && mb.direct >> i & 1 == 0)
+                mb.is_some_and(|mb| mb.moves[list].references[i] > 0 && mb.direct >> i & 1 == 0)
             })
         };
         Hints {
@@ -215,14 +232,14 @@ impl Hints {
             wide: both(&|mb| mb.wide, 1),
             chroma_mode: both(&|mb| mb.chroma_mode != 0, 1),
             delta: usize::from(quantizer_changed),
-            patterns: [pattern(&around.left), pattern(&around.above)],
+            patterns: [pattern(around.left), pattern(around.above)],
             vectors: [0, 1].map(|list| {
                 [
-                    around.left.as_ref().map_or([[0; 2]; 4], |mb| mb.differences_right[list]),
-                    around.above.as_ref().map_or([[0; 2]; 4], |mb| mb.differences_below[list]),
+                    around.left.map_or([[0; 2]; 4], |mb| mb.differences_right[list]),
+                    around.above.map_or([[0; 2]; 4], |mb| mb.differences_below[list]),
                 ]
             }),
-            far: [0, 1].map(|list| [far(&around.left, list, [1, 3]), far(&around.above, list, [2, 3])]),
+            far: [0, 1].map(|list| [far(around.left, list, [1, 3]), far(around.above, list, [2, 3])]),
         }
     }
 
@@ -717,7 +734,7 @@ pub(super) fn write_residual<B: Bins>(
 /// A block's price is that of saying "nothing here" at every position before
 /// the last one, corrected where that is wrong. So a choice about one level
 /// changes only a few terms.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BlockPrices<const N: usize> {
     /// The last coefficient being here, with "nothing" at all positions
     /// before.
@@ -819,8 +836,10 @@ impl<const N: usize> BlockPrices<N> {
 }
 
 /// What a macroblock's blocks cost as the contexts stand.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Prices {
+    /// The contexts they are for.
+    contexts: Contexts,
     pub(super) luma_dc: BlockPrices<16>,
     pub(super) luma_ac: BlockPrices<16>,
     pub(super) luma: BlockPrices<16>,
@@ -832,6 +851,7 @@ pub(super) struct Prices {
 impl Prices {
     pub(super) fn new(contexts: &Contexts) -> Self {
         let mut prices = Prices {
+            contexts: contexts.clone(),
             luma_dc: BlockPrices::NONE,
             luma_ac: BlockPrices::NONE,
             luma: BlockPrices::NONE,
@@ -839,19 +859,34 @@ impl Prices {
             chroma_ac: BlockPrices::NONE,
             luma_8x8: BlockPrices::NONE,
         };
-        prices.update(contexts);
+        prices.work_out(contexts, |_| true);
         prices
     }
 
-    /// Works them out again after the contexts changed.
+    /// Works those out again that depend on contexts that changed. One
+    /// macroblock seldom has blocks of every kind.
     pub(super) fn update(&mut self, contexts: &Contexts) {
+        let before = std::mem::replace(&mut self.contexts, contexts.clone());
+        self.work_out(contexts, |block| block.changes_with(&before, contexts));
+    }
+
+    #[inline(always)]
+    fn work_out(&mut self, contexts: &Contexts, is_wanted: impl Fn(Block) -> bool) {
         let tally = Tally::new(contexts);
-        self.luma_dc.update(&tally, Block::LumaDc, 0, 16);
-        self.luma_ac.update(&tally, Block::LumaAc, 1, 15);
-        self.luma.update(&tally, Block::Luma, 0, 16);
-        self.chroma_dc.update(&tally, Block::ChromaDc, 0, 4);
-        self.chroma_ac.update(&tally, Block::ChromaAc, 1, 15);
-        self.luma_8x8.update(&tally, Block::Luma8x8, 0, 64);
+        for (prices, block, first, count) in [
+            (&mut self.luma_dc, Block::LumaDc, 0, 16),
+            (&mut self.luma_ac, Block::LumaAc, 1, 15),
+            (&mut self.luma, Block::Luma, 0, 16),
+            (&mut self.chroma_dc, Block::ChromaDc, 0, 4),
+            (&mut self.chroma_ac, Block::ChromaAc, 1, 15),
+        ] {
+            if is_wanted(block) {
+                prices.update(&tally, block, first, count);
+            }
+        }
+        if is_wanted(Block::Luma8x8) {
+            self.luma_8x8.update(&tally, Block::Luma8x8, 0, 64);
+        }
     }
 }
 
@@ -940,7 +975,7 @@ mod tests {
     }
 
     fn hints(left: Option<Record>, above: Option<Record>) -> Hints {
-        Hints::new(&Around { left, above, above_right: None, above_left: None }, false)
+        Hints::new(&Around { left: left.as_ref(), above: above.as_ref(), above_right: None, above_left: None }, false)
     }
 
     fn of(kind: Kind) -> Record {
@@ -951,6 +986,21 @@ mod tests {
 
     fn manner(picture: PictureType, wide_allowed: bool) -> Manner {
         Manner { picture, wide_allowed, references: [1, 1] }
+    }
+
+    /// Working out only what changed must give what working out everything
+    /// does, whichever contexts a macroblock used.
+    #[test]
+    fn prices_follow_their_contexts() {
+        let mut contexts = Contexts::new(super::super::arith::Start::Intra, 30);
+        let mut prices = Prices::new(&contexts);
+        for context in (85..277).chain(402..436) {
+            for value in [0, 1] {
+                contexts.learn(context, value);
+                prices.update(&contexts);
+                assert!(prices == Prices::new(&contexts), "context {context}");
+            }
+        }
     }
 
     /// Spec 9.3.3.1.1.1: neighbours that are there and not skipped count.

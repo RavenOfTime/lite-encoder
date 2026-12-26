@@ -23,7 +23,11 @@ const MAX_SECTION: usize = 1021;
 const PROGRAM: u16 = 1;
 const STREAM: u16 = 1;
 
+/// `descriptor_tag` of the language of a track.
+pub(crate) const LANGUAGE: u8 = 0x0a;
+
 /// What a PMT says about one track.
+#[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) stream_type: u8,
     pub(crate) pid: u16,

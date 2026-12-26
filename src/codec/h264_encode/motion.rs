@@ -7,7 +7,7 @@
 //! diamond. Every candidate pays for the bits its vector takes.
 
 use super::arith::BIT;
-use super::cost::{sad, sad_quarters, satd, satd_quarters, Block};
+use super::cost::{sad, sad_of_mean_up_to, sad_quarters, sad_up_to, satd, satd_quarters, Block, Fours};
 use super::macroblock::VectorPrices;
 use super::planes::{lowest_reach, Lens, Mv, Reference, REACH};
 
@@ -44,6 +44,7 @@ impl Limits {
         (self.min.x..=self.max.x).contains(&mv.x) && (self.min.y..=self.max.y).contains(&mv.y)
     }
 
+    #[inline(always)]
     fn clamp(&self, mv: Mv) -> Mv {
         Mv { x: mv.x.clamp(self.min.x, self.max.x), y: mv.y.clamp(self.min.y, self.max.y) }
     }
@@ -194,28 +195,18 @@ impl Search<'_> {
     /// Searches for the whole macroblock. `starts` are the places to try
     /// first, besides the predicted vector itself.
     pub(super) fn survey(&self, predicted: Mv, starts: impl Iterator<Item = Mv>) -> Survey {
-        let source = Block::new(self.source, 16);
-        let rough = self.walk(predicted, starts, |rough, mv, block| {
-            rough.add(mv, sad_quarters(source, block), self.bits(mv, predicted))
-        });
+        let mut rough = Rough { search: self, predicted, survey: Survey::new(predicted, self.index) };
+        self.walk_whole(predicted, starts, &mut rough);
+        let rough = rough.survey;
 
         // From here on the transformed difference decides, which tells more
         // about the bits of the residual.
-        let whole = Part { x: 0, y: 0, height: 16 };
-        let look = |survey: &mut Survey, mv: Mv| -> bool {
-            let quarters = self.predicted::<16, _>(whole, mv, |block| satd_quarters(source, block));
-            survey.add(mv, quarters, self.bits(mv, predicted))
-        };
-        let mut survey = Survey::new(rough.whole.mv, self.index);
-        look(&mut survey, rough.whole.mv);
-        let [half, quarter] = self.depth.fine;
-        self.diamond(survey.whole, 2, half, |mv| look(&mut survey, mv));
-        // The predicted vector is the cheapest of all to write, and often
-        // lies between the places tried so far.
-        if self.limits.contains(predicted) && predicted != survey.whole.mv {
-            look(&mut survey, predicted);
-        }
-        self.diamond(survey.whole, 1, quarter, |mv| look(&mut survey, mv));
+        let source = Fours::new(Block::new(self.source, 16));
+        let survey = Survey::new(rough.whole.mv, self.index);
+        let mut fine = Fine { search: self, source, predicted, survey };
+        fine.look(rough.whole.mv);
+        self.walk_between(predicted, &mut fine);
+        let mut survey = fine.survey;
 
         // A part may have gone another way than the whole. Its own best place
         // has only been compared by plain differences yet.
@@ -243,52 +234,40 @@ impl Search<'_> {
     /// Searches for the whole macroblock by plain differences only, which is a
     /// good deal quicker, and leaves its parts alone.
     pub(super) fn glance(&self, predicted: Mv, starts: impl Iterator<Item = Mv>) -> Survey {
-        let source = Block::new(self.source, 16);
-        let whole = Part { x: 0, y: 0, height: 16 };
-        let cost = |mv: Mv, block: Block<'_>| {
-            (sad::<16>(source, block, 16) << COST_SHIFT) + self.bits(mv, predicted)
-        };
-        let mut best = self
-            .walk(predicted, starts, |best, mv, block| best.add_whole(mv, cost(mv, block)));
-        let look = |best: &mut Survey, mv: Mv| {
-            let cost = self.predicted::<16, _>(whole, mv, |block| cost(mv, block));
-            best.add_whole(mv, cost)
-        };
-        let [half, quarter] = self.depth.fine;
-        self.diamond(best.whole, 2, half, |mv| look(&mut best, mv));
-        if self.limits.contains(predicted) && predicted != best.whole.mv {
-            look(&mut best, predicted);
-        }
-        self.diamond(best.whole, 1, quarter, |mv| look(&mut best, mv));
-        best
+        let best = Found { mv: predicted, cost: u32::MAX, reference: self.index };
+        let mut plain = Plain { search: self, predicted, best };
+        self.walk_whole(predicted, starts, &mut plain);
+        self.walk_between(predicted, &mut plain);
+        Survey { whole: plain.best, ..Survey::new(plain.best.mv, self.index) }
     }
 
     /// The search over whole samples: tries the places to start from, and
-    /// then goes on from the best one. `add` compares one vector.
+    /// then goes on from the best one.
     #[inline(always)]
-    fn walk(
-        &self,
-        predicted: Mv,
-        starts: impl Iterator<Item = Mv>,
-        add: impl Fn(&mut Survey, Mv, Block<'_>) -> bool,
-    ) -> Survey {
-        let look = |best: &mut Survey, mv: Mv| {
-            let (x, y) = (i32::from(mv.x) >> 2, i32::from(mv.y) >> 2);
-            self.reference.whole(self.origin.0 + x, self.origin.1 + y, |block| add(best, mv, block))
-        };
+    fn walk_whole(&self, predicted: Mv, starts: impl Iterator<Item = Mv>, to: &mut impl Look) {
         let first = rounded(self.limits.clamp(predicted));
-        let mut best = Survey::new(first, self.index);
-        look(&mut best, first);
-        let mut last = first;
+        let mut seen = Seen::around(first);
+        to.look_whole(first);
         for start in starts {
             let mv = rounded(self.limits.clamp(start));
-            if mv != last && mv != best.whole.mv {
-                last = mv;
-                look(&mut best, mv);
+            if seen.is_new(mv) {
+                to.look_whole(mv);
             }
         }
-        self.hexagon(&mut best, look);
-        best
+        self.hexagon(&mut seen, to);
+    }
+
+    /// The search between the samples, from the best whole one on.
+    #[inline(always)]
+    fn walk_between(&self, predicted: Mv, to: &mut impl Look) {
+        let [half, quarter] = self.depth.fine;
+        self.diamond(2, half, to);
+        // The predicted vector is the cheapest of all to write, and often
+        // lies between the places tried so far.
+        if self.limits.contains(predicted) && predicted != to.best() {
+            to.look(predicted);
+        }
+        self.diamond(1, quarter, to);
     }
 
     /// Finds the vector of a part, given its real predicted vector and a few
@@ -299,49 +278,39 @@ impl Search<'_> {
         predicted: Mv,
         starts: impl Iterator<Item = Mv>,
     ) -> Found {
-        let fine = |mv: Mv| self.fine::<W>(part, mv, predicted);
-        let first = self.limits.clamp(predicted);
-        let mut best = Found { mv: first, cost: fine(first), reference: self.index };
-        let mut last = first;
+        let mv = self.limits.clamp(predicted);
+        let best = Found { mv, cost: self.fine::<W>(part, mv, predicted), reference: self.index };
+        let mut refine = Refine::<W> { search: self, part, predicted, best };
+        let mut last = mv;
         for start in starts {
             let mv = self.limits.clamp(start);
-            if mv != last && mv != best.mv {
+            if mv != last && mv != refine.best.mv {
                 last = mv;
-                let cost = fine(mv);
-                if cost < best.cost {
-                    best = Found { mv, cost, ..best };
-                }
+                refine.look(mv);
             }
         }
         for (step, steps) in [2, 1].into_iter().zip(self.depth.part_fine) {
-            self.diamond(best, step, steps, |mv| {
-                let cost = fine(mv);
-                let better = cost < best.cost;
-                if better {
-                    best = Found { mv, cost, ..best };
-                }
-                better
-            });
+            self.diamond(step, steps, &mut refine);
         }
-        best
+        refine.best
     }
 
     /// Walks over whole samples until no point of the hexagon is better, then
     /// looks at the eight samples around the place it reached.
     #[inline(always)]
-    fn hexagon(&self, best: &mut Survey, look: impl Fn(&mut Survey, Mv) -> bool) {
+    fn hexagon(&self, seen: &mut Seen, to: &mut impl Look) {
         /// In order around the hexagon, so that after a step only the three
         /// points on the side it went to are new.
         const POINTS: [(i16, i16); 6] = [(-8, 0), (-4, -8), (4, -8), (8, 0), (4, 8), (-4, 8)];
         let mut towards = None;
         for _ in 0..self.depth.steps {
-            let centre = best.whole.mv;
+            let centre = to.best();
             let mut next = None;
             let (from, points) = towards.map_or((0, 6), |side: usize| (side + 5, 3));
             for point in from..from + points {
                 let (dx, dy) = POINTS[point % 6];
                 let mv = Mv { x: centre.x + dx, y: centre.y + dy };
-                if self.limits.contains(mv) && look(best, mv) {
+                if self.limits.contains(mv) && seen.is_new(mv) && to.look_whole(mv) {
                     next = Some(point % 6);
                 }
             }
@@ -352,37 +321,211 @@ impl Search<'_> {
         }
         const AROUND: [(i16, i16); 8] =
             [(0, -4), (-4, 0), (4, 0), (0, 4), (-4, -4), (4, -4), (-4, 4), (4, 4)];
-        let centre = best.whole.mv;
+        let centre = to.best();
         for (dx, dy) in AROUND {
             let mv = Mv { x: centre.x + dx, y: centre.y + dy };
-            if self.limits.contains(mv) {
-                look(best, mv);
+            if self.limits.contains(mv) && seen.is_new(mv) {
+                to.look_whole(mv);
             }
         }
     }
 
     /// Walks in steps of `step` quarter samples to the best of the four
-    /// points around, until none is better. `look` tries a vector and says
-    /// whether it is the best so far.
+    /// points around, until none is better.
     #[inline(always)]
-    fn diamond(&self, from: Found, step: i16, steps: u32, mut look: impl FnMut(Mv) -> bool) {
-        let mut centre = from.mv;
+    fn diamond(&self, step: i16, steps: u32, to: &mut impl Look) {
         let mut came_from = (0, 0);
         for _ in 0..steps {
-            let mut next = None;
+            let centre = to.best();
+            let mut back = None;
             for (dx, dy) in [(0, -step), (0, step), (-step, 0), (step, 0)] {
                 let mv = Mv { x: centre.x + dx, y: centre.y + dy };
-                if (dx, dy) != came_from && self.limits.contains(mv) && look(mv) {
-                    next = Some((mv, (-dx, -dy)));
+                if (dx, dy) != came_from && self.limits.contains(mv) && to.look(mv) {
+                    back = Some((-dx, -dy));
                 }
             }
-            let Some((mv, back)) = next else { break };
-            (centre, came_from) = (mv, back);
+            let Some(back) = back else { break };
+            came_from = back;
         }
     }
 }
 
+/// Compares vectors during a search.
+trait Look {
+    /// Whether this vector is better than all before.
+    fn look(&mut self, mv: Mv) -> bool;
+    /// The same for a whole-sample vector.
+    fn look_whole(&mut self, mv: Mv) -> bool {
+        self.look(mv)
+    }
+    /// The best one so far.
+    fn best(&self) -> Mv;
+}
+
+/// The whole-sample vectors that a search has tried. Many of the places it
+/// starts from are the same, or next to each other.
+struct Seen {
+    /// The corner of a square of 32 by 32 vectors.
+    from: (i32, i32),
+    /// One bit for each of them.
+    rows: [u32; 32],
+}
+
+impl Seen {
+    /// Knows only this one, which is in the middle of the square.
+    #[inline(always)]
+    fn around(first: Mv) -> Self {
+        let mut rows = [0; 32];
+        rows[16] = 1 << 16;
+        Seen { from: (i32::from(first.x) - 4 * 16, i32::from(first.y) - 4 * 16), rows }
+    }
+
+    /// Notes a vector, and says whether it was not there yet. All those
+    /// outside the square are called new, which does no harm.
+    #[inline(always)]
+    fn is_new(&mut self, mv: Mv) -> bool {
+        let (x, y) = ((i32::from(mv.x) - self.from.0) as u32 / 4, (i32::from(mv.y) - self.from.1) as u32 / 4);
+        let Some(row) = self.rows.get_mut(y as usize).filter(|_| x < 32) else { return true };
+        let is_new = *row >> x & 1 == 0;
+        *row |= 1 << x;
+        is_new
+    }
+}
+
+/// Compares by plain differences of the whole macroblock.
+struct Plain<'a> {
+    search: &'a Search<'a>,
+    predicted: Mv,
+    best: Found,
+}
+
+impl Plain<'_> {
+    /// Compares a vector, given what its bits cost and how to get the
+    /// difference if it is not above some number.
+    #[inline(always)]
+    fn weigh(&mut self, mv: Mv, difference: impl FnOnce(&Search<'_>, u32) -> u32) -> bool {
+        let bits = self.search.bits(mv, self.predicted);
+        let Some(room) = self.best.cost.checked_sub(bits + 1) else { return false };
+        // With a larger difference it would not be better.
+        let most = room >> COST_SHIFT;
+        let difference = match self.search.reference.weights.luma {
+            None => difference(self.search, most),
+            Some(_) => self.search.weighted(mv),
+        };
+        let better = difference <= most;
+        if better {
+            self.best = Found { mv, cost: (difference << COST_SHIFT) + bits, ..self.best };
+        }
+        better
+    }
+}
+
+impl Look for Plain<'_> {
+    #[inline(always)]
+    fn look(&mut self, mv: Mv) -> bool {
+        self.weigh(mv, |search, most| {
+            match search.reference.picture.luma(search.origin.0, search.origin.1, mv) {
+                (whole, None) => sad_up_to(search.source, whole, most),
+                (first, Some(second)) => sad_of_mean_up_to(search.source, first, second, most),
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn look_whole(&mut self, mv: Mv) -> bool {
+        self.weigh(mv, |search, most| {
+            let (x, y) = (i32::from(mv.x) >> 2, i32::from(mv.y) >> 2);
+            let block = search.reference.picture.whole(search.origin.0 + x, search.origin.1 + y);
+            sad_up_to(search.source, block, most)
+        })
+    }
+
+    #[inline(always)]
+    fn best(&self) -> Mv {
+        self.best.mv
+    }
+}
+
+impl Search<'_> {
+    /// The plain difference when the reference is made brighter or darker.
+    #[inline(never)]
+    fn weighted(&self, mv: Mv) -> u32 {
+        self.predicted::<16, _>(WHOLE, mv, |block| sad::<16>(Block::new(self.source, 16), block, 16))
+    }
+}
+
+/// The first part of [`Search::survey`]: compares by the plain differences of
+/// the four quarters.
+struct Rough<'a> {
+    search: &'a Search<'a>,
+    predicted: Mv,
+    survey: Survey,
+}
+
+impl Look for Rough<'_> {
+    #[inline(always)]
+    fn look(&mut self, mv: Mv) -> bool {
+        let search = self.search;
+        let source = Block::new(search.source, 16);
+        let (x, y) = (search.origin.0 + (i32::from(mv.x) >> 2), search.origin.1 + (i32::from(mv.y) >> 2));
+        let quarters = search.reference.whole(x, y, |block| sad_quarters(source, block));
+        self.survey.add(mv, quarters, search.bits(mv, self.predicted))
+    }
+
+    #[inline(always)]
+    fn best(&self) -> Mv {
+        self.survey.whole.mv
+    }
+}
+
+/// The second part: compares by their transformed differences.
+struct Fine<'a> {
+    search: &'a Search<'a>,
+    source: Fours,
+    predicted: Mv,
+    survey: Survey,
+}
+
+impl Look for Fine<'_> {
+    #[inline]
+    fn look(&mut self, mv: Mv) -> bool {
+        let search = self.search;
+        let quarters = search.predicted::<16, _>(WHOLE, mv, |block| satd_quarters(&self.source, block));
+        self.survey.add(mv, quarters, search.bits(mv, self.predicted))
+    }
+
+    fn best(&self) -> Mv {
+        self.survey.whole.mv
+    }
+}
+
+/// See [`Search::refine`].
+struct Refine<'a, const W: usize> {
+    search: &'a Search<'a>,
+    part: Part,
+    predicted: Mv,
+    best: Found,
+}
+
+impl<const W: usize> Look for Refine<'_, W> {
+    fn look(&mut self, mv: Mv) -> bool {
+        let cost = self.search.fine::<W>(self.part, mv, self.predicted);
+        let better = cost < self.best.cost;
+        if better {
+            self.best = Found { mv, cost, ..self.best };
+        }
+        better
+    }
+
+    fn best(&self) -> Mv {
+        self.best.mv
+    }
+}
+
+const WHOLE: Part = Part { x: 0, y: 0, height: 16 };
+
 /// The nearest whole-sample vector.
+#[inline(always)]
 fn rounded(mv: Mv) -> Mv {
     Mv { x: (mv.x + 2) & !3, y: (mv.y + 2) & !3 }
 }

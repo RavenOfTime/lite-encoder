@@ -11,7 +11,9 @@
 //! similarity index as quality metric" (2010). Going all the way costs much
 //! PSNR and leaves busy blocks smeared, so only a part of it is done.
 
+use super::cost::Block;
 use super::planes::Plane;
+use crate::avx2::{self, Kernel};
 
 /// The index's own constant: 0.03 of the range of samples, squared.
 const LEAST: f64 = 0.03 * 0.03 * 255.0 * 255.0;
@@ -36,16 +38,22 @@ pub(super) struct Texture {
     offsets: Vec<f32>,
 }
 
-/// Mean and variance of an 8x8 block, given as its rows.
-#[inline(never)]
-fn spread(rows: &[[u8; 8]; 8]) -> (f64, f64) {
-    let (mut sum, mut squares) = (0u32, 0u32);
-    for row in rows {
-        for &sample in row {
-            sum += u32::from(sample);
-            squares += u32::from(sample) * u32::from(sample);
+/// Mean and variance of an 8x8 block.
+#[inline(always)]
+fn spread(block: Block<'_>) -> (f64, f64) {
+    // By columns, each of which fits its number.
+    let (mut sums, mut squares) = ([0u16; 8], [0u32; 8]);
+    for r in 0..8 {
+        let row = block.row::<8>(r);
+        for x in 0..8 {
+            sums[x] += u16::from(row[x]);
+        }
+        for x in 0..8 {
+            squares[x] += u32::from(row[x]) * u32::from(row[x]);
         }
     }
+    let sum: u32 = sums.into_iter().map(u32::from).sum();
+    let squares: u32 = squares.into_iter().sum();
     let mean = f64::from(sum) / 64.0;
     (mean, f64::from(squares) / 64.0 - mean * mean)
 }
@@ -53,22 +61,38 @@ fn spread(rows: &[[u8; 8]; 8]) -> (f64, f64) {
 /// What to add to the quantizer of each macroblock in a row, before the mean
 /// of the picture is taken off. The plane's sizes are whole macroblocks.
 pub(super) fn measure_row(luma: &Plane, y: usize) -> Vec<f32> {
-    let of = |x: usize| {
-        let (mut mean, mut weight) = (0.0, 0.0);
-        for (dx, dy) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
-            let block = luma.block((x * 16 + dx) as i32, (y * 16 + dy) as i32);
-            let (m, variance) = spread(&std::array::from_fn(|r| *block.row(r)));
-            mean += m / 4.0;
-            // An error weighs as much as in the average of the four.
-            weight += LEAST / (2.0 * variance + LEAST) / 4.0;
+    avx2::run(MeasureRow { luma, y })
+}
+
+/// See [`measure_row`].
+struct MeasureRow<'a> {
+    luma: &'a Plane,
+    y: usize,
+}
+
+impl Kernel for MeasureRow<'_> {
+    type Output = Vec<f32>;
+
+    #[inline(always)]
+    fn run(self) -> Vec<f32> {
+        let width = self.luma.width / 16;
+        let mut out = Vec::with_capacity(width);
+        for x in 0..width {
+            let (mut mean, mut weight) = (0.0, 0.0);
+            for (dx, dy) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
+                let (m, variance) = spread(self.luma.block((x * 16 + dx) as i32, (self.y * 16 + dy) as i32));
+                mean += m / 4.0;
+                // An error weighs as much as in the average of the four.
+                weight += LEAST / (2.0 * variance + LEAST) / 4.0;
+            }
+            // The step doubles with every six quantizers, and its square with
+            // every three.
+            let texture = -3.0 * STRENGTH * weight.log2();
+            let dark = DARK_FINER * ((DARK - mean.max(16.0)) / (DARK - 16.0)).max(0.0);
+            out.push((texture - dark) as f32);
         }
-        // The step doubles with every six quantizers, and its square with
-        // every three.
-        let texture = -3.0 * STRENGTH * weight.log2();
-        let dark = DARK_FINER * ((DARK - mean.max(16.0)) / (DARK - 16.0)).max(0.0);
-        (texture - dark) as f32
-    };
-    (0..luma.width / 16).map(of).collect()
+        out
+    }
 }
 
 impl Texture {

@@ -15,22 +15,28 @@ use lite_encoder::audio::{
 };
 use lite_encoder::codec::aac::encoder::{AacEncoder, AacRate, AacSettings};
 use lite_encoder::codec::aac::AacDecoder;
+use lite_encoder::codec::ac3::Ac3Decoder;
 use lite_encoder::codec::flac::decoder::update_md5;
 use lite_encoder::codec::flac::encoder::BLOCK_SIZE;
 use lite_encoder::codec::flac::md5::Md5;
 use lite_encoder::codec::flac::{metadata, FlacReader, FrameEncoder, StreamInfo};
+use lite_encoder::codec::mp3::encoder::{self as mp3, Mp3Encoder, Mp3Rate, Mp3Settings};
 use lite_encoder::codec::mp3::{FrameHeader, Mp3Decoder};
 use lite_encoder::codec::opus::encoder::{
     OpusComplexity, OpusEncoder, OpusFrame, OpusMode, OpusPacket, OpusSettings,
 };
 use lite_encoder::codec::opus::OpusDecoder;
-use lite_encoder::demux::{flac, Audible};
+use lite_encoder::codec::vorbis::{self, VorbisDecoder};
+use lite_encoder::demux::ogg::is_setup;
+use lite_encoder::demux::{flac, Audible, Demuxer};
 use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
 use lite_encoder::mux::Trim;
 use lite_encoder::probe::Container;
 use lite_encoder::{registry, Error};
 
 use crate::args::{CodecSpec, SampleSize, TranscodeArgs};
+use crate::filters::stage::SoundLink;
+use crate::graph;
 use crate::run::{check_writable, Failure};
 
 /// Samples per channel made at a time where silence fills a gap.
@@ -47,22 +53,32 @@ pub fn target_codec(
     let container = args.packet_container(container);
     // What sound becomes when nothing is named but it can't stay as it is.
     let usual = match container {
-        Container::Wav => Some(Codec::Pcm(SampleFormat::S16)),
+        Container::Wav | Container::Null | Container::Checksum(_) => {
+            Some(Codec::Pcm(SampleFormat::S16))
+        }
         Container::Flac => Some(Codec::Flac),
-        Container::Mp4 | Container::MpegTs | Container::Adts => Some(Codec::Aac),
-        Container::WebM => Some(Codec::Opus),
+        Container::Mp3 => Some(Codec::Mp3),
+        Container::Pcm(format) => Some(Codec::Pcm(format)),
+        Container::Mp4 | Container::MpegTs | Container::Flv | Container::Adts => {
+            Some(Codec::Aac)
+        },
+        Container::WebM | Container::Ogg => Some(Codec::Opus),
         _ => None,
     };
-    let codec = match (args.audio, args.sound_change()) {
+    // Other sound in a file of this name would confuse players.
+    let is_opus_file = container == Container::Ogg
+        && args.output.extension().is_some_and(|name| name.eq_ignore_ascii_case("opus"));
+    // Not every player looks for these in an MP4, so they stay only if asked to.
+    let is_odd = container == Container::Mp4 && matches!(track.codec, Codec::Mp3 | Codec::Mp2);
+    let stays =
+        registry::can_write(container, track.codec) && !is_odd && !container.is_for_tests();
+    let change = args.sound_change().or(graph::maker(track.id));
+    let codec = match (args.audio, change) {
+        (None, None) if is_opus_file && track.codec != Codec::Opus => Codec::Opus,
         (Some(CodecSpec::To(codec)), _) => codec,
         (None, Some(flag)) => match usual {
             Some(codec) => codec,
-            None if registry::can_write(container, Codec::Flac) => {
-                return Err(Failure::usage(format!(
-                    "`{flag}` changes the sound, so it needs a codec for it: add -c:a aac or \
-                     -c:a opus, or -c:a flac to lose nothing"
-                )));
-            }
+            None if registry::can_write(container, Codec::Aac) => Codec::Aac,
             None => {
                 return Err(Failure::unsupported(format!(
                     "`{flag}` changes the sound, and this build has no encoder for the sound \
@@ -70,7 +86,7 @@ pub fn target_codec(
                 )));
             }
         },
-        (None, None) if !registry::can_write(container, track.codec) && usual.is_some() => {
+        (None, None) if !stays && usual.is_some() => {
             usual.expect("just checked")
         }
         (None | Some(CodecSpec::Copy), _) => {
@@ -81,6 +97,9 @@ pub fn target_codec(
                 ));
             }
             check_writable(container, track.codec)?;
+            if is_opus_file && track.codec != Codec::Opus {
+                return Err(only_opus());
+            }
             return Ok(None);
         }
         (Some(CodecSpec::RawVideo), _) => unreachable!("only -c:v takes rawvideo"),
@@ -93,13 +112,19 @@ pub fn target_codec(
         )));
     }
     check_writable(container, codec)?;
+    if is_opus_file && codec != Codec::Opus {
+        return Err(only_opus());
+    }
     if args.sample_size.is_some() && codec != Codec::Flac {
         return Err(Failure::usage("`-sample_fmt` is for FLAC: add -c:a flac"));
     }
     if let Some(flag) = args.sound_rate() {
         let (takes_it, what) = match args.audio_quality {
-            Some(_) => (codec == Codec::Aac, "AAC"),
-            None => (matches!(codec, Codec::Aac | Codec::Opus), "AAC and Opus"),
+            Some(_) => (matches!(codec, Codec::Aac | Codec::Mp3), "AAC and MP3"),
+            None => (
+                matches!(codec, Codec::Aac | Codec::Mp3 | Codec::Opus),
+                "AAC, MP3 and Opus",
+            ),
         };
         if !takes_it {
             return Err(Failure::usage(format!(
@@ -118,10 +143,15 @@ pub fn target_codec(
     }
     match codec {
         Codec::Aac => AacPackets::check(args)?,
+        Codec::Mp3 => Mp3Packets::check(args)?,
         Codec::Opus => OpusPackets::check(args)?,
         _ => {}
     }
     Ok(Some(codec))
+}
+
+fn only_opus() -> Failure {
+    Failure::usage("a .opus file holds Opus; name the output .ogg or .oga for other sound")
 }
 
 pub fn codec_names(codecs: &[Codec]) -> String {
@@ -150,7 +180,14 @@ fn unusual_mask(layout: ChannelLayout) -> Option<u32> {
 pub enum SoundDecoder {
     Aac(Box<AacDecoder>),
     Mpeg(Box<Mp3Decoder>),
-    Opus(Box<OpusDecoder>),
+    Opus {
+        decoder: Box<OpusDecoder>,
+        /// Samples still to leave out, at the start of a later part of an Ogg
+        /// file. For the first one the demuxer says where the sound starts.
+        skip: usize,
+    },
+    Vorbis(Box<VorbisDecoder>),
+    Ac3(Box<Ac3Decoder>),
     Flac {
         /// What a FLAC file with a single frame has in front of it.
         head: Vec<u8>,
@@ -170,7 +207,10 @@ impl SoundDecoder {
         Codec::Aac,
         Codec::Mp3,
         Codec::Mp2,
+        Codec::Ac3,
+        Codec::Eac3,
         Codec::Opus,
+        Codec::Vorbis,
         Codec::Flac,
         Codec::Pcm(SampleFormat::U8),
         Codec::Pcm(SampleFormat::S16),
@@ -194,9 +234,14 @@ impl SoundDecoder {
                 SoundDecoder::Aac(Box::new(AacDecoder::new(setup).map_err(Failure::from_input)?))
             }
             Codec::Mp3 | Codec::Mp2 => SoundDecoder::Mpeg(Box::default()),
-            Codec::Opus => {
-                SoundDecoder::Opus(Box::new(OpusDecoder::new(setup).map_err(Failure::from_input)?))
-            }
+            Codec::Ac3 | Codec::Eac3 => SoundDecoder::Ac3(Box::default()),
+            Codec::Opus => SoundDecoder::Opus {
+                decoder: Box::new(OpusDecoder::new(setup).map_err(Failure::from_input)?),
+                skip: 0,
+            },
+            Codec::Vorbis => SoundDecoder::Vorbis(Box::new(
+                VorbisDecoder::new(setup).map_err(Failure::from_input)?,
+            )),
             Codec::Flac => {
                 // Each packet is decoded as a file of its own, which has no
                 // total to compare with.
@@ -251,10 +296,33 @@ impl SoundDecoder {
                 let rate = FrameHeader::parse(packet).map_or(0, |header| header.sample_rate);
                 from_planes(&planes, rate)
             }
-            SoundDecoder::Opus(decoder) => {
-                from_planes(&decoder.decode(packet)?.channels, OPUS_RATE)
+            SoundDecoder::Ac3(decoder) => (&decoder.decode(packet)?).try_into(),
+            SoundDecoder::Opus { decoder, skip } => {
+                if is_setup(Codec::Opus, packet) {
+                    **decoder = OpusDecoder::new(packet)?;
+                    *skip = decoder.pre_skip().into();
+                    return from_planes(&vec![Vec::new(); decoder.channels().into()], OPUS_RATE);
+                }
+                let mut sound = decoder.decode(packet)?;
+                let skipped = sound.samples().min(*skip);
+                *skip -= skipped;
+                for channel in &mut sound.channels {
+                    channel.drain(..skipped);
+                }
+                from_planes(&sound.channels, OPUS_RATE)
+            }
+            SoundDecoder::Vorbis(decoder) => {
+                let planes = decoder.decode(packet)?;
+                from_planes(&planes, decoder.info().sample_rate)
             }
             SoundDecoder::Flac { head, layout, .. } => {
+                if is_setup(Codec::Flac, packet) {
+                    let info = metadata::read(packet)?.stream_info;
+                    let info = StreamInfo { total_samples: 0, md5: [0; 16], ..info };
+                    *head = flac::setup_data(&info, None);
+                    let channels = vec![Vec::new(); info.channels.into()];
+                    return from_planes(&channels, info.sample_rate);
+                }
                 let file = [head, packet].concat();
                 let block = FlacReader::new(&file)?
                     .next_block()?
@@ -282,8 +350,10 @@ impl SoundDecoder {
 
     /// Packets are missing in front of the next one.
     fn note_gap(&mut self) {
-        if let SoundDecoder::Mpeg(decoder) = self {
-            decoder.note_gap();
+        match self {
+            SoundDecoder::Mpeg(decoder) => decoder.note_gap(),
+            SoundDecoder::Vorbis(decoder) => decoder.note_gap(),
+            _ => {}
         }
     }
 
@@ -307,6 +377,32 @@ const OPUS_RATE: u32 = 48_000;
 pub struct SourceFormat {
     layout: ChannelLayout,
     rate: u32,
+}
+
+impl SourceFormat {
+    /// What the first packets of a track decode to.
+    pub fn of(track: &Track, demuxer: &mut dyn Demuxer) -> Result<Self, Failure> {
+        let mut sample = Sample::new(track)?;
+        while sample.format.is_none() {
+            match demuxer.read_packet_if(&mut |info| info.track == track.id)? {
+                Some(packet) if packet.track == track.id => sample.add(&packet),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        sample.finish(track)
+    }
+
+    /// The same between two filters.
+    pub fn link(self) -> SoundLink {
+        SoundLink { layout: self.layout, rate: self.rate }
+    }
+}
+
+impl From<SoundLink> for SourceFormat {
+    fn from(link: SoundLink) -> Self {
+        SourceFormat { layout: link.layout, rate: link.rate }
+    }
 }
 
 /// Decodes the first packets of a track until one of them shows what the
@@ -373,6 +469,7 @@ struct Encoded {
 /// The encoder for one sound track.
 pub enum SoundEncoder {
     Aac(Box<AacPackets>),
+    Mp3(Box<Mp3Packets>),
     Flac(Box<FlacPackets>),
     Opus(Box<OpusPackets>),
     Pcm {
@@ -386,6 +483,7 @@ impl SoundEncoder {
     /// The codecs [`SoundEncoder::new`] takes.
     pub const CODECS: &'static [Codec] = &[
         Codec::Aac,
+        Codec::Mp3,
         Codec::Opus,
         Codec::Flac,
         Codec::Pcm(SampleFormat::U8),
@@ -407,6 +505,7 @@ impl SoundEncoder {
     ) -> Result<Self, Failure> {
         Ok(match codec {
             Codec::Aac => SoundEncoder::Aac(Box::new(AacPackets::new(layout, rate, args)?)),
+            Codec::Mp3 => SoundEncoder::Mp3(Box::new(Mp3Packets::new(layout, rate, args)?)),
             Codec::Opus => SoundEncoder::Opus(Box::new(OpusPackets::new(layout, args)?)),
             Codec::Pcm(format) => SoundEncoder::Pcm {
                 format,
@@ -429,6 +528,8 @@ impl SoundEncoder {
     fn setup_data(&self) -> Vec<u8> {
         match self {
             SoundEncoder::Aac(encoder) => encoder.encoder.audio_specific_config(),
+            // Every frame says all that a decoder needs.
+            SoundEncoder::Mp3(_) => Vec::new(),
             SoundEncoder::Flac(encoder) => encoder.setup_data(),
             SoundEncoder::Opus(encoder) => encoder.encoder.head().to_bytes(),
             SoundEncoder::Pcm { layout, .. } => layout.mask().to_le_bytes().to_vec(),
@@ -441,6 +542,7 @@ impl SoundEncoder {
     fn trim(&self) -> Trim {
         match self {
             SoundEncoder::Aac(encoder) => encoder.trim(),
+            SoundEncoder::Mp3(encoder) => encoder.trim(),
             SoundEncoder::Opus(encoder) => encoder.trim(),
             SoundEncoder::Flac(_) | SoundEncoder::Pcm { .. } => Trim::default(),
         }
@@ -450,6 +552,7 @@ impl SoundEncoder {
     fn encode(&mut self, samples: &[f32], packets: &mut Vec<Encoded>) -> Result<(), Error> {
         match self {
             SoundEncoder::Aac(encoder) => encoder.encode(samples, packets),
+            SoundEncoder::Mp3(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Flac(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Opus(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Pcm {
@@ -472,6 +575,7 @@ impl SoundEncoder {
     fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
         match self {
             SoundEncoder::Aac(encoder) => encoder.finish(packets),
+            SoundEncoder::Mp3(encoder) => encoder.finish(packets),
             SoundEncoder::Flac(encoder) => encoder.finish(packets),
             SoundEncoder::Opus(encoder) => encoder.finish(packets),
             SoundEncoder::Pcm { .. } => Ok(()),
@@ -481,6 +585,7 @@ impl SoundEncoder {
     fn codec(&self) -> Codec {
         match self {
             SoundEncoder::Aac(_) => Codec::Aac,
+            SoundEncoder::Mp3(_) => Codec::Mp3,
             SoundEncoder::Flac(_) => Codec::Flac,
             SoundEncoder::Opus(_) => Codec::Opus,
             SoundEncoder::Pcm { format, .. } => Codec::Pcm(*format),
@@ -490,6 +595,7 @@ impl SoundEncoder {
     fn layout(&self) -> ChannelLayout {
         match self {
             SoundEncoder::Aac(encoder) => encoder.layout,
+            SoundEncoder::Mp3(encoder) => encoder.layout,
             SoundEncoder::Flac(encoder) => encoder.layout,
             SoundEncoder::Opus(encoder) => encoder.layout,
             SoundEncoder::Pcm { layout, .. } => *layout,
@@ -518,6 +624,11 @@ impl AacPackets {
     /// Refuse a sample rate or channel count that was asked for and that AAC
     /// doesn't have.
     fn check(args: &TranscodeArgs) -> Result<(), Failure> {
+        if let Some(quality) = args.audio_quality.filter(|&quality| quality > 1.0) {
+            return Err(Failure::usage(format!(
+                "`-q:a` goes from 0 (smallest) to 1 (best) for AAC, not {quality}"
+            )));
+        }
         if let Some(rate) = args.sample_rate.filter(|rate| !Self::RATES.contains(rate)) {
             return Err(Failure::unsupported(format!(
                 "AAC has no sample rate of {rate} Hz; the nearest above is {} Hz",
@@ -607,6 +718,109 @@ impl AacPackets {
             data,
             samples: Self::BLOCK,
         }));
+    }
+}
+
+/// Makes MP3 packets, and counts what a player has to leave out.
+pub struct Mp3Packets {
+    layout: ChannelLayout,
+    encoder: Mp3Encoder,
+    /// Samples per channel taken in, and in the packets.
+    given: u64,
+    made: u64,
+}
+
+impl Mp3Packets {
+    /// Refuse a sample rate or channel count that was asked for and that MP3
+    /// doesn't have.
+    fn check(args: &TranscodeArgs) -> Result<(), Failure> {
+        if let Some(rate) = args.sample_rate.filter(|rate| !mp3::SAMPLE_RATES.contains(rate)) {
+            return Err(Failure::unsupported(format!(
+                "MP3 has no sample rate of {rate} Hz; the nearest is {} Hz",
+                Self::rate_for(rate)
+            )));
+        }
+        if let Some(channels) = args.channels.filter(|&channels| channels > 2) {
+            return Err(Failure::unsupported(format!(
+                "MP3 has 1 or 2 channels, not {channels}; use -ac 2"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The sample rate for sound of `rate` Hz: the nearest that MP3 has.
+    fn rate_for(rate: u32) -> u32 {
+        let nearest = mp3::SAMPLE_RATES.into_iter().min_by_key(|has| has.abs_diff(rate));
+        nearest.expect("a list with rates in it")
+    }
+
+    /// The speakers for sound of `layout`: more than one are mixed to two.
+    fn layout_for(layout: ChannelLayout) -> ChannelLayout {
+        match layout {
+            ChannelLayout::Mono => ChannelLayout::Mono,
+            _ => ChannelLayout::Stereo,
+        }
+    }
+
+    /// Bits per second when none are asked for: 64 kb/s for each channel, and
+    /// less for sound of few samples per second. MP3 has all of these.
+    fn usual_rate(layout: ChannelLayout, rate: u32) -> u32 {
+        let channel = match rate {
+            ..=12_000 => 16_000,
+            12_001..=24_000 => 32_000,
+            _ => 64_000,
+        };
+        channel * layout.channels() as u32
+    }
+
+    fn new(layout: ChannelLayout, rate: u32, args: &TranscodeArgs) -> Result<Self, Failure> {
+        let settings = Mp3Settings {
+            sample_rate: rate,
+            channels: layout.channels() as u16,
+            rate: match (args.audio_bitrate, args.audio_quality) {
+                (_, Some(quality)) => Mp3Rate::Quality(quality),
+                (Some(bits), _) => Mp3Rate::Constant(bits),
+                _ => Mp3Rate::Constant(Self::usual_rate(layout, rate)),
+            },
+        };
+        let encoder = Mp3Encoder::new(settings).map_err(|error| match error {
+            Error::Spec(reason) | Error::Encode(reason) => Failure::unsupported(reason),
+            other => other.into(),
+        })?;
+        Ok(Mp3Packets {
+            layout,
+            encoder,
+            given: 0,
+            made: 0,
+        })
+    }
+
+    fn trim(&self) -> Trim {
+        let start = self.encoder.delay();
+        let end = self.made.saturating_sub(u64::from(start) + self.given);
+        Trim {
+            start,
+            end: end as u32,
+        }
+    }
+
+    fn encode(&mut self, samples: &[f32], packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        self.given += (samples.len() / self.layout.channels()) as u64;
+        let frames = self.encoder.encode(samples)?;
+        self.add(frames, packets);
+        Ok(())
+    }
+
+    fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        let frames = self.encoder.finish()?;
+        self.add(frames, packets);
+        Ok(())
+    }
+
+    fn add(&mut self, frames: Vec<Vec<u8>>, packets: &mut Vec<Encoded>) {
+        let samples = u64::from(self.encoder.frame_samples());
+        self.made += frames.len() as u64 * samples;
+        packets.extend(frames.into_iter().map(|data| Encoded { data, samples }));
     }
 }
 
@@ -882,6 +1096,9 @@ pub struct SoundStage {
     heard: Range<u64>,
     /// How long the last good packet was.
     usual: u64,
+    /// The sound of the last packet, for the codecs of Ogg files. How much of it
+    /// is heard can depend on the next one.
+    held: Vec<f32>,
     chain: Chain,
     encoder: SoundEncoder,
     /// Samples that the chain is done with.
@@ -926,6 +1143,12 @@ impl SoundStage {
                     rate: AacPackets::rate_for(target.rate),
                 };
             }
+            Codec::Mp3 => {
+                target = SourceFormat {
+                    layout: Mp3Packets::layout_for(target.layout),
+                    rate: Mp3Packets::rate_for(target.rate),
+                };
+            }
             Codec::Opus => {
                 target = SourceFormat {
                     layout: OpusPackets::layout_for(target.layout, args.channels.is_some()),
@@ -944,6 +1167,7 @@ impl SoundStage {
             clock: None,
             heard: 0..u64::MAX,
             usual: 0,
+            held: Vec::new(),
             chain: Chain { filters, ..Chain::new(filtered, target)? },
             encoder: SoundEncoder::new(codec, target.layout, target.rate, args, bits)?,
             ready: Vec::new(),
@@ -993,12 +1217,17 @@ impl SoundStage {
         damage: &mut Damage,
         sink: &mut Sink,
     ) -> Result<(), Failure> {
-        let clock = self.clock.get_or_insert_with(|| {
+        self.clock.get_or_insert_with(|| {
             let clock = SampleClock::new(self.source.rate, packet.pts);
             let number = |time| u64::try_from(clock.sample_at(time)).unwrap_or(0);
             self.heard = number(self.audible.from)..self.audible.to.map_or(u64::MAX, number);
             clock
         });
+        if is_setup(self.track.codec, &packet.data) {
+            return self.start_part(packet, damage, sink);
+        }
+        self.release(packet, sink)?;
+        let clock = self.clock.as_ref().expect("just set");
         let repeated = match clock.step(packet.pts) {
             Step::Next => 0,
             Step::Gap(missing) => {
@@ -1013,6 +1242,10 @@ impl SoundStage {
                 let channels = self.source.layout.channels();
                 self.usual = (samples.len() / channels) as u64;
                 let repeated = repeated.min(self.usual) as usize;
+                if matches!(self.track.codec, Codec::Opus | Codec::Vorbis | Codec::Flac) {
+                    self.held.extend_from_slice(&samples[repeated * channels..]);
+                    return Ok(());
+                }
                 self.sound(&samples[repeated * channels..], sink)
             }
             Err(error) => {
@@ -1022,6 +1255,42 @@ impl SoundStage {
                 self.silence(length.saturating_sub(repeated), sink)
             }
         }
+    }
+
+    /// Setup data in front of another part of an Ogg file. The sound of the part
+    /// before ends at this very sample, whatever its last packet has behind it.
+    fn start_part(
+        &mut self,
+        packet: &Packet,
+        damage: &mut Damage,
+        sink: &mut Sink,
+    ) -> Result<(), Failure> {
+        let clock = self.clock.as_ref().expect("set by the first packet");
+        let left = clock.sample_at(packet.pts).saturating_sub_unsigned(clock.count());
+        let left = u64::try_from(left).unwrap_or(0);
+        let held = std::mem::take(&mut self.held);
+        let channels = self.source.layout.channels();
+        let length = (held.len() / channels) as u64;
+        self.sound(&held[..left.min(length) as usize * channels], sink)?;
+        self.silence(left.saturating_sub(length), sink)?;
+        if let Err(error) = self.decoder.decode(&packet.data) {
+            damage.add(packet, &error);
+        }
+        Ok(())
+    }
+
+    /// Take the sound of the packet before `next`.
+    fn release(&mut self, next: &Packet, sink: &mut Sink) -> Result<(), Failure> {
+        let held = std::mem::take(&mut self.held);
+        let clock = self.clock.as_ref().expect("set by the first packet");
+        if self.track.codec == Codec::Vorbis && clock.count() == 0 && !held.is_empty() {
+            // The first packet is only silence, which is never worth hearing.
+            let channels = self.source.layout.channels();
+            let length = vorbis::lead_in(clock, (held.len() / channels) as u64, next.pts);
+            self.heard.start = self.heard.start.max(length);
+            return self.sound(&held[..length as usize * channels], sink);
+        }
+        self.sound(&held, sink)
     }
 
     /// The samples of a packet, in the source's layout.
@@ -1076,6 +1345,10 @@ impl SoundStage {
     /// The last packet was given: convert what is left, and return the final
     /// setup data.
     pub fn finish(&mut self, sink: &mut Sink) -> Result<Vec<u8>, Failure> {
+        if !self.held.is_empty() {
+            let held = std::mem::take(&mut self.held);
+            self.sound(&held, sink)?;
+        }
         self.chain.flush(&mut self.ready)?;
         let mut packets = Vec::new();
         self.encoder.encode(&self.ready, &mut packets)?;
@@ -1268,6 +1541,58 @@ mod tests {
             let trim = encoder.trim();
             assert_eq!(made, 1024 + samples as u64 + u64::from(trim.end));
             assert!(trim.end < 1024);
+        }
+    }
+
+    #[test]
+    fn mp3_gets_a_rate_and_speakers_that_it_has() {
+        for (rate, expected) in [
+            (1_000, 8_000),
+            (11_025, 11_025),
+            (18_000, 16_000),
+            (37_800, 32_000),
+            (44_100, 44_100),
+            (192_000, 48_000),
+        ] {
+            assert_eq!(Mp3Packets::rate_for(rate), expected);
+        }
+        for layout in ChannelLayout::ALL {
+            let made = Mp3Packets::layout_for(layout);
+            assert_eq!(made.channels(), layout.channels().min(2), "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn mp3_has_a_usual_bit_rate_for_every_format() {
+        for (layout, rate, expected) in [
+            (ChannelLayout::Mono, 48_000, 64_000),
+            (ChannelLayout::Stereo, 32_000, 128_000),
+            (ChannelLayout::Stereo, 22_050, 64_000),
+            (ChannelLayout::Mono, 8_000, 16_000),
+        ] {
+            assert_eq!(Mp3Packets::usual_rate(layout, rate), expected);
+        }
+        for rate in mp3::SAMPLE_RATES {
+            for layout in [ChannelLayout::Mono, ChannelLayout::Stereo] {
+                assert!(Mp3Packets::new(layout, rate, &args(&[])).is_ok(), "{layout:?} {rate}");
+            }
+        }
+    }
+
+    #[test]
+    fn mp3_says_what_is_not_heard() {
+        for (rate, samples) in [(44_100, 0), (44_100, 1), (48_000, 1152), (32_000, 5000), (8_000, 577)] {
+            let mut encoder = Mp3Packets::new(ChannelLayout::Stereo, rate, &args(&[])).unwrap();
+            assert_eq!(encoder.trim(), Trim { start: 1105, end: 0 });
+            let mut packets = Vec::new();
+            for part in vec![0.1; 2 * samples].chunks(2 * 700) {
+                encoder.encode(part, &mut packets).unwrap();
+            }
+            encoder.finish(&mut packets).unwrap();
+            let made: u64 = packets.iter().map(|packet| packet.samples).sum();
+            let trim = encoder.trim();
+            assert_eq!(made, 1105 + samples as u64 + u64::from(trim.end));
+            assert!(trim.end < 1152 + 529, "{samples} samples end with {}", trim.end);
         }
     }
 

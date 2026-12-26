@@ -48,6 +48,7 @@ use super::picture_decode::{PictureJob, SliceReferences, Workspace};
 use super::poc::{OrderInfo, Poc, PocState, PocSyntax};
 use super::scan::{self, Scan};
 use super::slice::{self, PictureConfig, Slice, SliceInfo, SliceKind};
+use super::turns::Turns;
 
 /// Decodes one H.264 elementary stream.
 ///
@@ -68,6 +69,8 @@ pub struct Frontend {
     /// and then only waits for threads that are about to end.
     in_flight: VecDeque<InFlight>,
     workers: Workers,
+    /// How many of the workers do something at the same time.
+    turns: Arc<Turns>,
     /// What came out of finished pictures and was not returned yet.
     ready: VecDeque<Result<Shown, Error>>,
     /// See [`Self::scans`].
@@ -206,12 +209,13 @@ impl Frontend {
         Self::default()
     }
 
-    /// A decoder that works on up to `threads` pictures at once, each on a
-    /// thread of its own. 1 is the same as [`Self::new`].
+    /// A decoder that keeps up to `threads` processors busy, each with a
+    /// picture of its own. 1 is the same as [`Self::new`], 0 means as many as
+    /// there are.
     ///
-    /// 0 means as many as keep every available processor busy. That is one and
-    /// a half per processor, because about a third of the pictures being
-    /// worked on are waiting for rows of the pictures they refer to.
+    /// It starts half as many threads again, and works on as many pictures:
+    /// about a third of them are waiting for rows of the pictures they refer
+    /// to at any time. No more than `threads` of them work at once.
     ///
     /// The pictures and errors are the same as with one thread and in the same
     /// order, but they may come out of a later call. Call
@@ -219,14 +223,12 @@ impl Frontend {
     /// error in one of the last pictures takes a call of its own.
     pub fn with_threads(threads: usize) -> Self {
         let threads = match threads {
-            0 => std::thread::available_parallelism().map_or(1, |count| match count.get() {
-                1 => 1,
-                count => count + count.div_ceil(2),
-            }),
+            0 => std::thread::available_parallelism().map_or(1, |count| count.get()),
             threads => threads,
         };
         Self {
-            workers: Workers::new(threads),
+            workers: Workers::new(pictures_at_once(threads)),
+            turns: Arc::new(Turns::new(threads)),
             ..Self::default()
         }
     }
@@ -368,8 +370,8 @@ impl Frontend {
         }
     }
 
-    /// Waits until there is a thread for another picture. At most one picture
-    /// per thread at any time bounds the memory.
+    /// Waits until there is a worker for another picture. At most one picture
+    /// per worker at any time bounds the memory.
     fn make_room(&mut self) {
         while self.in_flight.iter().map(InFlight::jobs).sum::<usize>() >= self.workers.at_once() {
             self.finish_oldest();
@@ -424,9 +426,9 @@ impl Frontend {
             return frame.marking.map(|()| None);
         }
         let poc = frame.poc.expect("every unit has a picture");
-        let coded_as_fields = first.info.structure != Structure::Frame;
+        let has_fields = first.info.structure != Structure::Frame || first.info.is_in_pairs();
         Ok(Some(Planned {
-            scan: Scan::of(coded_as_fields, &poc, unit.pic_struct),
+            scan: Scan::of(has_fields, &poc, unit.pic_struct),
             poc,
             config,
             after_failure: frame.after_failure,
@@ -471,7 +473,7 @@ impl Frontend {
         let mut slice_references = Vec::with_capacity(slices.len());
         let mut broken = None;
         for slice in slices.iter().filter(|_| !frame.is_left_out) {
-            match SliceReferences::new(slice, &dpb, poc.decoding) {
+            match SliceReferences::new(slice, &dpb, &poc) {
                 Ok(references) => slice_references.push(references),
                 Err(error) => {
                     broken = Some(error);
@@ -525,11 +527,14 @@ impl Frontend {
             panics: self.panicking_id == Some(frame.id),
         };
         let workspaces = Arc::clone(&self.buffers.workspaces);
+        let turn = self.turns.line_up();
         let task = self.workers.run(move |stop| {
-            let mut workspace = workspaces.take().unwrap_or_default();
-            let decoded = job.run(&mut workspace, stop);
-            workspaces.put(workspace);
-            decoded
+            turn.run(|| {
+                let mut workspace = workspaces.take().unwrap_or_default();
+                let decoded = job.run(&mut workspace, stop);
+                workspaces.put(workspace);
+                decoded
+            })
         });
         frame.tasks.push((structure, task));
         Ok(())
@@ -619,7 +624,7 @@ impl Frontend {
             }
         }
         // All of them end before the first new one starts, so there are never
-        // more pictures in memory than threads.
+        // more pictures in memory than workers.
         let later: Vec<_> = later
             .into_iter()
             .map(|unit| match unit {
@@ -759,6 +764,15 @@ impl NewFrame {
     }
 }
 
+/// How many pictures to work on to keep `threads` processors busy, when some of
+/// them wait for others.
+fn pictures_at_once(threads: usize) -> usize {
+    match threads {
+        0 | 1 => 1,
+        threads => threads + threads.div_ceil(2),
+    }
+}
+
 /// Waits for the jobs of a frame, and gives the frame or the first error.
 fn finish_tasks(tasks: Vec<(Structure, Task<Frame>)>) -> Result<Frame, Error> {
     let mut parts = Vec::with_capacity(tasks.len());
@@ -864,11 +878,6 @@ fn validate_sps(sps: &SeqParameterSet) -> Result<(), Error> {
     }
     if sps.chroma_info.bit_depth_luma_minus8 != 0 || sps.chroma_info.bit_depth_chroma_minus8 != 0 {
         return Err(Error::Decode("only 8-bit pictures are supported".into()));
-    }
-    if slice::has_pairs(sps) {
-        return Err(Error::Decode(
-            "macroblock-adaptive frame/field coding (MBAFF) is unsupported".into(),
-        ));
     }
     // With this flag a quantiser of 0 means samples coded without a
     // transform, which would decode to wrong pictures here.
@@ -1047,12 +1056,11 @@ mod tests {
             .to_string()
             .contains("lossless"));
 
-        let mut pairs = sps.clone();
-        pairs.frame_mbs_flags = FrameMbsFlags::Fields { mb_adaptive_frame_field_flag: true };
-        assert!(validate_sps(&pairs).unwrap_err().to_string().contains("MBAFF"));
-        let mut fields = sps.clone();
-        fields.frame_mbs_flags = FrameMbsFlags::Fields { mb_adaptive_frame_field_flag: false };
-        validate_sps(&fields).unwrap();
+        for mb_adaptive_frame_field_flag in [false, true] {
+            let mut fields = sps.clone();
+            fields.frame_mbs_flags = FrameMbsFlags::Fields { mb_adaptive_frame_field_flag };
+            validate_sps(&fields).unwrap();
+        }
 
         pps.slice_groups = Some(h264_reader::nal::pps::SliceGroup::Dispersed {
             num_slice_groups_minus1: 1,
@@ -1259,16 +1267,16 @@ mod tests {
     }
 
     /// However long the stream, there are never more pictures in the works
-    /// than threads, nor more buffers than those and the reference pictures
-    /// need.
+    /// than workers, one and a half per thread, nor more buffers than those and
+    /// the reference pictures need.
     #[test]
     fn memory_is_bounded_by_threads_and_reference_pictures() {
-        for threads in [1, 2, 5] {
+        for (threads, most_pictures) in [(1, 1), (2, 3), (5, 8)] {
             let mut frontend = Frontend::with_threads(threads);
             for _ in 0..3 {
                 for unit in annexb::access_units(P_CHAIN) {
                     frontend.decode_access_unit(unit, Duration::ZERO).unwrap();
-                    assert!(frontend.in_flight.len() <= threads);
+                    assert!(frontend.in_flight.len() <= most_pictures);
                 }
             }
             while !frontend.flush().unwrap().is_empty() {}
@@ -1280,10 +1288,10 @@ mod tests {
             drop(frontend);
             // Now everything that was ever allocated is back.
             let per_picture = config.height_mbs;
-            assert!((1..=threads).contains(&workspaces.len()), "{}", workspaces.len());
+            assert!((1..=most_pictures).contains(&workspaces.len()), "{}", workspaces.len());
             // The buffer holds `max_refs` pictures, and every picture in
             // flight can be one more, or hold on to one that left the buffer.
-            let most = (config.max_refs + 2 * threads) * per_picture;
+            let most = (config.max_refs + 2 * most_pictures) * per_picture;
             assert!((per_picture..=most).contains(&bands.len()), "{}", bands.len());
         }
     }

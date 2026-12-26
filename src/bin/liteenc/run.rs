@@ -6,8 +6,8 @@
 //! this build can do, and write through a muxer. Anything the registry says no
 //! to fails before a single byte is written.
 
+use std::cell::Cell;
 use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,24 +15,33 @@ use lite_encoder::codec::flac::metadata;
 use lite_encoder::codec::h264::annexb;
 use lite_encoder::codec::h265::{annexb as hevc_annexb, info as hevc_info};
 use lite_encoder::demux::{
-    AdtsDemuxer, AnnexBDemuxer, Demuxer, FlacDemuxer, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer,
-    HlsDemuxer, SkippedKind, TsDemuxer, WavDemuxer,
+    Ac3Demuxer, AdtsDemuxer, AnnexBDemuxer, AviDemuxer, Demuxer, FlacDemuxer, FlvDemuxer, HlsDemuxer, IvfReader,
+    MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, OggDemuxer, PacketInfo, Pipe, RawVideoDemuxer,
+    SkippedKind, Source, TsDemuxer, WavDemuxer,
 };
-use lite_encoder::media::{Codec, Colour, Packet, Rotation, Track, TrackKind};
+use lite_encoder::filter::PixelFormat;
+use lite_encoder::media::{Codec, Colour, Rotation, Track, TrackKind};
 use lite_encoder::probe::{self, Container};
 use lite_encoder::{registry, Error};
 
-use crate::args::{CodecSpec, Command, ProbeArgs, TranscodeArgs};
+use crate::about;
+use crate::args::{
+    CodecSpec, Command, InputArgs, ProbeArgs, TranscodeArgs, DEFAULT_FRAME_RATE, STDIN,
+};
 use crate::audio::{codec_names, target_codec, SoundDecoder, SoundEncoder};
-use crate::convert::convert;
-use crate::cut::{CutDemuxer, Limits, Use, Window};
+use crate::convert::{convert, Target};
+use crate::cut::{CutDemuxer, Limits, Use, Wanted, Window};
+use crate::inputs::{self, Inputs};
 use crate::encode::VideoStage;
 use crate::filters::{self, Filter};
-use crate::images::{self, transcode_to_pictures, GifDemuxer, PictureDemuxer};
-use crate::maps;
+use crate::graph::{self, Graph, Outlet};
+use crate::images::{self, transcode_to_pictures, GifDemuxer};
+use crate::maps::{self, Choice, Kind};
 use crate::output::can_trim_sound;
 use crate::raw::transcode_to_raw;
-use crate::video::VideoDecoder;
+use crate::frame_rate::stated_rate;
+use crate::say::{caution, note};
+use crate::video::{h264_frame_rate, VideoDecoder};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
@@ -51,7 +60,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(code: i32, message: impl Into<String>) -> Self {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
         Failure {
             code,
             message: message.into(),
@@ -133,7 +142,7 @@ fn print_formats() {
                 .filter(|c| supported(*container, **c))
                 .map(|c| c.name())
                 .collect();
-            if direction == "write" && registry::writes_raw_video(*container) {
+            if registry::writes_raw_video(*container) {
                 codecs.push("rawvideo");
             }
             let codecs = if codecs.is_empty() {
@@ -169,16 +178,22 @@ fn encoders_in_this_build() -> String {
 fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
     let data = read_input(&args.input)?;
     let container = input_container(&data, &args.input, args.input_format)?;
+    let input = InputArgs { path: args.input.clone(), ..Default::default() };
     let mut demuxer: Box<dyn Demuxer> = if container == Container::Image {
-        Box::new(PictureDemuxer::open(&args.input, &Default::default(), None)?)
+        Box::new(images::open(&input, None)?)
     } else {
-        let frame_rate = resolve_input_frame_rate(container, &data, None);
-        open_demuxer(container, &args.input, &data, frame_rate)?
+        let frame_rate = resolve_input_frame_rate(container, &data, None)?;
+        open_demuxer(container, &input, &data, frame_rate)?
     };
 
     let tracks: Vec<Track> = demuxer.tracks().to_vec();
     let mut stats = vec![StreamStats::default(); tracks.len()];
-    while let Some(pkt) = demuxer.read_packet()? {
+    let size = Cell::new(0);
+    let mut note_size = |info: &PacketInfo| {
+        size.set(info.size);
+        false
+    };
+    while let Some(pkt) = demuxer.read_packet_if(&mut note_size)? {
         let Some(index) = tracks.iter().position(|t| t.id == pkt.track) else {
             // A demuxer that emits packets for a track it never declared is
             // a bug in that demuxer, not a property of the file.
@@ -187,39 +202,51 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
                 format!("{container} demuxer emitted a packet for unknown {:?}", pkt.track),
             ));
         };
-        stats[index].add(&pkt);
+        stats[index].add(pkt.pts, size.get());
     }
 
     let duration = stats.iter().map(|s| s.last_pts).max().unwrap_or_default();
     let total: u64 = stats.iter().map(|s| s.packets).sum();
+    let about = demuxer.metadata().unwrap_or_default();
     let skipped = demuxer.skipped();
+    if let Some(damage) = demuxer.damage() {
+        caution!("{damage}");
+    }
 
     println!(
         "Input #0, {container}, from '{}':",
         args.input.display()
     );
+    print!("{}", about::describe_tags(&about.tags));
     println!(
         "  Duration: {}, streams: {}, packets: {total}, size: {}",
         format_timestamp(duration),
         tracks.len() + skipped.len(),
-        format_size(data.len() as u64),
+        format_size(data.len()),
     );
+    print!("{}", about::describe_chapters(&about.chapters));
+    let info = |index| about.tracks.get(index).map(about::describe_track).unwrap_or_default();
     for (index, (track, stat)) in tracks.iter().zip(&stats).enumerate() {
-        println!("    {}", describe_stream(index, track, stat));
+        println!("    {}{}", describe_stream(index, track, stat), info(index));
     }
     for (offset, track) in skipped.iter().enumerate() {
         let kind = match track.kind {
             SkippedKind::Video => "Video",
             SkippedKind::Audio => "Audio",
+            SkippedKind::Chapters => "Chapters",
             SkippedKind::Other => "Other",
         };
+        let is_read = track.kind == SkippedKind::Chapters;
         println!(
-            "    Stream #0:{} (track {}): {kind}: {}, not supported",
+            "    Stream #0:{} (track {}): {kind}: {}{}{}",
             tracks.len() + offset,
             track.id,
-            track.format
+            track.format,
+            if is_read { "" } else { ", not supported" },
+            info(tracks.len() + offset)
         );
     }
+    print!("{}", about::describe_covers(&about.covers));
     Ok(())
 }
 
@@ -231,10 +258,10 @@ struct StreamStats {
 }
 
 impl StreamStats {
-    fn add(&mut self, pkt: &Packet) {
+    fn add(&mut self, pts: Duration, size: u64) {
         self.packets += 1;
-        self.bytes += pkt.data.len() as u64;
-        self.last_pts = self.last_pts.max(pkt.pts);
+        self.bytes += size;
+        self.last_pts = self.last_pts.max(pts);
     }
 
     /// Average frame rate over the packets seen.
@@ -331,7 +358,7 @@ fn sample_bits(track: &Track) -> Option<usize> {
     }
 }
 
-fn format_timestamp(d: Duration) -> String {
+pub fn format_timestamp(d: Duration) -> String {
     let ms = d.as_millis();
     format!(
         "{:02}:{:02}:{:02}.{:03}",
@@ -357,9 +384,13 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     // clobber a file costs nothing and never happens halfway through a job.
     let out_container = output_container(&args)?;
     check_raw_video(args.video, out_container)?;
-    if out_container.is_sound_only() && args.no_audio {
+    let only_holds = [
+        (out_container.is_sound_only() && args.no_audio, "sound, and -an leaves it out"),
+        (out_container.is_video_only() && args.no_video, "video, and -vn leaves it out"),
+    ];
+    if let Some((_, what)) = only_holds.iter().find(|(is_wrong, _)| *is_wrong) {
         return Err(Failure::unsupported(format!(
-            "a {out_container} file only holds sound, and -an leaves it out"
+            "a file in {out_container} format only holds {what}"
         )));
     }
     check_filters(&args, out_container)?;
@@ -367,37 +398,219 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
 
     let is_picture_output = matches!(out_container, Container::Image | Container::Gif);
     let mut args = args;
+    inputs::count_from_end(&mut args)?;
+    let wants_covers = !args.no_video;
+    let needs_graph = graph::is_needed(&args);
+    // What comes behind all other filters.
+    let mut last_filters = Vec::new();
     if let Some(rate) = args.output_frame_rate {
         // Copies keep their pictures, and picture files take the first one of
         // each step.
-        let is_kept = args.no_video || args.video == CodecSpec::Copy;
+        let is_kept = args.no_video || args.copies_video();
         if !(is_kept || is_picture_output || out_container.is_sound_only()) {
-            args.filters.push(Filter::Fps(rate));
+            last_filters.push(Filter::Fps(rate));
         }
     }
 
-    let data = read_input(&args.input)?;
-    let in_container = input_container(&data, &args.input, args.input_format)?;
-
-    let input_frame_rate = resolve_input_frame_rate(in_container, &data, args.input_frame_rate);
-    let open = || -> Result<Box<dyn Demuxer>, Failure> {
-        if in_container != Container::Image {
-            return open_demuxer(in_container, &args.input, &data, input_frame_rate);
+    check_picture_options(&args, out_container)?;
+    if args.maps.is_empty() {
+        // What the output has no place for is not asked for either, as when
+        // only the sound of a film is wanted. Matroska files of sound alone
+        // are only told apart by name.
+        let is_mka = args.output_format.is_none()
+            && args.output.extension().is_some_and(|name| name.eq_ignore_ascii_case("mka"));
+        args.no_video |= out_container.is_sound_only() || is_mka;
+        args.no_audio |= out_container.is_video_only();
+    }
+    check_complex(&args)?;
+    if args.complex.is_some() {
+        // Those of the output come behind all that.
+        last_filters.splice(..0, std::mem::take(&mut args.filters));
+    }
+    if !needs_graph {
+        args.filters.append(&mut last_filters);
+    }
+    let (mut inputs, mut demuxer) = Inputs::open(&args)?;
+    let complex = args.complex.as_ref();
+    let complex = complex.map(|c| Graph::of_complex(&inputs, demuxer.tracks(), c, &args));
+    let complex = complex.transpose()?;
+    let outlets = complex.as_ref().map_or(&[][..], |graph| &graph.outlets);
+    let choices = maps::choose(&args.maps, &inputs.kinds())?;
+    // What comes out of filters goes by its name, and without one comes first.
+    let mut made = made_tracks(outlets, choices.as_deref())?;
+    let mut chosen = choices.map(|choices| {
+        let number = |choice: &Choice| match choice {
+            Choice::Stream(file, n) => Some(inputs.number(*file, *n)),
+            Choice::Label(_) => None,
+        };
+        choices.iter().filter_map(number).collect::<Vec<usize>>()
+    });
+    if chosen.is_none() {
+        let has = |is_video: bool| made.iter().any(|(_, t)| t.codec.is_video() == is_video);
+        let wants = [
+            !args.no_video && !out_container.is_sound_only() && !has(true),
+            !args.no_audio && !has(false),
+        ];
+        chosen = inputs.best(&*demuxer, wants);
+        if chosen.is_none() && complex.is_some() {
+            let tracks = demuxer.tracks().iter().enumerate();
+            let tracks = tracks.filter(|(_, track)| wants[usize::from(!track.codec.is_video())]);
+            chosen = Some(tracks.map(|(number, _)| number).collect());
         }
-        let options = images::reader_options(&args);
-        Ok(Box::new(PictureDemuxer::open(&args.input, &options, images::count(&args))?))
-    };
-    check_picture_options(&args, in_container, out_container)?;
-    let mut demuxer = open()?;
-    let chosen = maps::choose(&args.maps, &maps::kinds(&*demuxer))?;
+        let chosen = chosen.as_ref().filter(|chosen| !chosen.is_empty());
+        if let (Some(chosen), true) = (chosen, inputs.joined().is_some() && args.inputs.len() > 1) {
+            let names: Vec<String> = chosen.iter().map(|&stream| inputs.name(stream)).collect();
+            note!("taking stream {}; -map chooses others", names.join(" and "));
+        }
+    }
     check_skipped(&*demuxer, chosen.as_deref(), out_container, &args)?;
-    let tracks = match &chosen {
+    let mut tracks = match &chosen {
         None => demuxer.tracks().to_vec(),
         // The numbers behind these are those of streams that are left out.
         Some(chosen) => chosen.iter().filter_map(|&n| demuxer.tracks().get(n).cloned()).collect(),
     };
-    let tracks = choose_tracks(&tracks, out_container, &args)?;
-    for track in &tracks {
+    for (place, track) in made.drain(..) {
+        tracks.insert(place.min(tracks.len()), track);
+    }
+    let mut tracks = choose_tracks(&tracks, out_container, &args)?;
+    if let Some(graph) = complex {
+        drop(demuxer);
+        inputs.set_graph(graph);
+        demuxer = inputs.demuxer()?;
+    } else if needs_graph {
+        let all = demuxer.tracks().to_vec();
+        drop(demuxer);
+        inputs.set_graph(Graph::of_tracks(&inputs, &all, &mut tracks, &args)?);
+        demuxer = inputs.demuxer()?;
+    }
+    let mut args = args.clone();
+    if needs_graph {
+        // The graph does the others.
+        args.filters = last_filters;
+        args.sound_filters = args.sound_filters.filter(|filters| filters.ordered.is_empty());
+    }
+    let chosen = Chosen { tracks, container: out_container, wants_covers };
+    let result = transcode_chosen(args, &inputs, demuxer, chosen);
+    result.map_err(|failure| inputs.failure().unwrap_or(failure))
+}
+
+/// What comes out of a `-filter_complex`, each with its place among the tracks
+/// of the output.
+fn made_tracks(
+    outlets: &[Outlet],
+    choices: Option<&[Choice]>,
+) -> Result<Vec<(usize, Track)>, Failure> {
+    let unnamed = outlets.iter().filter(|outlet| outlet.label.is_none());
+    let mut made: Vec<_> =
+        unnamed.enumerate().map(|(place, outlet)| (place, outlet.track.clone())).collect();
+    let first = made.len();
+    for (place, choice) in choices.unwrap_or_default().iter().enumerate() {
+        let Choice::Label(label) = choice else {
+            continue;
+        };
+        let outlet = outlets.iter().find(|outlet| outlet.label.as_ref() == Some(label));
+        let outlet = outlet.ok_or_else(|| {
+            Failure::usage(format!(
+                "`-map [{label}]`: no filter of a -filter_complex has an output of this name that \
+                 no other filter takes"
+            ))
+        })?;
+        if made.iter().any(|(_, track)| track.id == outlet.track.id) {
+            return Err(Failure::usage(format!(
+                "`-map [{label}]` is there twice; `split` or `asplit` makes two of it"
+            )));
+        }
+        made.push((first + place, outlet.track.clone()));
+    }
+    let is_left = |outlet: &&Outlet| made.iter().all(|(_, track)| track.id != outlet.track.id);
+    if let Some(label) = outlets.iter().find(is_left).and_then(|outlet| outlet.label.as_ref()) {
+        return Err(Failure::usage(format!(
+            "`-filter_complex`: `[{label}]` goes nowhere; -map \"[{label}]\" puts it into the output"
+        )));
+    }
+    Ok(made)
+}
+
+/// Refuse options that don't go together with `-filter_complex`.
+fn check_complex(args: &TranscodeArgs) -> Result<(), Failure> {
+    let Some(complex) = &args.complex else {
+        return Ok(());
+    };
+    let kinds: Vec<Kind> = complex.kinds().collect();
+    let is_ordered = args.sound_filters.as_ref().is_some_and(|f| !f.ordered.is_empty());
+    let is_copied = |kind| match kind {
+        Kind::Video => args.copies_video(),
+        _ => args.audio == Some(CodecSpec::Copy),
+    };
+    let reason = if args.filters.iter().any(Filter::is_timing) {
+        "this -vf can't go with -filter_complex; write its filters into that"
+    } else if is_ordered {
+        "this -af can't go with -filter_complex; write its filters into that"
+    } else if kinds.contains(&Kind::Video) && is_copied(Kind::Video) {
+        "`copy` is not for pictures that filters make; name a codec with -c:v, such as h264"
+    } else if kinds.contains(&Kind::Audio) && is_copied(Kind::Audio) {
+        "`copy` is not for sound that filters make; name a codec with -c:a, such as aac"
+    } else {
+        return Ok(());
+    };
+    Err(Failure::usage(reason))
+}
+
+/// What goes into the output.
+struct Chosen {
+    tracks: Vec<Track>,
+    container: Container,
+    wants_covers: bool,
+}
+
+/// The second half of [`transcode`]. Nobody has read from `demuxer` yet.
+fn transcode_chosen(
+    mut args: TranscodeArgs,
+    inputs: &Inputs,
+    mut demuxer: Box<dyn Demuxer>,
+    chosen: Chosen,
+) -> Result<(), Failure> {
+    let Chosen { mut tracks, container: out_container, wants_covers } = chosen;
+    let is_picture_output = matches!(out_container, Container::Image | Container::Gif);
+    let open = || inputs.demuxer();
+    if !(is_picture_output || registry::writes_raw_video(out_container)) {
+        if let Some(codec) = usual_video(&tracks, out_container, &args)? {
+            note!("the pictures become {}; -c:v chooses another codec", codec.name());
+            args.video = CodecSpec::To(codec);
+        }
+        let has_pictures = tracks.iter().any(|track| matches!(track.kind, TrackKind::Video { .. }));
+        if !has_pictures && !tracks.is_empty() {
+            if args.is_video_named && args.video != CodecSpec::Copy && !args.no_video {
+                note!("-c:v changes nothing: there are no pictures to encode");
+            }
+            args.video = CodecSpec::Copy;
+        }
+    }
+    let is_converted = args.video != CodecSpec::Copy || is_picture_output;
+    if let (Some(shape), true) = (args.picture_shape, is_converted) {
+        args.filters.push(Filter::PictureShape(Some(shape)));
+    }
+    let args = &args;
+    let mut files = Vec::with_capacity(tracks.len());
+    let mut places = Vec::with_capacity(tracks.len());
+    for track in &mut tracks {
+        let place = demuxer.tracks().iter().position(|t| t.id == track.id);
+        let place = place.expect("it is one of them");
+        let file = inputs.file_of(place);
+        places.push(place);
+        files.push(file);
+        if graph::maker(track.id).is_some() {
+            continue;
+        }
+        if inputs.is_endless(file) {
+            return Err(inputs::endless(inputs.args_of(file)));
+        }
+        if let (TrackKind::Video { display, .. }, true) = (&mut track.kind, is_converted) {
+            if args.inputs[file].stays_turned {
+                display.rotation = Rotation::None;
+            }
+        }
+        let in_container = inputs.container(file);
         if !registry::can_read(in_container, track.codec) {
             return Err(Failure::unsupported(format!(
                 "this build cannot read {} from {in_container}",
@@ -405,10 +618,15 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
             )));
         }
     }
+    inputs.check_end(&tracks)?;
+
+    let mut about = args.about.settle(inputs, &places, &tracks, args, out_container)?;
+    about.covers.retain(|_| wants_covers);
 
     let mut window = Window::default();
     // Picture files count for themselves.
-    let is_counted = in_container != Container::Image && !is_picture_output;
+    let is_counted = inputs.joined().is_some() || inputs.container(0) != Container::Image;
+    let is_counted = is_counted && !is_picture_output;
     let limits = Limits {
         pictures: args
             .pictures
@@ -425,13 +643,25 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     let hides_pictures = tracks.iter().any(|track| {
         matches!(track.kind, TrackKind::Video { .. }) && !demuxer.audible(track.id).from.is_zero()
     });
-    let has_limits = limits.shortest || limits.pictures.is_some() || hides_pictures;
-    if let Some(cut) = args.cut().or(has_limits.then_some(Duration::ZERO..Duration::MAX)) {
-        let mut uses = Vec::with_capacity(tracks.len());
-        for track in &tracks {
-            uses.push((track.clone(), use_of(track, &tracks, out_container, &args)?));
+    let has_limits = limits.shortest
+        || limits.pictures.is_some()
+        || hides_pictures
+        || inputs.joined().is_some();
+    let has_limits = has_limits || inputs.stated_end().is_some();
+    let all = Duration::ZERO..inputs.stated_end().unwrap_or(Duration::MAX);
+    // Together the inputs are cut already.
+    let cut = args.cut().filter(|_| inputs.joined().is_none() || args.inputs.len() > 1);
+    let cut = cut.or(inputs.joined().map(|_| args.output_part.range()));
+    if let Some(cut) = cut.or(has_limits.then_some(all)) {
+        let mut wanted = Vec::with_capacity(tracks.len());
+        for (track, &input) in tracks.iter().zip(&files) {
+            let usage = use_of(track, &tracks, out_container, args)?;
+            wanted.push(Wanted { track: track.clone(), usage, input });
         }
-        window = Window::find(&mut *demuxer, cut, in_container, &uses, limits)?;
+        // The one with the least exact times counts.
+        let is_rounded = |c: &Container| matches!(c, Container::Matroska | Container::WebM);
+        let container = inputs.containers().find(is_rounded).unwrap_or(inputs.container(0));
+        window = Window::find(&mut *demuxer, cut, container, &wanted, inputs.joined(), limits)?;
         // The old demuxer goes before the new one comes: either can hold its
         // own copy of every packet.
         drop(demuxer);
@@ -446,27 +676,73 @@ fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
         let demuxer = open()?;
         Ok(if window.is_cut() { Box::new(CutDemuxer::new(demuxer, &window)) } else { demuxer })
     };
+    // For the last time, by when a demuxer may be left that nobody has read
+    // from. Until then only the start of a pipe is seen.
+    let open_all = |unused: Option<Box<dyn Demuxer>>| match (inputs.go_on()?, unused) {
+        (Some(demuxer), _) => Ok(demuxer),
+        (None, unused) => match (inputs.last_demuxer()?, unused) {
+            // Without a graph any demuxer gives everything.
+            (Some(demuxer), _) if window.is_cut() => {
+                Ok(Box::new(CutDemuxer::new(demuxer, &window)) as Box<dyn Demuxer>)
+            }
+            (Some(demuxer), _) | (None, Some(demuxer)) => Ok(demuxer),
+            (None, None) => open(),
+        },
+    };
 
     if is_picture_output {
-        return transcode_to_pictures(demuxer, open, &tracks, out_container, &args, &window);
+        // A GIF file takes two readings, for which all of it has to be there.
+        let demuxer = open_all(Some(demuxer))?;
+        let open = || open_all(None);
+        return transcode_to_pictures(demuxer, open, &tracks, out_container, args, &window);
     }
     match args.video {
         CodecSpec::RawVideo => transcode_to_raw(
             demuxer,
-            open,
-            in_container != Container::AnnexB,
+            open_all,
+            files.iter().all(|&file| inputs.has_times(file)),
             &tracks,
-            &args,
+            out_container,
+            args,
             &window,
         ),
-        CodecSpec::Copy | CodecSpec::To(Codec::H264 | Codec::Av1) => {
-            convert(demuxer, open, tracks, out_container, &args, &window)
+        CodecSpec::Copy | CodecSpec::To(Codec::H264 | Codec::Av1 | Codec::RawVideo(_)) => {
+            let has_seen_all = !inputs.is_going_on();
+            let target = Target { tracks, container: out_container, about };
+            convert(demuxer, open_all, has_seen_all, target, args, &window)
         }
         CodecSpec::To(codec) => Err(Failure::unsupported(format!(
             "no {} encoder in this build; encoders: {}",
             codec.name(),
             encoders_in_this_build()
         ))),
+    }
+}
+
+/// What pictures become when nobody named a codec, and the output can't hold
+/// them as they are or an option says how they are to be changed.
+fn usual_video(
+    tracks: &[Track],
+    container: Container,
+    args: &TranscodeArgs,
+) -> Result<Option<Codec>, Failure> {
+    let holder = args.packet_container(container);
+    let video = tracks.iter().find(|track| matches!(track.kind, TrackKind::Video { .. }));
+    let Some(video) = video.filter(|_| !args.is_video_named) else {
+        return Ok(None);
+    };
+    let change = args.picture_change();
+    if change.is_none() && registry::can_write(holder, video.codec) {
+        return Ok(None);
+    }
+    let mut encoders = VideoStage::CODECS.iter().copied();
+    match (encoders.find(|&codec| registry::can_write(holder, codec)), change) {
+        (None, Some(flag)) => Err(Failure::unsupported(format!(
+            "`{flag}` needs pictures that are encoded anew, and this build has no encoder for \
+             {container} files; encoders: {}",
+            encoders_in_this_build()
+        ))),
+        (codec, _) => Ok(codec),
     }
 }
 
@@ -479,7 +755,9 @@ fn use_of(
     args: &TranscodeArgs,
 ) -> Result<Use, Failure> {
     let is_video = |track: &&Track| matches!(track.kind, TrackKind::Video { .. });
-    let is_copied = if matches!(container, Container::Y4m | Container::Image | Container::Gif) {
+    let is_copied = if matches!(container, Container::Image | Container::Gif)
+        || registry::writes_raw_video(container)
+    {
         false
     } else if is_video(&track) {
         let first = tracks.iter().find(is_video).map(|track| track.id);
@@ -500,7 +778,7 @@ fn check_filters(args: &TranscodeArgs, output: Container) -> Result<(), Failure>
         "`-vn` leaves out the pictures that `-vf` and `-s` are for".to_string()
     } else if output.is_sound_only() {
         format!("`-vf` and `-s` are for pictures, and a {output} file only holds sound")
-    } else if args.video == CodecSpec::Copy && !is_picture_output {
+    } else if args.copies_video() && !is_picture_output {
         "`-vf` and `-s` change the pictures, which `copy` leaves as they are; name a codec with \
          -c:v, such as h264"
             .to_string()
@@ -510,37 +788,27 @@ fn check_filters(args: &TranscodeArgs, output: Container) -> Result<(), Failure>
     Err(Failure::usage(reason))
 }
 
-/// Refuse options for picture files where there are none, and a loop without
-/// an end.
-fn check_picture_options(
-    args: &TranscodeArgs,
-    input: Container,
-    output: Container,
-) -> Result<(), Failure> {
+/// Refuse options for picture files where the output is none.
+fn check_picture_options(args: &TranscodeArgs, output: Container) -> Result<(), Failure> {
     let pictures = &args.pictures;
-    let is_input = input == Container::Image;
     let wrong = [
-        (!is_input && pictures.input_start.is_some(), "`-start_number` is for picture files"),
-        (!is_input && pictures.is_looped, "`-loop` before -i is for picture files"),
         (
             output != Container::Image && pictures.output_start.is_some(),
             "`-start_number` is for picture files",
         ),
         (output != Container::Gif && pictures.repeats.is_some(), "`-loop` after -i is for .gif"),
-        (output != Container::Image && pictures.scale.is_some(), "`-q:v` is for .jpg files"),
         (
             (args.no_video || output.is_sound_only()) && pictures.count.is_some(),
             "`-frames:v` counts pictures, and there are none in the output",
         ),
-        (
-            pictures.is_looped && images::count(args).is_none(),
-            "`-loop 1` has no end; say how long with -t, or how many pictures with -frames:v",
-        ),
     ];
-    match wrong.into_iter().find(|(is_wrong, _)| *is_wrong) {
-        Some((_, message)) => Err(Failure::usage(message)),
-        None => Ok(()),
+    if let Some((_, message)) = wrong.into_iter().find(|(is_wrong, _)| *is_wrong) {
+        return Err(Failure::usage(message));
     }
+    if output != Container::Image && pictures.scale.is_some() {
+        note!("`-q:v` is for .jpg files and changes nothing here; the quality of video is -crf");
+    }
+    Ok(())
 }
 
 /// The tracks that go into the output.
@@ -550,6 +818,12 @@ fn choose_tracks(
     args: &TranscodeArgs,
 ) -> Result<Vec<Track>, Failure> {
     let is_sound = |track: &&Track| matches!(track.kind, TrackKind::Audio { .. });
+    if let (true, CodecSpec::To(codec)) = (out_container.is_sound_only(), args.video) {
+        return Err(Failure::unsupported(format!(
+            "a file in {out_container} format only holds sound; leave out -c:v {}",
+            codec.name()
+        )));
+    }
     let only_sound = args.no_video || out_container.is_sound_only();
     if only_sound && !tracks.iter().any(|track| is_sound(&track)) {
         return Err(Failure::unsupported(match args.maps.is_empty() {
@@ -565,21 +839,31 @@ fn choose_tracks(
         .cloned()
         .collect();
     if chosen.is_empty() {
+        if out_container.is_video_only() {
+            return Err(Failure::unsupported("the input has no pictures"));
+        }
         return Err(Failure::unsupported(match (args.maps.is_empty(), tracks.is_empty()) {
             (true, _) => "the input only has sound, and -an leaves it out",
             (false, true) => "nothing of what `-map` chooses can be read",
             (false, false) => "`-map` chooses only what is left out",
         }));
     }
-    if out_container.is_sound_only() {
-        if chosen.iter().any(|track| !is_sound(&track)) {
+    let kind = if out_container.is_sound_only() { "sound" } else { "video" };
+    if out_container.is_sound_only() || out_container.is_video_only() {
+        let fits = |track: &Track| is_sound(&track) == out_container.is_sound_only();
+        // Only `-map` can have chosen these.
+        if let Some(other) = chosen.iter().find(|track| !fits(track)) {
             return Err(Failure::unsupported(format!(
-                "a {out_container} file cannot hold pictures; add -vn to leave them out"
+                "a file in {out_container} format only holds {kind}, and `-map` chooses track {} \
+                 ({}) too",
+                other.id.0,
+                other.codec.name()
             )));
         }
         for track in chosen.drain(1..) {
-            eprintln!(
-                "leaving out track {} ({}): a {out_container} file holds one sound track",
+            caution!(
+                "leaving out track {} ({}): a file in {out_container} format holds one {kind} \
+                 track",
                 track.id.0,
                 track.codec.name()
             );
@@ -593,51 +877,77 @@ fn choose_tracks(
 /// The rate adjacent timestamps are stamped at: an explicit `-r`, else the
 /// Annex B SPS VUI timing when the stream declares one, else the historical
 /// 25 fps default.
-fn resolve_input_frame_rate(
+pub fn resolve_input_frame_rate(
     container: Container,
-    data: &[u8],
-    explicit: Option<u32>,
-) -> u32 {
-    explicit
-        .or_else(|| {
-            if container != Container::AnnexB {
-                return None;
-            }
-            if hevc_annexb::detect_codec(data) == Codec::H265 {
-                hevc_info::stream_frame_rate(data)
-            } else {
-                annexb::sps_frame_rate(data)
-            }
-        })
-        .unwrap_or(crate::args::DEFAULT_FRAME_RATE)
+    input: &Source,
+    explicit: Option<(u32, u32)>,
+) -> Result<(u32, u32), Failure> {
+    if let (None, Container::AnnexB) = (explicit, container) {
+        return Ok(stated_rate(annexb_frame_rate(&input.read_all()?)));
+    }
+    Ok(explicit.unwrap_or((DEFAULT_FRAME_RATE, 1)))
 }
 
-fn open_demuxer(
+/// What the parameter sets of an elementary stream state.
+fn annexb_frame_rate(stream: &[u8]) -> Option<(u32, u32)> {
+    if hevc_annexb::detect_codec(stream) == Codec::H265 {
+        hevc_info::frame_timing_from_extra_data(&hevc_annexb::parameter_sets(stream))
+    } else {
+        h264_frame_rate(&annexb::parameter_sets(stream))
+    }
+}
+
+pub fn open_demuxer(
     container: Container,
-    path: &Path,
-    data: &bytes::Bytes,
-    frame_rate: u32,
+    args: &InputArgs,
+    input: &Source,
+    frame_rate: (u32, u32),
 ) -> Result<Box<dyn Demuxer>, Failure> {
-    let data = data.clone();
+    let all = || input.read_all();
     let opened: Result<Box<dyn Demuxer>, Error> = match container {
-        Container::AnnexB => AnnexBDemuxer::new(&data, frame_rate).map(boxed),
-        // WebM is a Matroska profile; the same element walk reads both.
-        Container::Matroska | Container::WebM => MkvDemuxer::from_bytes(data).map(boxed),
-        Container::Mp4 => Mp4Demuxer::from_bytes(data).map(boxed),
-        Container::MpegTs => TsDemuxer::from_bytes(data).map(boxed),
+        // These read the file as they go. WebM is a Matroska profile; the same
+        // element walk reads both.
+        Container::Matroska | Container::WebM => {
+            MkvDemuxer::from_source(input.clone()).map(boxed)
+        }
+        Container::Mp4 => Mp4Demuxer::from_source(input.clone()).map(boxed),
+        Container::MpegTs => TsDemuxer::from_source(input.clone()).map(boxed),
+        Container::Wav => WavDemuxer::from_source(input.clone()).map(boxed),
+        Container::Ogg => OggDemuxer::from_source(input.clone()).map(boxed),
+        Container::Ivf => IvfReader::from_source(input.clone()).map(boxed),
+        Container::Avi => AviDemuxer::from_source(input.clone()).map(boxed),
+        Container::Flv => FlvDemuxer::from_source(input.clone()).map(boxed),
+        Container::AnnexB => {
+            all().and_then(|data| AnnexBDemuxer::with_rate(&data, frame_rate)).map(boxed)
+        }
         // The segments are found from where the playlist is.
-        Container::Hls => HlsDemuxer::open(path).map(boxed),
-        Container::Wav => WavDemuxer::from_bytes(data).map(boxed),
-        Container::Flac => FlacDemuxer::from_bytes(data).map(boxed),
-        Container::Mp3 => MpegAudioDemuxer::from_bytes(data).map(boxed),
-        Container::Adts => AdtsDemuxer::from_bytes(data).map(boxed),
-        Container::Gif => GifDemuxer::new(&data).map(boxed),
+        Container::Hls => HlsDemuxer::open(&args.path).map(boxed),
+        Container::Flac => all().and_then(FlacDemuxer::from_bytes).map(boxed),
+        Container::Mp3 => all().and_then(MpegAudioDemuxer::from_bytes).map(boxed),
+        Container::Adts => all().and_then(AdtsDemuxer::from_bytes).map(boxed),
+        Container::Ac3 => all().and_then(Ac3Demuxer::from_bytes).map(boxed),
+        Container::Gif => all().and_then(|data| GifDemuxer::new(&data)).map(boxed),
+        Container::Null | Container::Checksum(_) => {
+            Err(Error::Demux(format!("nothing can be read from `{container}`")))
+        }
         // Opened by name, since there can be more than one.
         Container::Image => Err(Error::Demux("picture files are opened by name".into())),
-        Container::Y4m => {
-            return Err(Failure::unsupported(
-                "this build writes .y4m files but cannot read them",
-            ))
+        Container::Y4m => RawVideoDemuxer::y4m(input.clone()).map(boxed),
+        Container::RawVideo => {
+            let size = args.size.ok_or_else(|| {
+                Failure::usage(
+                    "raw video doesn't say how large its pictures are; put -s WIDTHxHEIGHT before \
+                     -i, and -pix_fmt if they are not yuv420p",
+                )
+            })?;
+            let format = args.pixel_format.unwrap_or(PixelFormat::Yuv420p);
+            RawVideoDemuxer::bare(input.clone(), format, size, frame_rate).map(boxed)
+        }
+        // As in ffmpeg when nothing is said.
+        Container::Pcm(format) => {
+            let channels = args.channels.unwrap_or(1);
+            let rate = args.sample_rate.unwrap_or(44_100);
+            WavDemuxer::bare(input.clone(), format, channels, rate).map(boxed)
         }
     };
     opened.map_err(Failure::from_input)
@@ -647,15 +957,21 @@ fn boxed<D: Demuxer + 'static>(demuxer: D) -> Box<dyn Demuxer> {
     Box::new(demuxer)
 }
 
-fn input_container(
-    data: &[u8],
+pub fn input_container(
+    input: &Source,
     path: &Path,
     forced: Option<Container>,
 ) -> Result<Container, Failure> {
     if let Some(c) = forced {
         return Ok(c);
     }
-    probe::probe(data, Some(path)).map_err(|_| {
+    let mut start = input.read_up_to(0, 1 << 20)?;
+    if start.starts_with(b"ID3") {
+        // What the file is stands behind this tag, which can hold pictures of
+        // any size.
+        start = input.read_all()?;
+    }
+    probe::probe(&start, Some(path)).map_err(|_| {
         Failure::new(
             EXIT_ERROR,
             format!(
@@ -666,7 +982,7 @@ fn input_container(
     })
 }
 
-fn output_container(args: &TranscodeArgs) -> Result<Container, Failure> {
+pub fn output_container(args: &TranscodeArgs) -> Result<Container, Failure> {
     if let Some(c) = args.output_format {
         return Ok(c);
     }
@@ -687,11 +1003,11 @@ fn check_raw_video(video: CodecSpec, container: Container) -> Result<(), Failure
     match (video == CodecSpec::RawVideo, registry::writes_raw_video(container)) {
         (true, false) => Err(Failure::unsupported(format!(
             "this build cannot write rawvideo into {container}; \
-             name the output .y4m, or add -f y4m after the input"
+             name the output .y4m or .yuv, or add -f y4m or -f rawvideo after the input"
         ))),
-        (false, true) => Err(Failure::unsupported(
-            "a .y4m file only holds raw video; add -c:v rawvideo",
-        )),
+        (false, true) => Err(Failure::unsupported(format!(
+            "a file in {container} format only holds raw video, which is -c:v rawvideo"
+        ))),
         _ => Ok(()),
     }
 }
@@ -716,14 +1032,16 @@ fn check_skipped(
     for (_, track) in skipped.filter(|(n, _)| is_chosen(first + n)) {
         match track.kind {
             SkippedKind::Other => {
-                eprintln!(
+                caution!(
                     "leaving out track {} ({}): not video or audio",
                     track.id, track.format
                 );
             }
+            // They go along as what they are, and not as a track.
+            SkippedKind::Chapters => {}
             SkippedKind::Audio if args.no_audio => {}
             SkippedKind::Audio if out_container.is_sound_only() && has_sound => {
-                eprintln!(
+                caution!(
                     "leaving out track {} ({}): a {out_container} file holds one sound track",
                     track.id, track.format
                 );
@@ -743,7 +1061,7 @@ fn check_skipped(
             SkippedKind::Video if args.no_video => {}
             SkippedKind::Video => {
                 return Err(Failure::unsupported(format!(
-                    "cannot read the {} video track, only H.264, H.265, AV1 and VP9; \
+                    "cannot read the {} video track, only H.264, H.265, AV1, VP8 and VP9; \
                      add -vn to leave the pictures out",
                     track.format
                 )));
@@ -757,7 +1075,7 @@ fn check_skipped(
 pub fn warn_unsupported_rotation(track: &Track) {
     if let TrackKind::Video { display, .. } = track.kind {
         if display.rotation == Rotation::Unsupported {
-            eprintln!(
+            caution!(
                 "track {}: only turns of 90, 180 and 270 degrees are supported; \
                  keeping the picture as stored",
                 track.id.0
@@ -767,11 +1085,11 @@ pub fn warn_unsupported_rotation(track: &Track) {
 }
 
 /// Says on stderr that players will show a copied track as it is stored.
-pub fn warn_lost_rotation(track: &Track) {
+pub fn warn_lost_rotation(track: &Track, output: Container) {
     if let TrackKind::Video { display, .. } = track.kind {
         if !matches!(display.rotation, Rotation::None | Rotation::Unsupported) {
-            eprintln!(
-                "track {}: an MPEG transport stream cannot say that the pictures are turned; \
+            caution!(
+                "track {}: a file in {output} format cannot say that the pictures are turned; \
                  add -c:v h264 to turn the pictures themselves",
                 track.id.0
             );
@@ -783,42 +1101,130 @@ pub fn check_writable(container: Container, codec: Codec) -> Result<(), Failure>
     if registry::can_write(container, codec) {
         return Ok(());
     }
-    Err(Failure::unsupported(format!(
-        "this build cannot write {} into {container}; run `liteenc formats`",
-        codec.name()
-    )))
+    if let Codec::RawVideo(_) = codec {
+        return Err(Failure::unsupported(format!(
+            "the input has raw pictures, which {container} doesn't hold; name a codec with -c:v, \
+             such as h264"
+        )));
+    }
+    let name = codec.name();
+    let advice = if registry::can_write(Container::Matroska, codec) {
+        let flag = if codec.is_video() { "-vn" } else { "-an" };
+        format!("a .mkv file can hold it, and {flag} leaves it out")
+    } else {
+        "run `liteenc formats`".into()
+    };
+    Err(Failure::unsupported(format!("this build cannot write {name} into {container}; {advice}")))
 }
 
-fn read_input(path: &Path) -> Result<bytes::Bytes, Failure> {
+/// An input that was opened, but not read yet.
+pub enum Opened {
+    File(Source),
+    /// Whatever can only be read once.
+    Pipe(Pipe),
+}
+
+pub fn open_input(path: &Path) -> Result<Opened, Failure> {
     if images::is_numbered(path) {
-        return Ok(bytes::Bytes::new());
+        return Ok(Opened::File(bytes::Bytes::new().into()));
     }
-    // Every demuxer here parses a whole buffer rather than streaming, so the
-    // file is read in one go. Fine for the file-sized inputs this tool takes.
-    std::fs::read(path).map(bytes::Bytes::from).map_err(|e| {
-        Failure::new(
-            EXIT_ERROR,
-            format!("cannot read '{}': {e}", path.display()),
-        )
-    })
+    let file = if path == Path::new(STDIN) { standard_input() } else { File::open(path) };
+    let opened = file.and_then(|file| {
+        if file.metadata()?.is_file() {
+            return Source::from_file(file).map(Opened::File);
+        }
+        Ok(Opened::Pipe(Pipe::new(file)))
+    });
+    opened.map_err(|error| cannot_read(path, &error))
+}
+
+pub fn cannot_read(path: &Path, error: &std::io::Error) -> Failure {
+    Failure::new(EXIT_ERROR, format!("cannot read '{}': {error}", path.display()))
+}
+
+/// The input, all of it if it comes through a pipe.
+pub fn read_input(path: &Path) -> Result<Source, Failure> {
+    match open_input(path)? {
+        Opened::File(source) => Ok(source),
+        Opened::Pipe(pipe) => pipe.whole().map_err(|error| cannot_read(path, &error)),
+    }
 }
 
 /// Refuse to clobber an existing output unless `-y` said to.
 ///
 /// Racy against another process by nature, so it is a courtesy check, not a
 /// lock — the same guarantee ffmpeg's prompt gives.
+///
+/// Never write over the input, whatever `-y` says: it is still being read
+/// while the output is written.
 fn check_output_free(args: &TranscodeArgs) -> Result<(), Failure> {
-    if !args.overwrite && args.output.exists() {
+    // Writing to a pipe or a device overwrites nothing.
+    let is_nowhere = args.is_to_stdout() || args.output_format == Some(Container::Null);
+    if !args.overwrite && !is_nowhere && args.output.is_file() {
         return Err(Failure::output_exists(&args.output));
+    }
+    if args.inputs.iter().any(|input| is_same_file(&input.path, &args.output)) {
+        return Err(Failure::usage("input and output are the same file"));
     }
     Ok(())
 }
 
+/// What the shell connected, as it is. Opening `/dev/stdin` or `/dev/stdout`
+/// instead would start a file at its beginning, and fail for a socket.
+#[cfg(unix)]
+fn standard_input() -> std::io::Result<File> {
+    use std::os::fd::AsFd;
+    std::io::stdin().as_fd().try_clone_to_owned().map(File::from)
+}
+
+#[cfg(unix)]
+fn standard_output() -> std::io::Result<File> {
+    use std::os::fd::AsFd;
+    std::io::stdout().as_fd().try_clone_to_owned().map(File::from)
+}
+
+#[cfg(windows)]
+fn standard_input() -> std::io::Result<File> {
+    use std::os::windows::io::AsHandle;
+    std::io::stdin().as_handle().try_clone_to_owned().map(File::from)
+}
+
+#[cfg(windows)]
+fn standard_output() -> std::io::Result<File> {
+    use std::os::windows::io::AsHandle;
+    std::io::stdout().as_handle().try_clone_to_owned().map(File::from)
+}
+
+/// Whether both names lead to one file, through links as well.
+fn is_same_file(one: &Path, other: &Path) -> bool {
+    let (Ok(one), Ok(other)) = (one.canonicalize(), other.canonicalize()) else {
+        return false;
+    };
+    // Devices such as a terminal may well be both.
+    if !one.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if let (Ok(one), Ok(other)) = (one.metadata(), other.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        return (one.dev(), one.ino()) == (other.dev(), other.ino());
+    }
+    one == other
+}
+
 pub fn create_output(args: &TranscodeArgs) -> Result<File, Failure> {
-    let mut options = File::options();
-    // To move an MP4's packets behind its index they have to be read back.
-    options.read(args.index_first).write(true).create(true).truncate(true);
-    options.open(&args.output).map_err(|e| {
+    let file = if args.is_to_stdout() {
+        standard_output()
+    } else {
+        // To move an MP4's packets behind its index they have to be read back.
+        File::options()
+            .read(args.index_first)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&args.output)
+    };
+    file.map_err(|e| {
         Failure::new(
             EXIT_ERROR,
             format!("cannot write '{}': {e}", args.output.display()),
@@ -829,10 +1235,9 @@ pub fn create_output(args: &TranscodeArgs) -> Result<File, Failure> {
 /// ffmpeg-style one-line summary, on stderr so it never pollutes a pipeline
 /// that is reading `probe` output.
 pub fn report(container: Container, args: &TranscodeArgs, packets: u64, bytes: u64) {
-    let _ = writeln!(
-        std::io::stderr(),
+    note!(
         "Output #0, {container}, to '{}': {packets} packets, {}",
-        args.output.display(),
+        args.output_name(),
         format_size(bytes)
     );
 }
@@ -840,7 +1245,6 @@ pub fn report(container: Container, args: &TranscodeArgs, packets: u64, bytes: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lite_encoder::media::TrackId;
 
     #[test]
     fn timestamps_are_formatted_like_ffprobe() {
@@ -862,12 +1266,7 @@ mod tests {
         assert_eq!(stats.average_fps(), None);
 
         for i in 0..4u64 {
-            stats.add(&Packet {
-                track: TrackId(1),
-                pts: Duration::from_millis(i * 1000 / 22),
-                keyframe: i == 0,
-                data: bytes::Bytes::from_static(&[0; 10]),
-            });
+            stats.add(Duration::from_millis(i * 1000 / 22), 10);
         }
         assert_eq!(stats.packets, 4);
         assert_eq!(stats.bytes, 40);
@@ -878,7 +1277,7 @@ mod tests {
 
     #[test]
     fn unsupported_write_targets_get_the_unsupported_exit_code() {
-        let failure = check_writable(Container::AnnexB, Codec::H264).unwrap_err();
+        let failure = check_writable(Container::AnnexB, Codec::Vp9).unwrap_err();
         assert_eq!(failure.code, EXIT_UNSUPPORTED);
         assert!(failure.message.contains("annexb"), "{}", failure.message);
 

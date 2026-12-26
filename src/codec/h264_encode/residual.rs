@@ -8,8 +8,8 @@ use super::cavlc::{BitCounter, Pattern, TokenTable};
 use super::cost::ssd;
 use super::macroblock::{Counts, BLOCK_ORDER};
 use super::transform::{
-    add_chroma, add_luma, forward, forward_chroma_dc, forward_luma_dc, inverse, legal,
-    residual_chroma, residual_luma, Blocks, Quantiser, ONE, ZIGZAG,
+    add_chroma, add_luma, forward_chroma_dc, forward_luma_dc, from_levels, residual_chroma, residual_luma,
+    to_levels, Blocks, Quantiser, LANES, ONE, ZIGZAG,
 };
 use super::residual8::blocks_of;
 use super::transform8;
@@ -401,10 +401,10 @@ impl ResidualCoder {
     /// Takes block `b` out of the side-by-side layout. `mask` says where its
     /// levels are.
     #[inline]
-    fn pending<const B: usize>(
+    fn pending(
         q: &Quantiser,
-        c: &Blocks<B>,
-        levels: &Blocks<B>,
+        c: &Blocks,
+        levels: &Blocks,
         b: usize,
         mask: u16,
     ) -> Pending<16> {
@@ -419,7 +419,7 @@ impl ResidualCoder {
 
     /// Puts the levels that `mask` had at first back after they changed.
     #[inline]
-    fn put_back<const B: usize>(block: &[i16; 16], mask: u16, levels: &mut Blocks<B>, b: usize) {
+    fn put_back(block: &[i16; 16], mask: u16, levels: &mut Blocks, b: usize) {
         for i in ones(mask) {
             levels[ZIGZAG[i]][b] = block[i];
         }
@@ -440,16 +440,14 @@ impl ResidualCoder {
             return true;
         }
         let mut c = residual_luma(source.0, prediction.0);
-        forward(&mut c);
         let mut levels = [[0; 16]; 16];
-        if self.luma[1].quantise(&c, 0, &mut levels) != [0; 16] {
+        if to_levels(&mut c, &self.luma[1], 0, &mut levels) != [0; 16] {
             return false;
         }
         let mut c = residual_chroma(source.1, prediction.1);
-        forward(&mut c);
-        let mut levels = [[0; 8]; 16];
+        let mut levels = [[0; LANES]; 16];
         let q = &self.chroma[1];
-        q.quantise(&c, 1, &mut levels) == [0; 8]
+        to_levels(&mut c, q, 1, &mut levels) == [0; LANES]
             && [0, 4].into_iter().all(|first| {
                 let dc = forward_chroma_dc(std::array::from_fn(|b| c[0][first + b]));
                 dc.iter().all(|&dc| q.round(q.exact_dc(dc)) == 0)
@@ -466,9 +464,8 @@ impl ResidualCoder {
     ) {
         let q = &self.luma[1];
         let mut c = residual_luma(source, prediction);
-        forward(&mut c);
         let mut levels = [[0; 16]; 16];
-        let masks = q.quantise(&c, 0, &mut levels);
+        let masks = to_levels(&mut c, q, 0, &mut levels);
         out.set_plain(source, prediction);
         if masks == [0; 16] {
             return;
@@ -512,8 +509,8 @@ impl ResidualCoder {
             out.bits += bits;
         }
         if out.pattern != 0 {
-            q.restore(&levels, &mut c);
-            Self::finish_luma(source, prediction, &mut c, out);
+            let legal = from_levels(&levels, None, q, &mut c) == [true; 16];
+            Self::finish_luma(source, prediction, legal.then_some(&c), out);
         }
     }
 
@@ -527,9 +524,8 @@ impl ResidualCoder {
     ) {
         let q = &self.luma[0];
         let mut c = residual_luma(source, prediction);
-        forward(&mut c);
         let mut levels = [[0; 16]; 16];
-        let masks = q.quantise(&c, 1, &mut levels);
+        let masks = to_levels(&mut c, q, 1, &mut levels);
         out.set_plain(source, prediction);
 
         let coefficients = forward_luma_dc(&c[0]);
@@ -568,13 +564,12 @@ impl ResidualCoder {
             for (b, (block, mask)) in out.levels.iter().zip(masks).enumerate() {
                 Self::put_back(block, mask, &mut levels, b);
             }
-            q.restore(&levels, &mut c);
             let mut raster = [0; 16];
             for (position, level) in ZIGZAG.into_iter().zip(dc) {
                 raster[position] = level;
             }
-            c[0] = q.restore_luma_dc(&raster);
-            Self::finish_luma(source, prediction, &mut c, out);
+            let legal = from_levels(&levels, Some(&q.restore_luma_dc(&raster)), q, &mut c) == [true; 16];
+            Self::finish_luma(source, prediction, legal.then_some(&c), out);
         }
     }
 
@@ -582,12 +577,11 @@ impl ResidualCoder {
     /// `c[position][way]` holds the differences to the source, of which the
     /// first `ways` count. They come back as what a decoder adds to each
     /// prediction.
-    pub(super) fn intra_4x4(&self, c: &mut Blocks<8>, ways: usize, slot: Slot<'_>) -> [Coded4x4; 8] {
+    pub(super) fn intra_4x4(&self, c: &mut Blocks, ways: usize, slot: Slot<'_>) -> [Coded4x4; 8] {
         let q = &self.luma[0];
         let mut coded = [Coded4x4 { levels: [0; 16], count: 0, bits: 0, legal: true }; 8];
-        forward(c);
-        let mut levels = [[0; 8]; 16];
-        let masks = q.quantise(c, 0, &mut levels);
+        let mut levels = [[0; LANES]; 16];
+        let masks = to_levels(c, q, 0, &mut levels);
         for (way, coded) in coded.iter_mut().enumerate().take(ways) {
             if masks[way] == 0 {
                 coded.bits = slot.empty();
@@ -598,11 +592,9 @@ impl ResidualCoder {
             (coded.levels, coded.count) = (block.levels, block.count());
             Self::put_back(&block.levels, masks[way], &mut levels, way);
         }
-        q.restore(&levels, c);
-        for (coded, legal) in coded.iter_mut().zip(legal(c)) {
+        for (coded, legal) in coded.iter_mut().zip(from_levels(&levels, None, q, c)) {
             coded.legal = legal;
         }
-        inverse(c);
         coded
     }
 
@@ -616,14 +608,13 @@ impl ResidualCoder {
         (block.levels, bits)
     }
 
-    /// From restored coefficients to samples and their error.
-    fn finish_luma(source: &[u8; 256], prediction: &[u8; 256], c: &mut Blocks<16>, out: &mut LumaCoded) {
-        if legal(c) != [true; 16] {
+    /// From the differences that a decoder adds to samples and their error.
+    fn finish_luma(source: &[u8; 256], prediction: &[u8; 256], c: Option<&Blocks>, out: &mut LumaCoded) {
+        let Some(c) = c else {
             // Not a stream a decoder has to accept: never the best choice.
             out.error = u32::MAX;
             return;
-        }
-        inverse(c);
+        };
         add_luma(prediction, c, &mut out.samples);
         out.error = ssd(source, &out.samples);
     }
@@ -644,9 +635,8 @@ impl ResidualCoder {
     ) {
         let q = &self.chroma[usize::from(!intra)];
         let mut c = residual_chroma(source, prediction);
-        forward(&mut c);
-        let mut levels = [[0; 8]; 16];
-        let masks = q.quantise(&c, 1, &mut levels);
+        let mut levels = [[0; LANES]; 16];
+        let masks = to_levels(&mut c, q, 1, &mut levels);
         out.set_plain(source, prediction, self);
 
         // The four DC values of each component go through a second transform.
@@ -661,10 +651,10 @@ impl ResidualCoder {
         }
 
         let mut ac_bits = 0;
-        if masks != [0; 8] {
+        if masks != [0; LANES] {
             let mut counts = *counts;
             let mut saved = 0;
-            for (b, mask) in masks.into_iter().enumerate() {
+            for (b, mask) in masks.into_iter().enumerate().take(8) {
                 let mut block = Pending::EMPTY;
                 if mask != 0 {
                     block = Self::pending(q, &c, &levels, b, mask);
@@ -696,16 +686,14 @@ impl ResidualCoder {
         for (b, (block, mask)) in out.levels.iter().zip(masks).enumerate() {
             Self::put_back(block, mask, &mut levels, b);
         }
-        q.restore(&levels, &mut c);
-        for component in 0..2 {
-            let dc = q.restore_chroma_dc(out.dc[component]);
-            c[0][component * 4..][..4].copy_from_slice(&dc);
+        let mut dc = [0; LANES];
+        for (dc, levels) in dc.as_chunks_mut().0.iter_mut().zip(out.dc) {
+            *dc = q.restore_chroma_dc(levels);
         }
-        if legal(&c) != [true; 8] {
+        if from_levels(&levels, Some(&dc), q, &mut c) != [true; LANES] {
             out.error = u32::MAX;
             return;
         }
-        inverse(&mut c);
         add_chroma(prediction, &c, &mut out.samples);
         out.error = self.weigh_chroma(chroma_error(source, &out.samples));
     }
@@ -730,7 +718,7 @@ mod tests {
     use super::super::transform::Blocks;
     use super::*;
 
-    const ALONE: Around = Around { left: None, above: None, above_right: None, above_left: None };
+    const ALONE: Around<'_> = Around { left: None, above: None, above_right: None, above_left: None };
 
     struct Random(u32);
     impl Random {
@@ -756,7 +744,7 @@ mod tests {
         for (qp, weigh) in [(30, true), (28, false)] {
             // With bits for free, only the rounding is left.
             let coder = ResidualCoder::new(qp, 1e-9, weigh);
-            let mut c: Blocks<8> = [[3; 8]; 16];
+            let mut c: Blocks = [[3; LANES]; 16];
             let costs = Costs::Cavlc(BitCounter::new());
             let counts = Counts::new(&ALONE);
             let coded = coder.intra_4x4(&mut c, 1, costs.luma(&counts, 0, true));
@@ -787,7 +775,8 @@ mod tests {
                 let counts = std::array::from_fn(|_| random.below(4) as u8);
                 (random.below(3) > 0).then(|| neighbour(random.below(8) as u8, counts))
             };
-            let around = Around { left: near(), above: near(), ..ALONE };
+            let (left, above) = (near(), near());
+            let around = Around { left: left.as_ref(), above: above.as_ref(), ..ALONE };
             let counts = Counts::new(&around);
             let with = (&costs, &counts);
             let intra = round % 3 == 0;

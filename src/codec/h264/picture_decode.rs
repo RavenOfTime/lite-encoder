@@ -8,22 +8,31 @@
 //!
 //! Every macroblock is made available only after its samples exist. The
 //! macroblock loop is shared by CABAC and CAVLC through `Entropy`.
+//!
+//! In a frame of macroblock pairs a slice stands for three: its frame
+//! macroblocks predict from frames, those of the top field from fields, and
+//! those of the bottom field from the same fields in another order. Each has
+//! lists, weights and distances of its own, its [`PartReferences`], and once
+//! the kind of a macroblock is known it is decoded like any other.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::around::Around;
 use super::cabac::{ArithDecoder, ContextState, ContextVariant};
 use super::cavlc::Cavlc;
 use super::entropy::{Cabac, Entropy};
-use super::inter;
+use super::inter::{self, WeightTable};
 use super::loopfilter::{self, SliceFilter};
 use super::mb::{self, BSubMbType, Lists, MbType, Partitioning};
-use super::neighbour::{luma_4x4_index, MbAddr};
+use super::neighbour::MbAddr;
 use super::colocated::{self, Position};
 use super::dpb::{Current, Dpb, Reference};
 use super::picture::{
     part_name, ColocatedMb, Cropping, Picture, PictureWriter, RefPicture, Structure,
 };
+use super::poc::Poc;
+use super::quarter::LevelScales;
 use super::recon::{self, ImplicitWeights, PredictionWeights, ReconParams, Residual};
 use super::slice::{PictureConfig, Slice, SliceInfo, SliceKind};
 use super::state::{MbInfo, PictureState, DC_PRED_MODE, NO_REF};
@@ -36,6 +45,17 @@ use crate::Error;
 /// What one slice predicts from.
 #[derive(Debug)]
 pub struct SliceReferences {
+    /// Its only entry, unless this is a frame of macroblock pairs. Then its
+    /// frame macroblocks have the first one, and those of the top and bottom
+    /// field the others.
+    parts: Vec<PartReferences>,
+}
+
+/// What the macroblocks of a slice predict from that cover lines of the whole
+/// frame, or those that cover lines of one of its fields.
+#[derive(Debug)]
+struct PartReferences {
+    part: Structure,
     /// Reference lists 0 and 1.
     lists: [Vec<Reference>; 2],
     weights: PredictionWeights,
@@ -52,12 +72,12 @@ pub struct SliceReferences {
 
 impl SliceReferences {
     /// Builds the slice's reference lists from the pictures `dpb` holds now.
-    /// `curr_poc` is the decoding picture order count of the slice's picture.
-    pub fn new(slice: &Slice, dpb: &Dpb, curr_poc: i64) -> Result<Self, Error> {
+    /// `poc` has the order counts of the slice's picture.
+    pub fn new(slice: &Slice, dpb: &Dpb, poc: &Poc) -> Result<Self, Error> {
         let current = Current {
             frame_num: slice.info.frame_num,
             structure: slice.info.structure,
-            poc: curr_poc,
+            poc: poc.decoding,
         };
         let active = [slice.info.num_ref_idx_l0, slice.info.num_ref_idx_l1];
         let lists = match slice.info.kind {
@@ -71,6 +91,35 @@ impl SliceReferences {
             ],
             SliceKind::I => [Vec::new(), Vec::new()],
         };
+        let whole = PartReferences::new(slice, dpb, slice.info.structure, poc.decoding, lists);
+        let mut parts = vec![whole];
+        if slice.info.is_in_pairs() {
+            for field in [Structure::Top, Structure::Bottom] {
+                // 8.4.2.1: of every frame first the field with the lines of
+                // the macroblock.
+                let lists = parts[0].lists.each_ref().map(|list| {
+                    let fields = |&entry: &Reference| {
+                        [field, field.opposite()].map(|part| Reference { part, ..entry })
+                    };
+                    list.iter().flat_map(fields).collect()
+                });
+                let poc = poc.decoding_fields[field.parity()];
+                parts.push(PartReferences::new(slice, dpb, field, poc, lists));
+            }
+        }
+        Ok(Self { parts })
+    }
+}
+
+impl PartReferences {
+    /// `curr_poc` is the order count of `part` of the slice's picture.
+    fn new(
+        slice: &Slice,
+        dpb: &Dpb,
+        part: Structure,
+        curr_poc: i64,
+        lists: [Vec<Reference>; 2],
+    ) -> Self {
         // Order counts only matter for short-term references.
         let pocs = lists.each_ref().map(|list| -> Vec<Option<i64>> {
             list.iter()
@@ -78,7 +127,10 @@ impl SliceReferences {
                 .collect()
         });
         let weights = if let Some(tables) = &slice.weights {
-            PredictionWeights::Explicit(tables.clone())
+            PredictionWeights::Explicit(match part == slice.info.structure {
+                true => tables.clone(),
+                false => tables.each_ref().map(WeightTable::for_fields),
+            })
         } else if slice.info.kind == SliceKind::B && slice.info.weighted_bipred_idc == 2 {
             PredictionWeights::Implicit(ImplicitWeights::new(
                 curr_poc,
@@ -100,7 +152,8 @@ impl SliceReferences {
         let colocated = lists[1].first();
         let distances = colocated
             .map_or([0; 2], |&entry| dpb.field_pocs(entry).map(|poc| poc.abs_diff(curr_poc)));
-        Ok(Self {
+        Self {
+            part,
             weights,
             scales,
             colocated_is_short_term: colocated.is_some_and(|entry| !entry.long_term),
@@ -109,7 +162,7 @@ impl SliceReferences {
                 false => Structure::Bottom,
             },
             lists,
-        })
+        }
     }
 }
 
@@ -170,7 +223,13 @@ struct Buffers<const INTERLACED: bool> {
 }
 
 impl<const INTERLACED: bool> Buffers<INTERLACED> {
-    fn new(width_mbs: usize, height_mbs: usize) -> Self {
+    fn new(width_mbs: usize, height_mbs: usize, pairs: bool) -> Self {
+        if pairs {
+            return Self {
+                window: Window::sliding_in_pairs(width_mbs, height_mbs),
+                state: PictureState::sliding_in_pairs(width_mbs, height_mbs),
+            };
+        }
         Self {
             window: Window::sliding(width_mbs, height_mbs),
             state: PictureState::sliding(width_mbs, height_mbs),
@@ -186,7 +245,7 @@ impl PictureJob {
     /// missing are published grey when the job is dropped.
     pub fn run(self, workspace: &mut Workspace, stop: &Stop) -> Result<Frame, Error> {
         let is_field = self.structure != Structure::Frame;
-        let PictureConfig { width_mbs, height_mbs, crop, .. } = self.config;
+        let PictureConfig { width_mbs, height_mbs, crop, pairs, .. } = self.config;
         let (height_mbs, crop) = match is_field {
             true => (height_mbs / 2, crop.of_field()),
             false => (height_mbs, crop),
@@ -194,7 +253,7 @@ impl PictureJob {
         if !self.config.interlaced {
             let buffers = &mut workspace.progressive;
             return self.run_in(
-                buffers.get_or_insert_with(|| Buffers::new(width_mbs, height_mbs)),
+                buffers.get_or_insert_with(|| Buffers::new(width_mbs, height_mbs, false)),
                 crop,
                 stop,
             );
@@ -204,7 +263,7 @@ impl PictureJob {
             false => &mut workspace.frames,
         };
         self.run_in(
-            buffers.get_or_insert_with(|| Buffers::new(width_mbs, height_mbs)),
+            buffers.get_or_insert_with(|| Buffers::new(width_mbs, height_mbs, pairs && !is_field)),
             crop,
             stop,
         )
@@ -219,7 +278,7 @@ impl PictureJob {
     ) -> Result<Frame, Error> {
         let Self {
             config: _,
-            structure,
+            structure: _,
             pts,
             slices,
             slice_references,
@@ -236,15 +295,10 @@ impl PictureJob {
         let mut decoder = PictureDecoder {
             window,
             state,
-            structure,
             references: &references,
-            filters: slices
-                .iter()
-                .map(|slice| SliceFilter {
-                    control: slice.info.deblocking,
-                    chroma_qp_offset: slice.info.chroma_qp_offset,
-                })
-                .collect(),
+            filters: SliceFilter::of_slices(
+                slices.iter().map(|slice| (slice.info.deblocking, slice.info.chroma_qp_offset)),
+            ),
             finished: Finished::new(width_mbs, height_mbs, crop, writer),
             concealed_macroblocks: 0,
             stop,
@@ -275,7 +329,6 @@ impl PictureJob {
 struct PictureDecoder<'a, const INTERLACED: bool> {
     window: &'a mut Window<INTERLACED>,
     state: &'a mut PictureState<INTERLACED>,
-    structure: Structure,
     references: &'a [Picture],
     /// Deblocking settings per slice, in slice-id order.
     filters: Vec<SliceFilter>,
@@ -295,54 +348,17 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
         references: SliceReferences,
         open_from: usize,
     ) -> Result<(), Error> {
-        let SliceReferences {
-            lists: entries,
-            weights,
-            scales,
-            colocated_is_short_term,
-            colocated_field,
-        } = references;
         let pictures = self.references;
-        // Some of these are not there. A macroblock that refers to one is an
-        // error, but the list has to keep its length.
-        let lists = entries.each_ref().map(|list| -> Vec<RefPicture<'_>> {
-            list.iter()
-                .map(|entry| RefPicture {
-                    picture: &pictures[entry.position],
-                    part: entry.part,
-                })
-                .collect()
-        });
-        let codes = |list: &[Reference]| -> Result<Vec<i8>, Error> {
-            list.iter().map(reference_code::<INTERLACED>).collect()
-        };
-        let codes = [codes(&entries[0])?, codes(&entries[1])?];
+        let parts: Result<_, Error> = references
+            .parts
+            .into_iter()
+            .map(|references| PartContext::new::<INTERLACED>(slice, references, pictures))
+            .collect();
         let context = SliceContext {
             slice,
             slice_id,
             open_from,
-            params: ReconParams {
-                scaling: slice.scaling.clone(),
-                chroma_qp_offset: slice.info.chroma_qp_offset,
-                constrained_intra: slice.info.constrained_intra,
-                structure: self.structure,
-                weights,
-            },
-            codes,
-            direct: DirectContext {
-                colocated: lists[1].first().copied(),
-                list0_ids: lists[0]
-                    .iter()
-                    .map(|entry| match INTERLACED {
-                        true => entry.name(),
-                        false => entry.picture.id,
-                    })
-                    .collect(),
-                scales,
-                colocated_is_short_term,
-                colocated_field,
-            },
-            lists,
+            parts: parts?,
         };
         if slice.info.cabac {
             let d = ArithDecoder::new_at_bit(&slice.data, slice.bit_offset as usize)
@@ -374,71 +390,82 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
         context: &SliceContext<'_>,
     ) -> Result<(), Error> {
         let slice = &context.slice.info;
-        let slice_id = context.slice_id;
-        let mut qp = slice.slice_qp;
-        // One residual scratch for the whole slice: every coded block fills
-        // its own slice of it, and reconstruction ignores uncoded blocks, so
-        // clearing the whole struct for every macroblock is wasted work.
-        let mut residual = Residual::default();
-        let placeholder = MbInfo::skipped();
-        // Filled in place, because it is big enough for copies to show.
-        let mut info = MbInfo::skipped();
+        let mut scratch = Scratch::new(slice.slice_qp);
+        if self.state.neighbours.in_pairs() {
+            self.decode_pairs(entropy, context, &mut scratch)?;
+            return entropy.finish();
+        }
         for addr in slice.first_mb..self.state.neighbours.len() {
             let x = self.state.neighbours.mb_x(addr);
             if x == 0 || addr == slice.first_mb {
                 self.enter_row(self.state.neighbours.mb_y(addr), context.open_from)?;
             }
-            self.state.begin_macroblock(addr, slice_id);
-            decode_macroblock(
-                self.window,
-                self.state,
-                &context.params,
-                entropy,
-                addr,
-                qp,
-                slice,
-                &mut residual,
-                &placeholder,
-                &context.direct,
-                &mut info,
-            )?;
-            if info.mb_type != MbType::IPcm {
-                qp = info.qp;
-            }
-            if !info.is_intra() {
-                info.pieces = info.motion_pieces();
-            }
-            recon::reconstruct(
-                self.window,
-                self.state,
-                [context.lists[0].as_slice(), context.lists[1].as_slice()],
-                addr,
-                &info,
-                &residual,
-                &context.params,
-            )
-            .map_err(|error| Error::Decode(format!("macroblock {addr} {info:?}: {error}")))?;
-            for (list, codes) in context.codes.iter().enumerate() {
-                for part in 0..4 {
-                    let ref_idx = info.ref_idx[list][part];
-                    info.ref_pic[list][part] = if ref_idx == NO_REF {
-                        NO_REF
-                    } else {
-                        let code = codes.get(ref_idx as usize).copied();
-                        code.filter(|&code| code != NO_REF).ok_or_else(|| {
-                            Error::Decode(format!(
-                                "macroblock {addr} references index {ref_idx}, which is not in list {list}"
-                            ))
-                        })?
-                    };
-                }
-            }
-            self.state.put(addr, slice_id, info);
+            self.state.begin_macroblock(addr, context.slice_id);
+            let around = Around::new(self.state, addr);
+            let skip = is_skipped(&around, entropy, slice, &scratch.placeholder)?;
+            decode_one(self.window, &around, entropy, slice, &context.parts[0], skip, &mut scratch)?;
+            self.state.put(addr, context.slice_id, scratch.info);
             if entropy.slice_ends()? {
                 break;
             }
         }
         entropy.finish()
+    }
+
+    /// The same for a frame of macroblock pairs, spec 7.3.4.
+    fn decode_pairs<E: Entropy>(
+        &mut self,
+        entropy: &mut E,
+        context: &SliceContext<'_>,
+        scratch: &mut Scratch,
+    ) -> Result<(), Error> {
+        let slice = &context.slice.info;
+        let width = self.state.neighbours.width_mbs();
+        let mut pair = slice.first_mb;
+        while pair < self.state.neighbours.len() {
+            let x = self.state.neighbours.mb_x(pair);
+            if x == 0 || pair == slice.first_mb {
+                self.enter_row(self.state.neighbours.mb_y(pair), context.open_from)?;
+            }
+            self.state.neighbours.begin_pair(pair, context.slice_id);
+            let lower = pair + width;
+            let mut skips = |state: &PictureState<INTERLACED>, addr| {
+                is_skipped(&Around::new(state, addr), entropy, slice, &scratch.placeholder)
+            };
+            let upper_skipped = skips(self.state, pair)?;
+            let mut lower_skipped = false;
+            if upper_skipped {
+                // What kind of pair this is comes with the first macroblock
+                // that is not skipped, and the upper one has to know. The
+                // lower one looks at the upper one for its context.
+                self.state.put(pair, context.slice_id, scratch.placeholder);
+                lower_skipped = skips(self.state, lower)?;
+            }
+            // If both are, it stays what its neighbours suggest.
+            if !(upper_skipped && lower_skipped) {
+                let around = self.state.neighbours.field_pairs_around(pair);
+                let field = entropy.field_pair(around)?;
+                self.state.neighbours.set_field(pair, field);
+            }
+            let parts = match self.state.neighbours.is_field(pair) {
+                true => [&context.parts[1], &context.parts[2]],
+                false => [&context.parts[0]; 2],
+            };
+            let around = Around::new(self.state, pair);
+            decode_one(self.window, &around, entropy, slice, parts[0], upper_skipped, scratch)?;
+            self.state.put(pair, context.slice_id, scratch.info);
+            let around = Around::new(self.state, lower);
+            if !upper_skipped {
+                lower_skipped = is_skipped(&around, entropy, slice, &scratch.placeholder)?;
+            }
+            decode_one(self.window, &around, entropy, slice, parts[1], lower_skipped, scratch)?;
+            self.state.put(lower, context.slice_id, scratch.info);
+            if entropy.slice_ends()? {
+                break;
+            }
+            pair = if x + 1 == width { lower + 1 } else { pair + 1 };
+        }
+        Ok(())
     }
 
     /// Gets ready to decode macroblock row `row`: finishes the rows above it
@@ -467,7 +494,7 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
     fn finish_first_row(&mut self) {
         self.window.keep_unfiltered();
         self.window.restore_filtered();
-        self.finish_row(self.window.first_row());
+        self.finish_rows(self.window.first_row());
         self.window.slide();
         self.state.slide();
     }
@@ -480,21 +507,32 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
             self.finish_first_row();
         }
         self.window.restore_filtered();
-        for row in self.window.first_row()..height {
+        for first in (self.window.first_row()..height).step_by(self.window.step()) {
             self.stop.check()?;
-            self.finish_row(row);
+            self.finish_rows(first);
         }
         Ok(())
     }
 
-    /// Conceals, deblocks and hands on one reconstructed row.
-    fn finish_row(&mut self, row: usize) {
-        self.concealed_macroblocks += self.window.grey_unclaimed(row, &self.state.neighbours);
-        loopfilter::filter_row(self.window, self.state, &self.filters, row);
-        let width = self.state.neighbours.width_mbs();
-        let motion = (row * width..(row + 1) * width)
-            .map(|addr| colocated_motion(self.state, self.references, addr));
-        self.finished.take_row(self.window, row, motion);
+    /// Conceals, deblocks and hands on one reconstructed row, or the two of a
+    /// row of macroblock pairs.
+    fn finish_rows(&mut self, first: usize) {
+        let neighbours = &self.state.neighbours;
+        let rows = first..first + self.window.step();
+        for row in rows.clone() {
+            self.concealed_macroblocks += self.window.grey_unclaimed(row, neighbours);
+        }
+        loopfilter::filter_row(self.window, self.state, &self.filters, first);
+        for row in rows {
+            let width = neighbours.width_mbs();
+            let addrs = row * width..(row + 1) * width;
+            let motion = addrs
+                .clone()
+                .map(|addr| colocated_motion(self.state, self.references, addr));
+            let pairs = if neighbours.in_pairs() && row == first { addrs } else { 0..0 };
+            let field_pairs = pairs.map(|pair| neighbours.is_field(pair));
+            self.finished.take_row(self.window, row, motion, field_pairs);
+        }
     }
 }
 
@@ -503,75 +541,225 @@ struct SliceContext<'a> {
     slice: &'a Slice,
     slice_id: u32,
     open_from: usize,
+    /// As in [`SliceReferences`].
+    parts: Vec<PartContext<'a>>,
+}
+
+/// Everything that stays the same for those macroblocks of a slice that cover
+/// lines of the same field, or of the frame.
+struct PartContext<'a> {
     params: ReconParams,
     lists: [Vec<RefPicture<'a>>; 2],
     /// The same lists as [`reference_code`] has them.
     codes: [Vec<i8>; 2],
+    /// How many entries of each list the stream can choose from.
+    num_ref_idx: [usize; 2],
     direct: DirectContext<'a>,
+}
+
+impl<'a> PartContext<'a> {
+    fn new<const INTERLACED: bool>(
+        slice: &Slice,
+        references: PartReferences,
+        pictures: &'a [Picture],
+    ) -> Result<Self, Error> {
+        let PartReferences {
+            part,
+            lists: entries,
+            weights,
+            scales,
+            colocated_is_short_term,
+            colocated_field,
+        } = references;
+        // Some of these are not there. A macroblock that refers to one is an
+        // error, but the list has to keep its length.
+        let lists = entries.each_ref().map(|list| -> Vec<RefPicture<'_>> {
+            list.iter()
+                .map(|entry| RefPicture {
+                    picture: &pictures[entry.position],
+                    part: entry.part,
+                })
+                .collect()
+        });
+        let codes = |list: &[Reference]| -> Result<Vec<i8>, Error> {
+            list.iter().map(reference_code::<INTERLACED>).collect()
+        };
+        // The slice counts frames if it is one.
+        let entries_each = if part == slice.info.structure { 1 } else { 2 };
+        Ok(Self {
+            params: ReconParams {
+                scales: LevelScales::new(&slice.scaling, INTERLACED && part != Structure::Frame),
+                chroma_qp_offset: slice.info.chroma_qp_offset,
+                constrained_intra: slice.info.constrained_intra,
+                structure: part,
+                weights,
+            },
+            codes: [codes(&entries[0])?, codes(&entries[1])?],
+            num_ref_idx: [slice.info.num_ref_idx_l0, slice.info.num_ref_idx_l1]
+                .map(|entries| entries * entries_each),
+            direct: DirectContext {
+                part,
+                colocated: lists[1].first().copied(),
+                list0_ids: lists[0]
+                    .iter()
+                    .map(|entry| match INTERLACED {
+                        true => entry.name(),
+                        false => entry.picture.id,
+                    })
+                    .collect(),
+                scales,
+                colocated_is_short_term,
+                colocated_field,
+            },
+            lists,
+        })
+    }
+}
+
+/// What one macroblock of a slice leaves for the next one.
+struct Scratch {
+    qp: u8,
+    /// One for the whole slice: every coded block fills its own part of it,
+    /// and reconstruction ignores uncoded blocks, so clearing all of it for
+    /// every macroblock is wasted work.
+    residual: Residual,
+    /// The macroblock being decoded. Filled in place, because it is big enough
+    /// for copies to show.
+    info: MbInfo,
+    /// Stands for a macroblock nothing is known about yet.
+    placeholder: MbInfo,
+}
+
+impl Scratch {
+    fn new(qp: u8) -> Self {
+        Self {
+            qp,
+            residual: Residual::default(),
+            info: MbInfo::skipped(),
+            placeholder: MbInfo::skipped(),
+        }
+    }
+}
+
+/// Decodes and reconstructs a macroblock that covers lines of `part`. What is
+/// left of it for others is then in `scratch.info`.
+#[inline(always)]
+fn decode_one<const INTERLACED: bool, E: Entropy>(
+    window: &mut Window<INTERLACED>,
+    around: &Around<'_, INTERLACED>,
+    entropy: &mut E,
+    slice: &SliceInfo,
+    part: &PartContext<'_>,
+    skip: bool,
+    scratch: &mut Scratch,
+) -> Result<(), Error> {
+    let Scratch { qp, residual, info, .. } = scratch;
+    let addr = around.addr;
+    decode_macroblock(window, around, part, entropy, *qp, slice, residual, skip, info)?;
+    if info.mb_type != MbType::IPcm {
+        *qp = info.qp;
+    }
+    if !info.is_intra() {
+        info.pieces = info.motion_pieces();
+    }
+    recon::reconstruct(
+        window,
+        around.state,
+        [part.lists[0].as_slice(), part.lists[1].as_slice()],
+        addr,
+        info,
+        residual,
+        &part.params,
+    )
+    .map_err(|error| Error::Decode(format!("macroblock {addr} {info:?}: {error}")))?;
+    for (list, codes) in part.codes.iter().enumerate() {
+        let indices = info.ref_idx[list];
+        // Most macroblocks have one index for all of a list, or none.
+        info.ref_pic[list] = if indices == [NO_REF; 4] {
+            indices
+        } else if indices == [indices[0]; 4] {
+            [picture_code(codes, list, indices[0], addr)?; 4]
+        } else {
+            let mut found = [NO_REF; 4];
+            for (found, index) in found.iter_mut().zip(indices) {
+                if index != NO_REF {
+                    *found = picture_code(codes, list, index, addr)?;
+                }
+            }
+            found
+        };
+    }
+    Ok(())
+}
+
+/// The picture that reference index `index` of a list stands for.
+fn picture_code(codes: &[i8], list: usize, index: i8, addr: MbAddr) -> Result<i8, Error> {
+    let code = codes.get(index as usize).copied();
+    code.filter(|&code| code != NO_REF).ok_or_else(|| {
+        Error::Decode(format!(
+            "macroblock {addr} references index {index}, which is not in list {list}"
+        ))
+    })
+}
+
+/// Reads whether a macroblock is skipped.
+#[inline(always)]
+fn is_skipped<const INTERLACED: bool, E: Entropy>(
+    around: &Around<'_, INTERLACED>,
+    entropy: &mut E,
+    slice: &SliceInfo,
+    placeholder: &MbInfo,
+) -> Result<bool, Error> {
+    if slice.kind == SliceKind::I {
+        return Ok(false);
+    }
+    let c =
+        MbContext { around, cur: placeholder, constrained_intra: slice.constrained_intra };
+    entropy.skipped(&c, slice.kind == SliceKind::B)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
     picture: &mut Window<INTERLACED>,
-    state: &PictureState<INTERLACED>,
-    params: &ReconParams,
+    around: &Around<'_, INTERLACED>,
+    part: &PartContext<'_>,
     entropy: &mut E,
-    addr: MbAddr,
     qp: u8,
     slice: &SliceInfo,
     residual: &mut Residual,
-    placeholder: &MbInfo,
-    direct_context: &DirectContext<'_>,
+    skip: bool,
     info: &mut MbInfo,
 ) -> Result<(), Error> {
     let SliceInfo {
         kind,
         transform_8x8_enabled: allow_8x8,
-        num_ref_idx_l0,
-        num_ref_idx_l1,
         ..
     } = *slice;
+    let PartContext {
+        params,
+        num_ref_idx,
+        direct: direct_context,
+        ..
+    } = part;
+    let &Around { state, addr, .. } = around;
     let field = INTERLACED && params.structure != Structure::Frame;
-    let skip = match kind {
-        SliceKind::I => false,
-        SliceKind::P | SliceKind::B => {
-            let c = MbContext {
-                state,
-                cur: placeholder,
-                addr,
-                constrained_intra: params.constrained_intra,
-            };
-            entropy.skipped(&c, kind == SliceKind::B)?
-        }
-    };
     if skip {
         if kind == SliceKind::B {
             *info = MbInfo::new(MbType::BSkip, qp);
             info.field = field;
-            apply_direct(
-                state,
-                addr,
-                info,
-                slice,
-                direct_context,
-                0x0f,
-            )?;
+            apply_direct(around, info, slice, direct_context, 0x0f)?;
             return Ok(());
         }
         *info = MbInfo::skipped();
         info.field = field;
         info.qp = qp;
-        let mv = skip_mv(state, addr, placeholder);
+        let mv = skip_mv(around, info);
         info.fill_motion(0, 0, 0, 16, 16, [mv.0 as i16, mv.1 as i16]);
         return Ok(());
     }
     let ty = {
-        let c = MbContext {
-            state,
-            cur: placeholder,
-            addr,
-            constrained_intra: params.constrained_intra,
-        };
+        // Nothing is known about it yet, and nothing here asks.
+        let c = MbContext { around, cur: info, constrained_intra: params.constrained_intra };
         entropy.mb_type(&c, kind)?
     };
     if ty == MbType::IPcm {
@@ -584,7 +772,7 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
     *info = MbInfo::new(ty, qp);
     info.field = field;
     if ty == MbType::BDirect16x16 {
-        apply_direct(state, addr, info, slice, direct_context, 0x0f)?;
+        apply_direct(around, info, slice, direct_context, 0x0f)?;
     }
     if let MbType::Intra16x16 {
         cbp_luma,
@@ -600,19 +788,13 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
         // bitstream. It selects whether mb_pred contains four 8x8 modes
         // or sixteen 4x4 modes, so it must be read before decode_intra.
         if allow_8x8 && ty == MbType::IntraNxN {
-            let c = MbContext {
-                state,
-                cur: info,
-                addr,
-                constrained_intra: params.constrained_intra,
-            };
+            let c = MbContext { around, cur: info, constrained_intra: params.constrained_intra };
             info.transform_8x8 = entropy.transform_size_8x8(&c)?;
         }
         let use_8x8 = info.transform_8x8;
         decode_intra(
             entropy,
-            state,
-            addr,
+            around,
             info,
             params.constrained_intra,
             use_8x8,
@@ -623,22 +805,20 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
         MbType::Inter(shape) => {
             sub_block_smaller_than_8x8 = decode_inter(
                 entropy,
-                state,
-                addr,
+                around,
                 info,
                 shape,
-                num_ref_idx_l0,
+                num_ref_idx[0],
             )?;
         }
         MbType::InterB { shape, lists } => {
             sub_block_smaller_than_8x8 = decode_inter_b(
                 entropy,
-                state,
-                addr,
+                around,
                 info,
                 shape,
                 Some(lists),
-                [num_ref_idx_l0, num_ref_idx_l1],
+                *num_ref_idx,
                 slice,
                 direct_context,
             )?;
@@ -646,12 +826,11 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
         MbType::InterB8x8 => {
             sub_block_smaller_than_8x8 = decode_inter_b(
                 entropy,
-                state,
-                addr,
+                around,
                 info,
                 Partitioning::P8x8,
                 None,
-                [num_ref_idx_l0, num_ref_idx_l1],
+                *num_ref_idx,
                 slice,
                 direct_context,
             )?;
@@ -659,12 +838,7 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
         _ => {}
     }
     if ty.has_coded_block_pattern() {
-        let c = MbContext {
-            state,
-            cur: info,
-            addr,
-            constrained_intra: params.constrained_intra,
-        };
+        let c = MbContext { around, cur: info, constrained_intra: params.constrained_intra };
         let (l, ch) = entropy.coded_block_pattern(&c)?;
         info.cbp_luma = l;
         info.cbp_chroma = ch;
@@ -684,34 +858,23 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
         && !sub_block_smaller_than_8x8
         && !direct_stops_flag
     {
-        let c = MbContext {
-            state,
-            cur: info,
-            addr,
-            constrained_intra: params.constrained_intra,
-        };
+        let c = MbContext { around, cur: info, constrained_intra: params.constrained_intra };
         info.transform_8x8 = entropy.transform_size_8x8(&c)?;
     }
     if info.cbp_luma != 0 || info.cbp_chroma != 0 || matches!(ty, MbType::Intra16x16 { .. }) {
         // `mb_qp_delta` changes context after a non-zero delta in the
-        // preceding macroblock of this slice. `available` also excludes
+        // preceding macroblock of this slice. `before` also excludes
         // the macroblock before `first_mb_in_slice`, whose inferred
         // previous delta is zero.
-        let previous_was_nonzero = addr
-            .checked_sub(1)
-            .and_then(|prev| state.available(prev, addr))
-            .is_some_and(|prev| prev.qp_delta_nonzero);
+        let previous_was_nonzero = state
+            .neighbours
+            .before(addr)
+            .is_some_and(|before| state.get(before).qp_delta_nonzero);
         let delta = entropy.mb_qp_delta(previous_was_nonzero)?;
         info.qp = mb::next_qp(qp, delta);
         info.qp_delta_nonzero = delta != 0;
     }
-    entropy.residual(
-        state,
-        addr,
-        info,
-        params.constrained_intra,
-        residual,
-    )
+    entropy.residual(around, info, params, residual)
 }
 
 /// The motion direct prediction will read from the macroblock at `addr` of
@@ -758,6 +921,8 @@ fn colocated_motion<const INTERLACED: bool>(
 
 /// What direct prediction needs from the slice and its reference lists.
 struct DirectContext<'a> {
+    /// What the macroblocks cover lines of.
+    part: Structure,
     /// The first picture of list 1, which holds the co-located macroblock.
     colocated: Option<RefPicture<'a>>,
     /// The pictures of list 0, in list order: their ids, or their
@@ -772,8 +937,7 @@ struct DirectContext<'a> {
 /// Fills the direct blocks of `info` with direct-predicted references and
 /// vectors. `direct` has one bit per 8x8 block predicted with direct.
 fn apply_direct<const INTERLACED: bool>(
-    state: &PictureState<INTERLACED>,
-    addr: MbAddr,
+    around: &Around<'_, INTERLACED>,
     info: &mut MbInfo,
     slice: &SliceInfo,
     context: &DirectContext<'_>,
@@ -785,11 +949,13 @@ fn apply_direct<const INTERLACED: bool>(
     let reference = context.colocated.ok_or_else(|| {
         Error::Decode("B slice has no list 1 reference for direct prediction".into())
     })?;
+    let &Around { state, addr, .. } = around;
     let (x, y) = (state.neighbours.mb_x(addr), state.neighbours.mb_y(addr));
     let found;
     let colocated = if INTERLACED {
+        // A field has only one macroblock for each pair of the frame.
         let at = match slice.structure {
-            Structure::Frame => Position { part: Structure::Frame, x, pair_row: y / 2, half: y % 2 },
+            Structure::Frame => Position { part: context.part, x, pair_row: y / 2, half: y % 2 },
             part => Position { part, x, pair_row: y, half: 0 },
         };
         let other = colocated::find(reference, at, context.colocated_field);
@@ -804,10 +970,7 @@ fn apply_direct<const INTERLACED: bool>(
         reference.picture.motion(x, y)
     };
     let motion = if slice.direct_spatial {
-        let neighbours = [0, 1].map(|list| {
-            let (a, b, c) = partition_neighbours(state, addr, info, list, 0, 0, 16);
-            [a, b, c]
-        });
+        let neighbours = [0, 1].map(|list| around.partition(info, list, (0, 0), 16));
         super::direct::spatial(
             neighbours,
             colocated,
@@ -838,64 +1001,23 @@ fn apply_direct<const INTERLACED: bool>(
     Ok(())
 }
 
-fn skip_mv<const INTERLACED: bool>(state: &PictureState<INTERLACED>, addr: MbAddr, placeholder: &MbInfo) -> (i32, i32) {
+fn skip_mv<const INTERLACED: bool>(around: &Around<'_, INTERLACED>, cur: &MbInfo) -> (i32, i32) {
     // P_Skip predicts as one 16x16 partition, so its neighbour C is the
     // macroblock above and to the right, not a block inside the one above.
     // A skipped macroblock has no earlier partition of its own, and all
     // three neighbours of a 16x16 partition lie outside it.
-    let (a, b, c) = partition_neighbours(state, addr, placeholder, 0, 0, 0, 16);
-    let n = &state.neighbours;
-    inter::predict_skip_mv(a, b, c, n.mb_a(addr).is_some(), n.mb_b(addr).is_some())
-}
-
-/// Neighbours A, B and C of a partition, in the form vector prediction wants.
-///
-/// C falls back to D when it is unavailable, which spec 8.4.1.3.2 requires and
-/// which happens for every partition along the right edge of a picture as well
-/// as for any partition whose above-right block is not yet decoded.
-fn partition_neighbours<const INTERLACED: bool>(
-    state: &PictureState<INTERLACED>,
-    addr: MbAddr,
-    cur: &MbInfo,
-    list: usize,
-    x: usize,
-    y: usize,
-    width: usize,
-) -> (inter::Neighbour, inter::Neighbour, inter::Neighbour) {
-    let n = &state.neighbours;
-    // The block in the partition's top left corner has the same A and B.
-    let first = luma_4x4_index(x, y);
-    (
-        state.motion(
-            n.luma_4x4_a(addr, first),
-            addr,
-            cur,
-            list,
-        ),
-        state.motion(
-            n.luma_4x4_b(addr, first),
-            addr,
-            cur,
-            list,
-        ),
-        state.motion(
-            n.luma_partition_neighbour(addr, x, y, width as i32, -1)
-                .or_else(|| n.luma_partition_neighbour(addr, x, y, -1, -1)),
-            addr,
-            cur,
-            list,
-        ),
-    )
+    let [a, b, c] = around.partition(cur, 0, (0, 0), 16);
+    inter::predict_skip_mv(a, b, c, around.left().is_some(), around.above().is_some())
 }
 
 fn decode_intra<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState<INTERLACED>,
-    addr: MbAddr,
+    around: &Around<'_, INTERLACED>,
     info: &mut MbInfo,
     constrained: bool,
     use_8x8: bool,
 ) -> Result<(), Error> {
+    let &Around { state, addr, .. } = around;
     if info.mb_type == MbType::IntraNxN {
         let blocks = if use_8x8 { 4 } else { 16 };
         for blk in 0..blocks {
@@ -921,7 +1043,14 @@ fn decode_intra<const INTERLACED: bool, E: Entropy>(
                             blk: b.blk * 4 + corner,
                         })
                 };
-                (sub(-1, 0, 1), sub(0, -1, 2), blk * 4)
+                // Beside a frame macroblock, a field macroblock has only two
+                // of its four rows of blocks, and the lower 8x8 block meets the
+                // second one of those.
+                let beside_field = blk == 2
+                    && n.in_pairs()
+                    && !n.is_field(addr)
+                    && n.mb_a(addr).is_some_and(|left| n.is_field(left));
+                (sub(-1, 0, if beside_field { 3 } else { 1 }), sub(0, -1, 2), blk * 4)
             } else {
                 (n.luma_4x4_a(addr, blk), n.luma_4x4_b(addr, blk), blk)
             };
@@ -960,20 +1089,14 @@ fn decode_intra<const INTERLACED: bool, E: Entropy>(
             }
         }
     }
-    let c = MbContext {
-        state,
-        cur: info,
-        addr,
-        constrained_intra: constrained,
-    };
+    let c = MbContext { around, cur: info, constrained_intra: constrained };
     info.chroma_mode = entropy.intra_chroma_pred_mode(&c)?;
     Ok(())
 }
 
 fn decode_inter<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState<INTERLACED>,
-    addr: MbAddr,
+    around: &Around<'_, INTERLACED>,
     info: &mut MbInfo,
     shape: Partitioning,
     num_ref_idx_l0: usize,
@@ -995,8 +1118,7 @@ fn decode_inter<const INTERLACED: bool, E: Entropy>(
             for part in shape.parts() {
                 let ref_idx = decode_ref_idx(
                     entropy,
-                    state,
-                    addr,
+                    around,
                     info,
                     0,
                     part.x,
@@ -1012,8 +1134,7 @@ fn decode_inter<const INTERLACED: bool, E: Entropy>(
                 let y = part.y + child.y;
                 decode_motion(
                     entropy,
-                    state,
-                    addr,
+                    around,
                     info,
                     0,
                     x,
@@ -1031,8 +1152,7 @@ fn decode_inter<const INTERLACED: bool, E: Entropy>(
         for part in shape.parts() {
             let ref_idx = decode_ref_idx(
                 entropy,
-                state,
-                addr,
+                around,
                 info,
                 0,
                 part.x,
@@ -1045,8 +1165,7 @@ fn decode_inter<const INTERLACED: bool, E: Entropy>(
     for (part_i, part) in shape.parts().iter().enumerate() {
         decode_motion(
             entropy,
-            state,
-            addr,
+            around,
             info,
             0,
             part.x,
@@ -1066,8 +1185,7 @@ fn decode_inter<const INTERLACED: bool, E: Entropy>(
 #[allow(clippy::too_many_arguments)]
 fn decode_inter_b<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState<INTERLACED>,
-    addr: MbAddr,
+    around: &Around<'_, INTERLACED>,
     info: &mut MbInfo,
     shape: Partitioning,
     lists: Option<[Lists; 2]>,
@@ -1096,7 +1214,7 @@ fn decode_inter_b<const INTERLACED: bool, E: Entropy>(
         // later blocks in this macroblock predict from it.
         if direct != 0 {
             info.direct = direct;
-            apply_direct(state, addr, info, slice, direct_context, direct)?;
+            apply_direct(around, info, slice, direct_context, direct)?;
         }
         let lists_of = |item: BSubMbType| match item {
             BSubMbType::Direct => None,
@@ -1111,8 +1229,7 @@ fn decode_inter_b<const INTERLACED: bool, E: Entropy>(
                 let ref_idx = if codes_ref_idx {
                     decode_ref_idx(
                         entropy,
-                        state,
-                        addr,
+                        around,
                         info,
                         list,
                         part.x,
@@ -1142,8 +1259,7 @@ fn decode_inter_b<const INTERLACED: bool, E: Entropy>(
                     let y = part.y + child.y;
                     decode_motion(
                         entropy,
-                        state,
-                        addr,
+                        around,
                         info,
                         list,
                         x,
@@ -1175,8 +1291,7 @@ fn decode_inter_b<const INTERLACED: bool, E: Entropy>(
             let ref_idx = if codes_ref_idx {
                 decode_ref_idx(
                     entropy,
-                    state,
-                    addr,
+                    around,
                     info,
                     list,
                     part.x,
@@ -1196,8 +1311,7 @@ fn decode_inter_b<const INTERLACED: bool, E: Entropy>(
             }
             decode_motion(
                 entropy,
-                state,
-                addr,
+                around,
                 info,
                 list,
                 part.x,
@@ -1215,28 +1329,21 @@ fn decode_inter_b<const INTERLACED: bool, E: Entropy>(
 #[allow(clippy::too_many_arguments)]
 fn decode_ref_idx<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState<INTERLACED>,
-    addr: MbAddr,
+    around: &Around<'_, INTERLACED>,
     info: &MbInfo,
     list: usize,
     x: usize,
     y: usize,
     active: usize,
 ) -> Result<i8, Error> {
-    let c = MbContext {
-        state,
-        cur: info,
-        addr,
-        constrained_intra: false,
-    };
+    let c = MbContext { around, cur: info, constrained_intra: false };
     entropy.ref_idx(&c, list, super::neighbour::luma_4x4_index(x, y), active)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn decode_motion<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState<INTERLACED>,
-    addr: MbAddr,
+    around: &Around<'_, INTERLACED>,
     info: &mut MbInfo,
     list: usize,
     x: usize,
@@ -1249,14 +1356,9 @@ fn decode_motion<const INTERLACED: bool, E: Entropy>(
     // Whatever `ref_idx` decoding left here, which is 0 when the syntax
     // element was absent.
     let ref_idx = info.ref_idx_of_block(list, blk);
-    let c = MbContext {
-        state,
-        cur: info,
-        addr,
-        constrained_intra: false,
-    };
+    let c = MbContext { around, cur: info, constrained_intra: false };
     let mvd = entropy.mvd(&c, list, blk)?;
-    let (a, b, c_mv) = partition_neighbours(state, addr, info, list, x, y, width);
+    let [a, b, c_mv] = around.partition(info, list, (x, y), width);
     let pred = inter::predict_mv(a, b, c_mv, ref_idx, partition);
     let mv = [
         pred.0.saturating_add(i32::from(mvd[0])) as i16,
@@ -1269,8 +1371,13 @@ fn decode_motion<const INTERLACED: bool, E: Entropy>(
 
 #[cfg(test)]
 mod tests {
+    use h264_reader::nal::sps::SeqParamSetId;
+
+    use super::super::dpb::{NewReference, RefMarking};
+    use super::super::inter::Weight;
     use super::super::output::OutputDelay;
     use super::super::picture::Cropping;
+    use super::super::poc::{OrderInfo, PocSyntax};
     use super::super::slice::Deblocking;
     use super::*;
 
@@ -1279,6 +1386,7 @@ mod tests {
             width_mbs,
             height_mbs,
             interlaced: false,
+            pairs: false,
             max_refs: 1,
             max_frame_num: 16,
             crop: Cropping::default(),
@@ -1290,12 +1398,99 @@ mod tests {
         }
     }
 
+    /// A P slice of a frame of macroblock pairs with these weights for list 0.
+    fn weighted_pair_slice(weights: WeightTable) -> Slice {
+        let active = weights.luma.len();
+        Slice {
+            info: SliceInfo {
+                first_mb: 0,
+                frame_num: 3,
+                structure: Structure::Frame,
+                kind: SliceKind::P,
+                idr: false,
+                nal_ref_idc: 1,
+                slice_qp: 26,
+                cabac_init_idc: 0,
+                picture: PictureConfig { interlaced: true, pairs: true, ..config(1, 2) },
+                constrained_intra: false,
+                chroma_qp_offset: [0; 2],
+                transform_8x8_enabled: false,
+                direct_spatial: false,
+                direct_8x8_inference: true,
+                weighted_bipred_idc: 0,
+                deblocking: Deblocking::default(),
+                num_ref_idx_l0: active,
+                num_ref_idx_l1: 0,
+                cabac: true,
+            },
+            sps_id: SeqParamSetId::from_u32(0).unwrap(),
+            order: OrderInfo {
+                idr: false,
+                reference: true,
+                frame_num: 3,
+                max_frame_num: 16,
+                structure: Structure::Frame,
+                resets: false,
+                syntax: PocSyntax::Type2,
+            },
+            scaling: Default::default(),
+            list_mods: [Vec::new(), Vec::new()],
+            weights: Some([weights, WeightTable::default()]),
+            marking: RefMarking::SlidingWindow,
+            data: Vec::new(),
+            bit_offset: 0,
+        }
+    }
+
+    /// The slice sends one weight per frame of a list. A field macroblock's
+    /// list has both fields of every frame, and both have that weight.
+    #[test]
+    fn both_fields_of_a_frame_have_its_weight() {
+        let weight = |weight| Weight { log2_denom: 5, weight, offset: 0 };
+        let table = WeightTable {
+            luma: vec![Some(weight(40)), None, Some(weight(50))],
+            chroma: vec![None, Some([weight(20), weight(21)]), None],
+        };
+        let mut dpb = Dpb::new(3, 16);
+        for frame_num in 0..3 {
+            let (mut picture, _) = Picture::new(1, 2, &Default::default());
+            picture.id = u32::from(frame_num);
+            let poc = [i64::from(frame_num) * 2, i64::from(frame_num) * 2 + 1];
+            let new = NewReference { picture, frame_num, structure: Structure::Frame, poc };
+            dpb.mark_reference(new, &RefMarking::SlidingWindow, false).unwrap();
+        }
+        let poc = Poc {
+            decoding: 6,
+            output: 6,
+            decoding_fields: [6, 7],
+            output_fields: [6, 7],
+            starts_sequence: false,
+        };
+        let slice = weighted_pair_slice(table.clone());
+        let references = SliceReferences::new(&slice, &dpb, &poc).unwrap();
+        assert_eq!(references.parts.len(), 3);
+        for part in &references.parts {
+            let PredictionWeights::Explicit([list0, _]) = &part.weights else {
+                panic!("the slice has weights");
+            };
+            let fields = if part.part == Structure::Frame { 1 } else { 2 };
+            assert_eq!(part.lists[0].len(), 3 * fields);
+            for (index, entry) in part.lists[0].iter().enumerate() {
+                // The most recent frame is first in both, the list and the buffer.
+                assert_eq!(entry.position, index / fields);
+                let index = index as i8;
+                let frame = index / fields as i8;
+                assert_eq!(list0.planes(index), table.planes(frame), "{:?} {index}", part.part);
+            }
+        }
+    }
+
     /// Macroblocks no slice covered are counted and grey, wherever they are,
     /// and none of a finished picture is missing.
     #[test]
     fn holes_are_grey_and_counted() {
         let config = config(2, 3);
-        let Buffers::<false> { mut window, mut state } = Buffers::new(2, 3);
+        let Buffers::<false> { mut window, mut state } = Buffers::new(2, 3, false);
         window.planes.iter_mut().for_each(|plane| plane.fill(77));
         window.begin_picture();
         state.begin_picture();
@@ -1304,16 +1499,11 @@ mod tests {
         let mut decoder = PictureDecoder {
             window: &mut window,
             state: &mut state,
-            structure: Structure::Frame,
             references: &[],
-            filters: vec![SliceFilter {
-                control: Deblocking {
-                    disable_idc: 1,
-                    alpha_offset: 0,
-                    beta_offset: 0,
-                },
-                chroma_qp_offset: [0; 2],
-            }],
+            filters: vec![SliceFilter::new(
+                Deblocking { disable_idc: 1, alpha_offset: 0, beta_offset: 0 },
+                [0; 2],
+            )],
             finished: Finished::new(2, 3, config.crop, Some(writer)),
             concealed_macroblocks: 0,
             stop: &Stop::default(),
@@ -1342,12 +1532,11 @@ mod tests {
     #[test]
     fn a_row_is_kept_while_a_later_slice_can_reach_it() {
         let config = config(2, 6);
-        let Buffers::<false> { mut window, mut state } = Buffers::new(2, 6);
+        let Buffers::<false> { mut window, mut state } = Buffers::new(2, 6, false);
         let (picture, writer) = Picture::new(2, 6, &Default::default());
         let mut decoder = PictureDecoder {
             window: &mut window,
             state: &mut state,
-            structure: Structure::Frame,
             references: &[],
             filters: Vec::new(),
             finished: Finished::new(2, 6, config.crop, Some(writer)),

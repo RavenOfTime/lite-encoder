@@ -10,6 +10,8 @@ use std::time::Duration;
 use h264_reader::nal::sps::SeqParameterSet;
 use h264_reader::nal::{Nal, RefNal};
 
+use bytes::Bytes;
+
 use lite_encoder::codec::av1_decode::sequence::SequenceHeader;
 use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, ChromaFormat, HeaderWalker};
 use lite_encoder::codec::h264::{annexb, avcc, decoder};
@@ -17,8 +19,9 @@ use lite_encoder::codec::h265::frontend::{self, AnyFrame};
 use lite_encoder::codec::h265::nal::NalHeader;
 use lite_encoder::codec::h265::{hvcc, info as hevc_info};
 use lite_encoder::codec::jpeg::{MjpegDecoder, YuvKind};
-use lite_encoder::codec::vp9::{Vp9Decoder, Vp9Frame};
+use lite_encoder::codec::{vp8, vp9};
 use lite_encoder::demux::images::{StillImage, FRAME_COLOUR};
+use lite_encoder::filter::{self, Picture, PixelFormat, ScaleJob, Scaler};
 use lite_encoder::media::{
     Codec, Colour, Decoder, Display, Frame, Packet, PixelAspect, Rotation, Track, TrackKind,
 };
@@ -26,7 +29,7 @@ use lite_encoder::Error;
 
 use crate::args::TranscodeArgs;
 use crate::cut::Window;
-use crate::filters::{self, Chain, Filter, Shape, Take};
+use crate::filters::{self, Chain, Filter, Shape, Take, BICUBIC};
 use crate::run::Failure;
 
 /// The decoder for one video track. Takes the track's packets as the demuxer
@@ -35,11 +38,104 @@ use crate::run::Failure;
 pub enum VideoDecoder {
     H264(Box<decoder::Frontend>, SourceFraming),
     H265(Box<frontend::Frontend>, SourceFraming),
-    Vp9(Box<Vp9Decoder>),
+    Vp8(Box<Vp8>),
+    Vp9(Box<vp9::frontend::Frontend>),
     Av1(Box<Av1Decoder>),
-    /// Each packet is a picture.
-    Jpeg(Box<MjpegDecoder>),
-    Picture,
+    /// Pictures as they are, and what makes 8-bit 4:2:0 of any others.
+    Raw(PixelFormat, (u32, u32), Option<Box<Scaler>>),
+    /// Each packet is a picture. There is a decoder for JPEG only, which can
+    /// need what an earlier packet had.
+    Still(Option<Box<MjpegDecoder>>, Repeated),
+}
+
+/// VP8 without the frames that cannot be decoded. Recorded calls often lack some
+/// or have damaged ones; the decoder then goes on from the last good one, as
+/// players do.
+pub struct Vp8 {
+    frontend: vp8::frontend::Frontend,
+    has_pictures: bool,
+    /// How many frames were left out, and what was wrong with the first.
+    lost: u64,
+    reason: Option<Error>,
+}
+
+impl Vp8 {
+    fn new(threads: usize) -> Self {
+        let frontend = vp8::frontend::Frontend::with_threads(threads);
+        Vp8 { frontend, has_pictures: false, lost: 0, reason: None }
+    }
+
+    fn decode(&mut self, pkt: &Packet) -> Vec<Frame> {
+        let result = self.frontend.decode_packet(&pkt.data, pkt.pts);
+        self.good(result).unwrap_or_default()
+    }
+
+    /// An error if there was not a single good frame.
+    fn flush(&mut self) -> Result<Vec<Frame>, Failure> {
+        let frames = loop {
+            let result = self.frontend.flush();
+            if let Some(frames) = self.good(result) {
+                break frames;
+            }
+        };
+        match self.reason.take() {
+            Some(reason) if !self.has_pictures => Err(reason.into()),
+            reason => {
+                self.reason = reason;
+                Ok(frames)
+            }
+        }
+    }
+
+    fn good(&mut self, result: Result<Vec<Frame>, Error>) -> Option<Vec<Frame>> {
+        match result {
+            Ok(frames) => {
+                self.has_pictures |= !frames.is_empty();
+                Some(frames)
+            }
+            Err(error) => {
+                self.lost += 1;
+                self.reason.get_or_insert(error);
+                None
+            }
+        }
+    }
+
+    fn warning(&self) -> Option<String> {
+        let reason = self.reason.as_ref()?;
+        Some(match self.lost {
+            1 => format!("1 picture could not be decoded and was left out: {reason}"),
+            lost => format!(
+                "{lost} pictures could not be decoded and were left out, the first of them: {reason}"
+            ),
+        })
+    }
+}
+
+/// The last packet that was a picture of its own. A still picture under music
+/// comes as the same packet thousands of times.
+#[derive(Default)]
+pub struct Repeated {
+    data: Bytes,
+    /// Kept once the packet has come twice.
+    frame: Option<Frame>,
+}
+
+impl Repeated {
+    fn frame(
+        &mut self,
+        pkt: &Packet,
+        decode: impl FnOnce() -> Result<Frame, Failure>,
+    ) -> Result<Frame, Failure> {
+        let is_same = !pkt.data.is_empty() && self.data == pkt.data;
+        if let (true, Some(frame)) = (is_same, &self.frame) {
+            return Ok(Frame { pts: pkt.pts, ..frame.clone() });
+        }
+        let frame = decode()?;
+        self.data = pkt.data.clone();
+        self.frame = is_same.then(|| frame.clone());
+        Ok(frame)
+    }
 }
 
 impl VideoDecoder {
@@ -47,6 +143,7 @@ impl VideoDecoder {
     pub const CODECS: &'static [Codec] = &[
         Codec::H264,
         Codec::H265,
+        Codec::Vp8,
         Codec::Vp9,
         Codec::Av1,
         Codec::Mjpeg,
@@ -59,7 +156,7 @@ impl VideoDecoder {
     /// parameter sets.
     pub fn check(track: &Track) -> Result<(), Failure> {
         match track.codec {
-            Codec::H264 | Codec::Vp9 => Ok(()),
+            Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::RawVideo(_) => Ok(()),
             codec if codec.is_picture() => Ok(()),
             Codec::Av1 => match av1_sequence(track) {
                 // What the file leaves out shows with the first picture.
@@ -82,7 +179,7 @@ impl VideoDecoder {
                 Failure::unsupported(format!("cannot decode hevc{format}: {reason}"))
             }),
             other => Err(Failure::unsupported(format!(
-                "cannot decode {}; this build decodes h264, h265, vp9, av1 and mjpeg",
+                "cannot decode {}; this build decodes h264, h265, vp8, vp9, av1 and mjpeg",
                 other.name()
             ))),
         }
@@ -98,18 +195,36 @@ impl VideoDecoder {
                 Box::new(frontend::Frontend::with_threads(threads)),
                 SourceFraming::h265(extra_data)?,
             ),
-            Codec::Vp9 => VideoDecoder::Vp9(Box::default()),
-            // A file may leave out the setup data; every key frame has it.
-            Codec::Av1 if extra_data.is_empty() => VideoDecoder::Av1(Box::default()),
-            Codec::Av1 => VideoDecoder::Av1(Box::new(Av1Decoder::with_config(extra_data)?)),
+            Codec::Vp8 => VideoDecoder::Vp8(Box::new(Vp8::new(threads))),
+            Codec::Vp9 => {
+                VideoDecoder::Vp9(Box::new(vp9::frontend::Frontend::with_threads(threads)))
+            }
+            Codec::Av1 => {
+                let mut decoder = Av1Decoder::with_threads(threads);
+                // A file may leave out the setup data; every key frame has it.
+                if !extra_data.is_empty() {
+                    decoder.configure(extra_data)?;
+                }
+                VideoDecoder::Av1(Box::new(decoder))
+            }
             Codec::Mjpeg => {
                 let height = match track.kind {
                     TrackKind::Video { height, .. } if height > 0 => Some(height),
                     _ => None,
                 };
-                VideoDecoder::Jpeg(Box::new(MjpegDecoder::new(height)))
+                VideoDecoder::Still(Some(Box::new(MjpegDecoder::new(height))), Repeated::default())
             }
-            codec if codec.is_picture() => VideoDecoder::Picture,
+            codec if codec.is_picture() => VideoDecoder::Still(None, Repeated::default()),
+            Codec::RawVideo(format) => {
+                let TrackKind::Video { width, height, .. } = track.kind else {
+                    unreachable!("only video tracks have pictures")
+                };
+                let scaler = match raw_job(format, (width, height), Self::colour(track)) {
+                    Some(job) => Some(Box::new(Scaler::new(width, height, format, &job)?)),
+                    None => None,
+                };
+                VideoDecoder::Raw(format, (width, height), scaler)
+            }
             _ => VideoDecoder::H264(
                 Box::new(decoder::Frontend::with_threads(threads)),
                 SourceFraming::h264(extra_data)?,
@@ -128,33 +243,35 @@ impl VideoDecoder {
                 let frames = frontend.decode_any_depth(&framing.annexb(pkt)?, pkt.pts)?;
                 frames.into_iter().map(hevc_eight_bits).collect()
             }
-            VideoDecoder::Vp9(decoder) => {
-                let frames = decoder.decode(&pkt.data)?.into_iter();
-                frames
-                    .filter_map(|frame| match frame {
-                        Vp9Frame::Shown(frame) => Some(Frame { pts: pkt.pts, ..frame }),
-                        Vp9Frame::Hidden | Vp9Frame::Superseded(_) => None,
-                    })
-                    .collect()
-            }
+            VideoDecoder::Vp8(decoder) => decoder.decode(pkt),
+            VideoDecoder::Vp9(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
             VideoDecoder::Av1(decoder) => {
-                let frames = decoder.decode(&pkt.data)?;
-                frames.iter().map(|frame| av1_eight_bits(frame, pkt)).collect::<Result<_, _>>()?
+                let frames = decoder.decode_packet(&pkt.data, pkt.pts)?;
+                frames.iter().map(av1_eight_bits).collect::<Result<_, _>>()?
             }
-            VideoDecoder::Jpeg(decoder) => {
+            VideoDecoder::Raw(format, (width, height), scaler) => {
+                let mut picture = Picture::from_raw(*format, *width, *height, &pkt.data)?;
+                if let Some(scaler) = scaler {
+                    picture = scaler.run(&picture)?;
+                }
+                vec![Frame { pts: pkt.pts, ..Frame::try_from(picture)? }]
+            }
+            VideoDecoder::Still(decoder, last) => vec![last.frame(pkt, || {
+                let Some(decoder) = decoder else {
+                    return Ok(StillImage::decode(&pkt.data)?.to_frame(pkt.pts)?);
+                };
                 let picture = decoder.decode_picture(&pkt.data)?.picture;
                 let kind = YuvKind::of_video(FRAME_COLOUR, picture.height);
-                let frame = Frame::try_from(picture.to_video(kind)?)?;
-                vec![Frame { pts: pkt.pts, ..frame }]
-            }
-            VideoDecoder::Picture => vec![StillImage::decode(&pkt.data)?.to_frame(pkt.pts)?],
+                Ok(Frame { pts: pkt.pts, ..Frame::try_from(picture.to_video(kind)?)? })
+            })?],
         })
     }
 
     /// What the samples of the decoded pictures mean. JPEG, PNG and the others
-    /// become what every player shows as it should.
+    /// become what every player shows as it should, and so do raw RGB and grey.
     pub fn colour(track: &Track) -> Colour {
         match track.kind {
+            _ if matches!(track.codec, Codec::RawVideo(format) if !is_yuv(format)) => FRAME_COLOUR,
             TrackKind::Video { display, .. } if !track.codec.is_picture() => {
                 display.colour.or(Stated::of(track).colour.unwrap_or_default())
             }
@@ -171,13 +288,46 @@ impl VideoDecoder {
             VideoDecoder::H265(frontend, _) => {
                 frontend.flush_any_depth()?.into_iter().map(hevc_eight_bits).collect()
             }
+            VideoDecoder::Vp8(decoder) => decoder.flush()?,
+            VideoDecoder::Vp9(frontend) => frontend.flush()?,
+            VideoDecoder::Av1(decoder) => {
+                decoder.flush()?.iter().map(av1_eight_bits).collect::<Result<_, _>>()?
+            }
             // Every picture comes out with the packet that shows it.
-            VideoDecoder::Vp9(_)
-            | VideoDecoder::Av1(_)
-            | VideoDecoder::Jpeg(_)
-            | VideoDecoder::Picture => Vec::new(),
+            VideoDecoder::Raw(..) | VideoDecoder::Still(..) => Vec::new(),
         })
     }
+}
+
+/// Whether samples are those of YUV, not of RGB or grey.
+pub fn is_yuv(format: PixelFormat) -> bool {
+    match format {
+        PixelFormat::Yuv420p
+        | PixelFormat::Yuv422p
+        | PixelFormat::Yuv444p
+        | PixelFormat::Nv12
+        | PixelFormat::Yuv420p10 => true,
+        PixelFormat::Gray
+        | PixelFormat::Rgb24
+        | PixelFormat::Bgr24
+        | PixelFormat::Rgba
+        | PixelFormat::Bgra => false,
+    }
+}
+
+/// What to do to raw pictures to get 8-bit 4:2:0 with samples as `colour`
+/// says, or `None` if they are that. YUV keeps its matrix and range.
+fn raw_job(format: PixelFormat, (width, height): (u32, u32), colour: Colour) -> Option<ScaleJob> {
+    let kind = YuvKind::of_video(colour, height);
+    (format != PixelFormat::Yuv420p).then_some(ScaleJob {
+        out_width: width,
+        out_height: height,
+        out_format: PixelFormat::Yuv420p,
+        kernel: BICUBIC,
+        matrix: kind.matrix,
+        in_range: if is_yuv(format) { kind.range } else { filter::Range::Full },
+        out_range: kind.range,
+    })
 }
 
 /// A video track on its way to the pictures that the output gets: decoded, the
@@ -196,8 +346,11 @@ pub struct Pictures {
     filters: Vec<Filter>,
     /// What the pictures look like before the filters.
     source: (Shape, Colour),
-    /// Where the output starts.
+    /// Pictures per second in the input, as far as it is known.
+    known_rate: Option<(u32, u32)>,
+    /// Where the output starts, and how much of the input it leaves out there.
     start: Duration,
+    skipped: Duration,
     /// Until when the last picture is shown, at least and at most.
     held_to: Range<Duration>,
     /// How many are still wanted.
@@ -218,19 +371,22 @@ impl Pictures {
         let TrackKind::Video { width, height, display } = track.kind else {
             unreachable!("only video tracks have pictures")
         };
+        let stated = Stated::of(track);
         let source = Shape {
             size: display.rotation.turned_size(width, height),
-            pixels: known_shape(display, Stated::of(track).pixel_aspect),
+            pixels: known_shape(display, stated.pixel_aspect),
         };
         let mut pictures = Pictures {
             decoder: VideoDecoder::new(track, args.threads)?,
             rotation: display.rotation,
-            shown: window.shown(),
+            shown: window.shown(track.id),
             chain: None,
             filters: args.filters.clone(),
             source: (source, VideoDecoder::colour(track)),
+            known_rate: window.times(track.id).map(|times| times.frame_rate(stated.frame_rate)),
             start: window.from,
-            held_to: window.held_to(),
+            skipped: args.output_part.range().start,
+            held_to: window.held_to(track.id),
             left: u64::MAX,
             last: None,
             ahead: VecDeque::new(),
@@ -244,7 +400,9 @@ impl Pictures {
     fn set_up(&mut self) -> Result<(), Failure> {
         let (shape, colour) = self.source;
         if !self.filters.is_empty() {
-            let mut chain = Chain::new(&self.filters, shape, colour, self.start)?;
+            // The filters count from the start of the input, where that is known.
+            let times = (self.start, self.start.saturating_sub(self.skipped));
+            let mut chain = Chain::new(&self.filters, shape, colour, self.known_rate, times)?;
             chain.hold_to(self.held_to.start, self.held_to.end);
             self.chain = Some(chain);
         }
@@ -259,6 +417,16 @@ impl Pictures {
     /// What the pictures look like, going by what the input says about them.
     pub fn shape(&self) -> Shape {
         self.chain.as_ref().map_or(self.source.0, Chain::shape)
+    }
+
+    /// What the samples of the input's pictures mean.
+    pub fn colour(&self) -> Colour {
+        self.source.1
+    }
+
+    /// The pictures per second in the input, as far as they are known.
+    pub fn known_rate(&self) -> Option<(u32, u32)> {
+        self.known_rate
     }
 
     /// The pictures per second as a fraction, if a filter sets them.
@@ -308,12 +476,20 @@ impl Pictures {
 
     /// What to say about pictures that were left out, once at the end.
     pub fn warning(&self) -> Option<String> {
-        match self.late {
+        let lost = match &self.decoder {
+            VideoDecoder::Vp8(decoder) => decoder.warning(),
+            _ => None,
+        };
+        let late = match self.late {
             0 => None,
             1 => Some("1 picture was left out: its time is not after the one before".into()),
             late => Some(format!(
                 "{late} pictures were left out: their times are not after those before them"
             )),
+        };
+        match (lost, late) {
+            (Some(lost), Some(late)) => Some(format!("{lost}\n{late}")),
+            (lost, late) => lost.or(late),
         }
     }
 
@@ -369,11 +545,11 @@ fn check_av1_format(format: ChromaFormat) -> Result<(), Failure> {
 }
 
 /// The picture as 8-bit 4:2:0, the only kind that is encoded and written.
-fn av1_eight_bits(frame: &Av1Frame, packet: &Packet) -> Result<Frame, Failure> {
+fn av1_eight_bits(frame: &Av1Frame) -> Result<Frame, Failure> {
     check_av1_format(frame.format)?;
     let depths = [frame.bit_depth; 2];
     let samples = frame.planes.each_ref().map(Vec::as_slice);
-    Ok(eight_bits(packet.pts, (frame.width, frame.height), depths, samples, frame.strides))
+    Ok(eight_bits(frame.pts, (frame.width, frame.height), depths, samples, frame.strides))
 }
 
 /// The same for H.265, where luma and chroma can have different depths.
@@ -582,7 +758,7 @@ pub fn known_shape(display: Display, stated: Option<PixelAspect>) -> Option<Pixe
 
 /// Frames per second from the first H.264 SPS that has VUI timing. One
 /// picture lasts two ticks (spec E.2.1).
-fn h264_frame_rate(parameter_sets: &[u8]) -> Option<(u32, u32)> {
+pub fn h264_frame_rate(parameter_sets: &[u8]) -> Option<(u32, u32)> {
     annexb::nal_units(parameter_sets).find_map(|nal| {
         if nal.first()? & 0x1f != 7 {
             return None;

@@ -27,6 +27,8 @@ use super::recon::{ScalingListSyntax, ScalingLists};
 /// Header details consumed by the macroblock layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SliceInfo {
+    /// The address of its first macroblock, as [`super::neighbour`] numbers
+    /// them.
     pub first_mb: usize,
     pub frame_num: u16,
     /// Whether its picture is a frame or a field.
@@ -62,6 +64,13 @@ pub struct SliceInfo {
     pub cabac: bool,
 }
 
+impl SliceInfo {
+    /// Whether its picture is a frame that is coded in macroblock pairs.
+    pub fn is_in_pairs(&self) -> bool {
+        self.picture.pairs && self.structure == Structure::Frame
+    }
+}
+
 /// Per-slice control of the in-loop deblocking filter, from spec 7.4.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Deblocking {
@@ -95,6 +104,9 @@ pub struct PictureConfig {
     pub height_mbs: usize,
     /// Whether a frame may be coded as two fields.
     pub interlaced: bool,
+    /// Whether a frame that is not coded as two fields is coded in macroblock
+    /// pairs (MBAFF).
+    pub pairs: bool,
     pub max_refs: usize,
     pub max_frame_num: u32,
     pub crop: Cropping,
@@ -195,11 +207,20 @@ pub fn parse(ctx: &Context, nal: &[u8]) -> Result<Slice, Error> {
             extra.second_chroma_qp_index_offset
         });
 
+    let width_mbs = sps.pic_width_in_mbs() as usize;
+    let pairs = has_pairs(sps);
+    let first_mb = if pairs && slice.structure == Structure::Frame {
+        // The header counts pairs, 7.4.3. Every full row of them is two rows.
+        slice.first_mb + slice.first_mb / width_mbs * width_mbs
+    } else {
+        slice.first_mb
+    };
+
     Ok(Slice {
         order,
         sps_id: pps.seq_parameter_set_id,
         info: SliceInfo {
-            first_mb: slice.first_mb,
+            first_mb,
             frame_num: slice.frame_num,
             structure: slice.structure,
             kind: slice.kind,
@@ -208,9 +229,10 @@ pub fn parse(ctx: &Context, nal: &[u8]) -> Result<Slice, Error> {
             slice_qp: slice.slice_qp,
             cabac_init_idc: slice.cabac_init_idc,
             picture: PictureConfig {
-                width_mbs: sps.pic_width_in_mbs() as usize,
+                width_mbs,
                 height_mbs: frame_height_mbs(sps) as usize,
                 interlaced,
+                pairs,
                 max_refs: sps.max_num_ref_frames as usize,
                 max_frame_num: 1 << sps.log2_max_frame_num(),
                 crop,
@@ -282,7 +304,7 @@ pub fn frame_height_mbs(sps: &SeqParameterSet) -> u32 {
 
 /// Whether the frames of a sequence choose between field and frame coding for
 /// every pair of macroblocks (MBAFF).
-pub fn has_pairs(sps: &SeqParameterSet) -> bool {
+fn has_pairs(sps: &SeqParameterSet) -> bool {
     matches!(
         sps.frame_mbs_flags,
         FrameMbsFlags::Fields { mb_adaptive_frame_field_flag: true }

@@ -296,7 +296,7 @@ pub(crate) fn bits_by_codebook(q: &[i32]) -> [u16; BOOKS] {
 }
 
 /// Write a band's values in `codebook`, 1 to 11.
-pub(crate) fn write_values(w: &mut super::bits::BitWriter, codebook: usize, q: &[i32]) {
+pub(crate) fn write_values(w: &mut crate::codec::sound_coding::bits::BitWriter, codebook: usize, q: &[i32]) {
     let (dimension, unsigned, _) = SHAPES[codebook - 1];
     for v in q.chunks_exact(dimension) {
         let (index, _) = symbol(codebook, v);
@@ -324,7 +324,7 @@ mod tests {
     use crate::codec::aac::decoder::bits::BitReader;
     use crate::codec::aac::decoder::huffman::spectral_values;
     use crate::codec::aac::decoder::spectrum::inverse_quantise;
-    use crate::codec::aac::encoder::bits::BitWriter;
+    use crate::codec::sound_coding::bits::BitWriter;
 
     /// 64 values up to `largest`, the largest among them, with zeros mixed in.
     fn values(largest: i32) -> Vec<i32> {

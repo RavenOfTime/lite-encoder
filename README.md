@@ -40,7 +40,9 @@ CLI (`liteenc --help` lists every option and exit code):
 ./liteenc -ss 1:30 -t 45 -i input.mp4 -c copy output.mkv   # the same without encoding, from the key picture before 1:30
 ./liteenc -i input.mp4 -vf scale=1280:-2,fps=30 -c:v h264 output.mp4   # smaller, with a constant rate
 ./liteenc -i film.mkv -map 0:v:0 -map 0:a:1 -c copy film.mp4   # only the second sound track
-./liteenc -i input.mp4 -vn output.flac                  # sound only; also .wav, -ar 48000, -ac 2
+./liteenc -i video.mp4 -i music.m4a -map 0:v -map 1:a -c copy output.mp4   # other sound under the pictures
+./liteenc -i input.mp4 output.flac                      # sound only; also .wav, -ar 48000, -ac 2
+curl -s https://example.com/input.mkv | ./liteenc -i - -f wav - | ./another-program   # pipes
 ./liteenc -i input.mp4 -c copy -movflags frag_keyframe output.mp4   # fragmented MP4
 ./liteenc -i input.mp4 -c:v av1 -jobs 2 output.mkv      # fewer segments at once, less memory
 ./liteenc probe input.mkv
@@ -58,42 +60,58 @@ cargo build --release
 
 | Layer | Status |
 |---|---|
-| **H.264 decode** | Pure Rust, 8-bit 4:2:0, progressive and field pictures (PAFF; MBAFF is refused), CABAC and CAVLC, on all cores (`-threads`), with the same output for any number of threads; starts at any I picture, so recordings and cut files work; checked against ffmpeg on every supported stream of the FATE conformance set and against OpenH264 (`reference-decoder`) |
+| **H.264 decode** | Pure Rust, 8-bit 4:2:0, progressive and interlaced (field pictures and MBAFF), CABAC and CAVLC, on all cores (`-threads`), with the same output for any number of threads; starts at any I picture, so recordings and cut files work; checked against ffmpeg on every supported stream of the FATE conformance set and against OpenH264 (`reference-decoder`) |
 | **H.265 decode** | Pure Rust, written from ITU-T H.265: I, P and B pictures, 4:2:0 with 8 to 10 bits (`codec::h265::decoder`, `examples/decode_hevc`): intra and inter prediction (merge, AMVP, temporal vectors, weighted prediction), reference picture sets, transforms, deblocking and SAO; all 133 8-bit ITU conformance streams match their official MD5s, and so do the 11 Main 10 ones; on all cores (`-threads`), with the same output for any number; `liteenc` converts it to H.264, AV1 or raw video, 10-bit pictures dithered to 8 |
-| **VP9 decode** | Pure Rust, profile 0 (8-bit 4:2:0): key, intra-only and inter frames, compound prediction, scaled references, segmentation, loop filter, backward adaptation, superframes (`codec::vp9`, `examples/decode_vp9`, from IVF or WebM); all 303 libvpx profile 0 test vectors match libvpx's MD5s; profiles 1 to 3 are refused; `liteenc` converts it to H.264, AV1 or raw video |
+| **MPEG-1, MPEG-2 video decode** | Pure Rust, Main and 4:2:2, interlaced too, on several threads (`codec::mpeg2`, `examples/decode_mpeg2` for bare streams); within 1 code value of ffmpeg on the conformance streams. Not in `liteenc` yet |
+| **VP8 decode** | Pure Rust, all of RFC 6386, on several threads (`codec::vp8`, `examples/decode_vp8`), read from WebM, Matroska and IVF; all 61 libvpx test vectors match. Transparency is left out, and frames that cannot be decoded are left out and counted |
+| **VP9 decode** | Pure Rust, profile 0 (8-bit 4:2:0): key, intra-only and inter frames, compound prediction, scaled references, segmentation, loop filter, backward adaptation, superframes (`codec::vp9`, `examples/decode_vp9`, from IVF or WebM); all 303 libvpx profile 0 test vectors match libvpx's MD5s; on all cores (`-threads`), with the same output for any number; profiles 1 to 3 are refused; `liteenc` converts it to H.264, AV1 or raw video |
 | **AAC decode** | Pure Rust AAC-LC (`codec::aac::AacDecoder`, `codec::aac::adts`, `examples/decode_aac`), 1 to 8 channels: M/S, intensity, PNS, TNS, sine and KBD windows; within 3e-7 of ffmpeg's float decoder; HE-AAC, Main and LTP refused by name |
+| **AC-3, E-AC-3 decode** | Pure Rust, written from ETSI TS 102 366 (`codec::ac3`, `examples/decode_ac3`): up to 7.1, coupling, spectral extension and the hybrid transform; checked against ffmpeg but for enhanced coupling and half sample rates, which ffmpeg doesn't decode |
 | **AAC encode** | Pure Rust AAC-LC (`codec::aac::encoder`, `examples/encode_aac`): 1 to 6 or 8 channels, 13 sample rates, constant rate or constant quality; psychoacoustic model, block switching, TNS, M/S and intensity stereo; on ten test pieces its noise-to-mask ratio is better than that of ffmpeg's `aac` and LAME at every rate tried. Judged by measurements only: nobody has compared them by ear yet |
 | **Opus encode** | Pure Rust (`codec::opus::encoder`, `examples/encode_opus`): the CELT layer, 1 to 8 channels, variable or constant rate; every packet decodes in ffmpeg, libopus and here with the same final range. In `liteenc` as `-c:a opus` with `-b:a`, and what sound becomes that a WebM file can't hold. On ten test pieces a listening model puts it a little ahead of libopus from 32 to 128 kb/s; nobody has compared them by ear yet. No SILK layer for speech at low rates |
 | **MP3, MP2, MP1 decode** | Pure Rust (`codec::mp3`, `examples/decode_mp3`): Layers I, II and III, MPEG-1, 2 and 2.5, mono, stereo, joint and intensity stereo, free format, gapless trimming; `liteenc` converts MP3 and MP2 to FLAC or PCM |
+| **MP3 encode** | Pure Rust (`codec::mp3::encoder`, `examples/encode_mp3`): MPEG-1, 2 and 2.5, all nine sample rates, mono and stereo, constant, average and variable rate, gapless; `liteenc -c:a mp3` with `-b:a` or `-q:a` 0 to 9, also into MP4, MKV and MPEG-TS |
 | **Opus decode** | SILK, CELT, hybrid and multistream up to 255 channels, 48 kHz float output, loss concealment (`codec::opus`, `examples/decode_opus`); passes all 12 RFC 8251 test vectors; `liteenc` converts it to AAC, FLAC or PCM |
 | **FLAC, WAV** | Pure Rust FLAC decode and encode (`codec::flac`, `examples/decode_flac`, `examples/encode_flac`), 8 to 24-bit, 1 to 8 channels, sample-exact with ffmpeg; the encoder's files are 0.81 to 0.995 of ffmpeg's default size. WAV read and write (`demux::wav`, `mux::wav`): PCM, float, EXTENSIBLE, RF64. `liteenc` reads and writes both, and FLAC in MKV and MP4 |
-| **Sound conversion** | `liteenc` `-c:a aac` (`-b:a`, `-q:a`), `flac` or `pcm_*`, `-ar`, `-ac`, `-sample_fmt`, `-vn`: trims encoder delay and padding, fills gaps, and replaces damaged packets with silence |
+| **Sound conversion** | `liteenc` `-c:a aac` or `mp3` (`-b:a`, `-q:a`), `flac` or `pcm_*`, `-ar`, `-ac`, `-sample_fmt`, `-vn`: trims encoder delay and padding, fills gaps, and replaces damaged packets with silence |
 | **H.264 encode** | Pure Rust, written from the standard (`codec::h264_encode`, `examples/encode_h264`): I, P and up to 3 B pictures in a row, up to 4 reference pictures, weights for fades, CABAC and CAVLC, 4x4 and 8x8 transforms, Baseline, Main and High, constant quality, average bitrate, and a rate limit with a buffer; `liteenc` `-c:v h264` with `-crf`, `-b:v`, `-maxrate`, `-bufsize`, `-qp`, `-preset`, `-g` and `-profile:v`. Runs on several cores (`-threads`) and writes the same bytes with any number |
-| **AV1 decode** | Pure Rust, written from the AV1 specification (`codec::av1_decode`, `examples/decode_av1`): key and inter frames, all chroma formats, 8, 10 and 12-bit, film grain, no large scale tile lists; all 239 test clips match libdav1d and 6000 random streams match libdav1d and libaom; no panic in any damaged-file test; one thread, about 2.8 times the CPU time of libdav1d. `liteenc` converts 4:2:0 to H.264, AV1 or raw video, 10 and 12-bit dithered to 8 |
+| **AV1 decode** | Pure Rust, written from the AV1 specification (`codec::av1_decode`, `examples/decode_av1`): key and inter frames, all chroma formats, 8, 10 and 12-bit, film grain, no large scale tile lists; all 239 test clips match libdav1d and 6000 random streams match libdav1d and libaom; no panic in any damaged-file test; on all cores (`-threads`), with the same output for any number. `liteenc` converts 4:2:0 to H.264, AV1 or raw video, 10 and 12-bit dithered to 8 |
 | **AV1 encode** | rav1e, optional `--features av1`. `liteenc` encodes several 2-second segments at once: one per 4 cores by default, fewer when their decoded frames would pass 2 GB, or as many as `-jobs N` says. Four at once at 1080p30 peak at about 2.1 GB in total |
 | **Audio resampling, channel mixing, sample formats** | Pure Rust (`audio`, `examples/resample`, `examples/mix_audio`): 1 to 768 kHz at over 120 dB, mono to 7.1, u8 to f64 with optional dither |
 | **Scaling, pixel formats** | Pure Rust (`filter::Scaler`, `examples/scale_frame`): point, bilinear, bicubic, Lanczos and Spline36; yuv420p/422p/444p, NV12, grey, RGB24, RGBA, BGRA and 10-bit 4:2:0; BT.601/709/2020, limited and full range; within 1 code value of zscale; in `liteenc` as `-vf scale` and `-s` |
 | **Choosing streams** | `liteenc` `-map` as in ffmpeg: `0:v:0`, `0:a`, `0:2`, `-0:a` and a `?` for "if there is one", in the order given; `liteenc probe` shows the numbers. Each stream goes into the output once |
-| **Filters** | `liteenc` `-vf` with `scale` (sums such as `iw/2`, `-2`, `force_original_aspect_ratio`, `flags=neighbor`, `bilinear`, `bicubic`, `lanczos` or `spline`), `crop`, `pad`, `fps`, `transpose`, `hflip`, `vflip`, `setsar` and `setdar`, and `-s WxH`; sizes, pixel shapes and the choice of pictures are those of ffmpeg. `-af` has `volume`, `aresample` (the rate) and `pan`. An unknown filter or option is an error that lists what there is. In the library: `filter::{crop, Canvas, flip_across, flip_down, Fps}` |
-| **Cutting** | `liteenc` `-ss`, `-t` and `-to`, before `-i` or after it as in ffmpeg: converted pictures and sound are cut to the picture and the sample; copied pictures start at the key picture before, which an MP4 file then hides up to the exact start, copied sound at the sample where the file can say so (MP4, MKV, MP3); picture and sound stay within 1 ms. `-frames:v N` stops after N pictures and `-shortest` with the first stream that ends, and the sound stops at the same time. The input is read from its start, but pictures before the last key picture are not decoded |
-| **Raw video** | `mux::Y4mWriter`: `-an -c:v rawvideo output.y4m` writes decoded video as YUV4MPEG2 |
+| **Several inputs** | `liteenc -i video.mp4 -i sound.wav -map 0:v -map 1:a`: streams of any number of files in one output, starting together, each with its own `-ss`, `-t`, `-to` and `-itsoffset`; without `-map` the largest pictures and the sound with the most channels, as in ffmpeg; `-loop 1 -i cover.jpg -i song.mp3 -shortest` puts a still picture on a song |
+| **Filters** | `liteenc` `-vf` with `scale` (sums such as `iw/2`, `-2`, `force_original_aspect_ratio`, `flags=neighbor`, `bilinear`, `bicubic`, `lanczos` or `spline`), `crop`, `pad`, `fps`, `transpose`, `hflip`, `vflip`, `setsar` and `setdar`, and `-s WxH`; sizes, pixel shapes and the choice of pictures are those of ffmpeg. Also `fade`, `setpts`, `trim`, `select`, `loop`, `tile`, `reverse`, `eq`, `hue`, `negate`, `colorchannelmixer`, `format=gray`, `boxblur`, `gblur`, `unsharp`, `hqdn3d`, `yadif`, `bwdif`, `rotate` and `drawbox`; most looks take `enable`. `-af` has `volume`, `aresample` (the rate), `pan`, `atempo`, `afade`, `atrim`, `asetpts`, `asetrate`, `adelay`, `areverse`, `highpass`, `lowpass`, `equalizer`, `bass`, `treble`, `aecho`, `apad`, `aformat`, `loudnorm` (one or two runs), `dynaudnorm`, `acompressor`, `alimiter` and `silenceremove`, and `volumedetect`, `silencedetect` and `ebur128` print what ffmpeg prints. An unknown filter or option is an error that lists what there is. In the library: `filter::{crop, Canvas, flip_across, flip_down, Fps}` |
+| **Filter graphs** | `liteenc -filter_complex` with names as in ffmpeg (`[0:v][1:v]overlay=10:10[v]`, `-map "[v]"`): all of the above, the made-up inputs, and `overlay` (with the transparency of PNG files), `hstack`, `vstack`, `xstack`, `concat`, `amix`, `amerge`, `split` and `asplit`; counts, times and pictures are those of ffmpeg, but for a step or two where scaling, opacity or a fade in `amix` rounds |
+| **Cutting** | `liteenc` `-ss`, `-t` and `-to`, before `-i` or after it as in ffmpeg: converted pictures and sound are cut to the picture and the sample; copied pictures start at the key picture before, which an MP4 file then hides up to the exact start, copied sound at the sample where the file can say so (MP4, MKV, MP3); picture and sound stay within 1 ms. `-frames:v N` stops after N pictures and `-shortest` with the first stream that ends, and the sound stops at the same time. Pictures before the last key picture are not decoded, and in MP4 and Matroska not even read: ten seconds out of a 1 GB file take 0.1 to 0.5 s |
+| **Raw pictures and sound** | `demux::raw`, `mux::Y4mWriter`: `.y4m` and `.yuv` read and written, `-f rawvideo -s WxH -pix_fmt FMT` in ten formats, `-f s16le` and its like for samples, also through pipes |
+| **Joining, repeating** | `liteenc -f concat -i list.txt` puts the files of a list behind each other (`file`, `duration`), copied or converted; `-stream_loop N` plays an input N times more. The times are those of ffmpeg |
+| **Made-up inputs** | `liteenc -f lavfi -i` with `color`, `nullsrc`, `smptebars`, `testsrc`, `testsrc2`, `sine`, `anullsrc` or `aevalsrc`, for test files, a background or silence under a film; as in ffmpeg to the byte (colours, bars) or to a step or two of 16 bits (sound); the two test pictures only look alike |
 | **JPEG, Motion JPEG** | Pure Rust (`codec::jpeg`, `examples/decode_image`, `examples/encode_image`): decodes baseline, extended and progressive, all sampling factors, grey, CMYK and YCCK, restarts, Exif orientation, and damaged files as far as they go; within 1 of ffmpeg's floating-point transform on 58 of 59 files, and the 59th (CMYK) the same once converted. Encodes baseline 4:2:0, 4:2:2, 4:4:4 and grey with tables made for the picture; at the PSNR of ffmpeg's files 1.7 to 3.2 % smaller on two photographs. Motion JPEG with missing Huffman tables and two fields in a frame |
 | **PNG, APNG** | Pure Rust (`codec::png`): every colour type, depth and interlacing, exact on PngSuite; writes grey, RGB and RGBA in 8 and 16 bits, and animations; DEFLATE and zlib in `codec::deflate` |
 | **GIF** | Pure Rust (`codec::gif`, `examples/make_gif`): reads every disposal, interlacing and loop count; writes animations with one palette or one for each picture, three kinds of dithering, only the changed rectangle, and transparency for what stays |
 | **BMP** | Pure Rust (`codec::bmp`): reads 1 to 32 bits, masks, RLE4 and RLE8, writes 24 and 32 bits |
 | **Picture files as video** | `demux::images`, `mux::images`: `shot%04d.png` read and written; pictures arrive as limited BT.709, whatever they are stored in; `liteenc` with `-framerate`, `-start_number`, `-loop` (with `-t` or `-frames:v`) and `-q:v` |
-| **WebM mux** | EBML/Matroska subset, structurally validated (`tools/ebml_check.py`) |
-| **Annex B read** | `demux::AnnexBDemuxer` — elementary H.264 or H.265, one video track |
+| **WebM mux** | EBML/Matroska subset, structurally validated (`tools/ebml_check.py`); in a file with length and index |
+| **Annex B** | `demux::AnnexBDemuxer` + `mux::FramesMuxer` — elementary H.264 or H.265, one video track; a copy from MP4 or Matroska gets its parameter sets in front of every key picture |
+| **Bare frames, IVF** | `mux::FramesMuxer` also writes `.mp2`, `.ac3` and `.eac3`; `demux::IvfReader` + `mux::IvfMuxer` — VP8, VP9 and AV1, every time exact |
+| **Pipes** | `liteenc` takes `-`, `pipe:0` and `pipe:1` for what the shell connects: `… \| liteenc -i - -f mpegts - \| …`. Every container can be written to a pipe; WAV, FLAC, Matroska and MP3 then don't say how long they are, and a plain MP4 is kept in memory until its end. MPEG-TS, FLV, Matroska, WebM, Y4M, WAV and raw data are converted as they come, for as long as the pipe is open: the first 5 seconds show what is in it. 1.2 GB take 20 MB of memory. `-ss`, `-shortest`, several inputs and other formats wait for the end of the pipe |
 | **H.265 read/copy** | `codec::h265` — VPS/SPS/PPS, slice segment headers, POC/display order, `hvcC` record and Annex B reframing; reads Annex B, MPEG-TS, MP4 (`hvc1`/`hev1`) and MKV; writes MP4 (`hvc1`/`hev1`) and MKV; decoding is the row above |
-| **MKV mux/demux** | `mux::MkvMuxer` + `demux::MkvDemuxer` — full Matroska codec list (H.264 and H.265 included); writes `SimpleBlock`s, reads `BlockGroup`s too; no lacing, 1 ms `TimestampScale` only |
-| **MP4 mux/demux** | `mux::Mp4Muxer`, `mux::FragmentedMp4Muxer` and `demux::Mp4Demuxer` — H.264, H.265, AV1 or VP9 video with AAC or Opus audio (copied), plain or fragmented, over 4 GB without holding the file in memory; the usual frame rates, 23.976 and 29.97 included, are stated exactly; `ctts`, `edts/elst` and all setup records supported; skipped tracks reported; structurally validated (`tools/mp4_check.py`); `examples/fragment_mp4`, `examples/list_packets` |
+| **MKV mux/demux** | `mux::MkvMuxer` + `demux::MkvDemuxer` — full Matroska codec list (H.264 and H.265 included); writes `SimpleBlock`s with times in ms, and in a file the length, the picture rate and an index to jump to key pictures; reads any `TimestampScale`, lacing, clusters of unknown size as browsers record them, header stripping and zlib, and goes on behind damage at the next cluster |
+| **MP4 mux/demux** | `mux::Mp4Muxer`, `mux::FragmentedMp4Muxer` and `demux::Mp4Demuxer` — H.264, H.265, AV1 or VP9 video with AAC, Opus, FLAC, MP3 or MP2 audio (copied; MP3 and MP2 only with `-c:a copy`, else they become AAC), plain or fragmented, over 4 GB without holding the file in memory; the usual frame rates, 23.976 and 29.97 included, are stated exactly; `ctts`, `edts/elst` and all setup records supported; skipped tracks reported; structurally validated (`tools/mp4_check.py`); `examples/fragment_mp4`, `examples/list_packets` |
 | **Annex B ⇄ AVCC/HVCC reframe** | `codec::h264::avcc` and `codec::h265::hvcc` — the bitstream filters MKV/MP4 remux needs (start codes ⇄ length-prefixed NALs + `avcC`/`hvcC`) |
 | **MPEG-TS** | `demux::TsDemuxer` + `mux::TsMuxer` — H.264, H.265, AAC (ADTS), MP3, MP2 and Opus of the first program; packets of 188 or 192 bytes, starting anywhere; the 33-bit clock and its jumps are followed; damaged recordings lose what was hit, up to the next key picture, and `losses()` counts it |
+| **FLV** | `demux::FlvDemuxer` + `mux::FlvMuxer` — what streaming programs record: H.264, AAC and MP3 as Adobe had them, and H.265, AV1, VP9, Opus, FLAC, AC-3 and E-AC-3 as in Enhanced RTMP; reads PCM too; reads on behind damage. The packets and times are those of ffmpeg |
+| **AVI** | `demux::AviDemuxer` — H.264, H.265, AV1, VP9, Motion JPEG and raw pictures, MP3, MP2, AC-3, AAC, FLAC and PCM; over 2 GB (OpenDML); needs no index, so recordings that broke off can be read; the times of B pictures come from the pictures themselves. Not written |
 | **HLS** | `mux::HlsMuxer` + `demux::HlsDemuxer` — segments of MPEG-TS or fragmented MP4, cut at key pictures; on demand, event and live playlists, master playlists, AES-128; reads playlists from the disk, never from the network |
+| **Copied, not decoded** | MPEG-1, MPEG-2 and MPEG-4 Part 2 video, Theora, FFV1, DTS, TrueHD and ALAC (`media::Carried`) are copied by `-c copy` in Matroska, and all but Theora, FFV1 and TrueHD in MP4 |
+| **Damaged and unfinished files** | MP4, Matroska, FLV, AVI and WAV files that were cut short are read as far as they go, and `liteenc` says once what is missing |
+| **Large files** | MP4, Matroska, WebM, MPEG-TS, Ogg and WAV files are read piece by piece (`demux::Source`): copying 1 GB takes about 60 MB of memory, `liteenc probe` about 20 MB. Other formats are read whole. `liteenc` refuses to write over its own input, also through a link and with `-y` |
 | **`Demuxer` / `Muxer` traits** | `demux`, `mux`; impls: `AnnexBDemuxer`, `MkvDemuxer`, `Mp4Demuxer`, `TsDemuxer`, `WebmMuxer`, `MkvMuxer`, `Mp4Muxer`, `FragmentedMp4Muxer` |
-| **`-c copy` remux** | `remux::copy_remux` — no decode, packets straight to muxer |
-| **`Probe`** | `probe::probe()` sniffs the container (magic bytes + extension); `liteenc probe` then opens its demuxer and lists each stream (codec, dimensions, packets, size, average fps) |
-| **CLI** | **`liteenc`** — `-c copy` remux, H.264, H.265, VP9, AV1, Motion JPEG or pictures → H.264, AV1 (`--features av1`), raw video or pictures across Annex B, MKV/WebM, MP4, MPEG-TS and HLS, gated on `registry`; `probe` and `formats` subcommands; ffmpeg-style flags (`-i`, `-f`, `-r`, `-ss`, `-t`, `-to`, `-vf`, `-s`, `-af`, `-map`, `-frames:v`, `-shortest`, `-c`/`-c:v`/`-c:a`, `-an`, `-b:v`, `-movflags frag_keyframe`, `-threads`, `-jobs`, `-y`/`-n`) and documented exit codes |
+| **Titles, languages, chapters, covers** | `Demuxer::metadata`, `Muxer::set_metadata` and `media::Metadata`: read and written in Matroska and WebM, MP4, M4A and MOV, FLAC, MP3 (ID3v2.2 to 2.4 and ID3v1 read, 2.4 written), WAV (`INFO` and ID3) and Ogg; of MPEG-TS the language of sound. `liteenc` keeps them as ffmpeg does, moves chapters with a cut, and has `-metadata`, `-metadata:s:a:0 language=eng`, `-map_metadata`, `-map_chapters` and `-disposition`; `liteenc probe` shows them |
+| **`-c copy` remux** | `remux::copy_remux` — no decode, packets and what the file says about itself straight to the muxer |
+| **`Probe`** | `probe::probe()` sniffs the container (magic bytes + extension); `liteenc probe` then opens its demuxer and lists each stream (codec, dimensions, packets, size, average fps, language, name, flags), and titles, chapters and covers |
+| **CLI** | **`liteenc`** — `-c copy` remux, H.264, H.265, VP9, AV1, Motion JPEG or pictures → H.264, AV1 (`--features av1`), raw video or pictures across Annex B, MKV/WebM, MP4, MPEG-TS, FLV and HLS, gated on `registry`; `probe` and `formats` subcommands; ffmpeg-style flags (`-i`, `-f`, `-r`, `-ss`, `-t`, `-to`, `-vf`, `-s`, `-af`, `-map`, `-metadata`, `-map_metadata`, `-map_chapters`, `-disposition`, `-frames:v`, `-shortest`, `-c`/`-c:v`/`-c:a`, `-an`, `-b:v`, `-tune`, `-level`, `-bf`, `-refs`, `-x264-params`, `-bsf`, `-tag:v`, `-movflags frag_keyframe`, `-threads`, `-jobs`, `-loglevel`, `-y`/`-n`); options that have no effect here are named, unknown ones are an error; documented exit codes. Without `-c:v` pictures that the output can't hold as they are become H.264 |
 
 ### Out of scope (removed from product)
 
@@ -107,35 +125,44 @@ Legend: **Y** supported, **P** planned, **—** later / evaluate.
 
 | Container | Read | Write | Notes |
 |---|---|---|---|
-| Annex B (`.h264`, `.hevc`) | **Y** | P | Elementary H.264 or H.265; today’s bench path. Files with B-frames get their display times from the picture order counts |
-| WebM | — | **Y** | AV1/VP8/VP9 + Vorbis/Opus only |
-| Matroska (`.mkv`) | **Y** | **Y** | Full codec list (H.264 and H.265 included), FLAC, MP3 and MP2; reads PCM and Motion JPEG; no lacing; rotation, colour and pixel shape information kept; the codec delay is honoured |
-| MP4 | **Y** | **Y** | H.264, H.265, AV1 or VP9 video + AAC, Opus or FLAC audio; reads MP3, MP2 and Motion JPEG; plain, with the index in front (`-movflags faststart`), and fragmented (`-movflags frag_keyframe`); rotation, colour and pixel shape information kept; files over 4 GB; skipped tracks reported |
-| MPEG-TS | **Y** | **Y** | H.264, H.265, AAC, MP3, MP2 and Opus; reads the first program that has any of them |
+| Annex B (`.h264`, `.hevc`) | **Y** | **Y** | Elementary H.264 or H.265. Files with B-frames get their display times from the picture order counts |
+| WebM | **Y** | **Y** | AV1/VP8/VP9 + Vorbis/Opus only |
+| Matroska (`.mkv`) | **Y** | **Y** | Full codec list (H.264 and H.265 included), FLAC, MP3, MP2, AC-3, E-AC-3 and PCM; reads Motion JPEG; rotation, colour and pixel shape information kept; the codec delay is honoured |
+| MP4 | **Y** | **Y** | H.264, H.265, AV1 or VP9 video + AAC, Opus, FLAC, MP3, MP2, AC-3 or E-AC-3 audio; reads Motion JPEG; plain, with the index in front (`-movflags faststart`), and fragmented (`-movflags frag_keyframe`); rotation, colour and pixel shape information kept; files over 4 GB; skipped tracks reported |
+| MPEG-TS | **Y** | **Y** | H.264, H.265, AAC, MP3, MP2, AC-3, E-AC-3 and Opus; reads the first program that has any of them |
+| FLV (`.flv`) | **Y** | **Y** | One video and one sound track; no Sorenson H.263, VP6, Speex or Nellymoser |
+| AVI (`.avi`) | **Y** | — | No decoder yet for MPEG-4 Part 2 (XviD, DivX), DV or MPEG-2 |
 | HLS (`.m3u8`) | **Y** | **Y** | Segments of MPEG-TS, or of fragmented MP4 (AV1 and FLAC too, no MP3 or MP2); AES-128; no `SAMPLE-AES`, no packed audio, no sound in a playlist of its own, no network |
-| IVF | **Y** | — | VP9 (`demux::ivf`); library and examples only |
+| IVF (`.ivf`) | **Y** | **Y** | VP8, VP9 and AV1 |
 | Picture files (`.jpg`, `.png`, `.bmp`) | **Y** | **Y** | One or numbered |
 | GIF (`.gif`) | **Y** | **Y** | Still and moving |
 | WAV | **Y** | **Y** | PCM, float, EXTENSIBLE, RF64 |
 | FLAC (`.flac`) | **Y** | **Y** | Length and MD5 filled in |
-| MP3 (`.mp3`) | **Y** | **Y** | Reads MP3 and MP2, writes copied MP3 with a LAME tag |
+| MP3 (`.mp3`, `.mp2`) | **Y** | **Y** | Copied, or MP3 made from any sound; gets a LAME tag |
 | ADTS (`.aac`) | **Y** | **Y** | AAC-LC; cannot state the encoder delay |
-| YUV4MPEG2 (`.y4m`) | — | **Y** | 8-bit 4:2:0 |
+| Ogg (`.ogg`, `.oga`, `.opus`) | **Y** | **Y** | Opus, Vorbis and FLAC; reads several streams and chained parts, writes one sound track |
+| YUV4MPEG2 (`.y4m`) | **Y** | **Y** | Written as 8-bit 4:2:0 |
+| Raw pictures and samples (`.yuv`, `-f rawvideo`, `-f s16le`) | **Y** | **Y** | |
+| Nothing (`-f null -`) | | **Y** | Decodes everything, to test a file or measure the speed |
+| Checksums (`-f md5`, `framemd5`, `framecrc`) | | **Y** | Of the decoded pictures and samples, or of the packets with `-c copy`, in ffmpeg's own lines |
+| Segments (`-f segment part%03d.mp4`) | | **Y** | Files of any kind that start with a key picture, and a list of them |
 
 | Codec | Decode | Encode | Notes |
 |---|---|---|---|
-| H.264 | **Y** (Rust) | **Y** (Rust) | 8-bit 4:2:0 CABAC and CAVLC I/P/B subset with weighted prediction, long-term references, direct prediction, I_PCM raw blocks and field pictures (PAFF); still missing MBAFF and lossless (`-qp 0`) video; muxes into MKV/MP4, not WebM |
+| H.264 | **Y** (Rust) | **Y** (Rust) | 8-bit 4:2:0 CABAC and CAVLC I/P/B subset with weighted prediction, long-term references, direct prediction, I_PCM raw blocks and interlaced video; still missing lossless (`-qp 0`) video, 10 bits and other chroma formats; muxes into MKV/MP4, not WebM |
 | H.265 | **Y** (Rust) | P | Main and Main 10 profiles: I, P and B pictures in 4:2:0 with 8 to 10 bits; reading, probing and copying work in Annex B, MP4, MKV and MPEG-TS; other chroma formats come next |
 | AV1 | **Y** (Rust) | **Y** (rav1e) | Feature-gated; rotated video is turned upright, colour and pixel shape information are kept |
 | VP9 | **Y** (Rust) | P | Profile 0; copied in WebM, MKV and MP4 |
 | Motion JPEG, JPEG | **Y** (Rust) | **Y** (Rust) | 8-bit Huffman; no arithmetic coding, no 12 bits, no lossless |
 | PNG, GIF, BMP | **Y** (Rust) | **Y** (Rust) | |
-| VP8 | P | P | WebM target |
+| VP8 | **Y** (Rust) | P | All of RFC 6386; copied in WebM, MKV and IVF; transparency is left out |
 | AAC | **Y** (Rust) | **Y** (Rust) | AAC-LC, 1 to 8 channels |
-| MP3, MP2, MP1 | **Y** (Rust) | P | All three layers |
+| MP3, MP2, MP1 | **Y** (Rust) | MP3 (Rust) | All three layers are read; MP2 is only copied |
+| AC-3, E-AC-3 | **Y** (Rust) | P | Up to 7.1; copied in MKV, MP4, MPEG-TS, HLS, FLV and bare |
 | FLAC | **Y** (Rust) | **Y** (Rust) | 8 to 24-bit, up to 8 channels |
 | Opus | **Y** (Rust) | **Y** (Rust) | Writes 1 to 8 channels, the CELT layer only |
-| Vorbis | P | P | Copied in MKV and WebM |
+| MPEG-1, MPEG-2 and MPEG-4 Part 2 video, Theora, FFV1, DTS, TrueHD, ALAC | P | | Copied in MKV; MPEG video, DTS and ALAC in MP4 too |
+| Vorbis | **Y** (Rust) | P | Whole specification, up to 8 channels; copied in Ogg, MKV and WebM |
 
 “All formats” means **this table grows row by row**, not a single monolithic
 release.
@@ -148,7 +175,7 @@ release.
   checked against ffmpeg's per-picture checksums instead.
 - **Mux output** is checked with tooling that shares no code with the muxer
   (`tools/ebml_check.py` for WebM/MKV, `tools/mp4_check.py` for MP4).
-- **VP9, Opus, MP3 and H.265** are checked against the official test streams and
+- **VP8, VP9, Opus, MP3 and H.265** are checked against the official test streams and
   their published checksums, and everything else against ffmpeg's output. The
   official streams are not part of the repository.
 - **MPEG-TS and HLS** are checked both ways against ffmpeg: every packet that
@@ -159,12 +186,13 @@ release.
 ## Layout
 
 ```text
-src/codec/     decoders and encoders (H.264, H.265, VP9, AV1, AAC, MP3, Opus, FLAC,
+src/codec/     decoders and encoders (H.264, H.265, VP8, VP9, AV1, AAC, MP3, Opus, FLAC,
                JPEG, PNG, GIF, BMP, DEFLATE)
 src/filter/    scaling, cropping, turning, pixel formats and constant rates
 src/audio/     resampling, channel mixing and sample formats
 src/media/     Codec, Frame, Packet, Decoder/Encoder traits, time base
-src/demux/     Demuxer trait; Annex B, MKV, MP4, MPEG-TS, HLS, IVF, WAV, picture files
+src/demux/     Demuxer trait; Annex B, MKV, MP4, MPEG-TS, AVI, FLV, HLS, IVF, Ogg, WAV,
+               raw pictures and samples, picture files
 src/mux/       Muxer trait; WebM and MKV on a shared Matroska core, MP4, MPEG-TS, HLS, WAV, Y4M,
                picture files
 src/probe.rs   container sniff (magic bytes + extension)

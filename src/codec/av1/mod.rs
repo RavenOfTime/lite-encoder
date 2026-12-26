@@ -53,6 +53,9 @@ pub struct Av1Settings {
     pub threads: usize,
     /// Written into the sequence header. The samples are not converted.
     pub colour: Colour,
+    /// The quantizer index of all pictures where there is no bitrate, from 0 to
+    /// 255.
+    pub quantizer: u8,
 }
 
 impl Default for Av1Settings {
@@ -67,6 +70,7 @@ impl Default for Av1Settings {
             low_latency: true,
             threads: 0,
             colour: Colour::default(),
+            quantizer: 100,
         }
     }
 }
@@ -89,7 +93,7 @@ impl Av1Settings {
         // controller can actually hit low targets; leaving the Default of
         // 100 floors output around ~2 Mbit/s on 1080p and ignores a 1 Mbit/s
         // camera match request.
-        let quantizer = if bitrate > 0 { 255 } else { 100 };
+        let quantizer = if bitrate > 0 { 255 } else { self.quantizer.max(MIN_QUANTIZER) };
         // `min_quantizer` is the best quality the rate controller may pick.
         // With no floor, a high bitrate drives small or simple pictures to
         // quantizer index 1 with no per-plane offsets. A segment one step
@@ -103,7 +107,7 @@ impl Av1Settings {
             chroma_sampling: ChromaSampling::Cs420,
             time_base: Rational::new(1, fps),
             speed_settings: SpeedSettings::from_preset(self.speed),
-            quantizer,
+            quantizer: quantizer.into(),
             min_quantizer,
             bitrate,
             low_latency: self.low_latency,

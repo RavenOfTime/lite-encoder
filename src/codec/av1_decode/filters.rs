@@ -1,17 +1,17 @@
 //! The block inter prediction process (7.11.3.4): the filters between the
 //! samples of a reference, with the rounding of 7.11.3.2.
 //!
-//! The filters work on strips of eight columns. Every coefficient of the
-//! specification's filters is even, so the tables hold the halves: with 8
-//! bit samples a sum then fits in 16 bits. Other sums need 32 bits and work
-//! on pairs of rows, whose two products one instruction adds.
+//! The filters work on strips of 16 columns, or of eight in a narrow block.
+//! Every coefficient of the specification's filters is even, so the tables
+//! hold the halves: with 8 bit samples a sum then fits in 16 bits. Other sums
+//! need 32 bits and work on pairs, whose two products one instruction adds.
 //!
-//! Each step of a filter is a function of its own that isn't inlined. Its
-//! loop goes over the rows of a strip, and so simple a loop is what the
-//! compiler turns into vectors of eight columns.
+//! The filters are kernels for [`crate::avx2`]. Each step is a loop of its own
+//! over the rows of a strip, and so simple a loop is what the compiler turns
+//! into vectors of all its columns.
 
-use super::inter::{Source, BIAS, MAX_BLOCK};
-use super::lanes::lines_mut;
+use super::inter::{Pieces, Source, BIAS, MAX_BLOCK};
+use crate::avx2::{self, Kernel};
 
 /// Rows of a strip with the seven more that a filter looks at.
 const STRIP_ROWS: usize = MAX_BLOCK + 7;
@@ -96,52 +96,35 @@ impl<const PREP: bool> Rounding<PREP> {
     }
 }
 
-/// Eight columns of a row.
-type Row = [i16; 8];
-/// Eight columns of two neighbouring rows, or eight times two neighbouring
-/// samples of a row, in turns: what a pair of coefficients is multiplied
-/// with.
+/// A pair of coefficients as often as there are products of it at once.
 type Pairs = [i16; 16];
-/// Eight sums.
-type Sums = [i32; 8];
 
 /// The eight coefficients of a filter.
 struct Taps {
     taps: [i16; 8],
-    /// How many in the middle are not 0: 4, 6 or 8.
-    count: usize,
+    /// Whether the first and the last one are 0, as in most filters.
+    is_short: bool,
 }
 
 impl Taps {
     fn new(taps: &[i8; 8]) -> Taps {
-        let count = if taps[0] | taps[7] != 0 {
-            8
-        } else if taps[1] | taps[6] != 0 {
-            6
-        } else {
-            4
+        Taps { taps: taps.map(i16::from), is_short: taps[0] | taps[7] == 0 }
+    }
+
+    /// The pairs of the coefficients in the middle, each times `scale`.
+    fn pairs(&self, scale: i16) -> [TapPairs; 2] {
+        let first = usize::from(self.is_short);
+        let of = |k: usize, i: usize| {
+            self.taps.get(first + 2 * k + i % 2).map_or(0, |tap| tap * scale)
         };
-        Taps { taps: taps.map(i16::from), count }
-    }
-
-    /// The `N` coefficients in the middle.
-    fn middle<const N: usize>(&self) -> [i16; N] {
-        std::array::from_fn(|i| self.taps[(8 - N) / 2 + i])
-    }
-
-    /// The coefficients that are not 0 in pairs, with the number of the
-    /// first one of each pair and in the form that [`Pairs`] need.
-    fn pairs(&self) -> impl Iterator<Item = (usize, Pairs)> + '_ {
-        let first = (8 - self.count) / 2;
-        (first..first + self.count).step_by(2).map(|at| {
-            let mut pairs = [self.taps[at]; 16];
-            for i in 0..8 {
-                pairs[2 * i + 1] = self.taps[at + 1];
-            }
-            (at, pairs)
-        })
+        [std::array::from_fn(|k| std::array::from_fn(|i| of(k, i))); 2]
     }
 }
+
+/// The pairs of a filter. There are two copies, for the even and the odd rows:
+/// if every row had the same ones, the compiler would take them apart once
+/// before its loop, and not find the instruction that adds two products.
+type TapPairs = [Pairs; 4];
 
 /// Buffers of the filters. Each block writes what it reads.
 pub struct Buffers {
@@ -149,14 +132,36 @@ pub struct Buffers {
     edge: Box<[u16]>,
     /// The first pass from a reference of another size.
     wide_rows: Box<[[i16; MAX_BLOCK]]>,
-    /// A strip after the first filter or straight from the reference.
-    rows: Box<[Row]>,
-    /// Each row of the strip with the next one.
-    pairs: Box<[Pairs]>,
-    /// The sums for the rows of a strip.
-    sums: Box<[Sums]>,
-    /// The results of a block of fewer than eight columns.
-    narrow: Box<[u16]>,
+    strip: Box<Strip>,
+}
+
+/// What the filters keep of a strip of 8 or 16 columns.
+struct Strip {
+    /// Rows of a reference with more than 8 bits, one behind the other.
+    source: [[i16; 32]; STRIP_ROWS],
+    /// The rows after the first filter or straight from the reference.
+    rows: [i16; 16 * STRIP_ROWS],
+    /// Each row with the next one, their samples in turns.
+    pairs: [Pairs; STRIP_ROWS],
+    /// The sums along the rows for the even and for the odd columns, or those
+    /// down the columns for the first and the last eight.
+    even: [i32; 8 * STRIP_ROWS],
+    odd: [i32; 8 * STRIP_ROWS],
+}
+
+impl Strip {
+    /// Runs [`Columns`] on the rows for `h` results.
+    fn columns<const L: usize, const H: usize, const N: usize, const SHIFT: u32>(
+        &mut self,
+        h: usize,
+        last: Last,
+        out: (&mut [u16], usize, usize),
+    ) {
+        let Strip { rows, pairs, even, odd, .. } = self;
+        let rows = &rows.as_chunks::<L>().0[..h + 7];
+        let sums = [even.as_chunks_mut().0, odd.as_chunks_mut().0];
+        avx2::run(Columns::<L, H, N, SHIFT> { rows, pairs, sums, last, out });
+    }
 }
 
 impl Default for Buffers {
@@ -164,10 +169,13 @@ impl Default for Buffers {
         Buffers {
             edge: vec![0; EDGE_STRIDE * MAX_SOURCE].into(),
             wide_rows: vec![[0; MAX_BLOCK]; MAX_SOURCE].into(),
-            rows: vec![[0; 8]; STRIP_ROWS].into(),
-            pairs: vec![[0; 16]; STRIP_ROWS].into(),
-            sums: vec![[0; 8]; STRIP_ROWS].into(),
-            narrow: vec![0; 8 * MAX_BLOCK].into(),
+            strip: Box::new(Strip {
+                source: [[0; 32]; STRIP_ROWS],
+                rows: [0; 16 * STRIP_ROWS],
+                pairs: [[0; 16]; STRIP_ROWS],
+                even: [0; 8 * STRIP_ROWS],
+                odd: [0; 8 * STRIP_ROWS],
+            }),
         }
     }
 }
@@ -206,8 +214,8 @@ pub fn predict_unscaled<const PREP: bool>(
     let (before_x, more_x) = if along.is_some() { (3, 7) } else { (0, 0) };
     let (before_y, more_y) = if down.is_some() { (3, 7) } else { (0, 0) };
     let whole = w.next_multiple_of(8);
-    let Buffers { edge, rows, pairs, sums, narrow, .. } = buffers;
-    let (data, stride) = source.area(
+    let Buffers { edge, strip, .. } = buffers;
+    let source = source.pieces(
         x - before_x,
         y - before_y,
         whole + more_x,
@@ -215,27 +223,16 @@ pub fn predict_unscaled<const PREP: bool>(
         edge,
         EDGE_STRIDE,
     );
-    if along.is_none() && down.is_none() {
-        copy(rounding, data, stride, (w, h), out, out_stride);
-        return;
-    }
-    let (along, down) = (along.as_ref(), down.as_ref());
-    let mut strip = Strip { rounding, stride, along, down, h, rows, pairs, sums };
-    if w < 8 {
-        strip.filter(data, narrow, 8);
-        for (out, line) in out.chunks_mut(out_stride).zip(narrow.as_chunks::<8>().0).take(h) {
-            for (out, sample) in out[..w].iter_mut().zip(line) {
-                *out = *sample;
-            }
-        }
-        return;
-    }
-    for x in (0..w).step_by(8) {
-        strip.filter(&data[x..], &mut out[x..], out_stride);
+    let block = Block { source, size: (w, h), out, out_stride, strip };
+    // A block of at least 16 columns is done in strips of 16.
+    if w < 16 {
+        block.predict::<PREP, 8, 4, 1, 15>(rounding, along, down);
+    } else {
+        block.predict::<PREP, 16, 8, 2, 23>(rounding, along, down);
     }
 }
 
-/// A block without a fraction.
+/// `h` rows of a block without a fraction, from rows `stride` samples apart.
 fn copy<const PREP: bool>(
     rounding: Rounding<PREP>,
     data: &[u16],
@@ -244,278 +241,500 @@ fn copy<const PREP: bool>(
     out: &mut [u16],
     out_stride: usize,
 ) {
-    let rows = out.chunks_mut(out_stride).zip(data.chunks(stride)).take(h);
-    if !PREP {
-        for (out, row) in rows {
-            out[..w].copy_from_slice(&row[..w]);
-        }
-        return;
-    }
-    let shift = if rounding.bit_depth == 12 { 2 } else { 4 };
+    let shift = match (PREP, rounding.bit_depth) {
+        (false, _) => 0,
+        (true, 12) => 2,
+        (true, _) => 4,
+    };
     let bias = rounding.bias() as u16;
-    for (out, row) in rows {
-        for (out, sample) in out[..w].iter_mut().zip(&row[..w]) {
-            *out = (sample << shift).wrapping_sub(bias);
-        }
+    match w {
+        16.. => avx2::run(Whole::<16> { data, stride, size: (w, h), shift, bias, out, out_stride }),
+        8.. => avx2::run(Whole::<8> { data, stride, size: (8, h), shift, bias, out, out_stride }),
+        4.. => avx2::run(Whole::<4> { data, stride, size: (4, h), shift, bias, out, out_stride }),
+        _ => avx2::run(Whole::<2> { data, stride, size: (2, h), shift, bias, out, out_stride }),
     }
 }
 
-/// How the strips of a block are filtered.
-struct Strip<'a, const PREP: bool> {
-    rounding: Rounding<PREP>,
-    /// Samples from one row of the reference to the next.
+/// See [`copy`]. A block is `L` samples wide, or a multiple of 16 with `L` 16.
+struct Whole<'a, const L: usize> {
+    data: &'a [u16],
     stride: usize,
-    along: Option<&'a Taps>,
-    down: Option<&'a Taps>,
-    /// Rows of the block.
-    h: usize,
-    rows: &'a mut [Row],
-    pairs: &'a mut [Pairs],
-    sums: &'a mut [Sums],
+    size: (usize, usize),
+    /// How many more bits the results have, and how much lower they are.
+    shift: u32,
+    bias: u16,
+    out: &'a mut [u16],
+    out_stride: usize,
 }
 
-impl<const PREP: bool> Strip<'_, PREP> {
-    /// Filters eight columns. `data` starts three rows above and three
-    /// samples to the left of them when there is a filter that way.
-    fn filter(&mut self, data: &[u16], out: &mut [u16], out_stride: usize) {
-        let Strip { rounding, stride, h, .. } = *self;
-        let is_8bit = rounding.bit_depth == 8;
-        let max = ((1u32 << rounding.bit_depth) - 1) as i16;
-        let Some(down) = self.down else {
-            let along = self.along.expect("one of the filters is there");
-            if is_8bit {
-                let size = (h, out_stride);
-                match along.count {
-                    4 => along_small_only::<4, PREP>(data, stride, &along.middle(), size, out),
-                    6 => along_small_only::<6, PREP>(data, stride, &along.middle(), size, out),
-                    _ => along_small_only::<8, PREP>(data, stride, &along.middle(), size, out),
-                }
-            } else {
-                let (add, shift) = rounding.along();
-                self.along_large(data, along, add - (rounding.bias() << shift), h);
-                store::<PREP>(&self.sums[..h], shift, max, out, out_stride);
+impl<const L: usize> Kernel for Whole<'_, L> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { data, stride, size: (w, h), shift, bias, out, out_stride } = self;
+        let w = if L < 16 { L } else { w };
+        for y in 0..h {
+            let row = data[y * stride..][..w].as_chunks::<L>().0;
+            let out = out[y * out_stride..][..w].as_chunks_mut::<L>().0;
+            for (out, row) in out.iter_mut().zip(row) {
+                *out = row.map(|sample| (sample << (shift & 15)).wrapping_sub(bias));
             }
-            return;
+        }
+    }
+}
+
+/// A block to be filtered, in strips of `L` columns.
+struct Block<'a> {
+    /// The block in the reference. It starts three rows above and three
+    /// samples to the left of its place when there is a filter that way.
+    source: Pieces<'a>,
+    size: (usize, usize),
+    out: &'a mut [u16],
+    out_stride: usize,
+    strip: &'a mut Strip,
+}
+
+// The numbers of lanes that belong together: `L` columns are `2 * M` and
+// `8 * H`, and a filter along the rows sees `S`, which is seven more.
+impl Block<'_> {
+    fn predict<
+        const PREP: bool,
+        const L: usize,
+        const M: usize,
+        const H: usize,
+        const S: usize,
+    >(
+        self,
+        rounding: Rounding<PREP>,
+        along: Option<Taps>,
+        down: Option<Taps>,
+    ) {
+        let is_small = rounding.bit_depth == 8;
+        let range = if PREP { (i16::MIN, i16::MAX) } else { (0, (1 << rounding.bit_depth) - 1) };
+        // The kernels shift by a constant. Where that is more than has to be,
+        // the coefficients and what is added are larger in return.
+        let scaled = |(add, shift): (i32, u32), bias: i32, wanted: u32| {
+            ((add - (bias << shift)) << (wanted - shift), 1 << (wanted - shift))
         };
-        let count = h + 7;
-        match self.along {
-            None => {
-                load(data, stride, &mut self.rows[..count]);
-                if is_8bit {
-                    let rows = &self.rows[..count];
-                    match down.count {
-                        4 => down_small::<4, PREP>(rows, &down.middle(), out, out_stride),
-                        6 => down_small::<6, PREP>(rows, &down.middle(), out, out_stride),
-                        _ => down_small::<8, PREP>(rows, &down.middle(), out, out_stride),
+        let bias = rounding.bias();
+        match (along, down) {
+            (None, None) => {
+                let Block { source, size: (w, _), out, out_stride, .. } = self;
+                for (data, rows) in source.iter() {
+                    let out = &mut out[rows.start * out_stride..];
+                    copy(rounding, data, source.stride, (w, rows.len()), out, out_stride);
+                }
+            }
+            (Some(along), None) => {
+                let (add, scale) = scaled(rounding.along(), bias, ONLY_SHIFT);
+                let (block, taps, pairs) = (self, along.taps, along.pairs(scale));
+                match (is_small, along.is_short) {
+                    (true, true) => avx2::run(AlongSmall::<L, S, 6, PREP> { block, taps }),
+                    (true, false) => avx2::run(AlongSmall::<L, S, 8, PREP> { block, taps }),
+                    (false, true) => {
+                        avx2::run(Along::<L, M, S, 6> { block, pairs: &pairs, add, range });
                     }
-                    return;
+                    (false, false) => {
+                        avx2::run(Along::<L, M, S, 8> { block, pairs: &pairs, add, range });
+                    }
                 }
             }
-            Some(along) if is_8bit => {
-                let rows = &mut self.rows[..count];
-                match along.count {
-                    4 => along_small::<4>(data, stride, &along.middle(), rows),
-                    6 => along_small::<6>(data, stride, &along.middle(), rows),
-                    _ => along_small::<8>(data, stride, &along.middle(), rows),
+            (None, Some(down)) => {
+                let (add, scale) = scaled(rounding.down(), bias, ONLY_SHIFT);
+                let (block, taps, pairs) = (self, down.taps, down.pairs(scale));
+                match (is_small, down.is_short) {
+                    (true, true) => avx2::run(DownSmall::<L, 6, PREP> { block, taps }),
+                    (true, false) => avx2::run(DownSmall::<L, 8, PREP> { block, taps }),
+                    (false, true) => block.down::<L, H, 6>((&pairs, add, range)),
+                    (false, false) => block.down::<L, H, 8>((&pairs, add, range)),
                 }
             }
-            Some(along) => {
-                let (add, shift) = rounding.first();
-                self.along_large(data, along, add, count);
-                pack(&self.sums[..count], shift, &mut self.rows[..count]);
+            (Some(along), Some(down)) => {
+                let (add, scale) = scaled(rounding.first(), 0, FIRST_SHIFT);
+                let pairs = along.pairs(scale);
+                let first =
+                    if is_small { First::Small(&along.taps) } else { First::Large(&pairs, add) };
+                let (add, scale) = scaled(rounding.second(), bias, LAST_SHIFT);
+                let last = (&down.pairs(scale), add, range);
+                match (along.is_short, down.is_short) {
+                    (true, true) => self.both::<L, M, H, S, 6, 6>(first, last),
+                    (true, false) => self.both::<L, M, H, S, 6, 8>(first, last),
+                    (false, true) => self.both::<L, M, H, S, 8, 6>(first, last),
+                    (false, false) => self.both::<L, M, H, S, 8, 8>(first, last),
+                }
             }
         }
-        let (add, shift) =
-            if self.along.is_some() { rounding.second() } else { rounding.down() };
-        let pairs = &mut self.pairs[..count - 1];
-        interleave(&self.rows[..count], pairs);
-        let sums = &mut self.sums[..h];
-        sums.fill([add - (rounding.bias() << shift); 8]);
-        for (row, taps) in down.pairs() {
-            add_pair(&pairs[row..], &taps, sums);
-        }
-        store::<PREP>(sums, shift, max, out, out_stride);
     }
 
-    /// A filter along `count` rows of samples of any depth.
-    fn along_large(&mut self, data: &[u16], taps: &Taps, add: i32, count: usize) {
-        let sums = &mut self.sums[..count];
-        sums.fill([add; 8]);
-        for (column, taps) in taps.pairs() {
-            add_line_pair(&data[column..], self.stride, &taps, sums);
+    /// A filter down the columns of samples with more than 8 bits and nothing
+    /// else.
+    fn down<const L: usize, const H: usize, const N: usize>(self, last: Last) {
+        let Block { source, size: (w, h), out, out_stride, strip } = self;
+        for x in (0..w).step_by(L) {
+            load::<L, L>(&source, x, &mut strip.rows.as_chunks_mut::<L>().0[..h + 7]);
+            strip.columns::<L, H, N, ONLY_SHIFT>(h, last, (&mut out[x..], out_stride, w - x));
+        }
+    }
+
+    /// A filter along the rows and then one down the columns.
+    fn both<
+        const L: usize,
+        const M: usize,
+        const H: usize,
+        const S: usize,
+        const ALONG: usize,
+        const DOWN: usize,
+    >(
+        self,
+        first: First,
+        last: Last,
+    ) {
+        let Block { source, size: (w, h), out, out_stride, strip } = self;
+        let source = &source;
+        for x in (0..w).step_by(L) {
+            match first {
+                First::Small(taps) => {
+                    let rows = &mut strip.rows.as_chunks_mut::<L>().0[..h + 7];
+                    avx2::run(Rows::<L, S, ALONG> { source, x, taps, rows });
+                }
+                First::Large(pairs, add) => {
+                    let h = h + 7;
+                    avx2::run(LargeRows::<L, M, S, ALONG> { source, x, h, pairs, add, strip });
+                }
+            }
+            strip.columns::<L, H, DOWN, LAST_SHIFT>(h, last, (&mut out[x..], out_stride, w - x));
+        }
+    }
+}
+
+/// The first of two filters: its coefficients, for more than 8 bits in pairs
+/// and with what is added to the sums.
+#[derive(Clone, Copy)]
+enum First<'a> {
+    Small(&'a [i16; 8]),
+    Large(&'a [TapPairs; 2], i32),
+}
+
+/// The last filter down the columns: its coefficients, what is added to the
+/// sums, and the range of the results.
+type Last<'a> = (&'a [TapPairs; 2], i32, (i16, i16));
+
+/// How far the sums of an only filter are shifted.
+const ONLY_SHIFT: u32 = 6;
+/// The same for the first of two filters, for samples of more than 8 bits.
+const FIRST_SHIFT: u32 = 4;
+/// And for the second one.
+const LAST_SHIFT: u32 = 15;
+
+/// A filter along the rows of 8 bit samples and nothing else.
+struct AlongSmall<'a, const L: usize, const S: usize, const N: usize, const PREP: bool> {
+    block: Block<'a>,
+    taps: [i16; 8],
+}
+
+impl<const L: usize, const S: usize, const N: usize, const PREP: bool> Kernel
+    for AlongSmall<'_, L, S, N, PREP>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Block { source, size: (w, _), out, out_stride, .. } = self.block;
+        let add = if PREP { 2 } else { 34 };
+        for (data, rows) in source.iter() {
+            let out = &mut out[rows.start * out_stride..];
+            for x in (0..w).step_by(L) {
+                let lines = lines::<S>(&data[x..], source.stride);
+                for (line, out) in lines.zip(out[x..].chunks_mut(out_stride)).take(rows.len()) {
+                    let sum = weigh::<L, N>(|k, i| line[k + i] as i16, &self.taps, add);
+                    put(out, w - x, close_small::<L, PREP>(&sum));
+                }
+            }
+        }
+    }
+}
+
+/// A filter down the columns of 8 bit samples and nothing else.
+struct DownSmall<'a, const L: usize, const N: usize, const PREP: bool> {
+    block: Block<'a>,
+    taps: [i16; 8],
+}
+
+impl<const L: usize, const N: usize, const PREP: bool> Kernel for DownSmall<'_, L, N, PREP> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Block { source, size: (w, h), out, out_stride, strip } = self.block;
+        let add = if PREP { 2 } else { 32 };
+        let rows = &mut strip.rows.as_chunks_mut::<L>().0[..h + 7];
+        for x in (0..w).step_by(L) {
+            load::<L, L>(&source, x, rows);
+            let lines = rows.array_windows::<8>().zip(out[x..].chunks_mut(out_stride));
+            for (rows, out) in lines {
+                let sum = weigh::<L, N>(|k, i| rows[k][i], &self.taps, add);
+                put(out, w - x, close_small::<L, PREP>(&sum));
+            }
+        }
+    }
+}
+
+/// A filter along the rows of samples with more than 8 bits and nothing else.
+struct Along<'a, const L: usize, const M: usize, const S: usize, const N: usize> {
+    block: Block<'a>,
+    pairs: &'a [TapPairs; 2],
+    add: i32,
+    /// Of the results.
+    range: (i16, i16),
+}
+
+impl<const L: usize, const M: usize, const S: usize, const N: usize> Kernel
+    for Along<'_, L, M, S, N>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Block { source, size: (w, h), out, out_stride, strip } = self.block;
+        for x in (0..w).step_by(L) {
+            let (even, odd) = sums_along::<L, M, S, N>(&source, x, h, self.pairs, self.add, strip);
+            for ((even, odd), out) in even.iter().zip(odd).zip(out[x..].chunks_mut(out_stride)) {
+                put(out, w - x, limit(&join::<L, M, ONLY_SHIFT>(even, odd), self.range));
+            }
+        }
+    }
+}
+
+/// The first of two filters, along the rows of 8 bit samples from column `x`
+/// on.
+struct Rows<'a, const L: usize, const S: usize, const N: usize> {
+    source: &'a Pieces<'a>,
+    x: usize,
+    taps: &'a [i16; 8],
+    rows: &'a mut [[i16; L]],
+}
+
+impl<const L: usize, const S: usize, const N: usize> Kernel for Rows<'_, L, S, N> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (data, range) in self.source.iter() {
+            let lines = lines::<S>(&data[self.x..], self.source.stride);
+            for (row, line) in self.rows[range].iter_mut().zip(lines) {
+                let sum = weigh::<L, N>(|k, i| line[k + i] as i16, self.taps, 2);
+                *row = close_small::<L, true>(&sum).map(|value| value as i16);
+            }
+        }
+    }
+}
+
+/// The same for `h` rows of samples with more than 8 bits.
+struct LargeRows<'a, const L: usize, const M: usize, const S: usize, const N: usize> {
+    source: &'a Pieces<'a>,
+    x: usize,
+    h: usize,
+    pairs: &'a [TapPairs; 2],
+    add: i32,
+    strip: &'a mut Strip,
+}
+
+impl<const L: usize, const M: usize, const S: usize, const N: usize> Kernel
+    for LargeRows<'_, L, M, S, N>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { source, x, h, pairs, add, strip } = self;
+        sums_along::<L, M, S, N>(source, x, h, pairs, add, strip);
+        let sums = strip.even.as_chunks::<M>().0.iter().zip(strip.odd.as_chunks::<M>().0);
+        let rows = &mut strip.rows.as_chunks_mut::<L>().0[..h];
+        for (row, (even, odd)) in rows.iter_mut().zip(sums) {
+            *row = join::<L, M, FIRST_SHIFT>(even, odd);
         }
     }
 }
 
 /// `N` rows, or `N` places in a row, weighted. With 8 bit samples a sum fits
 /// in 16 bits: no filter's coefficients of one sign add up to more than 92.
-///
-/// The loops count on purpose: with iterators the code gets a quarter
-/// longer.
-#[allow(clippy::needless_range_loop)]
+/// `at` gets a number from 0 to 7.
 #[inline(always)]
-fn weigh<const N: usize>(at: impl Fn(usize, usize) -> i16, taps: &[i16; N], add: i16) -> Row {
-    // In two halves: with eight rows of eight columns in one loop the
-    // compiler would make its vectors along the rows.
-    let mut sum = [add; 8];
-    let mut more = [0; 8];
-    for k in 0..N / 2 {
-        for i in 0..8 {
-            sum[i] += at(k, i) * taps[k];
+fn weigh<const L: usize, const N: usize>(
+    at: impl Fn(usize, usize) -> i16,
+    taps: &[i16; 8],
+    add: i16,
+) -> [i16; L] {
+    let mut sum = [add; L];
+    for (k, &tap) in taps.iter().enumerate().skip((8 - N) / 2).take(N) {
+        for (i, sum) in sum.iter_mut().enumerate() {
+            *sum = sum.wrapping_add(at(k, i).wrapping_mul(tap));
         }
-    }
-    for k in N / 2..N {
-        for i in 0..8 {
-            more[i] += at(k, i) * taps[k];
-        }
-    }
-    for i in 0..8 {
-        sum[i] += more[i];
     }
     sum
 }
 
-/// Stores the results of the only filter of 8 bit samples.
+/// The results of the only filter of 8 bit samples, or of the first one.
 #[inline(always)]
-fn close_small<const PREP: bool>(sum: &Row, out: &mut [u16; 8]) {
-    for i in 0..8 {
-        out[i] = if PREP { (sum[i] >> 2) as u16 } else { (sum[i] >> 6).clamp(0, 255) as u16 };
-    }
+fn close_small<const L: usize, const PREP: bool>(sum: &[i16; L]) -> [u16; L] {
+    sum.map(|sum| if PREP { (sum >> 2) as u16 } else { (sum >> 6).clamp(0, 255) as u16 })
 }
 
-/// The filter along the rows of 8 bit samples, before one down the columns.
-#[inline(never)]
-fn along_small<const N: usize>(data: &[u16], stride: usize, taps: &[i16; N], rows: &mut [Row]) {
-    let first = const { (8 - N) / 2 };
-    for (out, line) in rows.iter_mut().zip(lines::<15>(data, stride)) {
-        let sum = weigh(|k, i| line[first + k + i] as i16, taps, 2);
-        for i in 0..8 {
-            out[i] = sum[i] >> 2;
-        }
-    }
-}
-
-/// The same when it is the only filter.
-#[inline(never)]
-fn along_small_only<const N: usize, const PREP: bool>(
-    data: &[u16],
-    stride: usize,
-    taps: &[i16; N],
-    (h, out_stride): (usize, usize),
-    out: &mut [u16],
-) {
-    let first = const { (8 - N) / 2 };
-    let add = if PREP { 2 } else { 34 };
-    for (line, out) in lines::<15>(data, stride).take(h).zip(lines_mut(out, out_stride)) {
-        close_small::<PREP>(&weigh(|k, i| line[first + k + i] as i16, taps, add), out);
-    }
-}
-
-/// The filter down the columns of 8 bit samples, when it is the only one.
-/// `rows` has the rows for eight coefficients.
-#[inline(never)]
-fn down_small<const N: usize, const PREP: bool>(
-    rows: &[Row],
-    taps: &[i16; N],
-    out: &mut [u16],
-    out_stride: usize,
-) {
-    let add = if PREP { 2 } else { 32 };
-    let rows = &rows[(8 - N) / 2..rows.len() - (8 - N) / 2];
-    for (rows, out) in rows.array_windows::<N>().zip(lines_mut(out, out_stride)) {
-        close_small::<PREP>(&weigh(|k, i| rows[k][i], taps, add), out);
-    }
-}
-
-/// Copies eight columns of the reference.
-#[inline(never)]
-fn load(data: &[u16], stride: usize, rows: &mut [Row]) {
-    for (row, line) in rows.iter_mut().zip(lines::<8>(data, stride)) {
-        for i in 0..8 {
-            row[i] = line[i] as i16;
-        }
-    }
-}
-
-/// Puts each row together with the next one.
-#[inline(never)]
-fn interleave(rows: &[Row], pairs: &mut [Pairs]) {
-    for ([a, b], pairs) in rows.array_windows::<2>().zip(pairs) {
-        for i in 0..8 {
-            pairs[2 * i] = a[i];
-            pairs[2 * i + 1] = b[i];
-        }
-    }
-}
-
-/// Adds the products of a pair of coefficients.
+/// Writes a row of a strip with `left` columns up to the end of the block.
 #[inline(always)]
-fn add_products(pairs: &Pairs, taps: &Pairs, sum: &mut Sums) {
-    let mut products = [0; 16];
-    for i in 0..16 {
-        products[i] = i32::from(pairs[i]) * i32::from(taps[i]);
-    }
-    for i in 0..8 {
-        // In this order the compiler finds the instruction for it.
-        sum[i] += products[2 * i + 1] + products[2 * i];
+fn put<const L: usize>(out: &mut [u16], left: usize, row: [u16; L]) {
+    if left >= L {
+        out[..L].copy_from_slice(&row);
+    } else {
+        out[..left].copy_from_slice(&row[..left]);
     }
 }
 
-/// Adds a pair of coefficients down the columns to the sums of all rows. A
-/// pass for each pair is faster than one for all of them: the compiler
-/// doesn't find the instruction in a longer sum.
-#[inline(never)]
-fn add_pair(pairs: &[Pairs], taps: &Pairs, sums: &mut [Sums]) {
-    for (sum, pairs) in sums.iter_mut().zip(pairs) {
-        add_products(pairs, taps, sum);
-    }
-}
-
-/// The same along the rows. `data` starts at the sample for the first
-/// coefficient of the pair.
-#[inline(never)]
-fn add_line_pair(data: &[u16], stride: usize, taps: &Pairs, sums: &mut [Sums]) {
-    for (sum, line) in sums.iter_mut().zip(lines::<9>(data, stride)) {
-        let mut pairs = [0; 16];
-        for i in 0..8 {
-            pairs[2 * i] = line[i] as i16;
-            pairs[2 * i + 1] = line[i + 1] as i16;
-        }
-        add_products(&pairs, taps, sum);
-    }
-}
-
-/// `sum >> shift`, for results that fit in 16 bits. In this form the
-/// compiler knows that they do. No filter shifts by more than 16.
 #[inline(always)]
-fn shifted(sum: i32, shift: u32) -> i16 {
-    ((sum << ((16 - shift) & 15)) >> 16) as i16
+fn limit<const L: usize>(row: &[i16; L], (least, most): (i16, i16)) -> [u16; L] {
+    row.map(|value| value.max(least).min(most) as u16)
 }
 
-/// The rows after the first filter from their sums.
-#[inline(never)]
-fn pack(sums: &[Sums], shift: u32, rows: &mut [Row]) {
-    for (row, sum) in rows.iter_mut().zip(sums) {
-        for i in 0..8 {
-            row[i] = shifted(sum[i], shift);
+/// Takes the columns from `x` on from the reference.
+#[inline(always)]
+fn load<const L: usize, const W: usize>(source: &Pieces, x: usize, rows: &mut [[i16; W]]) {
+    for (data, range) in source.iter() {
+        for (row, line) in rows[range].iter_mut().zip(lines::<L>(&data[x..], source.stride)) {
+            row[..L].copy_from_slice(&line.map(|sample| sample as i16));
         }
     }
 }
 
-/// Stores the results of the last filter: samples up to `max`, or
-/// predictions as they are.
-#[inline(never)]
-fn store<const PREP: bool>(
-    sums: &[Sums],
-    shift: u32,
-    max: i16,
-    out: &mut [u16],
-    out_stride: usize,
+/// Adds products two by two, for which there is an instruction. The compiler
+/// finds it in this order.
+#[inline(always)]
+fn add_products<const L: usize, const M: usize>(
+    values: &[i16; L],
+    taps: &[i16; L],
+    sums: &mut [i32; M],
 ) {
-    for (sum, out) in sums.iter().zip(lines_mut(out, out_stride)) {
-        for i in 0..8 {
-            let value = shifted(sum[i], shift);
-            out[i] = if PREP { value as u16 } else { value.max(0).min(max) as u16 };
+    let mut products = [0; L];
+    for i in 0..L {
+        products[i] = i32::from(values[i]) * i32::from(taps[i]);
+    }
+    for i in 0..M {
+        sums[i] += products[2 * i + 1] + products[2 * i];
+    }
+}
+
+/// The sums of a filter along `count` rows from column `x` on, those of the
+/// even and those of the odd columns. A pair of coefficients meets the samples
+/// for the even ones side by side, and one sample further those for the odd
+/// ones, so none has to be moved.
+#[inline(always)]
+fn sums_along<'a, const L: usize, const M: usize, const S: usize, const N: usize>(
+    source: &Pieces,
+    x: usize,
+    count: usize,
+    pairs: &[TapPairs; 2],
+    add: i32,
+    strip: &'a mut Strip,
+) -> (&'a [[i32; M]], &'a [[i32; M]]) {
+    let Strip { source: lines, even, odd, .. } = strip;
+    let lines = &mut lines[..count];
+    // From here the rows follow each other at a constant distance, which makes
+    // the short loops below twice as fast.
+    load::<S, 32>(source, x, lines);
+    let mut sums = [even, odd].map(|sums| &mut sums.as_chunks_mut::<M>().0[..count]);
+    for (odd, sums) in sums.iter_mut().enumerate() {
+        sums.fill([add; M]);
+        // One pass for each pair. With all of them in one loop there is no
+        // vector code for 16 bytes.
+        #[allow(clippy::needless_range_loop)]
+        for k in 0..N / 2 {
+            let at = (8 - N) / 2 + 2 * k + odd;
+            for (y, (sums, line)) in sums.iter_mut().zip(&*lines).enumerate() {
+                let taps = pairs[y & 1][k].first_chunk().expect("L is 16 at most");
+                let values = line[at..].first_chunk().expect("a row has 32");
+                add_products::<L, M>(values, taps, sums);
+            }
+        }
+    }
+    let [even, odd] = sums;
+    (even, odd)
+}
+
+/// The results of a row from the sums of its even and its odd columns. All of
+/// them fit in 16 bits.
+#[inline(always)]
+fn join<const L: usize, const M: usize, const SHIFT: u32>(
+    even: &[i32; M],
+    odd: &[i32; M],
+) -> [i16; L] {
+    let mut both = [0; M];
+    for i in 0..M {
+        both[i] = (even[i] >> SHIFT) as u32 & 0xffff | (odd[i] as u32) << (16 - SHIFT) & !0xffff;
+    }
+    let mut row = [0; L];
+    for i in 0..M {
+        row[2 * i] = both[i] as i16;
+        row[2 * i + 1] = (both[i] >> 16) as i16;
+    }
+    row
+}
+
+/// A filter down the columns of a strip, with 32 bits for the sums.
+struct Columns<'a, const L: usize, const H: usize, const N: usize, const SHIFT: u32> {
+    /// Seven more than in the results.
+    rows: &'a [[i16; L]],
+    pairs: &'a mut [Pairs],
+    /// For the first eight columns and for the others.
+    sums: [&'a mut [[i32; 8]]; 2],
+    last: Last<'a>,
+    /// The place of the results, the samples from row to row and the columns up
+    /// to the end of the block.
+    out: (&'a mut [u16], usize, usize),
+}
+
+impl<const L: usize, const H: usize, const N: usize, const SHIFT: u32> Kernel
+    for Columns<'_, L, H, N, SHIFT>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { rows, pairs, mut sums, last: (taps, add, range), out } = self;
+        let (out, out_stride, left) = out;
+        for (half, sums) in sums.iter_mut().enumerate().take(H) {
+            let pairs = &mut pairs[..rows.len() - 1];
+            for ([a, b], pairs) in rows.array_windows::<2>().zip(&mut *pairs) {
+                // Copies, since the compiler doesn't know that `pairs` lies
+                // somewhere else.
+                let [a, b]: [[i16; 8]; 2] =
+                    [a, b].map(|row| *row[8 * half..].first_chunk().expect("L is 8 or 16"));
+                for i in 0..8 {
+                    pairs[2 * i] = a[i];
+                    pairs[2 * i + 1] = b[i];
+                }
+            }
+            let sums = &mut sums[..rows.len() - 7];
+            sums.fill([add; 8]);
+            for k in 0..N / 2 {
+                let pairs = &pairs[(8 - N) / 2 + 2 * k..];
+                for (y, (sums, pairs)) in sums.iter_mut().zip(pairs).enumerate() {
+                    add_products::<16, 8>(pairs, &taps[y & 1][k], sums);
+                }
+            }
+        }
+        let count = rows.len() - 7;
+        let [first, second] = sums.map(|sums| &sums[..count]);
+        for ((first, second), out) in first.iter().zip(second).zip(out.chunks_mut(out_stride)) {
+            let mut row = [0; L];
+            for (half, sums) in [first, second].into_iter().enumerate().take(H) {
+                for i in 0..8 {
+                    // The limits are those of the type, which there is an
+                    // instruction for.
+                    let sum = (sums[i] >> SHIFT).clamp(-0x8000, 0x7fff) as i16;
+                    row[8 * half + i] = sum.max(range.0).min(range.1) as u16;
+                }
+            }
+            put(out, left, row);
         }
     }
 }
@@ -580,7 +799,13 @@ pub fn predict_scaled<const PREP: bool>(
 mod tests {
     use super::super::frame::Plane;
     use super::super::inter_tables::SUBPEL_FILTERS;
+    use super::super::picture::{Parsed, Picture};
+    use super::super::testing;
     use super::*;
+
+    const WIDTH: usize = 40;
+    /// High enough for bands of 56, 64 and 24 rows.
+    const HEIGHT: usize = 144;
 
     /// The block inter prediction process (7.11.3.4) as it is printed, with
     /// the rounding variables of 7.11.3.2. The positions are in 1024ths of a
@@ -630,7 +855,7 @@ mod tests {
     /// A picture of samples that are random, or for an odd `seed` only the
     /// lowest and the highest, on which sums get largest.
     fn noise(seed: u32, bit_depth: u8) -> Plane {
-        let mut plane = Plane::new(40, 24, (48, 24));
+        let mut plane = Plane::new(WIDTH, HEIGHT, (WIDTH, HEIGHT));
         let mut state = seed;
         let max = (1u32 << bit_depth) - 1;
         for sample in &mut plane.data {
@@ -641,21 +866,42 @@ mod tests {
         plane
     }
 
+    /// The plane as the luma of a picture of its size.
+    fn picture_of(plane: &Plane) -> Picture {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let mut header = (*parts.header).clone();
+        let size = &mut header.size;
+        (size.width, size.upscaled_width) = (WIDTH as u32, WIDTH as u32);
+        size.height = HEIGHT as u32;
+        (size.mi_cols, size.mi_rows) = (WIDTH as u32 / 4, HEIGHT as u32 / 4);
+        // The samples beside the picture must not count.
+        let sample = |i: usize, x: usize, y: usize| {
+            if i == 0 && x < WIDTH && y < HEIGHT { plane.row(y)[x] } else { 0x5555 }
+        };
+        testing::finished(&parts.seq, &header, sample, Parsed::default())
+    }
+
     /// Compares both kinds of prediction with the printed process.
     fn check<const PREP: bool>(bit_depth: u8) {
         let rounding = Rounding::<PREP> { bit_depth };
         let max = (1 << bit_depth) - 1;
         let bias = if bit_depth > 8 { BIAS } else { 0 };
         let mut buffers = Buffers::default();
-        // Starts inside and outside the picture, with and without a fraction
-        // on either side, in 16ths.
-        let starts = [(48, 64), (53, 64), (48, 75), (-93, 71), (600, 377), (5, -200), (137, 129)];
+        // Starts inside and outside the picture and right before the end of a
+        // band, with and without a fraction on either side, in 16ths.
+        let starts = [
+            (48, 64), (53, 64), (48, 75), (-93, 71), (600, 377), (5, -200), (137, 129),
+            (48, 53 * 16), (53, 53 * 16), (48, 53 * 16 + 5), (137, 117 * 16 + 7),
+            (600, 118 * 16 + 9), (60, 140 * 16 + 3),
+        ];
+        let sizes = [(4, 4), (8, 8), (16, 8), (2, 2), (8, 16), (16, 64), (8, 128)];
         for (i, start) in starts.into_iter().enumerate() {
             let plane = noise(i as u32 + 4, bit_depth);
-            for (j, size) in [(4, 4), (8, 8), (16, 8), (2, 2), (8, 16)].into_iter().enumerate() {
+            let picture = picture_of(&plane);
+            for (j, size) in sizes.into_iter().enumerate() {
                 let kinds = [(i + j) % 6, (i + 2 * j + 1) % 6];
                 let filters = kinds.map(|kind| &SUBPEL_FILTERS[kind]);
-                let source = Source { plane: &plane, sub: (0, 0) };
+                let source = Source { picture: &picture, plane: 0, sub: (0, 0) };
                 for step in [(1024, 1024), (2048, 1500), (700, 512)] {
                     // The fraction below a 16th only matters with a scale.
                     let at = (start.0 * 64, start.1 * 64);

@@ -2,9 +2,8 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write;
-use std::time::Duration;
 
-use super::PlaylistKind;
+use super::{HlsOptions, PlaylistKind};
 
 /// Microseconds in a second.
 const SECOND: u64 = 1_000_000;
@@ -34,6 +33,9 @@ pub(super) struct Playlist {
     kind: PlaylistKind,
     /// Where the key is that the segments are encrypted with.
     key_uri: Option<String>,
+    base_url: String,
+    /// The number of the first segment there was.
+    first: u64,
     /// The length that segments are meant to have.
     target: u64,
     listed: VecDeque<Segment>,
@@ -56,11 +58,13 @@ fn length<'a>(segments: impl IntoIterator<Item = &'a Segment>) -> u64 {
 }
 
 impl Playlist {
-    pub(super) fn new(kind: PlaylistKind, target: Duration, key_uri: Option<String>) -> Self {
+    pub(super) fn new(options: &HlsOptions, key_uri: Option<String>) -> Self {
         Playlist {
-            kind,
+            kind: options.kind,
             key_uri,
-            target: u64::try_from(target.as_micros()).unwrap_or(u64::MAX / 8),
+            base_url: options.names.base_url.clone(),
+            first: options.names.first,
+            target: u64::try_from(options.target.as_micros()).unwrap_or(u64::MAX / 8),
             listed: VecDeque::new(),
             removed: 0,
             removed_discontinuities: 0,
@@ -132,7 +136,7 @@ impl Playlist {
         // more than lists of key pictures version 6.
         line(format_args!("#EXT-X-VERSION:{}", if has_init { 6 } else { 3 }));
         line(format_args!("#EXT-X-TARGETDURATION:{}", self.target_seconds()));
-        line(format_args!("#EXT-X-MEDIA-SEQUENCE:{}", self.removed));
+        line(format_args!("#EXT-X-MEDIA-SEQUENCE:{}", self.first + self.removed));
         if self.removed_discontinuities > 0 {
             line(format_args!("#EXT-X-DISCONTINUITY-SEQUENCE:{}", self.removed_discontinuities));
         }
@@ -167,7 +171,12 @@ impl Playlist {
             }
             let (seconds, rest) = (segment.micros / SECOND, segment.micros % SECOND);
             line(format_args!("#EXTINF:{seconds}.{rest:06},"));
-            line(format_args!("{}", segment.name));
+            if self.base_url.is_empty() {
+                line(format_args!("{}", segment.name));
+            } else {
+                let name = segment.name.rsplit('/').next().unwrap_or_default();
+                line(format_args!("{}{name}", self.base_url));
+            }
         }
         if is_over {
             line(format_args!("#EXT-X-ENDLIST"));
@@ -229,7 +238,7 @@ mod tests {
     }
 
     fn playlist(kind: PlaylistKind) -> Playlist {
-        Playlist::new(kind, Duration::from_secs(6), None)
+        Playlist::new(&HlsOptions { kind, ..Default::default() }, None)
     }
 
     #[test]

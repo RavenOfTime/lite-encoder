@@ -2,9 +2,9 @@
 //! codecs, with the `"webm"` DocType browsers require.
 
 use super::matroska::MatroskaMuxer;
-use crate::media::{Codec, Packet, Track, TrackId};
+use crate::media::{Codec, Cover, Metadata, Packet, Track, TrackId};
 use crate::Error;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::time::Duration;
 
 pub struct WebmMuxer<W: Write>(MatroskaMuxer<W>);
@@ -33,6 +33,16 @@ impl<W: Write> WebmMuxer<W> {
             "webm",
             &Codec::webm_legal,
         )?))
+    }
+
+    /// What the file is to say about itself. Has to come before the first packet.
+    pub fn set_metadata(&mut self, about: Metadata) {
+        self.0.set_metadata(&about);
+    }
+
+    /// Whether the file has a place for this cover.
+    pub fn takes_cover(&self, _: &Cover) -> bool {
+        self.0.takes_covers()
     }
 
     /// Append the last packet of a sound track that ends with `padding`
@@ -67,6 +77,16 @@ impl<W: Write> WebmMuxer<W> {
     /// Media duration seen so far.
     pub fn media_duration(&self) -> Duration {
         self.0.media_duration()
+    }
+}
+
+impl<W: Write + Seek> WebmMuxer<W> {
+    /// Write an index and the length as well, which are only known at the end:
+    /// [`Self::finalize`] goes back for that. Without it, as for a pipe, players
+    /// don't see how long the file is and find a place in it slowly. Call this
+    /// before the first packet.
+    pub fn with_index(self) -> Self {
+        WebmMuxer(self.0.with_index())
     }
 }
 

@@ -30,8 +30,36 @@
 
 use super::cabac_tables::{CONTEXT_INIT, RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS};
 
-/// `pStateIdx` after a most probable symbol, then after a least probable one.
-const TRANSITIONS: [[u8; 64]; 2] = [TRANS_IDX_MPS, TRANS_IDX_LPS];
+/// The [`Packed`] context after a decision. The index is what it was before,
+/// with all bits flipped if the least probable symbol came. The lowest bit of
+/// the index is then the symbol itself.
+static AFTER: [u8; 256] = {
+    let mut after = [0; 256];
+    let mut packed = 0;
+    while packed < 128 {
+        let (state, mps) = (packed >> 1, packed as u8 & 1);
+        after[packed] = TRANS_IDX_MPS[state] << 1 | mps;
+        // Reaching state 0 and coding an LPS means the model was wrong about
+        // which symbol is more probable, so flip it.
+        let mps = if state == 0 { 1 - mps } else { mps };
+        after[255 - packed] = TRANS_IDX_LPS[state] << 1 | mps;
+        packed += 1;
+    }
+    after
+};
+
+/// [`RANGE_TAB_LPS`] by packed context, 128 for each quarter of the range. The
+/// last entries are never used, they only make every sum of such a quarter and
+/// a byte an index of the table.
+static LPS_RANGES: [u8; 3 * 128 + 256] = {
+    let mut ranges = [0; 3 * 128 + 256];
+    let mut i = 0;
+    while i < 4 * 128 {
+        ranges[i] = RANGE_TAB_LPS[i % 128 / 2][i / 128];
+        i += 1;
+    }
+    ranges
+};
 
 /// Which column of [`CONTEXT_INIT`] a slice selects. Spec 9.3.1.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,13 +98,48 @@ pub struct Context {
     pub mps: u8,
 }
 
+/// A [`Context`] in one byte: `pStateIdx` and below it `valMPS`. A decision
+/// takes less work with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Packed(u8);
+
+/// A probability model a decision can use, in either form.
+pub trait Model: Copy {
+    fn pack(self) -> Packed;
+    fn unpack(packed: Packed) -> Self;
+}
+
+impl Model for Packed {
+    #[inline(always)]
+    fn pack(self) -> Packed {
+        self
+    }
+
+    #[inline(always)]
+    fn unpack(packed: Packed) -> Self {
+        packed
+    }
+}
+
+impl Model for Context {
+    #[inline(always)]
+    fn pack(self) -> Packed {
+        Packed(self.state << 1 | self.mps)
+    }
+
+    #[inline(always)]
+    fn unpack(Packed(packed): Packed) -> Self {
+        Context { state: packed >> 1, mps: packed & 1 }
+    }
+}
+
 /// All context models for one slice.
 ///
 /// CABAC state is reset at the start of every slice, which is what makes
 /// slices independently decodable and is why this is a per-slice object.
 #[derive(Debug, Clone)]
 pub struct ContextState {
-    contexts: [Context; NUM_CONTEXTS],
+    contexts: [Packed; NUM_CONTEXTS],
 }
 
 impl ContextState {
@@ -88,45 +151,40 @@ impl ContextState {
         let column = variant.column();
         let qp = slice_qp.clamp(0, 51);
 
-        let mut contexts = [Context { state: 0, mps: 0 }; NUM_CONTEXTS];
+        let mut contexts = [Packed(0); NUM_CONTEXTS];
         for (ctx_idx, slot) in contexts.iter_mut().enumerate() {
             let (m, n) = CONTEXT_INIT[ctx_idx][column];
             // Spec equations 9-5 through 9-7. The clip to 1..=126 is what
             // keeps `pStateIdx` inside 0..=62; state 63 is reserved for the
             // terminate context and is never produced by initialisation.
-            let pre = (((m as i32 * qp) >> 4) + n as i32).clamp(1, 126);
-            *slot = if pre <= 63 {
-                Context {
-                    state: (63 - pre) as u8,
-                    mps: 0,
-                }
+            let pre = (((m as i32 * qp) >> 4) + n as i32).clamp(1, 126) as u8;
+            let context = if pre <= 63 {
+                Context { state: 63 - pre, mps: 0 }
             } else {
-                Context {
-                    state: (pre - 64) as u8,
-                    mps: 1,
-                }
+                Context { state: pre - 64, mps: 1 }
             };
+            *slot = context.pack();
         }
         ContextState { contexts }
     }
 
     #[inline]
     pub fn get(&self, ctx_idx: usize) -> Context {
-        self.contexts[ctx_idx]
+        Context::unpack(self.contexts[ctx_idx])
     }
 }
 
 impl std::ops::Index<usize> for ContextState {
-    type Output = Context;
+    type Output = Packed;
     #[inline]
-    fn index(&self, ctx_idx: usize) -> &Context {
+    fn index(&self, ctx_idx: usize) -> &Packed {
         &self.contexts[ctx_idx]
     }
 }
 
 impl std::ops::IndexMut<usize> for ContextState {
     #[inline]
-    fn index_mut(&mut self, ctx_idx: usize) -> &mut Context {
+    fn index_mut(&mut self, ctx_idx: usize) -> &mut Packed {
         &mut self.contexts[ctx_idx]
     }
 }
@@ -197,26 +255,43 @@ impl<'a> ArithDecoder<'a> {
     #[inline(always)]
     fn refill(&mut self) {
         if self.ahead < MIN_AHEAD {
-            self.load();
+            let word = Self::load(self.data, self.next);
+            self.next += 4;
+            // Nine bits of offset, fewer than seven ahead and these 32 fit
+            // easily.
+            self.value = self.value << 32 | u64::from(word);
+            self.ahead += 32;
         }
     }
 
+    /// The four bytes of `data` from `next` on.
+    ///
     /// A call on purpose: few decisions need it, and all of them would have to
-    /// save the registers it uses.
+    /// save the registers it uses. It gets values instead of the engine, or
+    /// the engine would have to be in memory for it, see [`Self::locally`].
     #[cold]
     #[inline(never)]
-    fn load(&mut self) {
-        let word = match self.data.get(self.next..).and_then(<[u8]>::first_chunk) {
+    fn load(data: &[u8], next: usize) -> u32 {
+        match data.get(next..).and_then(<[u8]>::first_chunk) {
             Some(bytes) => u32::from_be_bytes(*bytes),
             None => {
-                let byte = |i: usize| self.data.get(self.next + i).copied().unwrap_or(0);
+                let byte = |i: usize| data.get(next + i).copied().unwrap_or(0);
                 u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)])
             }
-        };
-        self.next += 4;
-        // Nine bits of offset, fewer than seven ahead and these 32 fit easily.
-        self.value = self.value << 32 | u64::from(word);
-        self.ahead += 32;
+        }
+    }
+
+    /// Runs `work` on a copy of the engine and keeps what it leaves.
+    ///
+    /// Every decision needs the outcome of the one before it. The compiler can
+    /// keep a local copy in registers all the while, where it has to write a
+    /// borrowed engine to memory and read it back each time.
+    #[inline(always)]
+    pub fn locally<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
+        let mut own = ArithDecoder { ..*self };
+        let result = work(&mut own);
+        *self = own;
+        result
     }
 
     /// Whether the engine has consumed past the end of its data, which means
@@ -232,12 +307,14 @@ impl<'a> ArithDecoder<'a> {
     /// would be mispredicted all the time. Both outcomes are computed and the
     /// right one selected instead.
     #[inline]
-    pub fn decode_decision(&mut self, ctx: &mut Context) -> u8 {
-        let state = usize::from(ctx.state & 63);
+    pub fn decode_decision<M: Model>(&mut self, ctx: &mut M) -> u8 {
+        let Packed(packed) = ctx.pack();
         // Which quarter of the 256..511 range we are in selects the row of
         // the LPS table; this is the range quantisation the whole scheme
-        // depends on for staying in integer arithmetic.
-        let lps_range = u32::from(RANGE_TAB_LPS[state][(self.range >> 6 & 3) as usize]);
+        // depends on for staying in integer arithmetic. Bits 6 and 7 times two
+        // are the quarter times 128.
+        let quarter = (self.range & 0xc0) as usize * 2;
+        let lps_range = u32::from(LPS_RANGES[quarter + usize::from(packed)]);
         let mps_range = self.range - lps_range;
         let split = u64::from(mps_range) << self.ahead;
 
@@ -246,12 +323,9 @@ impl<'a> ArithDecoder<'a> {
         self.value -= split & lps;
         let range = mps_range ^ ((mps_range ^ lps_range) & lps as u32);
 
-        let is_lps = lps as u8 & 1;
-        let bin = ctx.mps ^ is_lps;
-        // Reaching state 0 and coding an LPS means the model was wrong about
-        // which symbol is more probable, so flip it.
-        ctx.mps ^= is_lps & u8::from(state == 0);
-        ctx.state = TRANSITIONS[usize::from(is_lps)][state];
+        let index = packed ^ lps as u8;
+        *ctx = M::unpack(Packed(AFTER[usize::from(index)]));
+        let bin = index & 1;
 
         // `RenormD`, spec figure 9-6: double the interval until it is at
         // least 256, all at once. It is at least 6 here, so setting the lowest
@@ -310,6 +384,7 @@ impl<'a> ArithDecoder<'a> {
     ///
     /// The bin index is passed to `ctx_for` because most syntax elements
     /// change context as the prefix grows.
+    #[inline(always)]
     pub fn decode_truncated_unary(
         &mut self,
         c_max: u32,
@@ -574,7 +649,8 @@ mod tests {
             }
         }
 
-        fn encode_decision(&mut self, ctx: &mut Context, bin: u8) {
+        fn encode_decision<M: Model>(&mut self, model: &mut M, bin: u8) {
+            let mut ctx = Context::unpack(model.pack());
             let q = ((self.range >> 6) & 3) as usize;
             let lps_range = RANGE_TAB_LPS[ctx.state as usize][q] as u32;
             self.range -= lps_range;
@@ -589,6 +665,7 @@ mod tests {
             } else {
                 ctx.state = TRANS_IDX_MPS[ctx.state as usize];
             }
+            *model = M::unpack(ctx.pack());
             self.renorm();
         }
 
@@ -996,9 +1073,9 @@ mod tests {
                 // Not allowed; `a_forbidden_start_stays_in_bounds` has these.
                 continue;
             }
-            let mut contexts: Vec<(Context, Context)> = (0..64u8)
+            let mut contexts: Vec<(Packed, Context)> = (0..64u8)
                 .flat_map(|state| [0, 1].map(|mps| Context { state, mps }))
-                .map(|context| (context, context))
+                .map(|context| (context.pack(), context))
                 .collect();
             for step in 0..bytes.len() * 12 {
                 let pick = lcg(&mut seed) >> 16;
@@ -1008,7 +1085,8 @@ mod tests {
                     _ => {
                         let (x, y) = &mut contexts[(pick >> 3) as usize % 128];
                         let bins = (fast.decode_decision(x), spec.decode_decision(y));
-                        assert_eq!(x, y, "round {round} step {step}: contexts differ");
+                        let context = Context::unpack(*x);
+                        assert_eq!(context, *y, "round {round} step {step}: contexts differ");
                         bins
                     }
                 };

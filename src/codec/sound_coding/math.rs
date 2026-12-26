@@ -2,7 +2,7 @@
 //! needs thousands of them per frame and no more than four digits.
 
 /// `log2(x)` for positive, normal `x`, within 2e-4.
-#[inline]
+#[inline(always)]
 pub(crate) fn log2(x: f32) -> f32 {
     let bits = x.to_bits();
     let exponent = (bits >> 23) as i32 - 127;
@@ -13,7 +13,7 @@ pub(crate) fn log2(x: f32) -> f32 {
 }
 
 /// `2^x` for `x` within ±126, to 2e-4 of its value.
-#[inline]
+#[inline(always)]
 pub(crate) fn exp2(x: f32) -> f32 {
     let x = x.clamp(-126.0, 126.0);
     // Shift the whole part into the low bits of a large number's mantissa.
@@ -40,13 +40,13 @@ pub(crate) fn sum_of(a: &[f32], b: &[f32], term: impl Fn(f32, f32) -> f32) -> f3
 }
 
 /// The sum of a slice.
-#[inline]
+#[inline(always)]
 pub(crate) fn sum(x: &[f32]) -> f32 {
     sum_of(x, x, |x, _| x)
 }
 
 /// The sum of the squares of a slice.
-#[inline]
+#[inline(always)]
 pub(crate) fn energy(x: &[f32]) -> f32 {
     sum_of(x, x, |x, _| x * x)
 }

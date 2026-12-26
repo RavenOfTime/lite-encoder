@@ -311,13 +311,10 @@ fn the_options_set_size_and_key_pictures() {
 
 #[test]
 fn what_cannot_be_done_is_refused_by_name() {
-    let mp3 = include_bytes!("fixtures/mp3-stereo-44k.mp3");
     for (input, args, output, code, reason) in [
         (AVC_AAC, &["-an", "-c:v", "h264"][..], "out.webm", 3, "cannot write h264 into webm"),
-        (AVC_AAC, &["-c:v", "h264"], "out.wav", 3, "add -vn"),
+        (AVC_AAC, &["-c:v", "h264"], "out.wav", 3, "wav format only holds sound"),
         (AVC_AAC, &["-c:v", "hevc"], "out.mp4", 3, "no hevc encoder"),
-        (AVC_AAC, &["-crf", "20"], "out.mp4", 2, "-c:v h264"),
-        (mp3, &["-c:v", "h264"], "out.mp4", 3, "no video stream"),
         (
             AVC_AAC,
             &["-c:v", "h264", "-b:v", "2M", "-maxrate", "1M", "-bufsize", "1M"],
@@ -333,9 +330,17 @@ fn what_cannot_be_done_is_refused_by_name() {
 
 #[cfg(feature = "av1")]
 #[test]
-fn h264_options_do_not_reach_the_av1_encoder() {
-    let message = refused(AVC_AAC, &["-c:v", "av1", "-crf", "30"], "out.mkv", 2);
-    assert!(message.contains("`-crf` is for H.264, not av1"), "{message}");
+fn av1_has_a_quality_but_none_of_the_h264_options() {
+    let size = |quality| {
+        let args = ["-an", "-c:v", "av1", "-t", "0.2", "-crf", quality];
+        convert(AVC_AAC, &args, "out.mkv").len()
+    };
+    let (good, poor) = (size("20"), size("60"));
+    assert!(good > 2 * poor, "{good} {poor}");
+    let args = ["-an", "-c:v", "av1", "-t", "0.2", "-refs", "2"];
+    let (code, message, _) = run(AVC_AAC, &args, "out.mkv");
+    assert_eq!(code, 0, "{message}");
+    assert!(message.contains("`-refs` is for H.264"), "{message}");
 }
 
 #[cfg(not(feature = "av1"))]

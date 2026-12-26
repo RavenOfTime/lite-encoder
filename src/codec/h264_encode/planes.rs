@@ -358,28 +358,50 @@ impl Reference {
         (part(first), (first != second).then(|| part(second)))
     }
 
-    /// Chroma prediction for as many rows as `block` has.
-    fn chroma<const W: usize>(
-        &self,
-        component: usize,
-        (x, y): (i32, i32),
-        mv: Mv,
-        block: &mut [[u8; W]],
-    ) {
-        let (margin, stride_here) = (MARGIN as i32 / 2, self.stride / 2);
-        let (down, right) = (i32::from(mv.y), i32::from(mv.x));
-        let top = (y + margin + (down >> 3)) as usize;
-        let strip = &self.strip(top / 8)[(4 * LINES * 2 + component * CHROMA_LINES) * stride_here..];
-        // The margin counts as part of the picture here, so that nothing has
-        // to be clamped again.
-        let whole = inter::Plane {
-            data: &strip[..CHROMA_LINES * stride_here],
-            width: stride_here,
-            height: CHROMA_LINES,
-            stride: stride_here,
-        };
-        let y = (top % 8) as i32 - (down >> 3);
-        inter::chroma_block(&whole, x + margin, y, (right, down), block);
+    /// The chroma prediction, spec 8.4.2.2.2, for `W` by `height` samples of
+    /// both components: rows of eight Cb and eight Cr. Behind the first `W` of
+    /// each they mean nothing.
+    ///
+    /// Both together fill a register, and rows that lie ready one after the
+    /// other let the compiler work through them in one loop.
+    fn chroma<const W: usize>(&self, (x, y): (i32, i32), mv: Mv, height: usize) -> [[u8; 16]; 8] {
+        let margin = MARGIN as i32 / 2;
+        let (left, top) = (x + margin + i32::from(mv.x >> 3), y + margin + i32::from(mv.y >> 3));
+        let (across, down) = ((mv.x & 7) as u16, (mv.y & 7) as u16);
+        let (left, top, stride) = (left as usize, top as usize, self.stride / 2);
+        let strip = &self.strip(top / 8)[4 * LINES * self.stride..];
+        let planes = [0, 1].map(|component| {
+            let start = (component * CHROMA_LINES + top % 8) * stride + left;
+            &strip[start..][..height * stride + W + 1]
+        });
+        // The samples, and those to their right.
+        let mut rows = [[[0; 16]; 9]; 2];
+        for (right, rows) in rows.iter_mut().enumerate() {
+            for (r, row) in rows[..=height].iter_mut().enumerate() {
+                let halves = row.as_chunks_mut::<8>().0;
+                for (half, plane) in halves.iter_mut().zip(planes) {
+                    let samples: &[u8; W] = plane[r * stride + right..].first_chunk().expect("cut to fit");
+                    half[..W].copy_from_slice(samples);
+                }
+            }
+        }
+        let mut out = [[0; 16]; 8];
+        interpolate(&rows, across, down, &mut out);
+        out
+    }
+}
+
+/// Bilinear interpolation in eighths of a sample between `rows[0]` and their
+/// right neighbours `rows[1]`, and the rows below.
+#[inline(never)]
+fn interpolate(rows: &[[[u8; 16]; 9]; 2], across: u16, down: u16, out: &mut [[u8; 16]; 8]) {
+    let [here, right] = rows.each_ref().map(|rows| rows.as_flattened());
+    let mut between = [0; 9 * 16];
+    for ((between, here), right) in between.iter_mut().zip(here).zip(right) {
+        *between = u16::from(*here) * (8 - across) + u16::from(*right) * across;
+    }
+    for ((out, upper), lower) in out.as_flattened_mut().iter_mut().zip(&between).zip(&between[16..]) {
+        *out = ((upper * (8 - down) + lower * down + 32) >> 6) as u8;
     }
 }
 
@@ -465,24 +487,25 @@ impl Lens<'_> {
         });
     }
 
-    /// Chroma prediction, spec 8.4.2.2.2: the decoder's own function. `at` is
-    /// in chroma samples.
+    /// Writes the prediction of both chroma blocks. `at` is in chroma samples,
+    /// and `start` says where in the blocks of 8x8 samples it goes.
     pub(super) fn predict_chroma<const W: usize>(
         &self,
-        component: usize,
         at: (i32, i32),
         mv: Mv,
         height: usize,
-        out: &mut [u8],
-        stride: usize,
+        start: usize,
+        out: &mut [[u8; 64]; 2],
     ) {
-        let mut block = [[0u8; W]; 8];
-        self.picture.chroma(component, at, mv, &mut block[..height]);
-        if let Some(weights) = self.weights.chroma {
-            inter::apply_weight(block[..height].as_flattened_mut(), weights[component]);
-        }
-        for (out, row) in out.chunks_mut(stride).zip(&block[..height]) {
-            out[..W].copy_from_slice(row);
+        let mut rows = self.picture.chroma::<W>(at, mv, height);
+        for (component, out) in out.iter_mut().enumerate() {
+            for (row, out) in rows[..height].iter_mut().zip(out[start..].chunks_mut(8)) {
+                let row = &mut row[component * 8..][..W];
+                if let Some(weights) = self.weights.chroma {
+                    inter::apply_weight(row, weights[component]);
+                }
+                out[..W].copy_from_slice(row);
+            }
         }
     }
 }
@@ -490,8 +513,11 @@ impl Lens<'_> {
 /// The average of two rows, rounding halves up, spec 8-249.
 #[inline(always)]
 pub(super) fn average<const W: usize>(a: &[u8; W], b: &[u8; W], out: &mut [u8; W]) {
+    // The same as `(a + b + 1) / 2`, but without a step to 16 bits. With one
+    // the compiler does not find the instruction for a sum of differences
+    // when it is asked for that of an average.
     for i in 0..W {
-        out[i] = ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8;
+        out[i] = (a[i] | b[i]) - ((a[i] ^ b[i]) >> 1);
     }
 }
 
@@ -606,8 +632,7 @@ mod tests {
         };
         let luma = bare(&picture.luma);
         let plane = inter::Plane { data: &luma, width: 32, height: 32, stride: 32 };
-        let chroma = bare(&picture.chroma[1]);
-        let chroma = inter::Plane { data: &chroma, width: 16, height: 16, stride: 16 };
+        let chroma = picture.chroma.each_ref().map(bare);
         for y in (-REACH * 4..=(32 - 16 + REACH) * 4).step_by(3) {
             for x in (-REACH * 4..=(32 - 16 + REACH) * 4).step_by(3) {
                 let mv = Mv::new(x, y);
@@ -617,11 +642,14 @@ mod tests {
                 inter::luma_block(&plane, 0, 0, (x, y), &mut theirs);
                 assert_eq!(ours, *theirs.as_flattened(), "luma {x} {y}");
 
-                let mut ours = [0u8; 64];
-                reference.plain().predict_chroma::<8>(1, (0, 0), mv, 8, &mut ours, 8);
-                let mut theirs = [[0u8; 8]; 8];
-                inter::chroma_block(&chroma, 0, 0, (x, y), &mut theirs);
-                assert_eq!(ours, *theirs.as_flattened(), "chroma {x} {y}");
+                let mut ours = [[0u8; 64]; 2];
+                reference.plain().predict_chroma::<8>((0, 0), mv, 8, 0, &mut ours);
+                for (ours, plane) in ours.iter().zip(&chroma) {
+                    let plane = inter::Plane { data: plane, width: 16, height: 16, stride: 16 };
+                    let mut theirs = [[0u8; 8]; 8];
+                    inter::chroma_block(&plane, 0, 0, (x, y), &mut theirs);
+                    assert_eq!(ours, theirs.as_flattened(), "chroma {x} {y}");
+                }
             }
         }
         let mut ours = [0u8; 256];
@@ -648,12 +676,13 @@ mod tests {
                 early += usize::from(done < 12);
                 let lowest = (4 * reach).min(4 * (192 - 16 - 16 * y as i32 + REACH));
                 let mut out = [0; 256];
+                let mut chroma = [[0; 64]; 2];
                 for down in [lowest, lowest - 1, lowest - 2, lowest - 3] {
                     let mv = Mv::new(0, down);
                     reference.plain().predict_luma::<4>((12, 16 * y as i32 + 12), mv, 4, &mut out, 16);
                     reference.plain().predict_luma::<16>((0, 16 * y as i32), mv, 16, &mut out, 16);
-                    reference.plain().predict_chroma::<8>(1, (0, 8 * y as i32), mv, 8, &mut out, 8);
-                    reference.plain().predict_chroma::<2>(0, (6, 8 * y as i32 + 6), mv, 2, &mut out, 8);
+                    reference.plain().predict_chroma::<8>((0, 8 * y as i32), mv, 8, 0, &mut chroma);
+                    reference.plain().predict_chroma::<2>((6, 8 * y as i32 + 6), mv, 2, 54, &mut chroma);
                 }
             }
         }

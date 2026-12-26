@@ -22,20 +22,20 @@ pub enum Scan {
 }
 
 impl Scan {
-    /// The scan of a frame. `coded_as_fields` says whether any part of it was
-    /// coded field by field, and `pic_struct` is what the stream says about
-    /// showing it, spec table D-1.
+    /// The scan of a frame. `has_fields` says whether it was coded as two
+    /// fields, or in macroblock pairs, each of which can be. `pic_struct` is
+    /// what the stream says about showing it, spec table D-1.
     ///
     /// An encoder that codes a frame as a frame hardly thinks it is
     /// interlaced, but the stream can say otherwise. A frame with one field
     /// shown again is from film, whatever field starts.
-    pub fn of(coded_as_fields: bool, poc: &Poc, pic_struct: Option<u8>) -> Self {
+    pub fn of(has_fields: bool, poc: &Poc, pic_struct: Option<u8>) -> Self {
         let [top, bottom] = poc.output_fields;
         match pic_struct {
             Some(3) => Self::TopFieldFirst,
             Some(4) => Self::BottomFieldFirst,
             Some(0 | 5..=8) => Self::Progressive,
-            _ if !coded_as_fields => Self::Progressive,
+            _ if !has_fields => Self::Progressive,
             _ if bottom < top => Self::BottomFieldFirst,
             _ => Self::TopFieldFirst,
         }

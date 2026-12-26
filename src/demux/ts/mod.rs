@@ -1,8 +1,8 @@
 //! Reading an MPEG transport stream (`.ts`, `.m2ts`): ISO/IEC 13818-1.
 //!
 //! [`TsDemuxer`] reads the pictures (H.264, H.265) and the sound (AAC in ADTS
-//! frames, MP3, MP2, Opus) of one program, the first that has any. Whatever
-//! else is in it is listed by [`Demuxer::skipped`].
+//! frames, MP3, MP2, Opus, AC-3, E-AC-3) of one program, the first that has
+//! any. Whatever else is in it is listed by [`Demuxer::skipped`].
 //!
 //! Transport streams are made for recording from the air, so a file may start
 //! and end anywhere, and pieces may be missing. What was hit by that is left
@@ -17,8 +17,8 @@
 
 mod clock;
 pub(crate) mod packets;
-mod pes;
-mod sound;
+pub(super) mod pes;
+pub(super) mod sound;
 mod tables;
 mod video;
 
@@ -32,14 +32,16 @@ use crate::audio::frames_to_time;
 use crate::codec::h264::annexb::{sps_colour, sps_dimensions, sps_pixel_aspect};
 use crate::codec::h265::info as hevc_info;
 use crate::media::time::mpegts_pts_to_duration;
-use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
+use crate::media::{
+    Codec, Display, Metadata, Packet, Rotation, Track, TrackId, TrackInfo, TrackKind,
+};
 use crate::Error;
 
-use super::{no_usable_track, Audible, Demuxer, SkippedTrack};
+use super::{no_usable_track, Audible, Demuxer, SkippedTrack, Source};
 use clock::Clock;
 use packets::{Counter, Cursor, Follows, TsPacket};
 use pes::{Gatherer, Pes};
-use sound::{Description, Frames, Opus, Time};
+use sound::{Description, Frames, Kind, Opus, Time};
 use tables::{Directory, Format, Program};
 use video::{Stamp, Traits, Video};
 
@@ -85,11 +87,16 @@ struct Ready {
 
 /// Goes through the stream once.
 struct Machine {
-    data: Bytes,
+    source: Source,
     /// What to read, one after the other. Between two parts the packets may
     /// count from anywhere, and nothing is lost.
     parts: VecDeque<Range<usize>>,
     cursor: Cursor,
+    state: State,
+}
+
+/// What the packets so far have left behind.
+struct State {
     streams: Vec<Stream>,
     clock_pids: Vec<u16>,
     clock: Clock,
@@ -97,7 +104,12 @@ struct Machine {
 }
 
 impl Machine {
-    fn new(data: Bytes, parts: &[Range<usize>], program: &Program, readers: Vec<Reader>) -> Self {
+    fn new(
+        source: Source,
+        parts: &[Range<usize>],
+        program: &Program,
+        readers: Vec<Reader>,
+    ) -> Self {
         let streams: Vec<Stream> = program
             .streams
             .iter()
@@ -113,52 +125,61 @@ impl Machine {
             .collect();
         let mut parts: VecDeque<_> = parts.iter().cloned().collect();
         Machine {
-            cursor: Cursor::new(parts.pop_front().unwrap_or(0..0)),
-            data,
+            cursor: Cursor::new(&source, parts.pop_front().unwrap_or(0..0)),
+            source,
             parts,
-            clock: Clock::new(streams.len()),
-            streams,
-            clock_pids: program.clock_pids.clone(),
-            losses: Losses::default(),
+            state: State {
+                clock: Clock::new(streams.len()),
+                streams,
+                clock_pids: program.clock_pids.clone(),
+                losses: Losses::default(),
+            },
         }
     }
 
+    /// Read `source` in place of its first bytes, which is all there was when
+    /// this was made. Nothing has been read yet.
+    fn go_on(&mut self, source: Source) {
+        let end = usize::try_from(source.len()).unwrap_or(usize::MAX / 2);
+        self.cursor = Cursor::new(&source, 0..end);
+        self.source = source;
+    }
+
     /// Take the next transport packet. `false` when there is none.
-    fn step(&mut self, ready: &mut VecDeque<Ready>) -> bool {
-        let data = self.data.clone();
-        let Some((at, packet)) = self.cursor.next(&data) else {
-            for index in 0..self.streams.len() {
-                self.finish_pes(index, ready);
-                self.streams[index].counter.reset();
+    fn step(&mut self, ready: &mut VecDeque<Ready>) -> Result<bool, Error> {
+        if let Some((at, packet)) = self.cursor.next()? {
+            self.state.take(at, &packet, self.cursor.payload(at, &packet), ready);
+            return Ok(true);
+        }
+        self.state.finish_part(std::mem::take(&mut self.cursor.skipped), ready);
+        let Some(part) = self.parts.pop_front() else {
+            for index in 0..self.state.streams.len() {
+                self.state.finish_stream(index, ready);
             }
-            self.losses.bytes += self.cursor.skipped;
-            let Some(part) = self.parts.pop_front() else {
-                self.cursor.skipped = 0;
-                for index in 0..self.streams.len() {
-                    self.finish_stream(index, ready);
-                }
-                return false;
-            };
-            self.cursor = Cursor::new(part);
-            return true;
+            return Ok(false);
         };
+        self.cursor = Cursor::new(&self.source, part);
+        Ok(true)
+    }
+}
+
+impl State {
+    /// Take the packet at `at`.
+    fn take(&mut self, at: usize, packet: &TsPacket, payload: &[u8], ready: &mut VecDeque<Ready>) {
         if let Some(pcr) = packet.pcr {
             if self.clock_pids.contains(&packet.pid) {
                 self.clock.tick(pcr, packet.is_discontinuous);
             }
         }
-        if !packet.payload.is_empty() {
-            let index = self.streams.iter().position(|stream| stream.pid == packet.pid);
-            if let Some(index) = index.filter(|&index| at < self.streams[index].until) {
-                self.take(index, &data, &packet, ready);
-            }
+        if payload.is_empty() {
+            return;
         }
-        true
-    }
-
-    fn take(&mut self, index: usize, data: &[u8], packet: &TsPacket, ready: &mut VecDeque<Ready>) {
+        let index = self.streams.iter().position(|stream| stream.pid == packet.pid);
+        let Some(index) = index.filter(|&index| at < self.streams[index].until) else {
+            return;
+        };
         let stream = &mut self.streams[index];
-        match stream.counter.follow(data, packet) {
+        match stream.counter.follow(packet, payload) {
             Follows::Directly => {}
             Follows::Again => return,
             Follows::After(missing) => {
@@ -175,11 +196,20 @@ impl Machine {
             self.streams[index].gatherer.start();
         }
         let stream = &mut self.streams[index];
-        stream.gatherer.push(&data[packet.payload.clone()], packet.is_filled_up);
+        stream.gatherer.push(payload, packet.is_filled_up);
         // Sound says how long its packets are. Pictures wait for the next.
         if !matches!(stream.reader, Reader::Video(_)) && stream.gatherer.is_complete() {
             self.finish_pes(index, ready);
         }
+    }
+
+    /// At the end of a part, in which `skipped` bytes belonged to no packet.
+    fn finish_part(&mut self, skipped: u64, ready: &mut VecDeque<Ready>) {
+        for index in 0..self.streams.len() {
+            self.finish_pes(index, ready);
+            self.streams[index].counter.reset();
+        }
+        self.losses.bytes += skipped;
     }
 
     fn finish_pes(&mut self, index: usize, ready: &mut VecDeque<Ready>) {
@@ -224,12 +254,7 @@ impl Machine {
         if let Some(end) = end {
             self.clock.set_end(index, end);
         }
-        ready.extend(frames.into_iter().map(|frame| Ready {
-            stream: index,
-            time: frame.time,
-            keyframe: true,
-            data: frame.data,
-        }));
+        push_sound(index, frames, ready);
     }
 
     /// Nothing more comes for this stream.
@@ -242,10 +267,24 @@ impl Machine {
                 push_pictures(index, units, ready);
                 self.losses.pictures += video.lost();
             }
-            Reader::Frames(reader) => self.losses.sound_frames += reader.lost(),
+            Reader::Frames(reader) => {
+                let mut frames = Vec::new();
+                reader.finish(&mut frames);
+                self.losses.sound_frames += reader.lost();
+                push_sound(index, frames, ready);
+            }
             Reader::Opus(reader) => self.losses.sound_frames += reader.lost(),
         }
     }
+}
+
+fn push_sound(stream: usize, frames: Vec<sound::Frame>, ready: &mut VecDeque<Ready>) {
+    ready.extend(frames.into_iter().map(|frame| Ready {
+        stream,
+        time: frame.time,
+        keyframe: true,
+        data: frame.data,
+    }));
 }
 
 fn push_pictures(stream: usize, units: Vec<video::Unit>, ready: &mut VecDeque<Ready>) {
@@ -280,6 +319,8 @@ pub struct TsDemuxer {
     /// its samples are counted in.
     places: Vec<Option<(usize, u32)>>,
     pids: Vec<u16>,
+    /// Of each stream of the program. Tracks are numbered by their place there.
+    languages: Vec<Option<String>>,
     audible: Vec<Audible>,
     start: i64,
     losses: Losses,
@@ -292,15 +333,30 @@ impl TsDemuxer {
 
     /// Read from `data` without copying all of it.
     pub fn from_bytes(data: Bytes) -> Result<Self, Error> {
-        let whole = 0..data.len();
-        Self::from_parts(data, &[whole])
+        Self::from_source(data.into())
     }
 
-    /// Read `parts` of `data`, which follow each other without a loss, though
+    /// Read from `source` as packets are asked for. Before that it goes
+    /// through all of it, more than once: only the whole stream tells what is
+    /// in it, when it starts and what is missing. For a [`Pipe`](super::Pipe)
+    /// what has come so far has to do.
+    pub fn from_source(source: Source) -> Result<Self, Error> {
+        if let Some(start) = source.start_of_pipe() {
+            let mut demuxer = Self::from_source(start)?;
+            demuxer.machine.go_on(source);
+            return Ok(demuxer);
+        }
+        let length = usize::try_from(source.len())
+            .map_err(|_| Error::Demux("the file is too large for this computer".into()))?;
+        let whole = 0..length;
+        Self::from_parts(source, &[whole])
+    }
+
+    /// Read `parts` of `source`, which follow each other without a loss, though
     /// each may count its packets anew: segments of an HLS stream.
-    pub(crate) fn from_parts(data: Bytes, parts: &[Range<usize>]) -> Result<Self, Error> {
-        let program = find_program(&data, parts)?;
-        let survey = survey(&data, parts, &program);
+    pub(crate) fn from_parts(source: Source, parts: &[Range<usize>]) -> Result<Self, Error> {
+        let program = find_program(&source, parts)?;
+        let survey = survey(&source, parts, &program)?;
 
         let mut tracks = Vec::new();
         let mut skipped = Vec::new();
@@ -356,12 +412,13 @@ impl TsDemuxer {
         let start = audible.iter().map(|&(start, _)| start).min().unwrap_or(0);
         let audible = audible.iter().map(|(first, reader)| reader.audible(first - start)).collect();
         Ok(TsDemuxer {
-            machine: Machine::new(data, parts, &program, readers),
+            machine: Machine::new(source, parts, &program, readers),
             ready: VecDeque::new(),
             tracks,
             skipped,
             places,
             pids,
+            languages: program.streams.iter().map(|listed| listed.language.clone()).collect(),
             audible,
             start,
             losses: survey.losses,
@@ -369,7 +426,7 @@ impl TsDemuxer {
     }
 
     /// What is missing from the whole file, or damaged. It is known from the
-    /// start on.
+    /// start on, for a [`Pipe`](super::Pipe) only for what had come by then.
     pub fn losses(&self) -> Losses {
         self.losses
     }
@@ -388,14 +445,14 @@ impl TsDemuxer {
 }
 
 /// A look at every packet's header, and at the tables.
-fn find_program(data: &[u8], parts: &[Range<usize>]) -> Result<Program, Error> {
+fn find_program(source: &Source, parts: &[Range<usize>]) -> Result<Program, Error> {
     let mut directory = Directory::default();
     let mut has_packets = false;
     for part in parts {
-        let mut cursor = Cursor::new(part.clone());
-        while let Some((at, packet)) = cursor.next(data) {
+        let mut cursor = Cursor::new(source, part.clone());
+        while let Some((at, packet)) = cursor.next()? {
             has_packets = true;
-            directory.push(data, at, &packet);
+            directory.push(at, &packet, cursor.payload(at, &packet));
         }
     }
     if !has_packets {
@@ -406,7 +463,7 @@ fn find_program(data: &[u8], parts: &[Range<usize>]) -> Result<Program, Error> {
     })?;
     for stream in &mut program.streams {
         if matches!(stream.format, Format::Unnamed(_)) {
-            if let Some(format) = recognise(data, parts, stream.pid) {
+            if let Some(format) = recognise(source, parts, stream.pid)? {
                 stream.format = format;
             }
         }
@@ -416,15 +473,20 @@ fn find_program(data: &[u8], parts: &[Range<usize>]) -> Result<Program, Error> {
 
 /// What a stream holds that the tables have no name for. Some writers of
 /// `.m2ts` files put sound under a type that only means private data.
-fn recognise(data: &[u8], parts: &[Range<usize>], pid: u16) -> Option<Format> {
+fn recognise(
+    source: &Source,
+    parts: &[Range<usize>],
+    pid: u16,
+) -> Result<Option<Format>, Error> {
     // Three frames of the longest kind.
     const ENOUGH: usize = 3 * 8192;
     let mut found = Vec::new();
     let mut gatherer = Gatherer::default();
     for part in parts {
-        let mut cursor = Cursor::new(part.clone());
-        while let Some((_, packet)) = cursor.next(data) {
-            if packet.pid != pid || packet.payload.is_empty() || packet.is_scrambled {
+        let mut cursor = Cursor::new(source, part.clone());
+        while let Some((at, packet)) = cursor.next()? {
+            let payload = cursor.payload(at, &packet);
+            if packet.pid != pid || payload.is_empty() || packet.is_scrambled {
                 continue;
             }
             if packet.starts_unit {
@@ -433,7 +495,7 @@ fn recognise(data: &[u8], parts: &[Range<usize>], pid: u16) -> Option<Format> {
                 }
                 gatherer.start();
             }
-            gatherer.push(&data[packet.payload], packet.is_filled_up);
+            gatherer.push(payload, packet.is_filled_up);
             if found.len() > ENOUGH {
                 break;
             }
@@ -442,11 +504,15 @@ fn recognise(data: &[u8], parts: &[Range<usize>], pid: u16) -> Option<Format> {
     if let Some(pes) = gatherer.take() {
         found.extend_from_slice(&pes.data);
     }
-    sound::recognise(&found).map(|is_adts| if is_adts { Format::Adts } else { Format::MpegAudio })
+    Ok(sound::recognise(&found).map(|kind| match kind {
+        Kind::Adts => Format::Adts,
+        Kind::Mpeg => Format::MpegAudio,
+        Kind::Ac3 => Format::Ac3,
+    }))
 }
 
 /// Go through the whole stream to find out about each part of it.
-fn survey(data: &Bytes, parts: &[Range<usize>], program: &Program) -> Survey {
+fn survey(source: &Source, parts: &[Range<usize>], program: &Program) -> Result<Survey, Error> {
     let mut readers: Vec<Reader> = program
         .streams
         .iter()
@@ -459,22 +525,23 @@ fn survey(data: &Bytes, parts: &[Range<usize>], program: &Program) -> Survey {
             Some(match stream.format {
                 Format::H264 => Reader::Video(Box::new(Video::new(Codec::H264, usual))),
                 Format::H265 => Reader::Video(Box::new(Video::new(Codec::H265, usual))),
-                Format::Adts => Reader::Frames(Frames::new(true, None)),
-                Format::MpegAudio => Reader::Frames(Frames::new(false, None)),
+                Format::Adts => Reader::Frames(Frames::new(Kind::Adts, None)),
+                Format::MpegAudio => Reader::Frames(Frames::new(Kind::Mpeg, None)),
+                Format::Ac3 => Reader::Frames(Frames::new(Kind::Ac3, None)),
                 Format::Opus(_) => Reader::Opus(Opus::default()),
                 Format::Other(..) | Format::Unnamed(_) => return None,
             })
         })
         .collect();
     loop {
-        let mut machine = Machine::new(data.clone(), parts, program, readers);
-        let mut starts = vec![None; machine.streams.len()];
+        let mut machine = Machine::new(source.clone(), parts, program, readers);
+        let mut starts = vec![None; machine.state.streams.len()];
         let mut ready = VecDeque::new();
         loop {
-            let goes_on = machine.step(&mut ready);
+            let goes_on = machine.step(&mut ready)?;
             for packet in ready.drain(..) {
                 let start: &mut Option<i64> = &mut starts[packet.stream];
-                let ticks = packet.time.to_ticks(machine.streams[packet.stream].reader.rate());
+                let ticks = packet.time.to_ticks(machine.state.streams[packet.stream].reader.rate());
                 *start = Some(start.map_or(ticks, |start| start.min(ticks)));
             }
             if !goes_on {
@@ -482,14 +549,15 @@ fn survey(data: &Bytes, parts: &[Range<usize>], program: &Program) -> Survey {
             }
         }
         // A stream that isn't as expected takes another look.
-        if !machine.streams.iter().any(|stream| stream.reader.is_unexpected()) {
-            return Survey {
-                streams: machine.streams,
-                losses: machine.losses,
+        let State { streams, losses, .. } = machine.state;
+        if !streams.iter().any(|stream| stream.reader.is_unexpected()) {
+            return Ok(Survey {
+                streams,
+                losses,
                 starts,
-            };
+            });
         }
-        readers = machine.streams.iter().map(|stream| stream.reader.renewed()).collect();
+        readers = streams.iter().map(|stream| stream.reader.renewed()).collect();
     }
 }
 
@@ -515,7 +583,7 @@ impl Reader {
             Reader::Video(video) => {
                 Reader::Video(Box::new(Video::new(video.codec, video.settled_traits())))
             }
-            Reader::Frames(frames) => Reader::Frames(Frames::new(frames.is_adts, frames.first)),
+            Reader::Frames(frames) => Reader::Frames(Frames::new(frames.kind, frames.first)),
             Reader::Opus(_) => Reader::Opus(Opus::default()),
         }
     }
@@ -554,8 +622,8 @@ fn describe(format: &Format, reader: &Reader) -> Result<Track, String> {
     };
     match reader {
         Reader::Video(video) => describe_video(video),
-        Reader::Frames(frames) => match frames.first {
-            Some(first) => first.describe().map(sound),
+        Reader::Frames(frames) => match frames.describe() {
+            Some(description) => description.map(sound),
             None => Err(format!("{} without any frames", format.name())),
         },
         Reader::Opus(opus) => {
@@ -626,7 +694,7 @@ impl Demuxer for TsDemuxer {
                     data: packet.data,
                 }));
             }
-            if !self.machine.step(&mut self.ready) && self.ready.is_empty() {
+            if !self.machine.step(&mut self.ready)? && self.ready.is_empty() {
                 return Ok(None);
             }
         }
@@ -634,6 +702,14 @@ impl Demuxer for TsDemuxer {
 
     fn skipped(&self) -> &[SkippedTrack] {
         &self.skipped
+    }
+
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        let tracks = self.tracks.iter().map(|track| track.id.0);
+        let ids = tracks.chain(self.skipped.iter().map(|track| track.id));
+        let languages = ids.map(|id| self.languages.get(id as usize - 1).cloned().flatten());
+        let tracks = languages.map(|language| TrackInfo { language, ..TrackInfo::default() });
+        Ok(Metadata { tracks: tracks.collect(), ..Metadata::default() })
     }
 
     fn audible(&self, track: TrackId) -> Audible {

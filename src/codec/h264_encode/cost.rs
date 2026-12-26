@@ -9,7 +9,8 @@
 //! All of them run over rows of known width, so that the compiler can use
 //! vector instructions.
 
-use super::transform8::{transposed, Square};
+use super::planes::average;
+use crate::avx2::{self, Kernel};
 
 /// A block of samples inside a larger area: it starts at the first sample,
 /// and each row is `stride` after the one before.
@@ -29,6 +30,16 @@ impl<'a> Block<'a> {
     #[inline(always)]
     pub(super) fn row<const W: usize>(&self, y: usize) -> &'a [u8; W] {
         self.samples[y * self.stride..].first_chunk().expect("the block lies inside its plane")
+    }
+
+    /// Its rows, sixteen at least, each with all that follows up to the next.
+    /// Going through these takes fewer checks than [`Self::row`]. The area has
+    /// to go on for a whole stride after the last row.
+    #[inline(always)]
+    fn rows(&self) -> std::slice::ChunksExact<'a, u8> {
+        let rows = self.samples.chunks_exact(self.stride);
+        debug_assert!(rows.len() >= 16);
+        rows
     }
 
     /// The same area from column `x` and row `y` on.
@@ -53,24 +64,81 @@ pub(super) fn sad<const W: usize>(a: Block<'_>, b: Block<'_>, height: usize) -> 
     sum
 }
 
-/// Sum of squared differences.
-#[inline]
-pub(super) fn ssd<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u32 {
+/// SAD of a whole macroblock, or something above `most` once that is certain.
+///
+/// These two are never inlined: in the middle of a search the compiler moves
+/// parts of them around, and then cannot use the instruction that sums up
+/// sixteen differences.
+#[inline(never)]
+pub(super) fn sad_up_to(a: &[u8; 256], b: Block<'_>, most: u32) -> u32 {
+    let mut rest = b.rows();
     let mut sum = 0;
-    for (a, b) in a.as_chunks::<64>().0.iter().zip(b.as_chunks::<64>().0) {
-        // A square fits 16 bits without its sign.
-        let mut squares = [0u16; 64];
-        for i in 0..64 {
-            let d = i16::from(a[i]) - i16::from(b[i]);
-            squares[i] = d.wrapping_mul(d) as u16;
+    for half in a.as_chunks::<128>().0 {
+        for (a, b) in half.as_chunks().0.iter().zip(&mut rest) {
+            sum += sad_row(a, b.first_chunk().expect("a stride is longer"));
         }
-        sum += squares.iter().map(|&square| u32::from(square)).sum::<u32>();
+        if sum > most {
+            break;
+        }
     }
     sum
 }
 
-/// SAD of a whole macroblock, by its four 8x8 quarters in raster order.
+/// The same against the mean of two blocks.
+#[inline(never)]
+pub(super) fn sad_of_mean_up_to(a: &[u8; 256], b: Block<'_>, c: Block<'_>, most: u32) -> u32 {
+    let mut rest = b.rows().zip(c.rows());
+    let mut sum = 0;
+    for half in a.as_chunks::<128>().0 {
+        for (a, (b, c)) in half.as_chunks().0.iter().zip(&mut rest) {
+            let mut mean = [0; 16];
+            let wide = |row: &[u8]| *row.first_chunk().expect("a stride is longer");
+            average(&wide(b), &wide(c), &mut mean);
+            sum += sad_row(a, &mean);
+        }
+        if sum > most {
+            break;
+        }
+    }
+    sum
+}
+
+#[inline(always)]
+fn sad_row(a: &[u8; 16], b: &[u8; 16]) -> u32 {
+    let mut sum = 0;
+    for x in 0..16 {
+        sum += u32::from(a[x].abs_diff(b[x]));
+    }
+    sum
+}
+
+/// Sum of squared differences.
 #[inline]
+pub(super) fn ssd<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u32 {
+    avx2::run(Squares { a, b })
+}
+
+struct Squares<'a, const N: usize> {
+    a: &'a [u8; N],
+    b: &'a [u8; N],
+}
+
+impl<const N: usize> Kernel for Squares<'_, N> {
+    type Output = u32;
+
+    #[inline(always)]
+    fn run(self) -> u32 {
+        let mut sum = 0;
+        for i in 0..N {
+            let d = i16::from(self.a[i]) - i16::from(self.b[i]);
+            sum += i32::from(d) * i32::from(d);
+        }
+        sum as u32
+    }
+}
+
+/// SAD of a whole macroblock, by its four 8x8 quarters in raster order.
+#[inline(never)]
 pub(super) fn sad_quarters(a: Block<'_>, b: Block<'_>) -> [u32; 4] {
     let mut sums = [0; 4];
     for half in 0..2 {
@@ -94,6 +162,9 @@ pub(super) fn sad_quarters(a: Block<'_>, b: Block<'_>) -> [u32; 4] {
 /// at most 16.
 #[inline]
 pub(super) fn satd<const W: usize>(a: Block<'_>, b: Block<'_>, height: usize) -> u32 {
+    if W == 16 && height == 16 {
+        return satd_quarters(&Fours::new(a), b).iter().sum();
+    }
     let mut sum = 0;
     if W == 8 && height.is_multiple_of(8) {
         // Rows 0 to 3 next to rows 4 to 7 fill the same registers as a block
@@ -111,12 +182,6 @@ pub(super) fn satd<const W: usize>(a: Block<'_>, b: Block<'_>, height: usize) ->
         sum += remaining_steps(&d);
     }
     sum
-}
-
-/// SATD of a whole macroblock, by its four 8x8 quarters in raster order.
-#[inline]
-pub(super) fn satd_quarters(a: Block<'_>, b: Block<'_>) -> [u32; 4] {
-    [(0, 0), (8, 0), (0, 8), (8, 8)].map(|(x, y)| satd_square(a.at(x, y), b.at(x, y)))
 }
 
 /// SATD of 8x8 samples.
@@ -182,39 +247,146 @@ fn remaining_steps<const W: usize>(d: &[[i16; W]; 4]) -> u32 {
     sum as u32
 }
 
-/// What [`satd`] measures, but with one transform over 8x8 differences: closer
-/// to what the 8x8 transform makes of them.
-#[inline(never)]
-pub(super) fn hadamard(d: &Square) -> u32 {
-    /// Two of the three butterflies in one direction, and the third if `LAST`.
+/// The 4x4 blocks of a macroblock side by side: `rows[r]` holds row `r` of
+/// every block, and the blocks go from left to right and then down. A
+/// transform then does the same to all blocks at once, without moving samples
+/// between lanes.
+pub(super) struct Fours {
+    rows: [[[u8; 16]; 4]; 4],
+}
+
+impl Fours {
+    /// Copying is a function of its own, because the compiler takes these
+    /// rows to pieces when it sees what is done with them.
+    #[inline(never)]
+    pub(super) fn new(area: Block<'_>) -> Self {
+        let mut rows = [[[0; 16]; 4]; 4];
+        let samples = &area.samples[..15 * area.stride + 16];
+        for y in 0..16 {
+            rows[y % 4][y / 4] = *samples[y * area.stride..].first_chunk().expect("16 samples a row");
+        }
+        Self { rows }
+    }
+
     #[inline(always)]
-    fn pass<const LAST: bool>(d: &Square) -> Square {
-        let mut out = [[0; 8]; 8];
-        for i in 0..8 {
-            let (s0, s1) = (d[0][i] + d[4][i], d[1][i] + d[5][i]);
-            let (s2, s3) = (d[2][i] + d[6][i], d[3][i] + d[7][i]);
-            let (d0, d1) = (d[0][i] - d[4][i], d[1][i] - d[5][i]);
-            let (d2, d3) = (d[2][i] - d[6][i], d[3][i] - d[7][i]);
-            let (a0, a1, a2, a3) = (s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-            let (b0, b1, b2, b3) = (d0 + d2, d1 + d3, d0 - d2, d1 - d3);
-            let last = |a: i16, b: i16| if LAST { (a + b, a - b) } else { (a.abs(), b.abs()) };
-            (out[0][i], out[1][i]) = last(a0, a1);
-            (out[2][i], out[3][i]) = last(a2, a3);
-            (out[4][i], out[5][i]) = last(b0, b1);
-            (out[6][i], out[7][i]) = last(b2, b3);
-        }
-        out
+    fn blocks(&self) -> SideBySide<'_> {
+        self.rows.each_ref().map(|row| row.as_flattened().as_chunks().0.first_chunk().expect("16 blocks"))
     }
-    let t = pass::<false>(&transposed(&pass::<true>(d)));
-    // The last butterfly as in `satd`, with twice the larger one of each two.
-    // A transform of twice the size makes values twice as large.
-    let mut sums = [0i32; 8];
-    for i in 0..8 {
-        for r in 0..4 {
-            sums[i] += i32::from(t[2 * r][i].max(t[2 * r + 1][i]));
+}
+
+/// SATD of a whole macroblock, by its four 8x8 quarters in raster order.
+#[inline]
+pub(super) fn satd_quarters(a: &Fours, b: Block<'_>) -> [u32; 4] {
+    let sums = satd_of_blocks(a.blocks(), Fours::new(b).blocks());
+    [0, 2, 8, 10].map(|first| sums[first] + sums[first + 1] + sums[first + 4] + sums[first + 5])
+}
+
+/// SATD of sixteen pairs of 4x4 blocks.
+#[inline]
+pub(super) fn satd_of_blocks(a: SideBySide<'_>, b: SideBySide<'_>) -> [u32; 16] {
+    avx2::run(BlockSatds { a, b })
+}
+
+/// Rows 0 to 3 of sixteen blocks.
+type SideBySide<'a> = [&'a [[u8; 4]; 16]; 4];
+
+struct BlockSatds<'a> {
+    a: SideBySide<'a>,
+    b: SideBySide<'a>,
+}
+
+impl Kernel for BlockSatds<'_> {
+    type Output = [u32; 16];
+
+    #[inline(always)]
+    fn run(self) -> [u32; 16] {
+        let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (self.a, self.b);
+        let mut sums = [0; 16];
+        // One long loop over the blocks. The compiler unrolls short ones and
+        // then fails to put the blocks into one register.
+        for i in 0..16 {
+            let (p0, q0) = in_pairs(a0[i], b0[i]);
+            let (p1, q1) = in_pairs(a1[i], b1[i]);
+            let (p2, q2) = in_pairs(a2[i], b2[i]);
+            let (p3, q3) = in_pairs(a3[i], b3[i]);
+            sums[i] = larger_ones([p0, p1, p2, p3]) + larger_ones([q0, q1, q2, q3]);
         }
+        sums
     }
-    (sums.iter().sum::<i32>() as u32).div_ceil(2)
+}
+
+/// The differences of four samples, and the first butterfly between columns:
+/// sums of neighbours, and differences of neighbours. Each result is two
+/// numbers `low + (high << 16)`, both with a sign, for columns 0 and 1 and for
+/// columns 2 and 3. Sums and differences of such pairs are pairs again.
+#[inline(always)]
+fn in_pairs(a: [u8; 4], b: [u8; 4]) -> (i32, i32) {
+    let pair = |samples: [u8; 4], shift: u32| (u32::from_le_bytes(samples) >> shift & 0x00ff_00ff) as i32;
+    let even = pair(a, 0) - pair(b, 0);
+    let odd = pair(a, 8) - pair(b, 8);
+    (even + odd, even - odd)
+}
+
+/// The rest of the transform for such pairs, as in [`remaining_steps`].
+#[inline(always)]
+fn larger_ones([a, b, c, d]: [i32; 4]) -> u32 {
+    let larger = |pair: i32| {
+        let (low, high) = (pair << 16 >> 16, (pair + 0x8000) >> 16);
+        low.abs().max(high.abs()) as u32
+    };
+    let (s0, s1, s2, s3) = (a + b, a - b, c + d, c - d);
+    larger(s0 + s2) + larger(s0 - s2) + larger(s1 + s3) + larger(s1 - s3)
+}
+
+/// The rows of sixteen 8x8 blocks, each cut into a left and a right half:
+/// `[row][half][block]`.
+pub(super) type WideRows = [[[[u8; 4]; 16]; 2]; 8];
+
+/// What [`satd`] measures, but with one transform over the 8x8 differences
+/// between a block and each of sixteen others: closer to what the 8x8
+/// transform makes of them.
+pub(super) fn satd_of_wide(block: &[u8; 64], others: &WideRows) -> [u32; 16] {
+    avx2::run(WideSatds { block, others })
+}
+
+struct WideSatds<'a> {
+    block: &'a [u8; 64],
+    others: &'a WideRows,
+}
+
+impl Kernel for WideSatds<'_> {
+    type Output = [u32; 16];
+
+    #[inline(always)]
+    fn run(self) -> [u32; 16] {
+        let halves = self.block.as_chunks::<4>().0;
+        let mut sums = [0; 16];
+        for (i, sum) in sums.iter_mut().enumerate() {
+            let mut columns = [[0; 8]; 4];
+            for r in 0..8 {
+                let [left, right] = &self.others[r];
+                let (left0, left1) = in_pairs(halves[2 * r], left[i]);
+                let (right0, right1) = in_pairs(halves[2 * r + 1], right[i]);
+                columns[0][r] = left0 + right0;
+                columns[1][r] = left0 - right0;
+                columns[2][r] = left1 + right1;
+                columns[3][r] = left1 - right1;
+            }
+            let [a, b, c, d] = columns;
+            // A transform of twice the size makes values twice as large.
+            *sum = (down_eight(a) + down_eight(b) + down_eight(c) + down_eight(d)).div_ceil(2);
+        }
+        sums
+    }
+}
+
+/// The butterflies between the eight rows of a block, and the last one
+/// between its columns, for pairs as [`in_pairs`] makes them.
+#[inline(always)]
+fn down_eight(d: [i32; 8]) -> u32 {
+    let sums = [d[0] + d[4], d[1] + d[5], d[2] + d[6], d[3] + d[7]];
+    let differences = [d[0] - d[4], d[1] - d[5], d[2] - d[6], d[3] - d[7]];
+    larger_ones(sums) + larger_ones(differences)
 }
 
 #[cfg(test)]
@@ -253,28 +425,40 @@ mod tests {
     /// matrix is negative where the row and column numbers share an odd number
     /// of bits.
     #[test]
-    fn hadamard_matches_its_definition() {
+    fn wide_satd_matches_its_definition() {
         let mut random = Random(77);
         let sign = |a: usize, b: usize| 1 - 2 * ((a & b).count_ones() % 2) as i32;
         for spread in [1, 20, 511] {
             for _ in 0..50 {
-                let d: [[i16; 8]; 8] = std::array::from_fn(|_| {
-                    std::array::from_fn(|_| (random.below(spread) as i32 - spread as i32 / 2) as i16)
+                let block: [u8; 64] = std::array::from_fn(|_| random.below(256) as u8);
+                let others: WideRows = std::array::from_fn(|y| {
+                    std::array::from_fn(|half| {
+                        std::array::from_fn(|_| {
+                            std::array::from_fn(|x| {
+                                let away = random.below(spread) as i32 - spread as i32 / 2;
+                                (i32::from(block[y * 8 + half * 4 + x]) + away).clamp(0, 255) as u8
+                            })
+                        })
+                    })
                 });
-                let mut sum = 0;
-                for v in 0..8 {
-                    for h in 0..8 {
-                        let places = (0..64).map(|i| (i / 8, i % 8));
-                        let c: i32 = places
-                            .map(|(y, x)| i32::from(d[y][x]) * sign(v, y) * sign(h, x))
-                            .sum();
-                        sum += c.unsigned_abs();
+                let costs = satd_of_wide(&block, &others);
+                for (b, cost) in costs.into_iter().enumerate() {
+                    let d = |y: usize, x: usize| {
+                        i32::from(block[y * 8 + x]) - i32::from(others[y][x / 4][b][x % 4])
+                    };
+                    let mut sum = 0;
+                    for v in 0..8 {
+                        for h in 0..8 {
+                            let places = (0..64).map(|i| (i / 8, i % 8));
+                            let c: i32 = places.map(|(y, x)| d(y, x) * sign(v, y) * sign(h, x)).sum();
+                            sum += c.unsigned_abs();
+                        }
                     }
+                    assert_eq!(cost, sum.div_ceil(2).div_ceil(2));
                 }
-                assert_eq!(hadamard(&d), sum.div_ceil(2).div_ceil(2));
             }
         }
-        assert_eq!(hadamard(&[[255; 8]; 8]), 255 * 16);
+        assert_eq!(satd_of_wide(&[255; 64], &[[[[0; 4]; 16]; 2]; 8]), [255 * 16; 16]);
     }
 
     #[test]
@@ -334,7 +518,33 @@ mod tests {
         let (a, b) = (Block::new(&a[3..], 16), Block::new(&b[5..], 24));
         for (i, (x, y)) in [(0, 0), (8, 0), (0, 8), (8, 8)].into_iter().enumerate() {
             assert_eq!(sad_quarters(a, b)[i], sad::<8>(a.at(x, y), b.at(x, y), 8));
-            assert_eq!(satd_quarters(a, b)[i], satd::<8>(a.at(x, y), b.at(x, y), 8));
+            assert_eq!(satd_quarters(&Fours::new(a), b)[i], satd::<8>(a.at(x, y), b.at(x, y), 8));
+        }
+    }
+
+    /// What is above the limit only has to stay above it.
+    #[test]
+    fn sums_that_stop_early_are_exact_up_to_the_limit() {
+        let mut random = Random(8);
+        for round in 0..200 {
+            let spread = 1 + random.below(255);
+            let mut noise = || -> Vec<u8> { (0..24 * 16).map(|_| random.below(spread) as u8).collect() };
+            let (a, b, c) = (noise(), noise(), noise());
+            let a: &[u8; 256] = a.first_chunk().expect("more than enough");
+            let mean: Vec<u8> = b.iter().zip(&c).map(|(&b, &c)| b.midpoint(c) + ((b ^ c) & 1)).collect();
+            let block = |samples| Block::new(samples, 24);
+            let (one, both) = (sad::<16>(Block::new(a, 16), block(&b), 16), sad::<16>(Block::new(a, 16), block(&mean), 16));
+            for (exact, measure) in [
+                (one, &(|most| sad_up_to(a, block(&b), most)) as &dyn Fn(u32) -> u32),
+                (both, &|most| sad_of_mean_up_to(a, block(&b), block(&c), most)),
+            ] {
+                for most in [u32::MAX, exact, exact + round] {
+                    assert_eq!(measure(most), exact);
+                }
+                for most in (0..exact).step_by(97) {
+                    assert!(measure(most) > most);
+                }
+            }
         }
     }
 

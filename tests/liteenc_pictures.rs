@@ -130,7 +130,6 @@ fn what_makes_no_sense_with_pictures_is_refused() {
     folder.make("-i in.mp4 -an -frames:v 2 a%d.png");
     for (args, code, reason) in [
         ("-loop 1 -i a1.png -c:v h264 out.mp4", 2, "-frames:v"),
-        ("-i in.mp4 -an -q:v 3 -c:v h264 out.mp4", 2, "-q:v"),
         ("-start_number 2 -i in.mp4 out.mkv", 2, "-start_number"),
         ("-i in.mp4 -an a%d.png", 4, "a1.png"),
     ] {

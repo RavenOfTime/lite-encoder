@@ -5,6 +5,7 @@
 //! sees two rows above and two below itself as they were before CDEF.
 
 use super::frame::{Plane, RestorationUnit, RestorationUnits};
+use crate::avx2::{self, Kernel};
 
 /// `Sgr_Params` (7.17.3): radius and strength of both passes.
 pub const SGR_PARAMS: [[(u8, u32); 2]; 16] = [
@@ -57,33 +58,6 @@ const STRIPE: usize = 64;
 /// again as the others.
 const UNIT_COLUMNS: usize = 256 * 3 / 2;
 
-/// The rows of one plane next to each border between two stripes, as they
-/// were before CDEF: two above it and two below. A stripe sees them instead
-/// of the rows that CDEF changed.
-#[derive(Default)]
-pub struct Borders(pub Plane);
-
-impl Borders {
-    /// The first row below border `i`, which belongs to stripe `i + 1`.
-    fn row(i: usize, sub_y: usize) -> usize {
-        (64 * (i + 1) - 8) >> sub_y
-    }
-
-    /// Takes the rows from a plane, before CDEF. Past the bottom the last
-    /// row counts again.
-    pub fn save(&mut self, plane: &Plane, sub_y: usize) {
-        let height = plane.height;
-        let count = (0..).take_while(|&i| Self::row(i, sub_y) < height).count();
-        let own = &mut self.0;
-        (own.width, own.height, own.stride) = (plane.width, 4 * count, plane.stride);
-        own.data.resize(own.height * own.stride, 0);
-        for (i, to) in own.data.chunks_exact_mut(plane.stride).enumerate() {
-            let y = (Self::row(i / 4, sub_y) - 2 + i % 4).min(height - 1);
-            to.copy_from_slice(plane.row(y));
-        }
-    }
-}
-
 /// The buffers of the filters.
 #[derive(Default)]
 pub struct Buffers {
@@ -91,67 +65,114 @@ pub struct Buffers {
     /// `get_source_sample()` (7.17.6) gives for all of it.
     samples: Vec<u16>,
     stride: usize,
-    /// `intermediate` of the Wiener filter.
-    intermediate: Vec<i16>,
+    /// `StripeNum` and the rows of that stripe.
+    number: usize,
+    rows: (usize, usize),
     /// `A` and `B` of the self guided filter, and its outputs.
     a: Vec<u32>,
     b: Vec<u32>,
     filtered: [Vec<i32>; 2],
 }
 
-/// The loop restoration process (7.17) for one plane, in place. `borders`
-/// holds the rows from before CDEF.
+/// The rows of a stripe.
+#[derive(Debug, Clone, Copy)]
+pub struct Stripe<'a> {
+    /// `StripeNum`.
+    pub number: usize,
+    /// `StripeStartY` and one more than `StripeEndY`, no further than the
+    /// picture goes.
+    pub rows: (usize, usize),
+    /// The two rows above and below the stripe as they were before CDEF. A
+    /// stripe sees them instead of those that CDEF changed. They don't matter
+    /// where the picture ends.
+    pub above: [&'a [u16]; 2],
+    pub below: [&'a [u16]; 2],
+}
+
+impl Buffers {
+    /// The get source sample process (7.17.6) for all of a stripe.
+    pub fn load(&mut self, plane: &Plane, stripe: &Stripe) {
+        let width = plane.width;
+        let (start, end) = stripe.rows;
+        (self.number, self.rows) = (stripe.number, stripe.rows);
+        // Strips may reach past the last column.
+        self.stride = width + 2 * BORDER + STRIP;
+        self.samples.resize(self.stride * (STRIPE + 2 * BORDER), 0);
+        let lines = self.samples.chunks_exact_mut(self.stride);
+        for (i, line) in lines.take(end - start + 2 * BORDER).enumerate() {
+            // Row start + i - 3, first kept inside the picture.
+            let y = (start + i).saturating_sub(BORDER).min(plane.height - 1);
+            let row = if y < start {
+                // The third row above is the second one again.
+                stripe.above[(y + 2).saturating_sub(start)]
+            } else if y >= end {
+                stripe.below[(y - end).min(1)]
+            } else {
+                plane.row(y)
+            };
+            line[BORDER..][..width].copy_from_slice(&row[..width]);
+            line[..BORDER].fill(row[0]);
+            line[BORDER + width..].fill(row[width - 1]);
+        }
+    }
+}
+
+/// The loop restoration process (7.17) for the stripe that `buffers` holds. The
+/// results go into the same rows of `plane`.
 pub fn restore(
     plane: &mut Plane,
-    borders: &Borders,
     units: &RestorationUnits,
     unit_size: usize,
     sub_y: usize,
     bit_depth: u8,
     buffers: &mut Buffers,
 ) {
-    let (width, height) = (plane.width, plane.height);
-    buffers.stride = width + 2 * BORDER;
-    buffers.samples.resize(buffers.stride * (STRIPE + 2 * BORDER), 0);
+    let width = plane.width;
     let unit_width = width.min(UNIT_COLUMNS);
-    buffers.intermediate.resize(unit_width * (STRIPE + 2 * BORDER), 0);
     for sums in [&mut buffers.a, &mut buffers.b] {
         sums.resize((unit_width + 2) * (STRIPE + 2), 0);
     }
     for filtered in &mut buffers.filtered {
         filtered.resize(unit_width * STRIPE, 0);
     }
-    for stripe in 0.. {
-        // StripeStartY and StripeEndY, the second one counted past the end.
-        let end = Borders::row(stripe, sub_y);
-        let start = if stripe == 0 { 0 } else { Borders::row(stripe - 1, sub_y) };
-        if start >= height {
-            return;
-        }
-        let rows = (start, end.min(height));
-        let unit_row = ((64 * stripe) >> sub_y) / unit_size;
-        let row = &units.units[unit_row.min(units.rows - 1) * units.cols..][..units.cols];
-        if row.iter().all(|unit| *unit == RestorationUnit::None) {
-            continue;
-        }
-        load_stripe(plane, borders, stripe, rows, end, buffers);
-        for (i, unit) in row.iter().enumerate() {
-            let from = i * unit_size;
-            let to = if i + 1 == units.cols { width } else { from + unit_size };
-            let area = Area { x: from, w: to - from, h: rows.1 - rows.0 };
-            let stride = plane.stride;
-            let target = &mut plane.data[rows.0 * stride + from..];
-            match unit {
-                RestorationUnit::None => {}
-                RestorationUnit::Wiener(taps) => {
-                    wiener(buffers, area, taps, bit_depth, target, stride);
-                }
-                RestorationUnit::SelfGuided { set, xqd } => {
-                    self_guided(buffers, area, (*set, *xqd), bit_depth, target, stride);
-                }
+    let (start, end) = buffers.rows;
+    for (i, unit) in units_of(units, unit_size, buffers.number, sub_y).iter().enumerate() {
+        let from = i * unit_size;
+        let to = if i + 1 == units.cols { width } else { from + unit_size };
+        let area = Area { x: from, w: to - from, h: end - start };
+        let (at, stride) = (plane.at(from, start), plane.stride);
+        let target = &mut plane.data[at..];
+        match unit {
+            RestorationUnit::None => {}
+            RestorationUnit::Wiener(taps) => {
+                wiener(buffers, area, taps, bit_depth, target, stride);
+            }
+            RestorationUnit::SelfGuided { set, xqd } => {
+                self_guided(buffers, area, (*set, *xqd), bit_depth, target, stride);
             }
         }
     }
+}
+
+/// The units that stripe `number` lies in.
+fn units_of(
+    units: &RestorationUnits,
+    unit_size: usize,
+    number: usize,
+    sub_y: usize,
+) -> &[RestorationUnit] {
+    let row = ((64 * number) >> sub_y) / unit_size;
+    &units.units[row.min(units.rows - 1) * units.cols..][..units.cols]
+}
+
+/// Whether any of the units that stripe `number` lies in is filtered.
+pub fn has_units(
+    units: &RestorationUnits,
+    unit_size: usize,
+    number: usize,
+    sub_y: usize,
+) -> bool {
+    units_of(units, unit_size, number, sub_y).iter().any(|unit| *unit != RestorationUnit::None)
 }
 
 /// The part of a stripe that belongs to one unit.
@@ -162,45 +183,20 @@ struct Area {
     h: usize,
 }
 
-/// The get source sample process (7.17.6) for all of stripe `stripe`, the
-/// rows `start` to `end`. `stripe_end` is where the stripe would end in a
-/// higher picture.
-fn load_stripe(
-    plane: &Plane,
-    borders: &Borders,
-    stripe: usize,
-    (start, end): (usize, usize),
-    stripe_end: usize,
-    buffers: &mut Buffers,
-) {
-    let (width, height) = (plane.width, plane.height);
-    let lines = buffers.samples.chunks_exact_mut(buffers.stride);
-    for (i, line) in lines.take(end - start + 2 * BORDER).enumerate() {
-        // Row start + i - 3, first kept inside the picture.
-        let y = (start + i).saturating_sub(BORDER).min(height - 1);
-        let row = if y < start {
-            // The third row above is the second one again.
-            borders.0.row(4 * (stripe - 1) + (y + 2).saturating_sub(start))
-        } else if y >= stripe_end {
-            borders.0.row(4 * stripe + 2 + (y - stripe_end).min(1))
-        } else {
-            plane.row(y)
-        };
-        line[BORDER..][..width].copy_from_slice(&row[..width]);
-        line[..BORDER].fill(row[0]);
-        line[BORDER + width..].fill(row[width - 1]);
-    }
-}
-
 /// The Wiener coefficient process (7.17.5).
 fn wiener_filter(coded: &[i8; 3]) -> [i32; 7] {
     let c = coded.map(i32::from);
     [c[0], c[1], c[2], 128 - 2 * (c[0] + c[1] + c[2]), c[2], c[1], c[0]]
 }
 
-/// The Wiener filter process (7.17.4): rows first, then columns.
+/// How many columns the Wiener filter works on at a time.
+const STRIP: usize = 16;
+type Row = [i16; STRIP];
+
+/// The Wiener filter process (7.17.4): rows first, then columns, on strips of
+/// [`STRIP`] columns.
 fn wiener(
-    buffers: &mut Buffers,
+    buffers: &Buffers,
     area: Area,
     taps: &[[i8; 3]; 2],
     bit_depth: u8,
@@ -208,39 +204,130 @@ fn wiener(
     stride: usize,
 ) {
     let (vertical, horizontal) = (wiener_filter(&taps[0]), wiener_filter(&taps[1]));
-    let Area { x, w, h } = area;
     // InterRound0 and InterRound1 (7.11.3.2).
     let (round0, round1) = if bit_depth == 12 { (5, 9) } else { (3, 11) };
     let bits = u32::from(bit_depth);
-    let offset = 1 << (bits + 7 - round0 - 1);
-    let limit = (1 << (bits + 1 + 7 - round0)) - 1;
-    let intermediate = &mut buffers.intermediate[..w * (h + 2 * BORDER)];
-    let lines = buffers.samples.chunks_exact(buffers.stride);
-    for (line, to) in lines.zip(intermediate.chunks_exact_mut(w)) {
+    // The rows are kept `offset` lower than in the specification. Then they
+    // have 15 bits with the sign, and two of them can be added in 16. The
+    // columns put it back.
+    let offset = 1i32 << (bits + 7 - round0 - 1);
+    let range = (-2 * offset, 2 * offset - 1);
+    avx2::run(Wiener {
         // The filter starts 3 samples to the left, which is where the line
         // starts for x = 0.
-        for (to, s) in to.iter_mut().zip(line[x..][..w + 6].windows(7)) {
-            let sum = symmetric(&horizontal, |i| i32::from(s[i]));
-            *to = ((sum + (1 << (round0 - 1))) >> round0).clamp(-offset, limit - offset) as i16;
-        }
-    }
-    let max = (1 << bits) - 1;
-    for (y, row) in out.chunks_mut(stride).take(h).enumerate() {
-        let lines: [&[i16]; 7] = std::array::from_fn(|i| &intermediate[(y + i) * w..][..w]);
-        for (j, sample) in row[..w].iter_mut().enumerate() {
-            let sum = symmetric(&vertical, |i| i32::from(lines[i][j]));
-            *sample = ((sum + (1 << (round1 - 1))) >> round1).clamp(0, max) as u16;
+        samples: &buffers.samples[area.x..],
+        samples_stride: buffers.stride,
+        out,
+        stride,
+        size: (area.w, area.h),
+        rows: Taps::new(horizontal, -offset << round0, round0, range),
+        columns: Taps::new(vertical, offset << 7, round1, (0, (1 << bits) - 1)),
+    });
+}
+
+struct Wiener<'a> {
+    samples: &'a [u16],
+    samples_stride: usize,
+    out: &'a mut [u16],
+    stride: usize,
+    size: (usize, usize),
+    rows: Taps,
+    columns: Taps,
+}
+
+impl Kernel for Wiener<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let (w, h) = self.size;
+        let mut intermediate = [[0; STRIP]; STRIPE + 2 * BORDER];
+        let intermediate = &mut intermediate[..h + 2 * BORDER];
+        for x in (0..w).step_by(STRIP) {
+            let lines = self.samples[x..].chunks(self.samples_stride);
+            for (line, row) in lines.zip(&mut *intermediate) {
+                // Samples have up to 12 bits.
+                let line: &[u16; STRIP + 2 * BORDER] = line.first_chunk().unwrap();
+                let line = line.map(|sample| sample as i16);
+                let at = |i: usize| -> &Row { line[i..].first_chunk().unwrap() };
+                *row = self.rows.apply([at(0), at(1), at(2), at(3), at(4), at(5), at(6)]);
+            }
+            let count = STRIP.min(w - x);
+            let lines = self.out[x..].chunks_mut(self.stride);
+            for (rows, line) in intermediate.windows(7).zip(lines) {
+                let [a, b, c, d, e, f, g]: &[Row; 7] = rows.first_chunk().unwrap();
+                let row = self.columns.apply([a, b, c, d, e, f, g]).map(|value| value as u16);
+                if count == STRIP {
+                    line[..STRIP].copy_from_slice(&row);
+                } else {
+                    line[..count].copy_from_slice(&row[..count]);
+                }
+            }
         }
     }
 }
 
-/// A filter whose second half mirrors the first.
+/// A filter of seven taps that is the same from both ends, with what is added
+/// to its sum, the shift that follows and the range of its results.
+struct Taps {
+    factors: [i16; 4],
+    add: i32,
+    shift: u32,
+    range: (i16, i16),
+}
+
+impl Taps {
+    fn new(taps: [i32; 7], add: i32, shift: u32, (least, most): (i32, i32)) -> Self {
+        let factors = std::array::from_fn(|i| taps[i] as i16);
+        let add = add + (1 << shift >> 1);
+        Taps { factors, add, shift, range: (least as i16, most as i16) }
+    }
+
+    /// Filters one row of a strip. The outer lines have the same factors in
+    /// pairs, so they are added first: they have 15 bits with the sign.
+    #[inline(always)]
+    fn apply(&self, [a, b, c, d, e, f, g]: [&Row; 7]) -> Row {
+        let (outer, second) = (sum(a, g), sum(b, f));
+        let third = sum(c, e);
+        let mut sums = [self.add; STRIP];
+        add_products([&outer, &second], [self.factors[0], self.factors[1]], &mut sums);
+        add_products([&third, d], [self.factors[2], self.factors[3]], &mut sums);
+        let mut row = [0; STRIP];
+        for (value, sum) in row.iter_mut().zip(sums) {
+            // The first limits are those of the type, which there is an
+            // instruction for.
+            let sum = (sum >> (self.shift & 31)).clamp(-0x8000, 0x7fff) as i16;
+            *value = sum.max(self.range.0).min(self.range.1);
+        }
+        row
+    }
+}
+
 #[inline(always)]
-fn symmetric(filter: &[i32; 7], sample: impl Fn(usize) -> i32) -> i32 {
-    filter[0] * (sample(0) + sample(6))
-        + filter[1] * (sample(1) + sample(5))
-        + filter[2] * (sample(2) + sample(4))
-        + filter[3] * sample(3)
+fn sum(a: &Row, b: &Row) -> Row {
+    let mut sums = [0; STRIP];
+    for i in 0..STRIP {
+        sums[i] = a[i].wrapping_add(b[i]);
+    }
+    sums
+}
+
+/// Adds two rows, each times its factor. With the values in turns this is one
+/// instruction for four sums.
+#[inline(always)]
+fn add_products([a, b]: [&Row; 2], factors: [i16; 2], sums: &mut [i32; STRIP]) {
+    let mut turns = [0; 2 * STRIP];
+    for i in 0..STRIP {
+        turns[2 * i] = a[i];
+        turns[2 * i + 1] = b[i];
+    }
+    let mut products = [0; 2 * STRIP];
+    for i in 0..2 * STRIP {
+        products[i] = i32::from(turns[i]) * i32::from(factors[i % 2]);
+    }
+    for i in 0..STRIP {
+        sums[i] += products[2 * i] + products[2 * i + 1];
+    }
 }
 
 /// The self guided filter process (7.17.2).
@@ -389,13 +476,31 @@ mod tests {
         plane
     }
 
-    /// Restores a plane with one unit.
-    fn restored(deblocked: &Plane, cdef: &Plane, unit: RestorationUnit, sub_y: usize) -> Plane {
+    /// Restores a plane with one unit, stripe by stripe.
+    fn restored(
+        deblocked: &Plane,
+        cdef: &Plane,
+        unit: RestorationUnit,
+        sub_y: usize,
+        bit_depth: u8,
+    ) -> Plane {
         let units = RestorationUnits { cols: 1, rows: 1, units: vec![unit] };
         let mut out = cdef.clone();
-        let mut borders = Borders::default();
-        borders.save(deblocked, sub_y);
-        restore(&mut out, &borders, &units, 64, sub_y, 10, &mut Buffers::default());
+        let mut buffers = Buffers::default();
+        let row = |y: usize| deblocked.row(y.min(deblocked.height - 1));
+        let mut start = 0;
+        for number in 0.. {
+            let end = ((64 * (number + 1) - 8) >> sub_y).min(cdef.height);
+            if start == end {
+                break;
+            }
+            let above = [2, 1].map(|n| row(start.saturating_sub(n)));
+            let stripe =
+                Stripe { number, rows: (start, end), above, below: [row(end), row(end + 1)] };
+            buffers.load(&out, &stripe);
+            restore(&mut out, &units, 64, sub_y, bit_depth, &mut buffers);
+            start = end;
+        }
         out
     }
 
@@ -405,7 +510,7 @@ mod tests {
         let unit = RestorationUnit::Wiener([[0, 0, 0], [0, 0, 1]]);
         let sample = |side: u16| {
             let input = plane(9, 4, |x, _| if x == 4 { 100 } else { side });
-            restored(&input, &input, unit, 0).row(1)[4]
+            restored(&input, &input, unit, 0, 10).row(1)[4]
         };
         // 12860 / 8 is rounded to 1608, and 1608 / 16 = 100.5 to 101.
         assert_eq!(sample(130), 101);
@@ -414,7 +519,48 @@ mod tests {
         // The largest samples of 10 bits stay in range.
         let input = plane(9, 4, |x, _| if x == 4 { 1023 } else { 0 });
         let unit = RestorationUnit::Wiener([[-5, -23, -17], [-5, -23, -17]]);
-        assert_eq!(restored(&input, &input, unit, 0).row(1)[4], 1023);
+        assert_eq!(restored(&input, &input, unit, 0, 10).row(1)[4], 1023);
+    }
+
+    /// The process as the specification writes it, against extreme samples and
+    /// taps, where the sums need the most bits.
+    #[test]
+    fn the_wiener_filter_is_exact_at_its_limits() {
+        let taps = [[-5, -23, -17], [10, 8, 46], [10, -23, 46], [-5, 8, -17], [3, -7, 15]];
+        let mut seed = 1u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 16
+        };
+        for depth in [8u8, 10, 12] {
+            let max = (1u16 << depth) - 1;
+            let mut samples = plane(37, 23, |_, _| 0);
+            for sample in &mut samples.data {
+                *sample = if random() & 1 == 0 { 0 } else { max };
+            }
+            let at = |x: isize, y: isize| -> i32 {
+                let row = samples.row(y.clamp(0, 22) as usize);
+                i32::from(row[x.clamp(0, 36) as usize])
+            };
+            let (round0, round1) = if depth == 12 { (5, 9) } else { (3, 11) };
+            let offset = 1 << (depth + 7 - round0 - 1);
+            let limit = (1 << (depth + 8 - round0)) - 1;
+            for pair in taps.iter().flat_map(|&v| taps.map(|h| [v, h])) {
+                let [vertical, horizontal] = pair.map(|taps| wiener_filter(&taps));
+                let row = |x: isize, y: isize| -> i32 {
+                    let sum: i32 = (0..7).map(|t| horizontal[t as usize] * at(x + t - 3, y)).sum();
+                    ((sum + (1 << round0 >> 1)) >> round0).clamp(-offset, limit - offset)
+                };
+                let unit = RestorationUnit::Wiener(pair);
+                let out = restored(&samples, &samples, unit, 0, depth);
+                for (y, x) in (0..23).flat_map(|y| (0..37).map(move |x| (y, x))) {
+                    let sum: i32 = (0..7).map(|t| vertical[t as usize] * row(x, y + t - 3)).sum();
+                    let sample = (sum + (1 << round1 >> 1)) >> round1;
+                    let sample = sample.clamp(0, i32::from(max)) as u16;
+                    assert_eq!(out.row(y as usize)[x as usize], sample, "{depth} {pair:?} {x} {y}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -431,7 +577,7 @@ mod tests {
             });
             let near = |taps: [i8; 3]| {
                 let unit = RestorationUnit::Wiener([taps, [0; 3]]);
-                let out = restored(&deblocked, &cdef, unit, sub_y);
+                let out = restored(&deblocked, &cdef, unit, sub_y, 10);
                 [border - 4, border - 1, border, border + 3].map(|y| out.row(y)[3])
             };
             // The third row beyond a stripe is the second one again:
@@ -448,8 +594,8 @@ mod tests {
         let noise = plane(20, 20, |x, y| 500 + ((x * 7 + y * 13) % 5) as u16);
         for set in 0..16 {
             let unit = RestorationUnit::SelfGuided { set, xqd: [40, 40] };
-            assert_eq!(restored(&flat, &flat, unit, 0), flat, "set {set}");
-            let out = restored(&noise, &noise, unit, 0);
+            assert_eq!(restored(&flat, &flat, unit, 0, 10), flat, "set {set}");
+            let out = restored(&noise, &noise, unit, 0, 10);
             let spread = |plane: &Plane| -> u32 {
                 plane.data.iter().map(|&s| u32::from(s.abs_diff(502))).sum()
             };

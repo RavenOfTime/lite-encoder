@@ -6,7 +6,7 @@
 //! tells for each half and quarter which way suits it, and whether the vectors
 //! that need no bits at all do.
 
-use super::cost::{sad_quarters, satd, satd_quarters, Block};
+use super::cost::{sad_quarters, satd, satd_quarters, Block, Fours};
 use super::macroblock::{b_halves, ChoicePrices, Kind, Motion, Moves, Shape, Side, Split, B_QUARTERS};
 use super::motion::{Found, Part, Survey, COST_SHIFT};
 use super::plan::{Plan, Planner, Samples, LEAST_TO_SPLIT, QUARTERS};
@@ -104,9 +104,13 @@ impl Between<'_> {
         let choices = self.choices();
         let tools = self.sides[0].tools;
         let source = Block::new(self.sides[0].search.source, 16);
-        let measure = if tools.shapes == 0 { sad_quarters } else { satd_quarters };
+        let fours = (tools.shapes != 0).then(|| Fours::new(source));
+        let measure = |prediction: &[u8]| match &fours {
+            Some(fours) => satd_quarters(fours, Block::new(prediction, 16)),
+            None => sad_quarters(source, Block::new(prediction, 16)),
+        };
         plans.clear();
-        let quarters = direct.map(|direct| measure(source, Block::new(&direct.prediction.luma, 16)));
+        let quarters = direct.map(|direct| measure(&direct.prediction.luma));
         if let (Some(direct), Some(quarters)) = (direct, quarters) {
             let mut plan = Plan::new(Kind::Direct, self.bits(choices.b_types[0]));
             plan.cost += quarters.iter().sum::<u32>() << COST_SHIFT;
@@ -118,7 +122,7 @@ impl Between<'_> {
         let surveys = [survey(0), survey(1)];
         let whole = [0, 1].map(|list| (surveys[list].0.whole, surveys[list].1));
         let mean = self.mean::<16>(Part { x: 0, y: 0, height: 16 }, whole.map(|(found, _)| found));
-        let mean = measure(source, Block::new(mean.as_flattened(), 16));
+        let mean = measure(mean.as_flattened());
         let telling = [0, 1].map(|list| self.sides[list].telling(whole[list].0, whole[list].1));
         let telling = telling[0] + telling[1];
 

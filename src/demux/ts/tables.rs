@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 
 use crate::codec::opus::OpusHead;
 use crate::demux::SkippedKind;
+use crate::media::tags::language;
 use crate::media::Codec;
 use crate::mux::ts::crc::crc32;
 use crate::mux::ts::opus;
+use crate::mux::ts::tables::LANGUAGE;
 
 use super::packets::{Counter, Follows, TsPacket};
 
@@ -26,13 +28,12 @@ struct Sections {
 
 impl Sections {
     /// Take a packet, and hand each table that is complete now to `each`.
-    fn push(&mut self, data: &[u8], packet: &TsPacket, mut each: impl FnMut(&[u8])) {
-        match self.counter.follow(data, packet) {
+    fn push(&mut self, packet: &TsPacket, payload: &[u8], mut each: impl FnMut(&[u8])) {
+        match self.counter.follow(packet, payload) {
             Follows::Directly => {}
             Follows::Again => return,
             Follows::After(_) => self.is_open = false,
         }
-        let payload = &data[packet.payload.clone()];
         if !packet.starts_unit {
             if self.is_open {
                 self.data.extend_from_slice(payload);
@@ -161,6 +162,7 @@ pub(super) struct Listed {
     /// The PID holds something else from here on.
     pub(super) until: usize,
     pub(super) has_data: bool,
+    pub(super) language: Option<String>,
 }
 
 /// The program that is read.
@@ -171,8 +173,7 @@ pub(super) struct Program {
 }
 
 impl Directory {
-    pub(super) fn push(&mut self, data: &[u8], at: usize, packet: &TsPacket) {
-        let payload = &data[packet.payload.clone()];
+    pub(super) fn push(&mut self, at: usize, packet: &TsPacket, payload: &[u8]) {
         if payload.is_empty() {
             return;
         }
@@ -189,7 +190,7 @@ impl Directory {
         }
         if packet.pid == PAT_PID {
             let programs = &mut self.programs;
-            self.pat.push(data, packet, |section| {
+            self.pat.push(packet, payload, |section| {
                 let Some((_, body)) = body(section, PAT_TABLE) else {
                     return;
                 };
@@ -213,7 +214,7 @@ impl Directory {
             return;
         };
         let versions = &mut self.versions;
-        sections.push(data, packet, |section| {
+        sections.push(packet, payload, |section| {
             let Some((program, body)) = body(section, PMT_TABLE) else {
                 return;
             };
@@ -266,16 +267,24 @@ impl Directory {
             if !clock_pids.contains(&pmt.pcr_pid) {
                 clock_pids.push(pmt.pcr_pid);
             }
-            for entry in &pmt.entries {
+            for (place, entry) in pmt.entries.iter().enumerate() {
+                // Some old recordings list a stream twice, first as MPEG audio
+                // and then as what it is.
+                if pmt.entries[place + 1..].iter().any(|later| later.pid == entry.pid) {
+                    continue;
+                }
                 let traffic = self.traffic.get(&entry.pid).copied().unwrap_or_default();
                 let mut format = Format::of(entry.stream_type, &entry.descriptors, &pmt.descriptors);
                 if traffic.clear == 0 && traffic.scrambled > 0 {
                     format = format.scrambled();
                 }
+                let language = language_of(&entry.descriptors);
                 match streams.iter_mut().find(|stream| stream.pid == entry.pid) {
                     Some(stream) if stream.until == usize::MAX => {
                         if !stream.format.is_like(&format) {
                             stream.until = *at;
+                        } else if stream.language.is_none() {
+                            stream.language = language;
                         }
                     }
                     Some(_) => {}
@@ -284,6 +293,7 @@ impl Directory {
                         format,
                         until: usize::MAX,
                         has_data: traffic.clear > 0,
+                        language,
                     }),
                 }
             }
@@ -304,6 +314,8 @@ pub(super) enum Format {
     Adts,
     /// MP3 or MP2: only the frames tell.
     MpegAudio,
+    /// AC-3 or E-AC-3: the frames tell.
+    Ac3,
     Opus(Box<OpusHead>),
     /// Nothing this crate reads, by its name.
     Other(SkippedKind, String),
@@ -323,7 +335,9 @@ impl Format {
     pub(super) fn kind(&self) -> SkippedKind {
         match self {
             Format::H264 | Format::H265 => SkippedKind::Video,
-            Format::Adts | Format::MpegAudio | Format::Opus(_) => SkippedKind::Audio,
+            Format::Adts | Format::MpegAudio | Format::Ac3 | Format::Opus(_) => {
+                SkippedKind::Audio
+            }
             Format::Other(kind, _) => *kind,
             Format::Unnamed(_) => SkippedKind::Other,
         }
@@ -335,6 +349,7 @@ impl Format {
             Format::H265 => Codec::H265.name().into(),
             Format::Adts => Codec::Aac.name().into(),
             Format::MpegAudio => "mpeg audio".into(),
+            Format::Ac3 => Codec::Ac3.name().into(),
             Format::Opus(_) => Codec::Opus.name().into(),
             Format::Other(_, name) | Format::Unnamed(name) => name.clone(),
         }
@@ -389,8 +404,7 @@ impl Format {
                 0x45 | 0x46 => Some(other(Other, "vbi data")),
                 0x56 => Some(other(Other, "teletext")),
                 0x59 => Some(other(Other, "dvb subtitles")),
-                0x6a => Some(other(Audio, "ac-3")),
-                0x7a => Some(other(Audio, "e-ac-3")),
+                0x6a | 0x7a => Some(Format::Ac3),
                 0x7b => Some(other(Audio, "dts")),
                 0x7c => Some(other(Audio, "aac")),
                 0xb0 => Some(other(Video, "dolby vision enhancement layer")),
@@ -407,8 +421,7 @@ impl Format {
                 };
             }
             b"HEVC" => return Format::H265,
-            b"AC-3" => return other(Audio, "ac-3"),
-            b"EAC3" => return other(Audio, "e-ac-3"),
+            b"AC-3" | b"EAC3" => return Format::Ac3,
             b"AC-4" => return other(Audio, "ac-4"),
             b"DTS1" | b"DTS2" | b"DTS3" => return other(Audio, "dts"),
             b"BSSD" => return other(Audio, "smpte 302m"),
@@ -426,10 +439,11 @@ impl Format {
                 .any(|(tag, content)| tag == opus::REGISTRATION && content.starts_with(b"HDMV"));
         match stream_type {
             0x80 if is_blu_ray => other(Audio, "lpcm"),
-            0x81 => other(Audio, "ac-3"),
+            // E-AC-3 is 0x84 on Blu-ray and 0x87 in ATSC, AC-3 the same in both.
+            0x81 | 0x84 | 0x87 => Format::Ac3,
+            0xa1 if is_blu_ray => Format::Ac3,
             0x82 | 0x85 | 0x86 if is_blu_ray => other(Audio, "dts"),
             0x83 if is_blu_ray => other(Audio, "truehd"),
-            0x84 | 0x87 => other(Audio, "e-ac-3"),
             0x86 => other(Other, "scte-35"),
             0x90 if is_blu_ray => other(Other, "pgs subtitles"),
             0x91 if is_blu_ray => other(Other, "igs menus"),
@@ -445,6 +459,16 @@ impl Format {
             }
         }
     }
+}
+
+/// What the descriptor for it (ISO/IEC 13818-1, 2.6.18) says. Sound with two
+/// languages has two.
+fn language_of(descriptors: &[u8]) -> Option<String> {
+    let mut found = split_descriptors(descriptors).filter(|(tag, _)| *tag == LANGUAGE);
+    found.find_map(|(_, content)| {
+        let (entries, _) = content.as_chunks::<4>();
+        entries.iter().find_map(|entry| language::read(std::str::from_utf8(&entry[..3]).ok()?))
+    })
 }
 
 /// Descriptors by their tags. One that is cut short ends with what there is.
@@ -473,9 +497,10 @@ mod tests {
 
     fn read(data: &[u8]) -> Directory {
         let mut directory = Directory::default();
-        let mut cursor = super::super::packets::Cursor::new(0..data.len());
-        while let Some((at, packet)) = cursor.next(data) {
-            directory.push(data, at, &packet);
+        let source = bytes::Bytes::copy_from_slice(data).into();
+        let mut cursor = super::super::packets::Cursor::new(&source, 0..data.len());
+        while let Some((at, packet)) = cursor.next().unwrap() {
+            directory.push(at, &packet, cursor.payload(at, &packet));
         }
         directory
     }
@@ -512,6 +537,8 @@ mod tests {
         assert_eq!(found.len(), 40);
         assert_eq!(found[0], (0x100, Format::H264));
         assert_eq!(found[39], (0x127, Format::Adts));
+        let streams = read(&out).program().unwrap().streams;
+        assert!(streams.iter().all(|stream| stream.language.as_deref() == Some("eng")));
         assert_eq!(read(&out).program().unwrap().clock_pids, [0x100]);
 
         // Without the PAT there is still the PMT.
@@ -527,6 +554,22 @@ mod tests {
         let twice: Vec<u8> =
             out.chunks(PACKET).flat_map(|packet| [packet, packet].concat()).collect();
         assert_eq!(formats(&twice), found);
+    }
+
+    #[test]
+    fn the_first_language_that_can_be_one_counts() {
+        for (descriptors, language) in [
+            (&b"\x0a\x08ger\0fre\x03"[..], Some("ger")),
+            (b"\x05\x04Opus\x0a\x04GER\0", Some("ger")),
+            (b"\x0a\x08g\xff\x01\0fre\0", Some("fre")),
+            (b"\x0a\x04und\0", None),
+            (b"\x0a\x00", None),
+            (b"\x0a\x03ger", None),
+            // Cut off, but all there is of it is right.
+            (b"\x0a\x08ger\0", Some("ger")),
+        ] {
+            assert_eq!(language_of(descriptors).as_deref(), language, "{descriptors:?}");
+        }
     }
 
     #[test]
@@ -554,6 +597,19 @@ mod tests {
         out.extend(first);
         out.extend(second);
         assert_eq!(formats(&out).len(), 2);
+    }
+
+    #[test]
+    fn of_two_entries_for_a_stream_the_last_counts() {
+        let (mpeg, ac3) = (entry(0x04, 0x101), entry(0x81, 0x101));
+        let mut out = Vec::new();
+        PacketStream::new(PAT_PID).write_table(&write::pat().unwrap(), &mut out);
+        let pmt = write::pmt(0x101, &[mpeg, ac3]).unwrap();
+        PacketStream::new(write::PMT_PID).write_table(&pmt, &mut out);
+        traffic(&[0x101], &mut out);
+        let streams = read(&out).program().unwrap().streams;
+        let found: Vec<_> = streams.iter().map(|s| (s.pid, &s.format, s.until)).collect();
+        assert_eq!(found, [(0x101, &Format::Ac3, usize::MAX)]);
     }
 
     #[test]
@@ -606,9 +662,15 @@ mod tests {
     fn formats_have_names() {
         let name = |stream_type, descriptors: &[u8]| Format::of(stream_type, descriptors, &[]).name();
         assert_eq!(name(0x02, &[]), "mpeg2video");
-        assert_eq!(name(0x06, &[0x52, 1, 0, 0x6a, 1, 0]), "ac-3");
-        assert_eq!(name(0x06, &[5, 4, b'A', b'C', b'-', b'3']), "ac-3");
-        assert_eq!(name(0x81, &[]), "ac-3");
+        for (stream_type, descriptors) in [
+            (0x06, &[0x52, 1, 0, 0x6a, 1, 0][..]),
+            (0x06, &[0x7a, 1, 0]),
+            (0x06, &[5, 4, b'A', b'C', b'-', b'3']),
+            (0x81, &[]),
+            (0x87, &[]),
+        ] {
+            assert_eq!(Format::of(stream_type, descriptors, &[]), Format::Ac3);
+        }
         assert_eq!(name(0x86, &[5, 4, b'C', b'U', b'E', b'I']), "scte-35");
         assert_eq!(name(0x99, &[]), "stream type 0x99");
         assert_eq!(name(0x99, &[5, 4, b'w', b'h', b'a', b't']), "stream type 0x99 (what)");

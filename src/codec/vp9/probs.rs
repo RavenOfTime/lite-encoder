@@ -144,6 +144,37 @@ impl Counts {
     }
 }
 
+impl Counts {
+    /// Adds the counts of another part of the picture.
+    pub fn add(&mut self, other: &Counts) {
+        fn add<'a>(to: impl Iterator<Item = &'a mut u32>, from: impl Iterator<Item = &'a u32>) {
+            for (to, from) in to.zip(from) {
+                *to += from;
+            }
+        }
+        macro_rules! add_all {
+            ($to:expr, $from:expr; $($field:ident $($flat:ident)*),*) => {
+                $(add(
+                    $to.$field.iter_mut()$(.$flat())*,
+                    $from.$field.iter()$(.$flat())*,
+                );)*
+            };
+        }
+        add_all!(self, other;
+            token flatten flatten flatten flatten flatten,
+            more_coefs flatten flatten flatten flatten flatten,
+            y_mode flatten, uv_mode flatten, partition flatten, interp_filter flatten, inter_mode flatten,
+            tx flatten flatten, is_inter flatten, comp_mode flatten, single_ref flatten flatten,
+            comp_ref flatten, skip flatten, mv_joint
+        );
+        for (to, from) in self.mv.iter_mut().zip(&other.mv) {
+            add_all!(to, from;
+                sign, class, class0_bit, bits flatten, class0_fr flatten, fr, class0_hp, hp
+            );
+        }
+    }
+}
+
 /// merge_prob, spec 8.4.1.
 pub fn merge_prob(pre_prob: u8, ct0: u32, ct1: u32, count_sat: u32, max_update_factor: u32) -> u8 {
     let den = u64::from(ct0) + u64::from(ct1);

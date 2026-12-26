@@ -275,21 +275,21 @@ fn moving((reference, mv): (i8, Mv)) -> Neighbour {
 /// The macroblocks around the current one. There is one slice, so only the
 /// picture's edge hides any.
 #[derive(Clone, Copy)]
-pub(super) struct Around {
-    pub(super) left: Option<Record>,
-    pub(super) above: Option<Record>,
-    pub(super) above_right: Option<Record>,
-    pub(super) above_left: Option<Record>,
+pub(super) struct Around<'a> {
+    pub(super) left: Option<&'a Record>,
+    pub(super) above: Option<&'a Record>,
+    pub(super) above_right: Option<&'a Record>,
+    pub(super) above_left: Option<&'a Record>,
 }
 
-impl Around {
+impl<'a> Around<'a> {
     /// `record` finds the macroblock at a column and a row.
-    pub(super) fn new<'a>(record: impl Fn(usize, usize) -> &'a Record, width: usize, x: usize, y: usize) -> Self {
+    pub(super) fn new(record: impl Fn(usize, usize) -> &'a Record, width: usize, x: usize, y: usize) -> Self {
         Around {
-            left: (x > 0).then(|| *record(x - 1, y)),
-            above: (y > 0).then(|| *record(x, y - 1)),
-            above_right: (y > 0 && x + 1 < width).then(|| *record(x + 1, y - 1)),
-            above_left: (y > 0 && x > 0).then(|| *record(x - 1, y - 1)),
+            left: (x > 0).then(|| record(x - 1, y)),
+            above: (y > 0).then(|| record(x, y - 1)),
+            above_right: (y > 0 && x + 1 < width).then(|| record(x + 1, y - 1)),
+            above_left: (y > 0 && x > 0).then(|| record(x - 1, y - 1)),
         }
     }
 
@@ -329,19 +329,19 @@ pub(super) struct Counts {
 const MISSING: u8 = 255;
 
 impl Counts {
-    pub(super) fn new(around: &Around) -> Self {
+    pub(super) fn new(around: &Around<'_>) -> Self {
         let dc = [around.left, around.above].map(|mb| mb.map(|mb| mb.dc));
         let mut counts = Counts { luma: [[0; 5]; 5], chroma: [[[0; 3]; 3]; 2], dc };
-        let of = |mb: &Option<Record>, block: usize| mb.as_ref().map_or(MISSING, |mb| mb.counts[block]);
+        let of = |mb: Option<&Record>, block: usize| mb.map_or(MISSING, |mb| mb.counts[block]);
         for i in 0..4 {
-            counts.luma[0][i + 1] = of(&around.above, 12 + i);
-            counts.luma[i + 1][0] = of(&around.left, i * 4 + 3);
+            counts.luma[0][i + 1] = of(around.above, 12 + i);
+            counts.luma[i + 1][0] = of(around.left, i * 4 + 3);
         }
         for component in 0..2 {
             let first = 16 + component * 4;
             for i in 0..2 {
-                counts.chroma[component][0][i + 1] = of(&around.above, first + 2 + i);
-                counts.chroma[component][i + 1][0] = of(&around.left, first + i * 2 + 1);
+                counts.chroma[component][0][i + 1] = of(around.above, first + 2 + i);
+                counts.chroma[component][i + 1][0] = of(around.left, first + i * 2 + 1);
             }
         }
         counts
@@ -421,16 +421,16 @@ pub(super) struct Motion {
 }
 
 impl Motion {
-    pub(super) fn new(around: &Around, list: usize) -> Self {
+    pub(super) fn new(around: &Around<'_>, list: usize) -> Self {
         let mut cells = [[Neighbour::UNAVAILABLE; 6]; 5];
-        let of = |mb: &Option<Record>, block: usize| {
-            mb.as_ref().map_or(Neighbour::UNAVAILABLE, |mb| mb.neighbour(list, block))
+        let of = |mb: Option<&Record>, block: usize| {
+            mb.map_or(Neighbour::UNAVAILABLE, |mb| mb.neighbour(list, block))
         };
-        cells[0][0] = of(&around.above_left, 15);
-        cells[0][5] = of(&around.above_right, 12);
+        cells[0][0] = of(around.above_left, 15);
+        cells[0][5] = of(around.above_right, 12);
         for i in 0..4 {
-            cells[0][i + 1] = of(&around.above, 12 + i);
-            cells[i + 1][0] = of(&around.left, i * 4 + 3);
+            cells[0][i + 1] = of(around.above, 12 + i);
+            cells[i + 1][0] = of(around.left, i * 4 + 3);
         }
         Motion { cells }
     }
@@ -472,7 +472,7 @@ impl Motion {
     }
 
     /// The vector a skipped macroblock gets, spec 8.4.1.1.
-    pub(super) fn skip_vector(&self, around: &Around) -> Mv {
+    pub(super) fn skip_vector(&self, around: &Around<'_>) -> Mv {
         let [a, b, c] = self.neighbours(0, 0, 4);
         let (x, y) = predict_skip_mv(a, b, c, around.left.is_some(), around.above.is_some());
         Mv::new(x, y)
@@ -795,6 +795,11 @@ impl ChoicePrices {
             ModeCode::Other(mode) => self.other_modes[usize::from(mode & 7)],
         }
     }
+
+    /// The price of the cheapest mode.
+    pub(super) fn least_mode(&self) -> u32 {
+        self.other_modes.into_iter().fold(self.likely_mode, u32::min)
+    }
 }
 
 /// What a difference of vectors costs, in parts of [`BIT`].
@@ -902,7 +907,7 @@ mod tests {
         Record { kind, counts: [count; 24], modes: [mode; 16], moves: [Moves::whole(0, mv), Moves::NONE], ..Record::EMPTY }
     }
 
-    const NOTHING: Around =
+    const NOTHING: Around<'_> =
         Around { left: None, above: None, above_right: None, above_left: None };
 
     #[test]
@@ -917,7 +922,7 @@ mod tests {
         assert_eq!(counts.luma_table(4), table(9));
         assert_eq!(counts.luma_table(5), table(0));
 
-        let around = Around { left: Some(left), above: Some(above), ..NOTHING };
+        let around = Around { left: Some(&left), above: Some(&above), ..NOTHING };
         let mut counts = Counts::new(&around);
         assert_eq!(counts.luma_table(0), table(5));
         counts.set_luma(0, 1);
@@ -928,7 +933,7 @@ mod tests {
         assert_eq!(counts.chroma_table(1, 3), table(0));
         assert_eq!(counts.chroma_table(1, 2), table(9));
         assert_eq!(counts.chroma_table(0, 1), table(3));
-        let counts = Counts::new(&Around { left: Some(left), ..NOTHING });
+        let counts = Counts::new(&Around { left: Some(&left), ..NOTHING });
         assert_eq!(counts.luma_table(0), table(3));
     }
 
@@ -937,16 +942,16 @@ mod tests {
         let intra = record(Kind::Intra4x4, Mv::ZERO, 0, 1);
         let inter = record(Kind::Inter(Shape::Whole), Mv::ZERO, 0, DC_4X4);
         let modes = [7; 16];
-        let around = Around { left: Some(intra), ..NOTHING };
+        let around = Around { left: Some(&intra), ..NOTHING };
         // A missing block makes it DC, although 1 would be smaller.
         assert_eq!(around.likely_mode(&modes, 0, 0), DC_4X4);
         assert_eq!(around.likely_mode(&modes, 0, 1), 1);
         assert_eq!(around.likely_mode(&modes, 2, 2), 7);
         // An inter macroblock exists and counts as DC: the other side can
         // still win.
-        let around = Around { left: Some(inter), above: Some(intra), ..NOTHING };
+        let around = Around { left: Some(&inter), above: Some(&intra), ..NOTHING };
         assert_eq!(around.likely_mode(&modes, 0, 0), 1);
-        let around = Around { left: Some(inter), above: None, ..NOTHING };
+        let around = Around { left: Some(&inter), above: None, ..NOTHING };
         assert_eq!(around.likely_mode(&modes, 0, 1), 2);
         assert_eq!(ModeCode::new(4, 4), ModeCode::Likely);
         assert_eq!(ModeCode::new(3, 4), ModeCode::Other(3));
@@ -959,10 +964,10 @@ mod tests {
         let at = |x, y| record(whole, Mv::new(x, y), 0, 2);
         let (left, above, right, corner) = (at(4, 40), at(8, 20), at(12, 30), at(100, 100));
         let around = Around {
-            left: Some(left),
-            above: Some(above),
-            above_right: Some(right),
-            above_left: Some(corner),
+            left: Some(&left),
+            above: Some(&above),
+            above_right: Some(&right),
+            above_left: Some(&corner),
         };
         let mut motion = Motion::new(&around, 0);
         assert_eq!(motion.predict((0, 0), 4, 0, Partition::Other), Mv::new(8, 30));
@@ -982,7 +987,7 @@ mod tests {
         assert_eq!(Motion::new(&around, 0)
             .predict((0, 0), 4, 0, Partition::Other), Mv::new(8, 40));
         // Only a left neighbour: its vector, not a median with zeros.
-        let around = Around { left: Some(left), ..NOTHING };
+        let around = Around { left: Some(&left), ..NOTHING };
         let motion = Motion::new(&around, 0);
         assert_eq!(motion.predict((0, 0), 4, 0, Partition::Other), Mv::new(4, 40));
         assert_eq!(motion.skip_vector(&around), Mv::ZERO);
@@ -993,10 +998,10 @@ mod tests {
         let whole = Kind::Inter(Shape::Whole);
         let (still, moving) = (record(whole, Mv::ZERO, 0, 2), record(whole, Mv::new(8, 8), 0, 2));
         let around = Around {
-            left: Some(still),
-            above: Some(moving),
-            above_right: Some(moving),
-            above_left: Some(moving),
+            left: Some(&still),
+            above: Some(&moving),
+            above_right: Some(&moving),
+            above_left: Some(&moving),
         };
         let motion = Motion::new(&around, 0);
         assert_eq!(motion.predict((0, 0), 4, 0, Partition::Other), Mv::new(8, 8));
@@ -1011,25 +1016,25 @@ mod tests {
             moves: lists.map(|list| list.map_or(Moves::NONE, |(reference, mv)| Moves::whole(reference, mv))),
             ..record(whole, Mv::ZERO, 0, 2)
         };
-        let direct = |around: &Around, still| {
+        let direct = |around: &Around<'_>, still| {
             direct_moves(&[Motion::new(around, 0), Motion::new(around, 1)], still)
         };
         // Nothing around, or nothing that moves: both first pictures, as they are.
         let still = [Moves::whole(0, Mv::ZERO); 2];
         assert_eq!(direct(&NOTHING, [false; 4]), still);
-        let intra = Around { left: Some(Record { kind: Kind::Pcm, ..from([None; 2]) }), ..NOTHING };
+        let intra = Around { left: Some(&Record { kind: Kind::Pcm, ..from([None; 2]) }), ..NOTHING };
         assert_eq!(direct(&intra, [false; 4]), still);
 
         // The nearest picture of each list, and only the vectors from there.
         let around = Around {
-            left: Some(from([Some((1, Mv::new(4, 4))), None])),
-            above: Some(from([Some((2, Mv::new(50, 50))), None])),
-            above_right: Some(from([Some((1, Mv::new(8, 12))), None])),
-            above_left: Some(from([Some((0, Mv::new(1, 1))), Some((0, Mv::new(9, 9)))])),
+            left: Some(&from([Some((1, Mv::new(4, 4))), None])),
+            above: Some(&from([Some((2, Mv::new(50, 50))), None])),
+            above_right: Some(&from([Some((1, Mv::new(8, 12))), None])),
+            above_left: Some(&from([Some((0, Mv::new(1, 1))), Some((0, Mv::new(9, 9)))])),
         };
         let median = Moves::whole(1, Mv::new(8, 12));
         assert_eq!(direct(&around, [true; 4]), [median, Moves::NONE]);
-        let around = Around { left: Some(from([None, Some((0, Mv::new(-7, 3)))])), ..around };
+        let around = Around { left: Some(&from([None, Some((0, Mv::new(-7, 3)))])), ..around };
         let first = Moves::whole(1, Mv::new(8, 12));
         assert_eq!(direct(&around, [false; 4]), [first, Moves::whole(0, Mv::new(-7, 3))]);
         // Where the next picture stands still, so does this one, if it is from

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::frame::{BlockInfo, Frame};
+use super::frame::{BlockInfo, Frame, Plane};
 use super::header::{FrameHeader, INTRA_FRAME, SEG_LVL_ALT_LF_Y_V};
 use super::lanes::interleave_halves;
 use super::tables::*;
@@ -63,36 +63,59 @@ impl Strength {
     }
 }
 
-/// The loop filter process (7.14.1) for the whole frame.
-///
-/// The specification filters all vertical edges of the frame first and then
-/// all horizontal ones. No filter reaches across a row of 64x64 blocks but
-/// upwards from its first edge, so this does one row after the other.
-pub fn deblock(frame: &mut Frame, header: &FrameHeader, bit_depth: u8) {
-    let filter = &header.loop_filter;
-    if filter.level[0] == 0 && filter.level[1] == 0 {
-        return;
+/// The loop filter process (7.14.1) of one frame.
+pub struct Deblocking {
+    /// By level.
+    strengths: [Strength; 64],
+    bit_depth: u8,
+    /// Whether each plane is filtered.
+    planes: [bool; 3],
+    /// The size of the picture in luma samples.
+    size: (usize, usize),
+}
+
+impl Deblocking {
+    /// `None` when the frame has no deblocking.
+    pub fn new(header: &FrameHeader, bit_depth: u8) -> Option<Deblocking> {
+        let filter = &header.loop_filter;
+        if filter.level[0] == 0 && filter.level[1] == 0 {
+            return None;
+        }
+        Some(Deblocking {
+            strengths: std::array::from_fn(|level| {
+                Strength::new(level as u8, filter.sharpness, bit_depth)
+            }),
+            bit_depth,
+            planes: [true, filter.level[2] != 0, filter.level[3] != 0],
+            size: (header.size.width as usize, header.size.height as usize),
+        })
     }
-    let strengths: [Strength; 64] =
-        std::array::from_fn(|level| Strength::new(level as u8, filter.sharpness, bit_depth));
-    let size = (header.size.width as usize, header.size.height as usize);
-    for mi_row in (0..frame.mi_rows).step_by(16) {
-        for plane in 0..frame.plane_count {
-            if plane > 0 && filter.level[1 + plane] == 0 {
+
+    /// Filters the edges in the row of 64x64 blocks that starts with row
+    /// `mi_row` of 4x4 blocks.
+    ///
+    /// The specification filters all vertical edges of the frame first and
+    /// then all horizontal ones. No filter reaches across a row of 64x64 blocks
+    /// but upwards from its first edge, so this can do one row after the other.
+    /// `planes` has to hold 8 luma rows more above it.
+    pub fn filter_row(&self, frame: &Frame, planes: &mut [Plane; 3], mi_row: usize) {
+        for (i, plane) in planes.iter_mut().enumerate().take(frame.plane_count) {
+            if !self.planes[i] {
                 continue;
             }
-            let (sx, sy) = frame.subsampling(plane);
+            let (sx, sy) = frame.subsampling(i);
             // Edges that start outside the picture are left alone.
-            let end = (size.0.div_ceil(4 << sx), size.1.div_ceil(4 << sy));
+            let end = (self.size.0.div_ceil(4 << sx), self.size.1.div_ceil(4 << sy));
             let rows = mi_row >> sy..((mi_row + 16) >> sy).min(end.1);
-            // The samples leave the frame, so that its blocks can be read.
-            let mut samples = std::mem::take(&mut frame.planes[plane].data);
-            let stride = frame.planes[plane].stride;
-            let edges = Edges { data: &mut samples, stride, bit_depth, strengths: &strengths };
-            vertical_edges(frame, plane, rows.clone(), end.0, Queues::new(edges));
-            let edges = Edges { data: &mut samples, stride, bit_depth, strengths: &strengths };
-            horizontal_edges(frame, plane, rows, end.0, Queues::new(edges));
-            frame.planes[plane].data = samples;
+            let mut edges = Edges {
+                stride: plane.stride,
+                top: plane.top,
+                data: &mut plane.data,
+                bit_depth: self.bit_depth,
+                strengths: &self.strengths,
+            };
+            vertical_edges(frame, i, rows.clone(), end.0, Queues::new(&mut edges));
+            horizontal_edges(frame, i, rows, end.0, Queues::new(&mut edges));
         }
     }
 }
@@ -114,7 +137,8 @@ fn vertical_edges(
 ) {
     let (sx, sy) = frame.subsampling(plane);
     let cols = frame.mi_cols >> sx;
-    let stride = queues.edges.stride;
+    let edges = &*queues.edges;
+    let (stride, top) = (edges.stride, edges.top);
     let level_index = if plane == 0 { 0 } else { plane + 1 };
     for row in rows {
         let sizes = &frame.tx_sizes[plane][row * cols..][..end];
@@ -130,7 +154,7 @@ fn vertical_edges(
                 let block4 = (1usize << MI_WIDTH_LOG2[usize::from(block.size)] >> sx).max(1);
                 let level = if level == 0 { previous_level } else { level };
                 if level != 0 && (!has_only_block_edges(block) || col % block4 == 0) {
-                    let at = (row * stride + col) * 4;
+                    let at = (row * 4 - top) * stride + col * 4;
                     queues.push(plane, tx_log2.min(previous_log2), at, level);
                 }
             }
@@ -153,7 +177,8 @@ fn horizontal_edges(
 ) {
     let (sx, sy) = frame.subsampling(plane);
     let cols = frame.mi_cols >> sx;
-    let stride = queues.edges.stride;
+    let edges = &*queues.edges;
+    let (stride, top) = (edges.stride, edges.top);
     let level_index = plane + 1;
     for row in rows.start.max(1)..rows.end {
         let (above, sizes) = frame.tx_sizes[plane][(row - 1) * cols..].split_at(cols);
@@ -186,7 +211,7 @@ fn horizontal_edges(
                     }
                 }
                 let previous_log2 = TX_HEIGHT_LOG2[usize::from(above[col])];
-                let at = (row * stride + col) * 4;
+                let at = (row * 4 - top) * stride + col * 4;
                 queues.push(plane, tx_log2.min(previous_log2), at, level);
             }
         }
@@ -198,6 +223,8 @@ fn horizontal_edges(
 struct Edges<'a> {
     data: &'a mut [u16],
     stride: usize,
+    /// Which row of the plane `data` starts with.
+    top: usize,
     bit_depth: u8,
     strengths: &'a [Strength; 64],
 }
@@ -205,15 +232,15 @@ struct Edges<'a> {
 /// Edges that wait until two of the same filter size are there: the filters
 /// work on eight lines. No two edges of the same direction reach the same
 /// samples, so their order doesn't matter.
-struct Queues<'a, const HORIZONTAL: bool> {
-    edges: Edges<'a>,
+struct Queues<'a, 'b, const HORIZONTAL: bool> {
+    edges: &'a mut Edges<'b>,
     /// Where the first sample behind the edge is and the level, by filter
     /// size: 4, 8 (in chroma 6) and 16.
     waiting: [Option<(usize, u8)>; 3],
 }
 
-impl<'a, const HORIZONTAL: bool> Queues<'a, HORIZONTAL> {
-    fn new(edges: Edges<'a>) -> Self {
+impl<'a, 'b, const HORIZONTAL: bool> Queues<'a, 'b, HORIZONTAL> {
+    fn new(edges: &'a mut Edges<'b>) -> Self {
         Queues { edges, waiting: [None; 3] }
     }
 
@@ -230,7 +257,7 @@ impl<'a, const HORIZONTAL: bool> Queues<'a, HORIZONTAL> {
     }
 
     /// Filters what still waits.
-    fn finish(mut self, plane: usize) {
+    fn finish(self, plane: usize) {
         for size in 0..3 {
             if let Some(last) = self.waiting[size] {
                 // The same lines twice give the same result twice.

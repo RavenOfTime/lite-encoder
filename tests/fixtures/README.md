@@ -1397,3 +1397,273 @@ ffmpeg -f lavfi -i "$S,crop=96:64" -frames:v 3 $O -x265-params \
   "hash=3:crf=-8:bframes=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc" \
   x265-hevc-main10-fine-pq-96x64.hevc
 ```
+
+# Interlaced H.264 fixtures
+
+## `x264-96x96-pairs-cabac.h264`
+
+Deterministic eight-picture interlaced stream whose frames choose between
+field and frame coding for every pair of macroblocks (MBAFF). The upper two
+thirds move from field to field and get mostly field macroblocks, the rest
+stands still under noise. x264 makes only this kind of interlaced stream, not
+frames of two field pictures; those are written by hand in
+`tests/h264_fields.rs`.
+
+| Property | Expected value |
+|---|---|
+| Container | Annex B elementary stream |
+| Pictures | **8**, top field first |
+| Display size | **96×96** |
+| Profile / tools | High, CABAC, interlaced 8-bit 4:2:0; `8x8dct=1`, `partitions=all`, explicit weights in P and implicit in B slices |
+| Reference handling | Three references, two B pictures, temporal direct prediction |
+| Size on disk | 10 991 bytes |
+
+Regression coverage:
+
+- Default `cargo test`: decode all eight pictures and compare their CRC-32s
+  with ffmpeg's and their field order with ffprobe's, on one and on four
+  threads (`tests/h264_pairs.rs`).
+
+Regenerate it with:
+
+```console
+ffmpeg -f lavfi -i "testsrc2=s=96x96:r=50,geq=lum='if(lt(Y,64),lum(X+N*2,Y+N),lum(X,Y)+random(0)*24)':cb='cb(X+N,Y)':cr='cr(X,Y)',fade=in:0:16,tinterlace=interleave_top" \
+  -frames:v 8 -pix_fmt yuv420p -c:v libx264 -threads 1 -flags +ildct+ilme -bsf:v filter_units=remove_types=6 -profile:v high \
+  -x264-params "tff=1:qp=24:scenecut=0:bframes=2:b-adapt=0:b-pyramid=none:ref=3:direct=temporal:weightp=2:weightb=1:8x8dct=1:partitions=all:subme=9:psy=0:aq-mode=0" \
+  tests/fixtures/x264-96x96-pairs-cabac.h264
+```
+
+## `x264-96x96-pairs-cavlc.h264`
+
+The same pictures the other way round: bottom field first, CAVLC, spatial
+direct prediction, two slices per picture and stronger deblocking.
+
+| Property | Expected value |
+|---|---|
+| Container | Annex B elementary stream |
+| Pictures | **8**, bottom field first |
+| Display size | **96×96** |
+| Profile / tools | High, CAVLC, interlaced 8-bit 4:2:0; `8x8dct=1`, `partitions=all`, implicit weights in B slices, two slices per picture, deblocking offsets 2/2 |
+| Reference handling | Three references, two B pictures, spatial direct prediction |
+| Size on disk | 10 003 bytes |
+
+Regression coverage: as for `x264-96x96-pairs-cabac.h264`.
+
+Regenerate it with the same command, with `tinterlace=interleave_bottom` and
+
+```console
+  -x264-params "bff=1:cabac=0:qp=26:scenecut=0:bframes=2:b-adapt=0:ref=3:direct=spatial:weightp=0:weightb=1:8x8dct=1:partitions=all:subme=9:psy=0:aq-mode=0:slices=2:deblock=2,2"
+```
+
+## `vp9-tiles-1032x144.ivf`
+
+VP9 with several tiles in each picture and backward adaptation: threads that
+wait for a picture's probabilities parse its tile columns.
+
+| Property | Expected value |
+|---|---|
+| Container | IVF |
+| Pictures | **8**, the first a key frame |
+| Display size | **1032×144** |
+| Profile / tools | Profile 0; four tile columns, two tile rows, probabilities that adapt in every picture |
+| Picture CRCs | `986f4130`, `c359e417`, `380fe749`, `894d9e0a`, `ea935e94`, `4ec8ca62`, `7145cd0b`, `9f9a2932` |
+| Size on disk | 12 995 bytes |
+
+Regression coverage (`tests/vp9_decode.rs`, `tests/vp9_threads.rs` and the unit
+tests of `codec::vp9`): the CRCs above; the same pictures and errors on any
+number of threads, damaged tiles included, where the error is that of the first
+damaged tile in the file; a panic in a tile column.
+
+Regenerate it with the command below, and see the notes on the other VP9
+fixtures if a new run gives other bytes:
+
+```console
+ffmpeg -f lavfi -i "testsrc2=s=1032x144:r=25,noise=alls=4:allf=t" -frames:v 8 -pix_fmt yuv420p -c:v libvpx-vp9 -b:v 0 -crf 45 -threads 1 -row-mt 0 -tile-columns 2 -tile-rows 1 -frame-parallel 0 -f ivf tests/fixtures/vp9-tiles-1032x144.ivf
+```
+
+## `ac3-*` and `eac3-*` (AC-3 and E-AC-3 sound)
+
+Raw frames of AC-3 and E-AC-3, and what a decoder without noise of its own
+makes of them: every 61st sample, all channels interleaved, as little-endian
+`f32`. The samples are from ffmpeg 8.1, except those of `eac3-half-rate-24k`.
+
+| File | Contents | Bytes |
+|---|---|---|
+| `ac3-tools-5.1.ac3` | 6 frames, 5.1, 48 kHz, 192 kbit/s | 4 608 |
+| `ac3-tools-5.1.f32-every61` | ffmpeg's samples of it | 3 628 |
+| `ac3-tools-stereo-44k.ac3` | 7 frames, stereo, 44.1 kHz, 96 kbit/s | 2 926 |
+| `ac3-tools-stereo-44k.f32-every61` | ffmpeg's samples of it | 1 412 |
+| `ac3-noise-stereo-32k.ac3` | 5 frames, stereo, 32 kHz, 64 kbit/s | 1 920 |
+| `eac3-tools-5.1.eac3` | 4 frames, 5.1, 48 kHz, 1000 bytes each | 4 000 |
+| `eac3-hybrid-stereo.eac3` | 3 frames, stereo, 48 kHz (`ffprobe` needs `-f eac3` for so few) | 3 600 |
+| `eac3-short-frames-7.1.eac3` | 6 pairs of a 5.1 frame and a dependent one, 7.1, 48 kHz, three blocks each | 6 240 |
+| `eac3-two-programmes-44k.eac3` | 6 frames of two blocks, two mono programmes (1+1), 44.1 kHz | 2 520 |
+| `eac3-half-rate-24k.eac3` | 4 frames, stereo, 24 kHz | 2 560 |
+| `eac3-*.f32-every61` | the samples of each | 2 420, 608, 2 420, 404, 808 |
+
+No encoder at hand uses all the tools of these formats, so all but the `noise`
+stream come from a generator that draws every field at random within what the
+standard allows. What they play is noise. They ask for no dither, so two right
+decoders agree to the last bits of an `f32`. The generator is not in this
+repository; ffmpeg accepts its streams.
+
+- The two of AC-3 have all exponent strategies, coupling with phase flags,
+  rematrixing, changed bit allocation in the channels and in the coupling
+  channel, short blocks, gains per block and per frame, and skipped bytes.
+- `eac3-tools-5.1` adds what E-AC-3 has: exponent strategies for the whole
+  frame, coupling and spectral extension with attenuation, and notes about
+  transients. `eac3-hybrid-stereo` has the adaptive hybrid transform.
+- `eac3-half-rate-24k` has half the sample rate and enhanced coupling. ffmpeg
+  decodes neither, so its samples are **our own decoder's**: they only show that
+  nothing changed since they were checked by hand against the standard.
+
+The `noise` stream does ask for dither, in bins that have no bits:
+
+```console
+ffmpeg -f lavfi -i "aevalsrc='0.4*sin(2*PI*330*t)+0.02*random(0)|0.3*sin(2*PI*550*t*(1+t))+0.02*random(1)':s=32000:d=0.24" -c:a ac3 -b:a 64k -dialnorm -21 -bitexact ac3-noise-stereo-32k.ac3
+```
+
+Regression coverage: in `tests/ac3_decode.rs` the samples above, the power of the
+noise, dynamic range and dialogue level, and damaged, cut and byte-swapped
+frames; in `tests/ac3_containers.rs` packets, times and descriptions through
+MKV, MP4, MPEG-TS and HLS.
+
+## Ogg and Vorbis: `ogg-*` and `vorbis-made.f32-every97`
+
+Made by ffmpeg n8.1.4 (libvorbis, libopus, libtheora) from formulas, so no
+recording is in them.
+
+| File | Holds | Size |
+|---|---|---|
+| `ogg-vorbis-stereo.ogg` | Vorbis, 44.1 kHz stereo, quality 0, 0.45 s: coupled channels, short and long blocks; all sound on one page | 7 779 bytes |
+| `ogg-vorbis-5.1.ogg` | Vorbis, 22.05 kHz 5.1, quality 1, 0.2 s | 6 777 bytes |
+| `ogg-opus-stereo.opus` | Opus, stereo, 20 ms packets, 0.25 s | 3 016 bytes |
+| `ogg-multiplexed.ogg` | Four streams at the same time: Theora 32×32, and Vorbis, Opus (60 ms packets) and FLAC at 8 kHz mono, 0.5 s, 0.1 s per page | 15 607 bytes |
+| `ogg-*.csv` | What ffprobe says of the packets: stream, time, length (both in samples), size, CRC-32 | 2 635 bytes |
+| `ogg-vorbis-*.f32-every61` | libvorbis's samples: of the interleaved ones every 61st, as 32-bit little-endian floats, channels in WAV order | 4 436 bytes |
+| `vorbis-made.f32-every97` | The same, every 97th, of the streams 1 to 24 that `tests/vorbis_tools` makes with ten packets each, one after the other | 13 944 bytes |
+
+Encoders leave most of Vorbis unused. The made streams have the rest: floors of
+type 0, residues of types 0 and 1, codebooks with lists of values, submaps, up to
+eight channels, blocks from 64 to 2048 samples, and packets that end anywhere.
+
+Regression coverage (`tests/vorbis_decode.rs`, `tests/ogg_read.rs`,
+`tests/ogg_write.rs`):
+
+- Vorbis: the samples of all 26 streams within 1/500 000 of the loudest sample of
+  libvorbis's; lost, damaged and cut-off packets and setup data.
+- Ogg: every packet of the lists with its time, size and CRC; several parts one
+  after the other; damaged, lost and cut pages; missing starts and ends.
+- Writing Ogg: pages checked without the crate's code; copies from Ogg to Ogg and
+  through Matroska; `liteenc` runs.
+
+Regenerate them with:
+
+```console
+X="-fflags +bitexact -flags:a +bitexact"
+ffmpeg $X -f lavfi -i "aevalsrc='0.4*sin(9000*t*t)+if(lt(mod(t,0.13),0.002),0.5*random(0),0)|0.3*sin(2500*t)+0.05*random(1)':s=44100:d=0.45" \
+  -c:a libvorbis -q:a 0 ogg-vorbis-stereo.ogg
+ffmpeg $X -f lavfi -i "aevalsrc='0.5*sin(900*t)|0.4*sin(1500*t)+0.2*random(0)*lt(mod(t,0.07),0.004)|0.3*sin(2300*t)|0.6*sin(300*t)|0.2*sin(4100*t)|0.1*sin(5900*t)+0.1*random(1)':s=22050:c=5.1:d=0.2" \
+  -c:a libvorbis -q:a 1 ogg-vorbis-5.1.ogg
+ffmpeg $X -f lavfi -i "aevalsrc='0.4*sin(3000*t)|0.4*sin(6000*t*t)':s=48000:d=0.25" \
+  -c:a libopus -b:a 48k -frame_duration 20 ogg-opus-stereo.opus
+ffmpeg $X -f lavfi -i "testsrc2=s=32x32:r=10:d=0.5" -f lavfi -i "aevalsrc='0.4*sin(3000*t)+0.2*random(0)*lt(mod(t,0.11),0.01)':s=8000:d=0.5" \
+  -map 0:v -map 1:a -map 1:a -map 1:a -c:v libtheora -q:v 1 -c:a:0 libvorbis -q:a:0 0 \
+  -c:a:1 libopus -b:a:1 8k -frame_duration:a:1 60 -c:a:2 flac -page_duration 100000 -f ogg ogg-multiplexed.ogg
+ffprobe -show_packets -show_data_hash crc32 -show_entries packet=stream_index,pts,duration,size,data_hash \
+  -of csv=p=0 FILE | cut -d, -f1-5
+ffmpeg -flags2 +skip_manual -c:a libvorbis -i FILE -f f32le -   # Vorbis order of channels
+```
+
+For the made streams, write the bytes that `vorbis_tools::made_file(1..=24, 10)`
+returns to files and take the last command.
+
+## Titles, names, chapters and covers: `metadata.*`
+
+Made for this repository with ffmpeg n8.1: a sine of 440 Hz, 0.25 s at 8 kHz mono
+(48 kHz for Opus), so the sound is nobody's work. `meta.txt` is an `ffmetadata`
+file with the title "Größe – 大きい", artist, album, album_artist, track 3/9, disc
+1/2, date, genre, composer, a comment of two lines, copyright, lyrics, `my_own`,
+`replaygain_track_gain`, and the chapters "Start" (0 to 0.1 s) and "Rest" (to 0.25 s).
+`cover.png` is 8×8 red pixels, 96 bytes.
+
+```
+ffmpeg -bitexact -f lavfi -i sine=440:r=8000:d=0.25 -i meta.txt -i cover.png \
+  -map 0 -map 2 -map_metadata 1 -c:v copy -disposition:v attached_pic CODEC OUT
+```
+
+| File | Codec and other options | Size |
+|---|---|---|
+| `metadata.flac` | `-c:a flac -metadata_header_padding 0`, and the chapters as `-metadata CHAPTER001=…`, for ffmpeg only reads them | 1 581 bytes |
+| `metadata.mp3` | `-c:a libmp3lame -b:a 8k` | 1 239 bytes |
+| `metadata.m4a` | `-c:a aac -b:a 8k` | 2 543 bytes |
+| `metadata.wav` | `-c:a pcm_u8 -metadata ISRC=DE1234567890`, without the cover | 2 240 bytes |
+| `metadata.opus` | `-c:a libopus -b:a 6k`, without the cover | 770 bytes |
+| `metadata.ogg` | `-c:a libvorbis -q:a -1 -metadata title=Name -metadata language=ger` alone | 2 887 bytes |
+
+The films have ten pictures a second of the program's own test picture and two
+sines, 0.5 s. `film.txt` has the title "Der Film", the artist One, the date
+2024-05-06, `my_own`, a `creation_time`, and the chapters "Anfang" (0 to 0.2 s) and
+"Rest – 残り" (to 0.5 s).
+
+```
+ffmpeg -bitexact -f lavfi -i testsrc2=s=32x32:r=10:d=0.5 -f lavfi -i sine=440:r=8000:d=0.5 \
+  -f lavfi -i sine=660:r=8000:d=0.5 -map 0 -map 1 -map 2 -c:v libx264 -crf 40 -g 5 -bf 0 \
+  -bsf:v filter_units=remove_types=6 -c:a aac -b:a 8k film.nut
+ffmpeg -bitexact -i film.nut -i film.txt -map 0 -map_metadata 1 -c copy \
+  -metadata:s:v language=ger -metadata:s:v title=Bild -metadata:s:a:0 language=eng \
+  -metadata:s:a:0 title=English -metadata:s:a:1 language=fre -metadata:s:a:1 title=Réalisateur \
+  -disposition:a:0 0 -disposition:a:1 default+comment+forced OPTIONS OUT
+```
+
+| File | Other options | Size |
+|---|---|---|
+| `metadata.mkv` | `-attach cover.png -metadata:s:t mimetype=image/png` | 3 469 bytes |
+| `metadata.mp4`, `metadata.mov` | none | 4 752 and 4 796 bytes |
+| `metadata.ts` | none | 4 512 bytes |
+
+## VP8
+
+`vp8-random-0.ivf` to `vp8-random-3.ivf` are streams no encoder writes: every field of
+the frame header is drawn at random (segments, both loop filters and their deltas,
+quantizer deltas, token partitions, which picture goes to golden and altref and with
+which sign, saved and unsaved probabilities, hidden pictures, new sizes at key frames,
+scaling hints, the clamping bit), and the partitions after it are random bytes, which
+the bool decoder turns into macroblocks of every mode and motion vectors in all
+directions. The number is the version of the bitstream: 0 has six-tap prediction and the
+normal loop filter, 1 and 2 bilinear prediction and the simple filter, 3 whole chroma
+pixels besides. Each file has four or five such streams of eight frames, 35×45 pixels,
+one behind the other, and the bytes no decoder comes to read are left out.
+
+`vp8-altref-112x96.ivf` is made with libvpx: 24 pictures and one hidden frame, four
+token partitions.
+
+```
+ffmpeg -bitexact -f lavfi -i "testsrc2=s=192x160:r=25" \
+  -vf "scroll=v=0.03,scale=112x96,format=yuv420p" -frames:v 24 -c:v libvpx -b:v 90k \
+  -slices 4 -auto-alt-ref 1 -lag-in-frames 12 -arnr-maxframes 5 -g 100 -pass 1, then 2
+```
+
+`vp8-alpha-64x48.webm` has five pictures with transparency, which WebM keeps beside
+each block as a second VP8 frame:
+
+```
+ffmpeg -bitexact -f lavfi -i "testsrc2=s=64x48:r=10,format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='X*4'" \
+  -frames:v 5 -c:v libvpx -auto-alt-ref 0 -b:v 40k vp8-alpha-64x48.webm
+```
+
+| File | Size |
+|---|---|
+| `vp8-random-0.ivf` | 10 071 bytes |
+| `vp8-random-1.ivf` | 10 517 bytes |
+| `vp8-random-2.ivf` | 9 377 bytes |
+| `vp8-random-3.ivf` | 11 788 bytes |
+| `vp8-altref-112x96.ivf` | 12 960 bytes |
+| `vp8-alpha-64x48.webm` | 2 912 bytes |
+
+The CRCs in `tests/vp8_decode.rs` are libvpx's, one for each picture:
+
+```
+ffmpeg -threads 1 -c:v libvpx -i FILE -noautoscale -fps_mode passthrough \
+  -f framehash -hash CRC32 -
+```

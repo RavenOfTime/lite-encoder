@@ -2,42 +2,60 @@
 //!
 //! Implementations: [`annexb::AnnexBDemuxer`] for elementary H.264 and H.265,
 //! [`mkv::MkvDemuxer`] (also for WebM) and [`mp4::Mp4Demuxer`] for their
-//! containers, [`ts::TsDemuxer`] for one program of an MPEG transport stream,
-//! [`hls::HlsDemuxer`] for a playlist and its segments, [`ivf`] for VP9 test streams, and for files
-//! that are only sound [`wav::WavDemuxer`], [`flac::FlacDemuxer`],
-//! [`mpeg_audio::MpegAudioDemuxer`] (MP3 and MP2) and [`adts::AdtsDemuxer`]
-//! (AAC).
+//! containers, [`avi::AviDemuxer`] for older ones, [`flv::FlvDemuxer`] for what streaming programs record,
+//! [`ts::TsDemuxer`] for one program of an MPEG transport stream,
+//! [`hls::HlsDemuxer`] for a playlist and its segments, [`ivf::IvfReader`] for
+//! bare VP9 and AV1, and for files that are only sound [`wav::WavDemuxer`],
+//! [`flac::FlacDemuxer`],
+//! [`mpeg_audio::MpegAudioDemuxer`] (MP3 and MP2), [`adts::AdtsDemuxer`]
+//! (AAC), [`ac3::Ac3Demuxer`] and [`ogg::OggDemuxer`] (Opus, Vorbis and FLAC).
 
+pub mod ac3;
 pub mod adts;
 pub mod annexb;
+pub mod avi;
+pub(crate) mod av1;
 pub mod flac;
+pub mod flv;
 pub mod hls;
 pub mod images;
 pub mod ivf;
 pub mod mkv;
 pub mod mp4;
 pub mod mpeg_audio;
+pub mod ogg;
+pub mod raw;
+mod source;
 pub mod ts;
 pub mod wav;
 
+pub use ac3::Ac3Demuxer;
+pub use ivf::IvfReader;
 pub use adts::AdtsDemuxer;
 pub use annexb::AnnexBDemuxer;
+pub use avi::AviDemuxer;
 pub use flac::FlacDemuxer;
+pub use flv::FlvDemuxer;
 pub use mkv::MkvDemuxer;
 pub use mp4::Mp4Demuxer;
 pub use mpeg_audio::MpegAudioDemuxer;
+pub use raw::RawVideoDemuxer;
 pub use hls::HlsDemuxer;
+pub use ogg::OggDemuxer;
+pub use source::{Pipe, Source};
 pub use ts::TsDemuxer;
 pub use wav::WavDemuxer;
 
 use std::time::Duration;
+
+use bytes::Bytes;
 
 use crate::codec::h264::{
     annexb::{sps_colour, sps_pixel_aspect},
     avcc,
 };
 use crate::codec::h265;
-use crate::media::{Colour, Packet, PixelAspect, Track, TrackId};
+use crate::media::{Colour, Metadata, Packet, PixelAspect, Track, TrackId};
 use crate::Error;
 
 /// What kind of track a [`SkippedTrack`] is.
@@ -45,6 +63,8 @@ use crate::Error;
 pub enum SkippedKind {
     Video,
     Audio,
+    /// The names of the chapters, which [`Demuxer::metadata`] gives.
+    Chapters,
     Other,
 }
 
@@ -54,7 +74,7 @@ pub struct SkippedTrack {
     pub id: u32,
     pub kind: SkippedKind,
     /// What it holds: in MP4 the four-character code of its sample entry, such
-    /// as `ac-3`, and for `mp4a`, which covers several formats, `mp4a.` and
+    /// as `dtsc`, and for `mp4a`, which covers several formats, `mp4a.` and
     /// the object type in hex. In Matroska its CodecID.
     pub format: String,
 }
@@ -94,6 +114,7 @@ fn no_usable_track(skipped: &[SkippedTrack]) -> Error {
             let kind = match s.kind {
                 SkippedKind::Video => "video",
                 SkippedKind::Audio => "audio",
+                SkippedKind::Chapters => "chapters",
                 SkippedKind::Other => "other",
             };
             format!("{} {kind}", s.format)
@@ -161,6 +182,23 @@ pub(crate) fn hvcc_pixel_aspect(record: &[u8]) -> Option<PixelAspect> {
     h265::info::pixel_aspect_from_extra_data(record)
 }
 
+/// What a container says about a packet, before its bytes are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketInfo {
+    pub track: TrackId,
+    pub pts: Duration,
+    pub keyframe: bool,
+    /// How many bytes it has.
+    pub size: u64,
+}
+
+impl PacketInfo {
+    fn of(packet: &Packet) -> Self {
+        let &Packet { track, pts, keyframe, ref data } = packet;
+        PacketInfo { track, pts, keyframe, size: data.len() as u64 }
+    }
+}
+
 /// Read compressed packets out of a container or elementary stream.
 ///
 /// `tracks` is fixed once the demuxer is constructed: every format we target
@@ -172,15 +210,46 @@ pub trait Demuxer {
     /// Next packet in the input, or `None` at end of stream.
     fn read_packet(&mut self) -> Result<Option<Packet>, Error>;
 
+    /// The next packet as well, but without its bytes if `wants` turns it
+    /// down: `data` is then empty. A demuxer that knows where the bytes are
+    /// doesn't read them, which makes looking through a large file quick.
+    fn read_packet_if(
+        &mut self,
+        wants: &mut dyn FnMut(&PacketInfo) -> bool,
+    ) -> Result<Option<Packet>, Error> {
+        let mut packet = self.read_packet()?;
+        if let Some(packet) = &mut packet {
+            if !wants(&PacketInfo::of(packet)) {
+                packet.data = Bytes::new();
+            }
+        }
+        Ok(packet)
+    }
+
     /// Tracks found in the input that this demuxer cannot carry.
     fn skipped(&self) -> &[SkippedTrack] {
         &[]
+    }
+
+    /// What is wrong with the input, in words, if it is damaged or was cut
+    /// short and could be read all the same.
+    fn damage(&self) -> Option<&str> {
+        None
     }
 
     /// The part of a sound track that is meant to be heard, on the packets'
     /// own timeline.
     fn audible(&self, _track: TrackId) -> Audible {
         Audible::ALL
+    }
+
+    /// What the file says about itself: titles, languages, chapters and covers.
+    /// They are read when this is called, and it can be called at any time.
+    ///
+    /// What is damaged is left out. An error is only for a file that can't be
+    /// read any more.
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        Ok(Metadata::default())
     }
 }
 

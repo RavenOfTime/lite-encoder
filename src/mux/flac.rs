@@ -1,10 +1,12 @@
 //! Writing a native FLAC file (`.flac`, RFC 9639).
 
 use std::io::{Seek, SeekFrom, Write};
+use std::time::Duration;
 
 use crate::codec::flac::frame;
 use crate::codec::flac::metadata::{self, StreamInfo, STREAMINFO_LEN};
-use crate::media::{Codec, Packet, Track};
+use crate::demux::flac::{file_start, speaker_mask};
+use crate::media::{Codec, Metadata, Packet, Track};
 use crate::Error;
 
 use super::only_track;
@@ -16,13 +18,18 @@ const STREAMINFO_AT: u64 = 8;
 /// in the track's extra data.
 ///
 /// How long the sound is and how large its frames are is only known at the
-/// end, so [`Self::finalize`] goes back and fills it in.
+/// end, so [`Self::finalize`] goes back and fills it in, unless the output
+/// is one that can't go back.
 pub struct FlacMuxer<W: Write + Seek> {
     out: W,
     track: Track,
     info: StreamInfo,
-    /// Where in `out` the file starts.
-    origin: u64,
+    /// Whether what stands in front of the frames is written, and what it is to
+    /// say about the file, if that isn't what the track's setup data says.
+    has_start: bool,
+    about: Option<Metadata>,
+    /// Where in `out` the file starts, if `out` can go back to it.
+    origin: Option<u64>,
     bytes_written: u64,
     samples: u64,
     frame_sizes: Option<(u32, u32)>,
@@ -34,15 +41,37 @@ pub struct FlacMuxer<W: Write + Seek> {
 
 impl<W: Write + Seek> FlacMuxer<W> {
     pub fn new(mut out: W, tracks: Vec<Track>) -> Result<Self, Error> {
-        let track = only_track(tracks, "a FLAC file", |codec| codec == Codec::Flac)?;
-        let info = stream_info(&track.extra_data)?;
         let origin = out.stream_position()?;
-        out.write_all(&track.extra_data)?;
+        Self::with_origin(out, tracks, Some(origin))
+    }
+
+    /// For an output that can't go back, such as a pipe. STREAMINFO says that
+    /// the length, the frame sizes and the MD5 are not known.
+    pub fn new_stream(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        Self::with_origin(out, tracks, None)
+    }
+
+    fn with_origin(out: W, tracks: Vec<Track>, origin: Option<u64>) -> Result<Self, Error> {
+        let mut track = only_track(tracks, "a FLAC file", |codec| codec == Codec::Flac)?;
+        let info = stream_info(&track.extra_data)?;
+        if origin.is_none() {
+            let unknown = StreamInfo {
+                min_frame_size: 0,
+                max_frame_size: 0,
+                total_samples: 0,
+                md5: [0; 16],
+                ..info.clone()
+            };
+            let at = STREAMINFO_AT as usize;
+            track.extra_data[at..at + STREAMINFO_LEN].copy_from_slice(&unknown.to_bytes());
+        }
         Ok(FlacMuxer {
             out,
             info,
+            has_start: false,
+            about: None,
             origin,
-            bytes_written: track.extra_data.len() as u64,
+            bytes_written: 0,
             track,
             samples: 0,
             frame_sizes: None,
@@ -51,10 +80,32 @@ impl<W: Write + Seek> FlacMuxer<W> {
         })
     }
 
+    /// What the file is to say about itself, in place of what the track's setup
+    /// data has. Nothing happens once there is a packet.
+    pub fn set_metadata(&mut self, metadata: Metadata) {
+        self.about = Some(metadata);
+    }
+
+    /// The start of a file whose first packet is at `time`.
+    fn write_start(&mut self, time: Duration) -> Result<(), Error> {
+        if !self.has_start {
+            if let Some(about) = self.about.take() {
+                let setup = &mut self.track.extra_data;
+                let mask = speaker_mask(setup);
+                *setup = file_start(&stream_info(setup)?, mask, &about.counted_from(time));
+            }
+            self.out.write_all(&self.track.extra_data)?;
+            self.bytes_written += self.track.extra_data.len() as u64;
+            self.has_start = true;
+        }
+        Ok(())
+    }
+
     pub fn write_packet(&mut self, packet: &Packet) -> Result<(), Error> {
         if packet.track != self.track.id {
             return Err(Error::Mux(format!("unknown track {:?}", packet.track)));
         }
+        self.write_start(packet.pts)?;
         let header = frame::parse_header(&packet.data).map_err(|error| {
             Error::Mux(format!("the FLAC packet at {:?} is not a frame: {error}", packet.pts))
         })?;
@@ -76,12 +127,18 @@ impl<W: Write + Seek> FlacMuxer<W> {
     }
 
     pub fn flush(&mut self) -> Result<(), Error> {
+        self.write_start(Duration::ZERO)?;
         self.out.flush()?;
         Ok(())
     }
 
     /// Fill in STREAMINFO, close the file and report its size.
     pub fn finalize(mut self) -> Result<u64, Error> {
+        self.write_start(Duration::ZERO)?;
+        let Some(origin) = self.origin else {
+            self.out.flush()?;
+            return Ok(self.bytes_written);
+        };
         let mut info = self.info;
         // The MD5 is that of all the source's samples. When some of them
         // didn't come along it is wrong, and all zeros means "not known".
@@ -100,8 +157,8 @@ impl<W: Write + Seek> FlacMuxer<W> {
             info.min_block_size = limited(smallest).max(16);
             info.max_block_size = limited(largest.max(last)).max(16);
         }
-        let end = self.origin + self.bytes_written;
-        self.out.seek(SeekFrom::Start(self.origin + STREAMINFO_AT))?;
+        let end = origin + self.bytes_written;
+        self.out.seek(SeekFrom::Start(origin + STREAMINFO_AT))?;
         self.out.write_all(&info.to_bytes())?;
         self.out.seek(SeekFrom::Start(end))?;
         self.out.flush()?;

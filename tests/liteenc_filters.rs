@@ -246,6 +246,7 @@ fn sound_is_filtered() {
     assert_eq!(channels, 2);
     assert!(made.iter().zip(&half).all(|(a, b)| a.abs_diff(*b) <= 1) && made.len() == half.len());
     let swapped: Vec<i16> = stereo.chunks(2).flat_map(|pair| [pair[1], pair[0]]).collect();
+    let swapped_again = swapped.clone();
     assert!(samples("-af pan=stereo|c0=c1|c1=c0") == (2, swapped));
     // To one channel with `pan`, and then to two with `-ac`.
     let both: Vec<i16> = left.iter().flat_map(|&sample| [sample, sample]).collect();
@@ -253,11 +254,24 @@ fn sound_is_filtered() {
     assert_eq!((channels, made.len()), (2, both.len()));
     assert!(made.chunks(2).all(|pair| pair[0] == pair[1]));
     assert_eq!(samples("-af aresample=24000").1.len(), stereo.len() / 2);
+    // Those that are not simple go through a graph, in their order.
+    let backwards: Vec<i16> = stereo.chunks(2).rev().flatten().copied().collect();
+    assert!(samples("-af areverse").1 == backwards);
+    assert!(samples("-af anull,pan=stereo|c0=c1|c1=c0,areverse,areverse").1 == swapped_again);
+    // Of 0.1 s in all.
+    let made = samples("-af atrim=0.025:0.05,asetpts=PTS-STARTPTS").1;
+    assert!(made == stereo[2400..4800]);
+    assert_eq!(samples("-af adelay=25:all=1").1.len(), stereo.len() + 2400);
+    assert_eq!(samples("-af atempo=2,volume=0.5").1.len(), stereo.len() / 2);
+    assert_eq!(samples("-af atempo=2 -t 0.02").1.len(), 1920);
     // `-ar` comes last.
     assert_eq!(samples("-af aresample=24000 -ar 48000").1.len(), stereo.len());
     for (args, reason) in [
         ("-i in.wav -af volume=2 -c:a copy no.wav", "`-af` changes the sound"),
         ("-i in.wav -af echo no.wav", "there is no sound filter `echo`"),
+        ("-i in.wav -af atempo=0.1 no.wav", "not a number from 0.5 to 100"),
+        ("-i in.wav -af volume=2,lowpass=30000 no.wav", "not between 0 and half"),
+        ("-i in.wav -af areverse -c:a copy no.wav", "`-af` changes the sound"),
         ("-i in.wav -af pan=mono|c0=c2 no.wav", "no channel c2 in stereo"),
         ("-af volume=2 -i in.wav no.wav", "`-af` goes after -i"),
         ("-i in -an -af volume=2 -c:v copy no.mp4", "`-an` cannot"),
@@ -272,12 +286,12 @@ fn sound_is_filtered() {
 fn filters_that_nothing_goes_through_are_refused() {
     let folder = Folder::new("refused");
     for (args, reason) in [
-        ("-i in -vf hflip out.mp4", "`copy` leaves"),
+        ("-i in -c:v copy -vf hflip out.mp4", "`copy` leaves"),
         ("-i in -c copy -s 20x20 out.mp4", "name a codec with -c:v"),
         ("-i in -vn -vf hflip out.mp4", "`-vn` leaves out"),
         ("-i in -vf hflip out.wav", "only holds sound"),
         ("-vf hflip -i in -c:v h264 out.mp4", "`-vf` goes after -i"),
-        ("-s 20x20 -i in -c:v h264 out.mp4", "`-s` goes after -i"),
+        ("-s 20x20 -i in -c:v h264 out.mp4", "for the output it goes after -i"),
         ("-i in -c:v h264 -vf blur out.mp4", "`-vf`: there is no filter `blur`"),
         ("-i in -c:v h264 -s 20 out.mp4", "`-s`: `20` is not a size"),
         ("-i in -c:v h264 -vf crop=400:20 out.mp4", "400x20 is not a part of 352x288"),

@@ -26,8 +26,8 @@
 //! Matroska timestamps are integer ticks multiplied by `TimestampScale`
 //! nanoseconds. We fix the scale at **one millisecond** so cluster timestamps
 //! and SimpleBlock offsets stay inside their signed 16-bit relative field for
-//! several seconds of media per cluster. Sub-millisecond PTS values are
-//! truncated on write; ingest should not rely on finer resolution than 1 ms.
+//! several seconds of media per cluster. PTS values are rounded to the nearest
+//! millisecond on write; ingest should not rely on finer resolution than that.
 //!
 //! rav1e's `time_base` / frame rate is **only** for rate control and keyframe
 //! spacing inside the encoder. It does not define mux timestamps.
@@ -44,11 +44,11 @@ pub const WEBM_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 /// offsets overflow. Five seconds leaves headroom below ±32 s.
 pub const MAX_CLUSTER_SPAN: Duration = Duration::from_secs(5);
 
-/// Convert a job-timeline PTS to WebM/Matroska timestamp ticks.
-///
-/// Truncates sub-millisecond fractions; see module docs.
+/// Convert a job-timeline PTS to WebM/Matroska timestamp ticks, the nearest
+/// one and halves up; see module docs.
 pub fn webm_ticks(pts: Duration) -> u64 {
-    (pts.as_nanos() / u128::from(WEBM_TIMESTAMP_SCALE_NS)) as u64
+    let scale = u128::from(WEBM_TIMESTAMP_SCALE_NS);
+    ((pts.as_nanos() + scale / 2) / scale) as u64
 }
 
 /// Convert WebM/Matroska timestamp ticks back to a job-timeline PTS.
@@ -85,10 +85,11 @@ mod tests {
     }
 
     #[test]
-    fn webm_ticks_truncates_sub_millisecond() {
-        let pts = Duration::from_nanos(1_500_000);
-        assert_eq!(webm_ticks(pts), 1);
-        assert_eq!(from_webm_ticks(webm_ticks(pts)), Duration::from_millis(1));
+    fn webm_ticks_go_to_the_nearest_millisecond() {
+        assert_eq!(webm_ticks(Duration::from_nanos(1_499_999)), 1);
+        assert_eq!(webm_ticks(Duration::from_nanos(1_500_000)), 2);
+        // Two pictures at 30000/1001 to a second.
+        assert_eq!(webm_ticks(Duration::from_nanos(66_733_333)), 67);
     }
 
     #[test]

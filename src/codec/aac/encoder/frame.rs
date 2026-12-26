@@ -1,18 +1,24 @@
 //! From samples to a frame's spectra: windows, stereo, and how audible noise
 //! is in each band.
 
-use super::attack::{AttackFinder, FIRST_SAMPLE};
-use super::ear::{Ear, Memory, Partitions, HANN_POWER, MAX_PARTITIONS};
-use super::filterbank::{analyse, short_window_start, Fft, Work, FRAME, SHORT};
-use super::math::log2;
-use super::search::{information, worthwhile, Channel, MAX_BANDS};
+use super::filterbank::{analyse, short_window_start, Work, FRAME, SHORT};
+use super::search::{Channel, MAX_BANDS};
 use super::stereo::{self, Band, Intensity};
 use super::tns::{self, Tns};
 use super::AacTools;
 use crate::codec::aac::decoder::config::{ElementKind, Slot};
 use crate::codec::aac::decoder::filterbank::WindowSequence;
 use crate::codec::aac::decoder::tables::{SWB_OFFSET_LONG, SWB_OFFSET_SHORT, TNS_MAX_BANDS_LONG};
+use crate::codec::sound_coding::attack::AttackFinder;
+use crate::codec::sound_coding::cost::{information, worthwhile};
+use crate::codec::sound_coding::ear::{Ear, Memory, Partitions, HANN_POWER, MAX_PARTITIONS};
+use crate::codec::sound_coding::fft::Fft;
+use crate::codec::sound_coding::math::log2;
+use crate::codec::sound_coding::views::{hann, spectra, Views};
 
+/// The samples a frame decides on whether there is an attack, of its 2048:
+/// those that a long window before short ones no longer covers.
+const FIRST_SAMPLE: usize = 576;
 /// Most a partition's threshold may rise from one frame to the next, as a
 /// ratio: what comes suddenly hides less noise before it than its level says.
 const THRESHOLD_RISE: f32 = 8.0;
@@ -124,13 +130,10 @@ impl Resolution {
     fn new(sample_rate: u32, lines: usize, table: &'static [u16], bandwidth: u32) -> Resolution {
         let line = |frequency: u32| (u64::from(frequency) * 2 * lines as u64).div_ceil(u64::from(sample_rate)) as usize;
         let cutoff = line(bandwidth).clamp(4, lines);
-        // The spectrum of a full-scale sine is as large as in 16-bit samples.
-        let step = std::f64::consts::PI / lines as f64;
-        let hann = (0..2 * lines).map(|n| ((0.5 - 0.5 * (step * (n as f64 + 0.5)).cos()) * 32768.0) as f32).collect();
         Resolution {
             ear: Ear::new(sample_rate, lines),
             fft: Fft::new(2 * lines),
-            hann,
+            hann: hann(2 * lines),
             table,
             bands: table[1..].partition_point(|&end| usize::from(end) < cutoff) + 1,
             cutoff,
@@ -159,50 +162,6 @@ impl Tools {
             shaped_bands: usize::from(TNS_MAX_BANDS_LONG[sampling_index]),
             enabled,
         }
-    }
-}
-
-/// The views the ear has of a pair: left, right, their mean and half their
-/// difference. A single channel is only the first.
-type Views = [[f32; FRAME]; 4];
-
-/// The power spectra of one or two channels through one complex transform:
-/// the second channel rides as the imaginary part.
-fn spectra(tools: &Resolution, first: &[f32], second: Option<&[f32]>, out: &mut Views, work: &mut Work) {
-    let window = &tools.hann[..];
-    let length = window.len();
-    let (re, im) = (&mut work.re[..length], &mut work.im[..length]);
-    for ((r, x), w) in re.iter_mut().zip(first).zip(window) {
-        *r = x * w;
-    }
-    match second {
-        Some(second) => {
-            for ((i, x), w) in im.iter_mut().zip(second).zip(window) {
-                *i = x * w;
-            }
-        }
-        None => im.fill(0.0),
-    }
-    tools.fft.forward(re, im);
-    let lines = length / 2;
-    let [l, r, m, s] = out;
-    if second.is_none() {
-        for (out, (re, im)) in l[..lines].iter_mut().zip(re.iter().zip(im.iter())) {
-            *out = re * re + im * im;
-        }
-        return;
-    }
-    for k in 0..lines {
-        let mirror = (length - k) % length;
-        let (a, b, c, d) = (re[k], im[k], re[mirror], im[mirror]);
-        let (lr, li) = ((a + c) * 0.5, (b - d) * 0.5);
-        let (rr, ri) = ((b + d) * 0.5, (c - a) * 0.5);
-        l[k] = lr * lr + li * li;
-        r[k] = rr * rr + ri * ri;
-        let (mr, mi) = ((lr + rr) * 0.5, (li + ri) * 0.5);
-        let (sr, si) = ((lr - rr) * 0.5, (li - ri) * 0.5);
-        m[k] = mr * mr + mi * mi;
-        s[k] = sr * sr + si * si;
     }
 }
 
@@ -286,7 +245,7 @@ impl Analyser {
         let now = self.attack_ahead;
         self.attack_ahead = false;
         for (finder, &c) in self.finders.iter_mut().zip(&self.inputs) {
-            self.attack_ahead |= finder.follow(&input[c][start + FRAME + FIRST_SAMPLE..]);
+            self.attack_ahead |= finder.follow(&input[c][start + FRAME + FIRST_SAMPLE..][..FRAME]);
         }
         match (self.last_sequence, now) {
             (_, true) | (LongStart, _) => EightShort,
@@ -387,7 +346,7 @@ impl Analyser {
 
         // The ear follows every frame in long windows, whatever is coded.
         let ear = &tools.long.ear;
-        spectra(&tools.long, first, second, &mut self.views, work);
+        spectra(&tools.long.fft, &tools.long.hann, first, second, &mut self.views, (&mut work.re, &mut work.im));
         for v in 0..views {
             ear.thresholds(&self.views[v], &mut self.memories[v], &mut thresholds, &mut tonality);
             for (now, last) in thresholds.iter_mut().zip(&mut self.last_thresholds[v]) {
@@ -415,7 +374,7 @@ impl Analyser {
         let mut memories: [Memory; 4] = std::array::from_fn(|_| Memory::new());
         for w in 0..8 {
             let part = short_window_start(w)..short_window_start(w) + 2 * SHORT;
-            spectra(&tools.short, &first[part.clone()], second.map(|s| &s[part]), &mut self.views, work);
+            spectra(&tools.short.fft, &tools.short.hann, &first[part.clone()], second.map(|s| &s[part]), &mut self.views, (&mut work.re, &mut work.im));
             for ((view, memory), audibility) in self.views[..views].iter().zip(&mut memories).zip(&mut self.audibility) {
                 ear.thresholds(view, memory, &mut thresholds, &mut tonality);
                 band_audibility(ear, &thresholds, table, &mut audibility[w * bands..(w + 1) * bands]);

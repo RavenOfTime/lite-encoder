@@ -1,7 +1,6 @@
 //! Super-resolution: the upscaling process (7.16), which makes the rows of a
 //! frame that was coded narrower as long as they should be.
 
-use super::frame::Plane;
 use super::header::FrameSize;
 
 /// `SUPERRES_SCALE_BITS`, `SUPERRES_EXTRA_BITS` and `SUPERRES_FILTER_OFFSET`
@@ -46,50 +45,65 @@ static UPSCALE_FILTER: [[i16; 8]; 64] = [
     [0, 1, -2, 4, 127, -3, 1, 0], [0, 0, -1, 2, 128, -1, 0, 0],
 ];
 
-/// The upscaling process (7.16) for the rows of one plane, into the buffer
-/// `data`. `sub_x` is 1 for a plane of half the width.
-pub fn upscale(
-    input: &Plane,
-    size: &FrameSize,
-    sub_x: usize,
-    bit_depth: u8,
-    data: Vec<u16>,
-) -> Plane {
-    let down_w = input.width as i64;
-    let up_w = i64::from(size.upscaled_width.div_ceil(1 << sub_x));
-    let step = ((down_w << SUPERRES_SCALE_BITS) + up_w / 2) / up_w;
-    let error = up_w * step - (down_w << SUPERRES_SCALE_BITS);
-    let mask = (1i64 << SUPERRES_SCALE_BITS) - 1;
-    let start = (-((up_w - down_w) << (SUPERRES_SCALE_BITS - 1)) + up_w / 2) / up_w
-        + (1 << (SUPERRES_EXTRA_BITS - 1))
-        - error / 2;
-    let start = (start & mask) - (1 << SUPERRES_SCALE_BITS);
-    // Samples past the picture count, as far as blocks reach.
-    let last = ((size.mi_cols as usize) >> sub_x) * 4 - 1;
-    let mut out = Plane::with_buffer(data, (up_w as usize, input.height), (up_w as usize, input.height));
-    // The row with its ends repeated, so that no filter tap needs a check:
-    // the first sample is number 4 of the line.
-    const BEFORE: usize = 1 + SUPERRES_FILTER_OFFSET;
-    let mut line = vec![0i32; BEFORE + last + 1 + 8];
-    let max = (1 << bit_depth) - 1;
-    for (y, row) in out.data.chunks_exact_mut(up_w as usize).enumerate() {
-        let source = &input.row(y)[..=last];
+/// The first sample of a row in [`Upscaling::line`]: before it is room for
+/// all filter taps.
+const BEFORE: usize = 1 + SUPERRES_FILTER_OFFSET;
+
+/// The upscaling process (7.16) for the rows of one plane.
+pub struct Upscaling {
+    /// Samples in an upscaled row.
+    width: usize,
+    /// Of the source, one row of the picture's 4x4 blocks: samples past the
+    /// picture count as far as blocks reach.
+    coded: usize,
+    step: i64,
+    start: i64,
+    max: i32,
+    /// A row with its ends repeated, so that no filter tap needs a check.
+    line: Vec<i32>,
+}
+
+impl Upscaling {
+    /// `sub_x` is 1 for a plane of half the width.
+    pub fn new(size: &FrameSize, sub_x: usize, bit_depth: u8) -> Upscaling {
+        let down_w = i64::from(size.width.div_ceil(1 << sub_x));
+        let up_w = i64::from(size.upscaled_width.div_ceil(1 << sub_x));
+        let step = ((down_w << SUPERRES_SCALE_BITS) + up_w / 2) / up_w;
+        let error = up_w * step - (down_w << SUPERRES_SCALE_BITS);
+        let start = (-((up_w - down_w) << (SUPERRES_SCALE_BITS - 1)) + up_w / 2) / up_w
+            + (1 << (SUPERRES_EXTRA_BITS - 1))
+            - error / 2;
+        let mask = (1i64 << SUPERRES_SCALE_BITS) - 1;
+        let coded = ((size.mi_cols as usize) >> sub_x) * 4;
+        Upscaling {
+            width: up_w as usize,
+            coded,
+            step,
+            start: (start & mask) - (1 << SUPERRES_SCALE_BITS),
+            max: (1 << bit_depth) - 1,
+            line: vec![0; BEFORE + coded + 8],
+        }
+    }
+
+    pub fn row(&mut self, source: &[u16], out: &mut [u16]) {
+        let source = &source[..self.coded];
+        let line = &mut self.line;
         line[..BEFORE].fill(i32::from(source[0]));
         for (to, &sample) in line[BEFORE..].iter_mut().zip(source) {
             *to = i32::from(sample);
         }
-        line[BEFORE + last + 1..].fill(i32::from(source[last]));
-        let mut at = start;
-        for sample in row {
+        line[BEFORE + self.coded..].fill(i32::from(source[self.coded - 1]));
+        let mask = (1i64 << SUPERRES_SCALE_BITS) - 1;
+        let mut at = self.start;
+        for sample in &mut out[..self.width] {
             // Counts from one sample before the row.
             let whole = ((at >> SUPERRES_SCALE_BITS) + 1) as usize;
             let part = ((at & mask) >> SUPERRES_EXTRA_BITS) as usize;
             let taps = &UPSCALE_FILTER[part];
             let samples = &line[whole..][..8];
             let sum: i32 = samples.iter().zip(taps).map(|(s, &t)| s * i32::from(t)).sum();
-            *sample = ((sum + 64) >> 7).clamp(0, max) as u16;
-            at += step;
+            *sample = ((sum + 64) >> 7).clamp(0, self.max) as u16;
+            at += self.step;
         }
     }
-    out
 }

@@ -1,9 +1,14 @@
 //! The arithmetic in filter options, such as `(iw-100)/2`.
+//!
+//! The names and the rules are those of ffmpeg's expressions. A text is read
+//! once, and then [`Expression::of`] can be asked for every picture.
 
-/// What a name can stand for next to the variables: a function with its least
-/// and its most number of arguments.
+use std::cell::Cell;
+
+/// Whatever has to be computed before the function is called.
 type Function = (&'static str, usize, usize, fn(&[f64]) -> f64);
 
+/// Each with its least and its most number of arguments.
 const FUNCTIONS: &[Function] = &[
     ("min", 2, 2, |v| v[0].min(v[1])),
     ("max", 2, 2, |v| v[0].max(v[1])),
@@ -18,46 +23,208 @@ const FUNCTIONS: &[Function] = &[
     ("lt", 2, 2, |v| f64::from(v[0] < v[1])),
     ("lte", 2, 2, |v| f64::from(v[0] <= v[1])),
     ("eq", 2, 2, |v| f64::from(v[0] == v[1])),
-    ("if", 2, 3, |v| if v[0] != 0.0 { v[1] } else { v.get(2).copied().unwrap_or(0.0) }),
+    ("between", 3, 3, |v| f64::from(v[0] >= v[1] && v[0] <= v[2])),
+    ("not", 1, 1, |v| f64::from(v[0] == 0.0)),
+    ("clip", 3, 3, |v| v[0].min(v[2]).max(v[1])),
+    ("lerp", 3, 3, |v| v[0] + (v[1] - v[0]) * v[2]),
+    ("isnan", 1, 1, |v| f64::from(v[0].is_nan())),
+    ("isinf", 1, 1, |v| f64::from(v[0].is_infinite())),
+    ("sgn", 1, 1, |v| f64::from(v[0] > 0.0) - f64::from(v[0] < 0.0)),
+    ("sqrt", 1, 1, |v| v[0].sqrt()),
+    ("pow", 2, 2, |v| v[0].powf(v[1])),
+    ("exp", 1, 1, |v| v[0].exp()),
+    ("log", 1, 1, |v| v[0].ln()),
+    ("hypot", 2, 2, |v| v[0].hypot(v[1])),
+    ("sin", 1, 1, |v| v[0].sin()),
+    ("cos", 1, 1, |v| v[0].cos()),
+    ("tan", 1, 1, |v| v[0].tan()),
+    ("asin", 1, 1, |v| v[0].asin()),
+    ("acos", 1, 1, |v| v[0].acos()),
+    ("atan", 1, 1, |v| v[0].atan()),
+    ("atan2", 2, 2, |v| v[0].atan2(v[1])),
+    ("sinh", 1, 1, |v| v[0].sinh()),
+    ("cosh", 1, 1, |v| v[0].cosh()),
+    ("tanh", 1, 1, |v| v[0].tanh()),
+    ("gauss", 1, 1, |v| (-v[0] * v[0] / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt()),
+    ("squish", 1, 1, |v| 1.0 / (1.0 + (4.0 * v[0]).exp())),
 ];
+
+/// Those that don't look at all they are given, or that remember something.
+const SPECIAL: &[(&str, usize, usize, Special)] = &[
+    ("if", 2, 3, Special::If),
+    ("ifnot", 2, 3, Special::IfNot),
+    ("st", 2, 2, Special::Store),
+    ("ld", 1, 1, Special::Load),
+    ("random", 1, 1, Special::Random),
+];
+
+const CONSTANTS: &[(&str, f64)] = &[
+    ("PI", std::f64::consts::PI),
+    ("E", std::f64::consts::E),
+    ("PHI", 1.618_033_988_749_895),
+];
+
+/// What may stand behind a number.
+const UNITS: &[(&str, f64)] =
+    &[("k", 1e3), ("K", 1e3), ("M", 1e6), ("G", 1e9), ("m", 1e-3), ("u", 1e-6), ("n", 1e-9)];
 
 /// Nobody writes more brackets into each other than this.
 const MAX_DEPTH: usize = 50;
 
+/// How many numbers `st` can keep.
+const PLACES: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Special {
+    If,
+    IfNot,
+    Store,
+    Load,
+    Random,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Term {
+    Number(f64),
+    /// By its place among the names.
+    Variable(usize),
+    /// Those with `true` are taken away, or divided by.
+    Sum(Vec<(bool, Term)>),
+    Product(Vec<(bool, Term)>),
+    Power(Box<[Term; 2]>),
+    /// By its place in [`FUNCTIONS`].
+    Call(usize, Vec<Term>),
+    Special(Special, Vec<Term>),
+    /// All are computed, and the last one is the value.
+    Row(Vec<Term>),
+}
+
 /// An expression that was found to be in order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Expression(String);
+#[derive(Debug, Clone)]
+pub struct Expression {
+    text: String,
+    names: Vec<String>,
+    root: Term,
+    /// What `st` has put away.
+    places: Cell<[f64; PLACES]>,
+}
+
+impl PartialEq for Expression {
+    /// Whether both were written the same.
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
 
 impl Expression {
     /// `names` are the variables that [`Expression::value`] will be given.
     pub fn new(text: &str, names: &[&str]) -> Result<Self, String> {
-        let variables: Vec<(&str, f64)> = names.iter().map(|&name| (name, 1.0)).collect();
-        evaluate(text, &variables)?;
-        Ok(Expression(text.to_string()))
+        let mut parser = Parser { rest: text, names, depth: 0 };
+        let root = parser.row()?;
+        match parser.peek() {
+            None => {}
+            Some(_) => return Err(format!("`{}` makes no sense there", parser.rest.trim_start())),
+        }
+        let names = names.iter().map(|name| name.to_string()).collect();
+        Ok(Expression { text: text.to_string(), names, root, places: Cell::new([0.0; PLACES]) })
     }
 
-    /// The value, which may be infinite or not a number.
+    /// The value, which may be infinite or not a number. So is a variable that is
+    /// not given.
     pub fn value(&self, variables: &[(&str, f64)]) -> f64 {
-        evaluate(&self.0, variables).unwrap_or(f64::NAN)
+        let given = |name: &String| variables.iter().find(|(known, _)| known == name);
+        let values: Vec<f64> =
+            self.names.iter().map(|name| given(name).map_or(f64::NAN, |(_, value)| *value)).collect();
+        self.of(&values)
+    }
+
+    /// The same with the variables in the order of the names.
+    pub fn of(&self, values: &[f64]) -> f64 {
+        self.root.value(values, &self.places)
+    }
+
+    /// Whether the value depends on any of these variables.
+    pub fn uses(&self, names: &[&str]) -> bool {
+        self.root.any(&|term| match term {
+            Term::Variable(place) => names.contains(&self.names[*place].as_str()),
+            _ => false,
+        })
     }
 }
 
-fn evaluate(text: &str, variables: &[(&str, f64)]) -> Result<f64, String> {
-    let mut parser = Parser {
-        rest: text,
-        variables,
-        depth: 0,
-    };
-    let value = parser.sum()?;
-    match parser.peek() {
-        None => Ok(value),
-        Some(_) => Err(format!("`{}` makes no sense there", parser.rest.trim_start())),
+impl Term {
+    fn value(&self, values: &[f64], places: &Cell<[f64; PLACES]>) -> f64 {
+        let of = |term: &Term| term.value(values, places);
+        match self {
+            Term::Number(number) => *number,
+            Term::Variable(place) => values.get(*place).copied().unwrap_or(f64::NAN),
+            Term::Sum(terms) => terms.iter().fold(0.0, |sum, (is_less, term)| {
+                if *is_less { sum - of(term) } else { sum + of(term) }
+            }),
+            Term::Product(terms) => terms.iter().fold(1.0, |product, (divides, term)| {
+                if *divides { product / of(term) } else { product * of(term) }
+            }),
+            Term::Power(both) => of(&both[0]).powf(of(&both[1])),
+            Term::Call(place, terms) => {
+                let mut arguments = [0.0; 3];
+                for (argument, term) in arguments.iter_mut().zip(terms) {
+                    *argument = of(term);
+                }
+                (FUNCTIONS[*place].3)(&arguments[..terms.len()])
+            }
+            Term::Row(terms) => terms.iter().map(of).last().unwrap_or(f64::NAN),
+            Term::Special(special, terms) => match special {
+                Special::If | Special::IfNot => {
+                    let is_true = (of(&terms[0]) != 0.0) == (*special == Special::If);
+                    terms.get(if is_true { 1 } else { 2 }).map_or(0.0, of)
+                }
+                Special::Load => places.get()[place(of(&terms[0]))],
+                Special::Store => {
+                    let (at, value) = (place(of(&terms[0])), of(&terms[1]));
+                    let mut all = places.get();
+                    all[at] = value;
+                    places.set(all);
+                    value
+                }
+                Special::Random => {
+                    let at = place(of(&terms[0]));
+                    let mut all = places.get();
+                    // SplitMix64, whose state is what `st` can set.
+                    let state = all[at].to_bits().wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut bits = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    let value = ((bits ^ (bits >> 31)) >> 11) as f64 / (1_u64 << 53) as f64;
+                    all[at] = value;
+                    places.set(all);
+                    value
+                }
+            },
+        }
     }
+
+    /// Whether `is_wanted` says so of any part.
+    fn any(&self, is_wanted: &dyn Fn(&Term) -> bool) -> bool {
+        is_wanted(self)
+            || match self {
+                Term::Number(_) | Term::Variable(_) => false,
+                Term::Sum(terms) | Term::Product(terms) => {
+                    terms.iter().any(|(_, term)| term.any(is_wanted))
+                }
+                Term::Power(both) => both.iter().any(|term| term.any(is_wanted)),
+                Term::Call(_, terms) | Term::Special(_, terms) | Term::Row(terms) => {
+                    terms.iter().any(|term| term.any(is_wanted))
+                }
+            }
+    }
+}
+
+fn place(number: f64) -> usize {
+    (number as usize).min(PLACES - 1)
 }
 
 struct Parser<'a> {
     rest: &'a str,
-    variables: &'a [(&'a str, f64)],
+    names: &'a [&'a str],
     depth: usize,
 }
 
@@ -84,59 +251,87 @@ impl Parser<'_> {
         taken.to_string()
     }
 
-    fn sum(&mut self) -> Result<f64, String> {
+    fn row(&mut self) -> Result<Term, String> {
+        let mut terms = vec![self.sum()?];
+        while self.takes(';') {
+            terms.push(self.sum()?);
+        }
+        Ok(alone(terms, Ok, Term::Row))
+    }
+
+    fn sum(&mut self) -> Result<Term, String> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err("there are too many brackets".into());
         }
-        let mut value = self.product()?;
+        let mut terms = vec![(false, self.product()?)];
         loop {
             if self.takes('+') {
-                value += self.product()?;
+                terms.push((false, self.product()?));
             } else if self.takes('-') {
-                value -= self.product()?;
+                terms.push((true, self.product()?));
             } else {
                 self.depth -= 1;
-                return Ok(value);
+                return Ok(alone(terms, without_sign, Term::Sum));
             }
         }
     }
 
-    fn product(&mut self) -> Result<f64, String> {
-        let mut value = self.signed()?;
+    fn product(&mut self) -> Result<Term, String> {
+        let mut terms = vec![(false, self.signed()?)];
         loop {
             if self.takes('*') {
-                value *= self.signed()?;
+                terms.push((false, self.signed()?));
             } else if self.takes('/') {
-                value /= self.signed()?;
+                terms.push((true, self.signed()?));
             } else {
-                return Ok(value);
+                return Ok(alone(terms, without_sign, Term::Product));
             }
         }
     }
 
-    fn signed(&mut self) -> Result<f64, String> {
-        let mut sign = 1.0;
+    fn signed(&mut self) -> Result<Term, String> {
+        let mut is_negative = false;
         loop {
             if self.takes('-') {
-                sign = -sign;
+                is_negative = !is_negative;
             } else if !self.takes('+') {
-                return Ok(sign * self.operand()?);
+                let term = self.power()?;
+                return Ok(match term {
+                    Term::Number(number) if is_negative => Term::Number(-number),
+                    term if is_negative => Term::Sum(vec![(true, term)]),
+                    term => term,
+                });
             }
         }
     }
 
-    fn operand(&mut self) -> Result<f64, String> {
+    fn power(&mut self) -> Result<Term, String> {
+        let mut term = self.operand()?;
+        while self.takes('^') {
+            let is_negative = self.takes('-');
+            let mut by = self.operand()?;
+            if is_negative {
+                by = Term::Sum(vec![(true, by)]);
+            }
+            // The first ones go together, and so do the numbers of brackets.
+            self.depth += 1;
+            if self.depth > MAX_DEPTH {
+                return Err("there are too many powers".into());
+            }
+            term = Term::Power(Box::new([term, by]));
+        }
+        Ok(term)
+    }
+
+    fn operand(&mut self) -> Result<Term, String> {
         if self.takes('(') {
-            let value = self.sum()?;
+            let value = self.row()?;
             return if self.takes(')') { Ok(value) } else { Err("a `)` is missing".into()) };
         }
         match self.peek() {
-            Some(c) if c.is_ascii_digit() || c == '.' => {
-                let number = self.take_while(|c| c.is_ascii_digit() || c == '.');
-                number.parse().map_err(|_| format!("`{number}` is not a number"))
-            }
-            Some(c) if c.is_ascii_alphabetic() => {
+            Some(c) if c.is_ascii_digit() || c == '.' => self.number(),
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let name = self.take_while(|c| c.is_ascii_alphanumeric() || c == '_');
                 self.named(&name)
             }
@@ -145,31 +340,123 @@ impl Parser<'_> {
         }
     }
 
-    fn named(&mut self, name: &str) -> Result<f64, String> {
-        if let Some(&(_, value)) = self.variables.iter().find(|(known, _)| *known == name) {
-            return Ok(value);
+    /// `12`, `0.5`, `1e-3`, `0xff`, `48k` or `-6dB`.
+    fn number(&mut self) -> Result<Term, String> {
+        if let Some(rest) = self.rest.strip_prefix("0x") {
+            self.rest = rest;
+            let digits = self.take_while(|c| c.is_ascii_hexdigit());
+            let number = u32::from_str_radix(&digits, 16);
+            let number = number.map_err(|_| format!("`0x{digits}` is not a number"))?;
+            return Ok(Term::Number(f64::from(number)));
         }
-        let Some(&(_, least, most, function)) = FUNCTIONS.iter().find(|f| f.0 == name) else {
-            let variables = self.variables.iter().map(|(name, _)| *name);
-            let functions = FUNCTIONS.iter().map(|f| f.0);
-            let known: Vec<&str> = variables.chain(functions).collect();
-            return Err(format!("`{name}` is not known; there are {}", known.join(", ")));
+        let mut digits = self.take_while(|c| c.is_ascii_digit() || c == '.');
+        if let Some(rest) = self.rest.strip_prefix(['e', 'E']) {
+            let sign = if rest.starts_with(['+', '-']) { &rest[..1] } else { "" };
+            if rest[sign.len()..].starts_with(|c: char| c.is_ascii_digit()) {
+                digits = format!("{digits}e{sign}");
+                self.rest = &rest[sign.len()..];
+                digits += &self.take_while(|c| c.is_ascii_digit());
+            }
+        }
+        let number: f64 = digits.parse().map_err(|_| format!("`{digits}` is not a number"))?;
+        let unit = self.rest.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+        let unit = unit.to_string();
+        if unit == "dB" {
+            self.rest = &self.rest[2..];
+            return Ok(Term::Number(10_f64.powf(number / 20.0)));
+        }
+        if let Some((name, factor)) = UNITS.iter().find(|(name, _)| *name == unit) {
+            self.rest = &self.rest[name.len()..];
+            return Ok(Term::Number(number * factor));
+        }
+        Ok(Term::Number(number))
+    }
+
+    fn named(&mut self, name: &str) -> Result<Term, String> {
+        if let Some(place) = self.names.iter().position(|known| *known == name) {
+            return Ok(Term::Variable(place));
+        }
+        if let ("rotw" | "roth", true) = (name, self.names.contains(&"in_w")) {
+            return self.turned_side(name);
+        }
+        let function = FUNCTIONS.iter().position(|function| function.0 == name);
+        let special = SPECIAL.iter().find(|special| special.0 == name);
+        let (least, most) = match (function, special) {
+            (Some(place), _) => (FUNCTIONS[place].1, FUNCTIONS[place].2),
+            (None, Some(special)) => (special.1, special.2),
+            (None, None) => {
+                if let Some((_, value)) = CONSTANTS.iter().find(|(known, _)| *known == name) {
+                    return Ok(Term::Number(*value));
+                }
+                let functions = FUNCTIONS.iter().map(|f| f.0).chain(SPECIAL.iter().map(|f| f.0));
+                let known: Vec<&str> = self.names.iter().copied().chain(functions).collect();
+                return Err(format!("`{name}` is not known; there are {}", known.join(", ")));
+            }
         };
         if !self.takes('(') {
             return Err(format!("`{name}` needs a `(` behind it"));
         }
-        let mut values = vec![self.sum()?];
+        let mut terms = vec![self.row()?];
         while self.takes(',') {
-            values.push(self.sum()?);
+            terms.push(self.row()?);
         }
         if !self.takes(')') {
             return Err("a `)` is missing".into());
         }
-        if !(least..=most).contains(&values.len()) {
-            return Err(format!("`{name}` takes {least} values, not {}", values.len()));
+        if !(least..=most).contains(&terms.len()) {
+            return Err(format!("`{name}` takes {least} values, not {}", terms.len()));
         }
-        Ok(function(&values))
+        Ok(match (function, special) {
+            (Some(place), _) => Term::Call(place, terms),
+            (None, Some(special)) => Term::Special(special.3, terms),
+            (None, None) => unreachable!("one of them is there"),
+        })
     }
+}
+
+impl Parser<'_> {
+    /// `rotw(a)` and `roth(a)` are the sides of the smallest picture that holds
+    /// one of `in_w` by `in_h` after it is turned by `a`.
+    fn turned_side(&mut self, name: &str) -> Result<Term, String> {
+        if !self.takes('(') {
+            return Err(format!("`{name}` needs a `(` behind it"));
+        }
+        let angle = self.row()?;
+        if !self.takes(')') {
+            return Err("a `)` is missing".into());
+        }
+        let part = |function: &str, side: &str| -> Result<(bool, Term), String> {
+            let call = |name: &str, term| {
+                let place = FUNCTIONS.iter().position(|function| function.0 == name);
+                place.map(|place| Term::Call(place, vec![term])).ok_or("a function is missing")
+            };
+            let side = self.names.iter().position(|known| *known == side).ok_or("a side is missing")?;
+            let part = call("abs", call(function, angle.clone())?)?;
+            Ok((false, Term::Product(vec![(false, Term::Variable(side)), (false, part)])))
+        };
+        let (along, across) = if name == "rotw" { ("in_w", "in_h") } else { ("in_h", "in_w") };
+        Ok(Term::Sum(vec![part("cos", along)?, part("sin", across)?]))
+    }
+}
+
+/// A single term as it is, and several put together.
+fn alone<T>(
+    mut terms: Vec<T>,
+    single: impl Fn(T) -> Result<Term, T>,
+    several: impl Fn(Vec<T>) -> Term,
+) -> Term {
+    if terms.len() > 1 {
+        return several(terms);
+    }
+    match terms.pop().map(single) {
+        Some(Ok(term)) => term,
+        Some(Err(term)) => several(vec![term]),
+        None => several(Vec::new()),
+    }
+}
+
+fn without_sign((is_negative, term): (bool, Term)) -> Result<Term, (bool, Term)> {
+    if is_negative { Err((is_negative, term)) } else { Ok(term) }
 }
 
 #[cfg(test)]
@@ -197,12 +484,29 @@ mod tests {
             ("if(eq(iw,ih),5)", 0.0),
             ("mod(iw,7)+floor(1.9)+ceil(1.1)+round(1.5)", 7.0),
             ("gte(2,2)+lte(2,2)", 2.0),
+            ("between(iw,1920,2000)+not(iw)+clip(5,0,2)", 3.0),
+            ("2^3^2 + -2^2", 60.0),
+            ("1e3+0x10+2k+20dB", 3026.0),
+            ("st(1,5);ld(1)*2", 10.0),
+            ("if(0,1,if(1,7))+ifnot(0,1)", 8.0),
+            ("hypot(3,4)+round(100*sin(PI/2))", 105.0),
+            ("isnan(0/0)+sgn(-3)", 0.0),
         ] {
             let names = SIZE.map(|(name, _)| name);
             let expression = Expression::new(text, &names).unwrap_or_else(|e| panic!("{text}: {e}"));
             assert_eq!(expression.value(&SIZE), expected, "{text}");
         }
         assert!(Expression::new("iw/0", &["iw"]).unwrap().value(&SIZE).is_infinite());
+        let lengthy = "1+".repeat(200_000) + "1";
+        assert_eq!(Expression::new(&lengthy, &[]).unwrap().of(&[]), 200_001.0);
+        let random = Expression::new("random(1)", &[]).unwrap();
+        let (first, second) = (random.of(&[]), random.of(&[]));
+        assert!(first != second && (0.0..1.0).contains(&first) && (0.0..1.0).contains(&second));
+        let position = Expression::new("if(gt(t,2),W-w,x)", &["W", "w", "t", "x"]).unwrap();
+        assert_eq!(position.of(&[100.0, 10.0, 3.0, 4.0]), 90.0);
+        assert!(position.uses(&["n", "t"]) && !position.uses(&["n"]));
+        let turned = Expression::new("rotw(PI/2)+roth(0)*1000", &["in_w", "in_h"]).unwrap();
+        assert_eq!(turned.of(&[40.0, 30.0]).round(), 30_030.0);
     }
 
     #[test]

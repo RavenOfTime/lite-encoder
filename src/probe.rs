@@ -7,10 +7,13 @@
 
 use std::path::Path;
 
+use crate::audio::format::SampleFormat;
 use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::mp3::FrameHeader;
+use crate::demux::ac3::is_ac3;
 use crate::demux::id3v2_length;
 use crate::demux::images::ImageFormat;
+use crate::mux::Checksum;
 use crate::demux::ts::packets;
 use crate::Error;
 
@@ -18,70 +21,140 @@ use crate::Error;
 pub enum Container {
     /// Elementary H.264 or H.265, Annex B start codes.
     AnnexB,
+    /// Bare VP9 or AV1 frames, each behind its size and time.
+    Ivf,
     WebM,
     Matroska,
     Mp4,
     MpegTs,
+    /// Microsoft's old one. Only read.
+    Avi,
+    /// Flash video, which streaming programs still record.
+    Flv,
     /// An HTTP Live Streaming playlist, and the segments it lists.
     Hls,
-    /// YUV4MPEG2: raw pictures behind a one-line text header. Write only.
+    /// YUV4MPEG2: raw pictures behind a one-line text header.
     Y4m,
+    /// Raw pictures and nothing else. A reader has to be told what they are.
+    RawVideo,
     /// Uncompressed sound, in RIFF or RF64.
     Wav,
     /// FLAC's own file format.
     Flac,
-    /// MPEG audio frames without a container: MP3, and MP2 for reading.
+    /// MPEG audio frames without a container: MP3 or MP2.
     Mp3,
     /// AAC frames, each behind an ADTS header.
     Adts,
+    /// Ogg, with Opus, Vorbis or FLAC. Pictures in it are not read.
+    Ogg,
+    /// AC-3 or E-AC-3 frames without a container.
+    Ac3,
+    /// Samples and nothing else. A reader has to be told the rest.
+    Pcm(SampleFormat),
     /// JPEG, PNG or BMP files, one or numbered ones.
     Image,
     /// A GIF file, still or moving.
     Gif,
+    /// No file at all: whatever goes in is thrown away. For finding out whether
+    /// an input can be read, and how fast.
+    Null,
+    /// Checksums of what goes in, as text.
+    Checksum(Checksum),
 }
 
 impl Container {
     /// Every container this build knows, in matrix order.
     pub const ALL: &'static [Container] = &[
         Container::AnnexB,
+        Container::Ivf,
         Container::WebM,
         Container::Matroska,
         Container::Mp4,
         Container::MpegTs,
+        Container::Avi,
+        Container::Flv,
         Container::Hls,
         Container::Y4m,
+        Container::RawVideo,
         Container::Wav,
         Container::Flac,
         Container::Mp3,
         Container::Adts,
+        Container::Ogg,
+        Container::Ac3,
+        Container::Pcm(SampleFormat::U8),
+        Container::Pcm(SampleFormat::S16),
+        Container::Pcm(SampleFormat::S24),
+        Container::Pcm(SampleFormat::S32),
+        Container::Pcm(SampleFormat::F32),
+        Container::Pcm(SampleFormat::F64),
         Container::Image,
         Container::Gif,
+        Container::Null,
+        Container::Checksum(Checksum::Md5),
+        Container::Checksum(Checksum::FrameMd5),
+        Container::Checksum(Checksum::FrameCrc),
     ];
 
     /// The CLI's name for this container, as accepted by `liteenc -f`.
     pub fn name(self) -> &'static str {
         match self {
             Container::AnnexB => "annexb",
+            Container::Ivf => "ivf",
             Container::WebM => "webm",
             Container::Matroska => "matroska",
             Container::Mp4 => "mp4",
             Container::MpegTs => "mpegts",
+            Container::Avi => "avi",
+            Container::Flv => "flv",
             Container::Hls => "hls",
             Container::Y4m => "y4m",
+            Container::RawVideo => "rawvideo",
             Container::Wav => "wav",
             Container::Flac => "flac",
             Container::Mp3 => "mp3",
             Container::Adts => "adts",
+            Container::Ogg => "ogg",
+            Container::Ac3 => "ac3",
+            Container::Pcm(SampleFormat::U8) => "u8",
+            Container::Pcm(SampleFormat::S16) => "s16le",
+            Container::Pcm(SampleFormat::S24) => "s24le",
+            Container::Pcm(SampleFormat::S32) => "s32le",
+            Container::Pcm(SampleFormat::F32) => "f32le",
+            Container::Pcm(SampleFormat::F64) => "f64le",
             Container::Image => "image2",
             Container::Gif => "gif",
+            Container::Null => "null",
+            Container::Checksum(kind) => kind.name(),
         }
     }
 
-    /// Whether a file of this kind holds one sound track and nothing else.
+    /// Whether what goes in here is decoded unless somebody says otherwise,
+    /// because nothing is to be played.
+    pub fn is_for_tests(self) -> bool {
+        matches!(self, Container::Null | Container::Checksum(_))
+    }
+
+    /// Whether this crate writes files of this kind with one sound track and
+    /// nothing else.
     pub fn is_sound_only(self) -> bool {
         matches!(
             self,
-            Container::Wav | Container::Flac | Container::Mp3 | Container::Adts
+            Container::Wav
+                | Container::Flac
+                | Container::Mp3
+                | Container::Adts
+                | Container::Ogg
+                | Container::Ac3
+                | Container::Pcm(_)
+        )
+    }
+
+    /// Whether a file of this kind holds one video track and nothing else.
+    pub fn is_video_only(self) -> bool {
+        matches!(
+            self,
+            Container::AnnexB | Container::Ivf | Container::Y4m | Container::RawVideo
         )
     }
 
@@ -139,6 +212,15 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
     if data.len() >= 8 && &data[4..8] == b"ftyp" {
         return Some(Container::Mp4);
     }
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"AVI ") {
+        return Some(Container::Avi);
+    }
+    if data.starts_with(b"FLV\x01") {
+        return Some(Container::Flv);
+    }
+    if data.starts_with(b"DKIF") {
+        return Some(Container::Ivf);
+    }
     if data.starts_with(b"YUV4MPEG2") {
         return Some(Container::Y4m);
     }
@@ -171,8 +253,14 @@ fn sniff_sound(data: &[u8]) -> Option<Container> {
     if data.starts_with(b"fLaC") {
         return Some(Container::Flac);
     }
-    // Both start with a sync word that other data may start with too, so
+    if data.starts_with(b"OggS") {
+        return Some(Container::Ogg);
+    }
+    // These start with a sync word that other data may start with too, so
     // there have to be two frames, one right after the other.
+    if is_ac3(data) {
+        return Some(Container::Ac3);
+    }
     let is_adts = |data: &[u8]| data.get(1).is_some_and(|byte| byte & 0x06 == 0);
     if let Some(header) = AdtsHeader::parse(data).ok().filter(|_| is_adts(data)) {
         let next = data.get(header.frame_length..)?;
@@ -213,16 +301,22 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
         "h264" | "264" | "avc" | "h265" | "265" | "hevc" | "annexb" => {
             Some(Container::AnnexB)
         }
+        "ivf" => Some(Container::Ivf),
         "webm" => Some(Container::WebM),
         "mkv" | "mka" => Some(Container::Matroska),
         "mp4" | "m4v" | "m4a" | "mov" => Some(Container::Mp4),
         "ts" | "m2ts" | "m2t" | "mts" => Some(Container::MpegTs),
+        "avi" => Some(Container::Avi),
+        "flv" => Some(Container::Flv),
         "m3u8" => Some(Container::Hls),
         "y4m" => Some(Container::Y4m),
+        "yuv" | "rgb" => Some(Container::RawVideo),
         "wav" => Some(Container::Wav),
         "flac" => Some(Container::Flac),
         "mp3" | "mp2" | "mp1" | "mpga" => Some(Container::Mp3),
         "aac" | "adts" => Some(Container::Adts),
+        "ogg" | "oga" | "opus" => Some(Container::Ogg),
+        "ac3" | "eac3" | "ec3" => Some(Container::Ac3),
         "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "bmp" | "dib" => Some(Container::Image),
         "gif" => Some(Container::Gif),
         _ => None,
@@ -313,16 +407,19 @@ mod tests {
         for (data, container) in [
             (&include_bytes!("../tests/fixtures/wav-f32-mono.wav")[..], Container::Wav),
             (include_bytes!("../tests/fixtures/flac-s24-51.flac"), Container::Flac),
+            (include_bytes!("../tests/fixtures/ogg-opus-stereo.opus"), Container::Ogg),
             (include_bytes!("../tests/fixtures/mp3-stereo-44k.mp3"), Container::Mp3),
             (include_bytes!("../tests/fixtures/mp2-stereo-48k.mp2"), Container::Mp3),
             (include_bytes!("../tests/fixtures/aac-stereo-48k.aac"), Container::Adts),
+            (include_bytes!("../tests/fixtures/ac3-noise-stereo-32k.ac3"), Container::Ac3),
         ] {
             assert_eq!(probe(data, None).unwrap(), container);
             // A tag in front changes nothing.
             let tagged = [b"ID3\x04\x00\x00\x00\x00\x00\x02ab", data].concat();
             assert_eq!(probe(&tagged, None).unwrap(), container);
             // Not enough to tell, but for the ones with a proper signature.
-            let known = matches!(container, Container::Wav | Container::Flac);
+            let known =
+                matches!(container, Container::Wav | Container::Flac | Container::Ogg);
             assert_eq!(probe(&data[..20], None).is_ok(), known);
         }
     }
@@ -335,6 +432,8 @@ mod tests {
             ("a.mp3", Container::Mp3),
             ("a.mp2", Container::Mp3),
             ("a.aac", Container::Adts),
+            ("a.ac3", Container::Ac3),
+            ("a.eac3", Container::Ac3),
             ("a.mka", Container::Matroska),
             ("a.m4a", Container::Mp4),
         ] {
@@ -359,7 +458,8 @@ mod tests {
         assert_eq!(Container::from_name("mkv"), Some(Container::Matroska));
         assert_eq!(Container::from_name("MP4"), Some(Container::Mp4));
         assert_eq!(Container::from_name("ts"), Some(Container::MpegTs));
-        assert_eq!(Container::from_name("ogg"), None);
+        assert_eq!(Container::from_name("oga"), Some(Container::Ogg));
+        assert_eq!(Container::from_name("ogm"), None);
     }
 
     #[test]

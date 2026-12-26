@@ -1,11 +1,12 @@
 //! Decode a VP9 stream from an IVF or WebM file and print a checksum per
 //! frame, in the protocol `decode_hevc` uses.
 //!
-//! usage: decode_vp9 FILE [--yuv OUT] [--headers]
+//! usage: decode_vp9 FILE [--yuv OUT] [--headers] [--threads N]
 //!
 //! WebM is read through its first VP9 track. Hidden frames, and frames
 //! replaced by a later one of the same packet, are `not output`, as in
-//! libvpx.
+//! libvpx. `--threads N` decodes up to N frames at once (1 without it, 0 for as
+//! many as keep all processors busy) and prints the same.
 
 use std::io::Write;
 
@@ -205,12 +206,13 @@ fn fail(message: impl std::fmt::Display) -> ! {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: decode_vp9 FILE [--yuv OUT] [--headers]");
+        eprintln!("usage: decode_vp9 FILE [--yuv OUT] [--headers] [--threads N]");
         std::process::exit(1);
     }
     let path = &args[0];
     let mut yuv_path: Option<String> = None;
     let mut headers = false;
+    let mut threads = 1usize;
     let mut index = 1usize;
     while index < args.len() {
         match args[index].as_str() {
@@ -222,6 +224,13 @@ fn main() {
                 }
             }
             "--headers" => headers = true,
+            "--threads" => {
+                index += 1;
+                match args.get(index).and_then(|count| count.parse().ok()) {
+                    Some(count) => threads = count,
+                    None => fail("--threads needs a number"),
+                }
+            }
             other => fail(format!("unknown argument {other}")),
         }
         index += 1;
@@ -233,20 +242,35 @@ fn main() {
         let file = std::fs::File::create(name).unwrap_or_else(|error| fail(error));
         std::io::BufWriter::new(file)
     });
-    let mut decoder = Vp9Decoder::new();
+    let mut decoder = Vp9Decoder::with_threads(threads);
     let mut pictures = 0usize;
     let mut outputs = 0usize;
     let mut header_count = 0usize;
+    // Why the file ends early. What was read before that comes out first.
+    let mut end = Ok(());
+    let mut ended = false;
     loop {
-        let packet = match reader.read_packet() {
-            Ok(Some(packet)) => packet,
-            Ok(None) => break,
-            Err(error) => fail(error),
+        // Hands in packets until the oldest one is done.
+        let finished = loop {
+            if let Some(finished) = decoder.take_finished() {
+                break Some(finished);
+            }
+            if ended {
+                break decoder.wait();
+            }
+            match reader.read_packet() {
+                Ok(Some(packet)) if packet.track.0 == track => decoder.start(&packet.data),
+                Ok(Some(_)) => {}
+                Ok(None) => ended = true,
+                Err(error) => {
+                    ended = true;
+                    end = Err(error);
+                }
+            }
         };
-        if packet.track.0 != track {
-            continue;
-        }
-        let result = decoder.decode(&packet.data);
+        let Some(result) = finished else {
+            break;
+        };
         if headers {
             for header in decoder.headers() {
                 print_header(header_count, header);
@@ -274,6 +298,9 @@ fn main() {
             }
             Err(error) => fail(error),
         }
+    }
+    if let Err(error) = end {
+        fail(error);
     }
     println!("complete");
 }

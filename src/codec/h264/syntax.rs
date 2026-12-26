@@ -19,46 +19,23 @@
 //! it no CABAC binarisation, so a stream containing one is not a stream this
 //! path can be asked to decode.
 
+use super::around::Around;
 use super::cabac::{ArithDecoder, ContextState};
 use super::mb::{self, BSubMbType, MbType, SliceKind, SubMbType};
-use super::neighbour::{BlockRef, MbAddr};
 use super::residual::BlockCat;
-use super::state::{MbInfo, PictureState};
+use super::state::MbInfo;
 
 /// What the context derivations need besides the bitstream.
 ///
-/// `cur` is the macroblock being decoded, which is not yet in `state` and
-/// which several derivations must read: a motion vector difference is coded
+/// `cur` is the macroblock being decoded, which is not yet in the picture's
+/// state and which several derivations must read: a motion vector difference is coded
 /// against the partition to its left, and for the right-hand partitions of a
 /// macroblock that partition is one this same macroblock has just decoded.
 pub struct MbContext<'a, const INTERLACED: bool = false> {
-    pub state: &'a PictureState<INTERLACED>,
+    pub around: &'a Around<'a, INTERLACED>,
     pub cur: &'a MbInfo,
-    pub addr: MbAddr,
     /// `constrained_intra_pred_flag` from the picture parameter set.
     pub constrained_intra: bool,
-}
-
-impl<const INTERLACED: bool> MbContext<'_, INTERLACED> {
-    /// The state behind a block reference, taking the in-progress macroblock
-    /// from `cur` rather than from the picture.
-    fn info(&self, block: BlockRef) -> &MbInfo {
-        if block.mb == self.addr {
-            self.cur
-        } else {
-            self.state.at(block)
-        }
-    }
-
-    fn mb_a(&self) -> Option<&MbInfo> {
-        let a = self.state.neighbours.mb_a(self.addr)?;
-        Some(self.state.at(BlockRef { mb: a, blk: 0 }))
-    }
-
-    fn mb_b(&self) -> Option<&MbInfo> {
-        let b = self.state.neighbours.mb_b(self.addr)?;
-        Some(self.state.at(BlockRef { mb: b, blk: 0 }))
-    }
 }
 
 /// `mb_skip_flag`, spec 9.3.3.1.1.1. Contexts 11..13 for P slices.
@@ -83,7 +60,17 @@ pub fn decode_b_mb_skip_flag<const INTERLACED: bool>(
 
 fn not_skipped_neighbours<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>) -> usize {
     let not_skipped = |mb: Option<&MbInfo>| usize::from(mb.is_some_and(|m| !m.is_skipped()));
-    not_skipped(c.mb_a()) + not_skipped(c.mb_b())
+    not_skipped(c.around.left()) + not_skipped(c.around.above())
+}
+
+/// `mb_field_decoding_flag`, spec 9.3.3.1.1.2: contexts 70..72, by how many of
+/// the macroblock pairs to the left and above are field pairs.
+pub fn decode_mb_field_decoding_flag(
+    d: &mut ArithDecoder<'_>,
+    cx: &mut ContextState,
+    field_pairs_around: usize,
+) -> bool {
+    d.decode_decision(&mut cx[70 + field_pairs_around]) == 1
 }
 
 /// The B-slice skip tree over a bin source.
@@ -125,7 +112,7 @@ pub fn decode_mb_type<const INTERLACED: bool>(
 /// the neighbours that are available and are not `I_NxN`.
 fn i_mb_type_neighbours<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>) -> usize {
     let counts = |mb: Option<&MbInfo>| usize::from(mb.is_some_and(|m| !m.is_intra_nxn()));
-    counts(c.mb_a()) + counts(c.mb_b())
+    counts(c.around.left()) + counts(c.around.above())
 }
 
 /// `ctxIdx` of the bin that tells `I_PCM` from `I_16x16`, table 9-39. It has no
@@ -207,7 +194,7 @@ fn b_mb_type_neighbours<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>) -
             !matches!(m.mb_type, MbType::BSkip | MbType::BDirect16x16)
         }))
     };
-    counts(c.mb_a()) + counts(c.mb_b())
+    counts(c.around.left()) + counts(c.around.above())
 }
 
 fn decode_b_mb_type_value(
@@ -382,7 +369,7 @@ pub fn decode_transform_size_8x8<const INTERLACED: bool>(
     c: &MbContext<'_, INTERLACED>,
 ) -> bool {
     let uses_8x8 = |mb: Option<&MbInfo>| usize::from(mb.is_some_and(|m| m.transform_8x8));
-    let inc = uses_8x8(c.mb_a()) + uses_8x8(c.mb_b());
+    let inc = uses_8x8(c.around.left()) + uses_8x8(c.around.above());
     d.decode_decision(&mut cx[399 + inc]) == 1
 }
 
@@ -399,7 +386,7 @@ pub fn decode_intra_chroma_pred_mode<const INTERLACED: bool>(
             mb.is_some_and(|m| m.is_intra() && m.mb_type != MbType::IPcm && m.chroma_mode != 0),
         )
     };
-    let inc = non_dc(c.mb_a()) + non_dc(c.mb_b());
+    let inc = non_dc(c.around.left()) + non_dc(c.around.above());
     if d.decode_decision(&mut cx[64 + inc]) == 0 {
         return 0;
     }
@@ -439,6 +426,31 @@ pub fn decode_intra_pred_mode(
     mode + u8::from(mode >= predicted)
 }
 
+/// Which 8x8 luma blocks of a neighbour have coefficients.
+///
+/// The context counts neighbouring blocks that are *empty*, so a macroblock in
+/// a flat region codes its empty pattern cheaply. A missing neighbour is not
+/// evidence of emptiness, and I_PCM has every coefficient by definition.
+#[inline(always)]
+fn coded_8x8(mb: Option<&MbInfo>) -> u8 {
+    match mb {
+        Some(info) if info.mb_type != MbType::IPcm => info.cbp_luma,
+        _ => 0xf,
+    }
+}
+
+/// In a frame of macroblock pairs, the blocks to the left can be in other
+/// places than side by side. This is the pattern a neighbour that lies side by
+/// side would have: bit 1 for the upper block, and bit 3 for the lower one.
+fn coded_to_the_left<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>) -> u8 {
+    [0u8, 2].into_iter().fold(0, |left, blk| {
+        let &Around { state, addr, .. } = c.around;
+        let beside = state.neighbours.luma_8x8_neighbour(addr, blk, -1, 0);
+        let coded = beside.is_none_or(|at| coded_8x8(Some(state.at(at))) >> at.blk & 1 == 1);
+        left | u8::from(coded) << (blk + 1)
+    })
+}
+
 /// `coded_block_pattern`, spec 9.3.3.1.1.4. Contexts 73..76 and 77..84.
 ///
 /// Returns `(CodedBlockPatternLuma, CodedBlockPatternChroma)`.
@@ -447,15 +459,11 @@ pub fn decode_coded_block_pattern<const INTERLACED: bool>(
     cx: &mut ContextState,
     c: &MbContext<'_, INTERLACED>,
 ) -> (u8, u8) {
-    // The context counts neighbouring 8x8 blocks that are *empty*, so a
-    // macroblock in a flat region codes its empty pattern cheaply. A missing
-    // neighbour is not evidence of emptiness, and I_PCM has every coefficient
-    // by definition.
-    let neighbour = |mb: Option<&MbInfo>| match mb {
-        Some(info) if info.mb_type != MbType::IPcm => info.cbp_luma,
-        _ => 0xf,
+    let above = coded_8x8(c.around.above());
+    let left = match c.around.state.neighbours.in_pairs() {
+        true => coded_to_the_left(c),
+        false => coded_8x8(c.around.left()),
     };
-    let (left, above) = (neighbour(c.mb_a()), neighbour(c.mb_b()));
     let mut luma = 0u8;
     for blk in 0..4u8 {
         // Blocks 0 and 1 are above 2 and 3. Inside the macroblock, the blocks
@@ -478,7 +486,7 @@ pub fn decode_coded_block_pattern<const INTERLACED: bool>(
             }
         })
     };
-    let (a, b) = (chroma_of(c.mb_a()), chroma_of(c.mb_b()));
+    let (a, b) = (chroma_of(c.around.left()), chroma_of(c.around.above()));
     let inc = usize::from(a > 0) + 2 * usize::from(b > 0);
     if d.decode_decision(&mut cx[77 + inc]) == 0 {
         return (luma, 0);
@@ -557,34 +565,41 @@ fn ref_idx_bins<F: FnMut(usize) -> u32>(bin: F, first: usize) -> u8 {
 /// has no `ref_idx` in the stream, so it does not count even when its
 /// derived index is above 0.
 fn ref_idx_ctx_inc<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, list: usize, blk: u8) -> usize {
-    let refers_away = |n: Option<BlockRef>| {
-        usize::from(n.is_some_and(|n| {
-            let info = c.info(n);
-            !info.is_intra() && !info.is_direct(n.blk) && info.ref_idx_of_block(list, n.blk) > 0
+    // An intra macroblock has no reference index, which is a negative number.
+    let refers_away = |block: Option<(&MbInfo, u8)>| {
+        usize::from(block.is_some_and(|(info, blk)| {
+            // The first two references of a field macroblock are the fields of
+            // the first one of a frame macroblock.
+            let nearest = i8::from(INTERLACED && info.field && !c.cur.field);
+            !info.is_direct(blk) && info.ref_idx_of_block(list, blk) > nearest
         }))
     };
-    refers_away(c.state.neighbours.luma_4x4_a(c.addr, blk))
-        + 2 * refers_away(c.state.neighbours.luma_4x4_b(c.addr, blk))
+    refers_away(c.around.luma_left(c.cur, blk)) + 2 * refers_away(c.around.luma_above(c.cur, blk))
 }
 
-/// One component of `mvd`, spec 9.3.2.3 and 9.3.3.1.1.7. Contexts 40..46 for
-/// the horizontal component and 47..53 for the vertical one.
+/// `mvd`, spec 9.3.2.3 and 9.3.3.1.1.7. Contexts 40..46 for the horizontal
+/// component and 47..53 for the vertical one.
 pub fn decode_mvd<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
     c: &MbContext<'_, INTERLACED>,
     list: usize,
     blk: u8,
-    comp: usize,
-) -> i32 {
+) -> [i32; 2] {
+    let [across, down] = mvd_ctx_incs(c, list, blk);
+    [mvd_component(d, cx, 40, across), mvd_component(d, cx, 47, down)]
+}
+
+/// One component of `mvd`, whose contexts start at `offset`. `first` is the
+/// `ctxIdxInc` of the first bin.
+fn mvd_component(d: &mut ArithDecoder<'_>, cx: &mut ContextState, offset: usize, first: usize) -> i32 {
     /// Table 9-34: UEG3 with `signedValFlag` 1 and `uCoff` 9.
     const U_COFF: u32 = 9;
     const K: u32 = 3;
     /// Table 9-39: `ctxIdxInc` of bins 1 to 8.
     const INC: [u8; 8] = [3, 4, 5, 6, 6, 6, 6, 6];
 
-    let offset = [40, 47][comp];
-    if d.decode_decision(&mut cx[offset + mvd_ctx_inc(c, list, blk, comp)]) == 0 {
+    if d.decode_decision(&mut cx[offset + first]) == 0 {
         return 0;
     }
     let mut magnitude = 1 + d.decode_truncated_unary(U_COFF - 1, cx, |bin| {
@@ -594,38 +609,39 @@ pub fn decode_mvd<const INTERLACED: bool>(
         magnitude += d.decode_exp_golomb_bypass(K);
     }
     let magnitude = magnitude as i32;
-    if d.decode_bypass() == 1 {
-        -magnitude
-    } else {
-        magnitude
-    }
+    // All ones for a negative difference: flips the bits and adds one.
+    let sign = -i32::from(d.decode_bypass());
+    (magnitude ^ sign) - sign
 }
 
-/// `ctxIdxInc` for the first bin of `mvd`, spec 9.3.3.1.1.7: how large the
-/// coded differences of the blocks to the left and above are together.
+/// `ctxIdxInc` for the first bin of each component of `mvd`, spec
+/// 9.3.3.1.1.7: how large the coded differences of the blocks to the left and
+/// above are together.
 ///
 /// Every block with nothing coded for this list and component holds a
-/// difference of 0 (see [`MbInfo::mvd`]), which covers direct blocks and the
-/// list a block does not use.
-fn mvd_ctx_inc<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, list: usize, blk: u8, comp: usize) -> usize {
-    let abs_mvd_comp = |n: Option<BlockRef>| {
-        n.map_or(0, |n| {
-            let info = c.info(n);
-            if info.is_intra() || info.is_skipped() {
-                0
-            } else {
-                u32::from(info.mvd[list][usize::from(n.blk)][comp].unsigned_abs())
-            }
+/// difference of 0 (see [`MbInfo::mvd`]), which covers intra and skipped
+/// macroblocks, direct blocks and the list a block does not use.
+fn mvd_ctx_incs<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, list: usize, blk: u8) -> [usize; 2] {
+    let magnitudes = |block: Option<(&MbInfo, u8)>| {
+        block.map_or([0; 2], |(info, blk)| {
+            let [across, down] =
+                info.mvd[list][usize::from(blk)].map(|difference| u32::from(difference.unsigned_abs()));
+            // In lines of the current macroblock.
+            let down = match (c.cur.field, info.field) {
+                (true, false) if INTERLACED => down / 2,
+                (false, true) if INTERLACED => down * 2,
+                _ => down,
+            };
+            [across, down]
         })
     };
-    let neighbours = &c.state.neighbours;
-    let sum = abs_mvd_comp(neighbours.luma_4x4_a(c.addr, blk))
-        + abs_mvd_comp(neighbours.luma_4x4_b(c.addr, blk));
-    match sum {
-        0..=2 => 0,
-        3..=32 => 1,
-        _ => 2,
-    }
+    let left = magnitudes(c.around.luma_left(c.cur, blk));
+    let above = magnitudes(c.around.luma_above(c.cur, blk));
+    [0, 1].map(|component| {
+        let sum = left[component] + above[component];
+        // 0 up to 2, 1 up to 32, and 2 from there on.
+        usize::from(sum > 2) + usize::from(sum > 32)
+    })
 }
 
 /// Which neighbouring block a `coded_block_flag` context looks at.
@@ -653,50 +669,36 @@ pub enum CbfBlock {
 /// intra and as uncoded when it is inter, because an intra macroblock at a
 /// picture edge is far more likely to carry residual than an inter one that
 /// simply had nothing to correct.
+#[inline(always)]
 pub fn coded_block_flag_ctx_inc<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, block: CbfBlock) -> usize {
-    let a = neighbouring_cbf(c, block, -1, 0);
-    let b = neighbouring_cbf(c, block, 0, -1);
-    usize::from(a) + 2 * usize::from(b)
-}
-
-fn neighbouring_cbf<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, block: CbfBlock, dx: i32, dy: i32) -> bool {
-    let neighbours = &c.state.neighbours;
-    let found = match block {
+    // A DC block's neighbour is the neighbouring macroblock's DC block.
+    let whole = |mb: Option<_>| mb.map(|mb| (mb, 0));
+    let (left, above) = match block {
         CbfBlock::LumaDc | CbfBlock::ChromaDc(_) => {
-            // A DC block's neighbour is the neighbouring macroblock's DC
-            // block, so the lookup is at macroblock granularity.
-            let mb = if dx < 0 {
-                neighbours.mb_a(c.addr)
-            } else {
-                neighbours.mb_b(c.addr)
-            };
-            mb.map(|mb| BlockRef { mb, blk: 0 })
+            (whole(c.around.left()), whole(c.around.above()))
         }
-        CbfBlock::Luma(blk) => neighbours.luma_4x4_neighbour(c.addr, blk, dx, dy),
-        CbfBlock::ChromaAc(_, blk) => neighbours.chroma_4x4_neighbour(c.addr, blk, dx, dy),
+        CbfBlock::Luma(blk) => (c.around.luma_left(c.cur, blk), c.around.luma_above(c.cur, blk)),
+        CbfBlock::ChromaAc(_, blk) => {
+            (c.around.chroma_left(c.cur, blk), c.around.chroma_above(c.cur, blk))
+        }
     };
-
-    let Some(found) = found else {
-        // Unavailable: intra macroblocks assume a coded neighbour, inter ones
-        // assume an empty one.
-        return c.cur.is_intra();
+    let coded = |neighbour: Option<(&MbInfo, u8)>| {
+        let Some((info, blk)) = neighbour else {
+            // Unavailable: intra macroblocks assume a coded neighbour, inter
+            // ones assume an empty one.
+            return c.cur.is_intra();
+        };
+        // I_PCM is every coefficient at once, so it always counts as coded. A
+        // skipped macroblock has none of the flags set.
+        info.mb_type == MbType::IPcm
+            || match block {
+                CbfBlock::LumaDc => info.cbf_luma_dc,
+                CbfBlock::Luma(_) => info.luma_cbf(blk),
+                CbfBlock::ChromaDc(comp) => info.cbf_chroma_dc[comp],
+                CbfBlock::ChromaAc(comp, _) => info.chroma_cbf(comp, blk),
+            }
     };
-    let info = c.info(found);
-
-    // I_PCM is every coefficient at once, so it always counts as coded.
-    if info.mb_type == MbType::IPcm {
-        return true;
-    }
-    if info.is_skipped() {
-        return false;
-    }
-
-    match block {
-        CbfBlock::LumaDc => info.cbf_luma_dc,
-        CbfBlock::Luma(_) => info.luma_cbf(found.blk),
-        CbfBlock::ChromaDc(comp) => info.cbf_chroma_dc[comp],
-        CbfBlock::ChromaAc(comp, _) => info.chroma_cbf(comp, found.blk),
-    }
+    usize::from(coded(left)) + 2 * usize::from(coded(above))
 }
 
 /// The block category a `coded_block_flag` lookup belongs to.
@@ -714,6 +716,8 @@ pub fn cbf_category(block: CbfBlock, intra_16x16: bool) -> BlockCat {
 mod tests {
     use super::super::intra::Intra16x16Mode;
     use super::super::mb::Partitioning;
+    use super::super::neighbour::MbAddr;
+    use super::super::state::PictureState;
     use super::*;
 
     /// Builds a picture with `mbs` decoded, and macroblock 5 — the one every
@@ -730,12 +734,24 @@ mod tests {
     }
 
     fn context<'a>(state: &'a PictureState, cur: &'a MbInfo, addr: MbAddr) -> MbContext<'a> {
-        MbContext {
-            state,
-            cur,
-            addr,
-            constrained_intra: false,
-        }
+        MbContext { around: around(state, addr), cur, constrained_intra: false }
+    }
+
+    /// Lives as long as the test, which saves every one of them a variable.
+    fn around<const INTERLACED: bool>(
+        state: &PictureState<INTERLACED>,
+        addr: MbAddr,
+    ) -> &Around<'_, INTERLACED> {
+        Box::leak(Box::new(Around::new(state, addr)))
+    }
+
+    fn mvd_ctx_inc<const INTERLACED: bool>(
+        c: &MbContext<'_, INTERLACED>,
+        list: usize,
+        blk: u8,
+        component: usize,
+    ) -> usize {
+        mvd_ctx_incs(c, list, blk)[component]
     }
 
     fn inter(mv: [i16; 2]) -> MbInfo {
@@ -883,14 +899,19 @@ mod tests {
 
     #[test]
     fn an_intra_neighbour_contributes_no_vector_difference() {
-        let mut left = intra_16x16();
-        // Even if the field holds something, an intra macroblock has no
-        // motion and must not be read as though it did.
-        left.mvd = [[[99, 99]; 16]; 2];
-        let state = state_with(&[(4, left)]);
+        // The contexts are read from the differences alone, without a look at
+        // the type. That is right as long as every macroblock starts without
+        // any, also when the one decoded before it had some.
         let cur = inter([0, 0]);
-        let c = context(&state, &cur, 5);
-        assert_eq!(mvd_ctx_inc(&c, 0, 0, 0), 0);
+        for ty in [MbType::IntraNxN, MbType::IPcm, MbType::PSkip, MbType::BSkip, intra_16x16().mb_type] {
+            let left = MbInfo::new(ty, 26);
+            assert_eq!(left.mvd, [[[0, 0]; 16]; 2], "{ty:?}");
+            let state = state_with(&[(4, left)]);
+            let c = context(&state, &cur, 5);
+            for list in 0..2 {
+                assert_eq!(mvd_ctx_inc(&c, list, 0, 0), 0, "{ty:?}");
+            }
+        }
     }
 
     /// The block category depends on whether the macroblock is I_16x16,
@@ -942,7 +963,7 @@ mod tests {
             let delta = decode_mb_qp_delta(&mut d, &mut cx, false);
             assert!(delta.abs() <= 52, "quantiser delta {delta} is out of range");
             assert!(decode_ref_idx(&mut d, &mut cx, &c, 0, 0) <= 32);
-            let mvd = decode_mvd(&mut d, &mut cx, &c, 0, 0, 0);
+            let [mvd, _] = decode_mvd(&mut d, &mut cx, &c, 0, 0);
             assert!(mvd.abs() < 1 << 24, "vector difference {mvd} ran away");
         }
     }
@@ -1319,5 +1340,77 @@ mod tests {
         assert_eq!(signed_from_mapped(2), -1);
         assert_eq!(signed_from_mapped(3), 2);
         assert_eq!(signed_from_mapped(4), -2);
+    }
+
+    /// Two pairs side by side, the left one of another kind than the right one,
+    /// which is being decoded.
+    fn beside(field: bool, left: [MbInfo; 2]) -> PictureState<true> {
+        let mut state = PictureState::sliding_in_pairs(2, 2);
+        for (pair, field) in [(0, !field), (1, field)] {
+            state.neighbours.begin_pair(pair, 0);
+            state.neighbours.set_field(pair, field);
+        }
+        for (addr, mut info) in [0, 2].into_iter().zip(left) {
+            info.field = !field;
+            state.put(addr, 0, info);
+        }
+        state
+    }
+
+    fn in_pair<'a>(state: &'a PictureState<true>, cur: &'a MbInfo, addr: MbAddr) -> MbContext<'a, true> {
+        MbContext { around: around(state, addr), cur, constrained_intra: false }
+    }
+
+    /// The contexts of `mvd` and `ref_idx` beside a macroblock of the other
+    /// kind, 9.3.3.1.1.6 and 9.3.3.1.1.7: differences in the lines of the
+    /// current one, and the first two fields count as the nearest reference.
+    #[test]
+    fn contexts_convert_between_frame_and_field_macroblocks() {
+        let contexts = |field: bool, mvd: [i16; 2], ref_idx: i8| {
+            let mut left = inter([0, 0]);
+            left.fill_mvd(0, 0, 0, 16, 16, mvd);
+            left.ref_idx[0] = [ref_idx; 4];
+            let state = beside(field, [left, left]);
+            let mut cur = inter([0, 0]);
+            cur.field = field;
+            let c = in_pair(&state, &cur, 1);
+            [mvd_ctx_inc(&c, 0, 0, 0), mvd_ctx_inc(&c, 0, 0, 1), ref_idx_ctx_inc(&c, 0, 0)]
+        };
+        // A field macroblock beside frame macroblocks: half the height.
+        assert_eq!(contexts(true, [3, 5], 1), [1, 0, 1]);
+        assert_eq!(contexts(true, [2, -6], 0), [0, 1, 0]);
+        assert_eq!(contexts(true, [33, 66], 0), [2, 2, 0]);
+        assert_eq!(contexts(true, [33, 65], 0), [2, 1, 0]);
+        // A frame macroblock beside field macroblocks: twice the height.
+        assert_eq!(contexts(false, [2, 2], 1), [0, 1, 0]);
+        assert_eq!(contexts(false, [16, -17], 2), [1, 2, 1]);
+        assert_eq!(contexts(false, [1, 1], 0), [0, 0, 0]);
+    }
+
+    /// The 8x8 blocks to the left are found by table 6-4: beside frame
+    /// macroblocks, the halves of a field macroblock have two different ones,
+    /// and beside field macroblocks, both halves of a frame macroblock meet the
+    /// same half of one.
+    #[test]
+    fn coded_blocks_to_the_left_of_a_pair_are_found_by_place() {
+        let with_cbp = |cbp_luma| MbInfo { cbp_luma, ..intra_16x16() };
+        // Right halves of the upper one: only the upper block is coded.
+        let of = |field, addr, upper: u8, lower: u8| {
+            let state = beside(field, [with_cbp(upper), with_cbp(lower)]);
+            let mut cur = inter([0, 0]);
+            cur.field = field;
+            coded_to_the_left(&in_pair(&state, &cur, addr))
+        };
+        // Lines 0 and 16 of the frame, or 1 and 17: the upper block of both.
+        for addr in [1, 3] {
+            assert_eq!(of(true, addr, 0b0010, 0), 0b0010);
+            assert_eq!(of(true, addr, 0b1000, 0b1000), 0);
+            assert_eq!(of(true, addr, 0, 0b0010), 0b1000);
+        }
+        // Line 0 and 8 are both in the upper block of the top field, lines 16
+        // and 24 in its lower one.
+        assert_eq!([of(false, 1, 0b0010, 0), of(false, 3, 0b0010, 0)], [0b1010, 0]);
+        assert_eq!([of(false, 1, 0b1000, 0), of(false, 3, 0b1000, 0)], [0, 0b1010]);
+        assert_eq!([of(false, 1, 0, 0b1111), of(false, 3, 0, 0b1111)], [0, 0]);
     }
 }

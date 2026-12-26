@@ -1,12 +1,14 @@
 //! Decode an AV1 stream from an IVF, Matroska, WebM or MP4 file and print a
 //! checksum per frame.
 //!
-//! usage: decode_av1 FILE [--yuv OUT] [--headers] [--no-grain]
+//! usage: decode_av1 FILE [--yuv OUT] [--headers] [--no-grain] [--threads N]
 //!
 //! Each frame gives `frame O WxH FORMAT md5 HEX`. FORMAT is ffmpeg's name of
 //! the pixel format, and HEX the MD5 of the visible rows of Y, U and V, with
 //! samples above 8 bits as 16-bit little-endian. The last line is
-//! `complete`. `--headers` prints every frame header first.
+//! `complete`. `--headers` prints every frame header first. `--threads N`
+//! decodes up to N frames at once (1 without it, 0 for as many as keep all
+//! processors busy) and prints the same.
 
 use std::io::Write;
 
@@ -233,6 +235,7 @@ fn main() {
     let mut path = None;
     let mut yuv = None;
     let (mut headers, mut film_grain) = (false, true);
+    let mut threads = 1;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -244,6 +247,10 @@ fn main() {
             }
             "--headers" => headers = true,
             "--no-grain" => film_grain = false,
+            "--threads" => match args.next().and_then(|count| count.parse().ok()) {
+                Some(count) => threads = count,
+                None => fail("--threads needs a number"),
+            },
             other if other.starts_with("--") || path.is_some() => {
                 fail(format!("unknown argument {other}"));
             }
@@ -251,20 +258,31 @@ fn main() {
         }
     }
     let Some(path) = path else {
-        fail("usage: decode_av1 FILE [--yuv OUT] [--headers] [--no-grain]");
+        fail("usage: decode_av1 FILE [--yuv OUT] [--headers] [--no-grain] [--threads N]");
     };
     let data = std::fs::read(path).unwrap_or_else(|error| fail(error));
     let (config, units) = open(data).unwrap_or_else(|error| fail(error));
     if headers {
         print_headers(&units).unwrap_or_else(|error| fail(error));
     }
-    let decoder =
-        if config.is_empty() { Ok(Av1Decoder::new()) } else { Av1Decoder::with_config(&config) };
-    let mut decoder = decoder.unwrap_or_else(|error| fail(error));
+    let mut decoder = Av1Decoder::with_threads(threads);
+    if !config.is_empty() {
+        decoder.configure(&config).unwrap_or_else(|error| fail(error));
+    }
     decoder.set_film_grain(film_grain);
     let mut outputs = 0usize;
-    for unit in &units {
-        let frames = decoder.decode(unit).unwrap_or_else(|error| fail(error));
+    let mut units = units.iter();
+    loop {
+        // With threads, frames come later than their unit, and the last ones
+        // only when the decoder is asked for them.
+        let (frames, is_end) = match units.next() {
+            Some(unit) => (decoder.decode(unit), false),
+            None => (decoder.flush(), true),
+        };
+        let frames = frames.unwrap_or_else(|error| fail(error));
+        if is_end && frames.is_empty() {
+            break;
+        }
         for frame in &frames {
             let bytes = frame_bytes(frame);
             let sum = hex(&md5(std::iter::once(&bytes[..])));

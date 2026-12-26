@@ -14,8 +14,8 @@
 
 use crate::Error;
 
-use super::{all_boxes, find_box, read_box, u32_at, u64_at, SkippedTrack};
-use super::{Sample, TrackReader};
+use super::{all_boxes, box_header, find_box, read_box, u32_at, u64_at, SkippedTrack};
+use super::{Headers, Sample, Source, TrackReader, BOX_HEADER};
 
 // `tfhd` flags.
 const BASE_DATA_OFFSET: u32 = 0x1;
@@ -38,7 +38,7 @@ const NON_SYNC_SAMPLE: u32 = 0x1_0000;
 
 /// Values for the samples whose `trun` doesn't state them.
 #[derive(Debug, Clone, Copy, Default)]
-struct Defaults {
+pub(super) struct Defaults {
     duration: Option<u32>,
     size: Option<u32>,
     flags: Option<u32>,
@@ -57,42 +57,59 @@ impl Defaults {
 
 /// Why a fragment can't be read, or not all of it.
 struct Damage {
-    /// Where the fragment's `moof` starts.
-    at: usize,
+    /// Where the fragment's `moof` starts in the file.
+    at: u64,
     reason: String,
 }
 
-/// Read every `moof` after `moov` and add its samples to `readers`.
+/// How much of a `moof` is looked at if its size is wrong or the file ends in
+/// it. A whole one of a megabyte would be large already.
+const MOST_OF_A_CUT_MOOF: u64 = 1 << 26;
+
+/// Every track's defaults from `mvex`, by track ID. `None` without that box:
+/// then the file says nothing about fragments, which some have all the same.
+pub(super) fn read_mvex(
+    data: &[u8],
+    (moov_body, moov_end): (usize, usize),
+) -> Result<Option<Vec<(u32, Defaults)>>, Error> {
+    find_box(data, moov_body, moov_end, b"mvex")
+        .map(|(_, body, end)| read_trex(data, body, end))
+        .transpose()
+}
+
+/// Read every `moof` after `moov`, which ends at `moov_end`, and add its
+/// samples to `readers`.
 ///
 /// `skipped` are the tracks this demuxer can't carry; their data still
 /// counts, because a later `traf` may start where theirs ends. Returns what
 /// was wrong with the end of the file, if anything was.
 pub(super) fn read(
-    data: &[u8],
-    (moov_body, moov_end): (usize, usize),
+    source: &Source,
+    moov_end: u64,
+    trex: Option<Vec<(u32, Defaults)>>,
     readers: &mut [TrackReader],
     skipped: &[SkippedTrack],
 ) -> Result<Option<String>, Error> {
-    let mvex = find_box(data, moov_body, moov_end, b"mvex");
-    let trex = match mvex {
-        Some((_, body, end)) => read_trex(data, body, end)?,
-        None => Vec::new(),
-    };
-    let mut is_fragmented = mvex.is_some();
+    let mut is_fragmented = trex.is_some();
+    let trex = trex.unwrap_or_default();
     let mut damage: Option<Damage> = None;
+    let mut headers = Headers::new(source);
     let mut pos = moov_end;
-    while pos < data.len() {
-        let (fourcc, body, end) = match read_box(data, pos, data.len()) {
+    while pos < source.len() {
+        let head = headers.at(pos, BOX_HEADER)?;
+        let mut looked_at = u64::MAX;
+        let (fourcc, body, end) = match box_header(head, pos, source.len()) {
             Ok(found) => found,
-            Err(_) if data.get(pos + 4..pos + 8) == Some(b"moof") => {
+            Err(_) if head.get(4..8) == Some(b"moof") => {
                 // The file ends inside this `moof`. Whatever is whole in it
                 // still counts, for data that came before it.
-                (*b"moof", pos + 8, data.len())
+                looked_at = MOST_OF_A_CUT_MOOF;
+                (*b"moof", pos + 8, source.len())
             }
             Err(_) if is_fragmented => {
                 // Most often an `mdat` that was cut off. If there is another
                 // fragment further on, this box's size is wrong instead.
-                match find_next_moof(data, pos + 4) {
+                match find_next_moof(source, pos + 4)? {
                     Some(next) => {
                         damage.get_or_insert_with(|| Damage {
                             at: pos,
@@ -110,16 +127,18 @@ pub(super) fn read(
         if &fourcc == b"moof" {
             is_fragmented = true;
             let marks: Vec<_> = readers.iter().map(TrackMark::of).collect();
+            let data = source.read_up_to(pos, looked_at.min(end - pos))?;
             let mut moof = Moof {
-                data,
+                data: &data,
                 start: pos,
+                file_length: source.len(),
                 trex: &trex,
                 readers,
                 skipped,
                 previous_end: None,
                 damage: None,
             };
-            moof.read(body, end)?;
+            moof.read((body - pos) as usize, data.len())?;
             let found = moof.damage;
             let added = readers
                 .iter()
@@ -152,18 +171,27 @@ pub(super) fn read(
 
 /// The next place at or after `pos` that looks like the start of a `moof`:
 /// its name, then an `mfhd` of the right size as its first child.
-fn find_next_moof(data: &[u8], pos: usize) -> Option<usize> {
-    data.get(pos..)?
-        .windows(16)
-        .position(|window| {
+fn find_next_moof(source: &Source, mut pos: u64) -> Result<Option<u64>, Error> {
+    const LENGTH: usize = 16;
+    const PIECE: u64 = 1 << 20;
+    loop {
+        let piece = source.read_up_to(pos, PIECE)?;
+        let found = piece.windows(LENGTH).position(|window| {
             &window[4..8] == b"moof"
                 && window[8..12] == 16u32.to_be_bytes()
                 && &window[12..16] == b"mfhd"
-        })
-        .map(|found| pos + found)
+        });
+        if let Some(found) = found {
+            return Ok(Some(pos + found as u64));
+        }
+        if (piece.len() as u64) < PIECE {
+            return Ok(None);
+        }
+        // One may start here and end in the next piece.
+        pos += PIECE - (LENGTH as u64 - 1);
+    }
 }
 
-/// Every track's defaults from `mvex`, by track ID.
 fn read_trex(data: &[u8], body: usize, end: usize) -> Result<Vec<(u32, Defaults)>, Error> {
     all_boxes(data, body, end, b"trex")
         .into_iter()
@@ -206,8 +234,11 @@ impl TrackMark {
 
 /// One `moof` box being read.
 struct Moof<'a> {
+    /// The box, from its header on.
     data: &'a [u8],
-    start: usize,
+    /// Where it starts in the file.
+    start: u64,
+    file_length: u64,
     trex: &'a [(u32, Defaults)],
     readers: &'a mut [TrackReader],
     skipped: &'a [SkippedTrack],
@@ -300,7 +331,7 @@ impl Moof<'_> {
         // one from the end of the data before it.
         let base = match header.base {
             Some(base) => Some(base),
-            None if is_first => Some(self.start as u64),
+            None if is_first => Some(self.start),
             None => self.previous_end,
         };
 
@@ -354,8 +385,9 @@ impl Moof<'_> {
             };
             data_pos = run.data_end(data, start, &defaults);
             if let Target::Reader(index) = target {
-                if let Err(reason) = run.add_samples(data, start, &defaults, &mut self.readers[index])
-                {
+                let reader = &mut self.readers[index];
+                let added = run.add_samples(data, start, self.file_length, &defaults, reader);
+                if let Err(reason) = added {
                     self.damaged(reason);
                     // Later samples of this track would leave a gap. The end
                     // of its data still counts for the next `traf`.
@@ -396,14 +428,14 @@ impl Moof<'_> {
 }
 
 /// `None` when the box is too short for the fields its flags announce.
-fn read_tfhd(data: &[u8], body: usize, end: usize, moof_start: usize) -> Option<Header> {
+fn read_tfhd(data: &[u8], body: usize, end: usize, moof_start: u64) -> Option<Header> {
     let mut fields = Fields { data, pos: body, end };
     let flags = fields.u32()? & 0x00ff_ffff;
     let track_id = fields.u32()?;
     let base = if flags & BASE_DATA_OFFSET != 0 {
         Some(fields.u64()?)
     } else if flags & DEFAULT_BASE_IS_MOOF != 0 {
-        Some(moof_start as u64)
+        Some(moof_start)
     } else {
         None
     };
@@ -578,13 +610,14 @@ impl Run {
         &self,
         data: &[u8],
         start: u64,
+        file_length: u64,
         defaults: &Defaults,
         reader: &mut TrackReader,
     ) -> Result<(), String> {
         // An entry can take no room in the box, so the count alone could ask
         // for any amount of memory. No file holds more samples than bytes.
-        let room = data.len() - reader.samples.len().min(data.len());
-        if self.count as usize > room {
+        let room = file_length.saturating_sub(reader.samples.len() as u64);
+        if u64::from(self.count) > room {
             return Err(format!("a trun that claims {} samples", self.count));
         }
         let mut pos = start;
@@ -593,12 +626,12 @@ impl Run {
             // An absolute base can be close to 2^64.
             let end = pos
                 .checked_add(u64::from(entry.size))
-                .filter(|&end| end <= data.len() as u64)
+                .filter(|&end| end <= file_length)
                 .ok_or("its data runs past the end of the file")?;
             // Samples may share bytes, but a copy or a decode handles each
             // one separately. `moov`'s tables have the same limit.
             let total_size = reader.total_size + u64::from(entry.size);
-            if total_size > data.len() as u64 {
+            if total_size > file_length {
                 return Err("its sample sizes add up to more than the file".into());
             }
             let next_decode = reader

@@ -10,6 +10,7 @@
 //! spectrum is made of tones, which hide noise less well than noise does.
 
 use super::math::{exp2, log2, sum};
+use crate::avx2::{self, Kernel};
 
 /// Exponent excitations of several maskers add up with (BS.1387, 2.1.7).
 const ADDITION: f32 = 0.4;
@@ -35,9 +36,39 @@ pub(crate) const HANN_POWER: f32 = 0.375;
 /// One dB of power in log2: `log2(10) / 10`.
 const LOG2_PER_DB: f32 = 0.332_192_8;
 
-/// The Bark scale of BS.1387.
-fn bark(frequency: f32) -> f32 {
-    7.0 * (frequency / 650.0).asinh()
+/// How the functions that a model's tables are made with are worked out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Functions {
+    /// In 32 bits. The last bit depends on the system's maths library.
+    Single,
+    /// In 64 bits and then rounded, which gives the same everywhere.
+    Rounded,
+}
+
+impl Functions {
+    /// `base^exponent`.
+    fn power(self, base: f32, exponent: f32) -> f32 {
+        match self {
+            Functions::Single => base.powf(exponent),
+            Functions::Rounded => f64::from(base).powf(f64::from(exponent)) as f32,
+        }
+    }
+
+    fn exp(self, x: f32) -> f32 {
+        match self {
+            Functions::Single => x.exp(),
+            Functions::Rounded => f64::from(x).exp() as f32,
+        }
+    }
+
+    /// The Bark scale of BS.1387.
+    fn bark(self, frequency: f32) -> f32 {
+        let x = frequency / 650.0;
+        7.0 * match self {
+            Functions::Single => x.asinh(),
+            Functions::Rounded => f64::from(x).asinh() as f32,
+        }
+    }
 }
 
 /// Most partitions a model has.
@@ -89,48 +120,53 @@ impl Ear {
     /// For spectra of `lines` lines, half the length of the transform, that
     /// come every `lines` samples.
     pub(crate) fn new(sample_rate: u32, lines: usize) -> Ear {
+        Ear::with_hop(sample_rate, lines, lines, Functions::Single)
+    }
+
+    /// The same for spectra that come every `hop` samples.
+    pub(crate) fn with_hop(sample_rate: u32, lines: usize, hop: usize, functions: Functions) -> Ear {
         let rate = sample_rate as f32;
         let line_width = rate / (2 * lines) as f32;
         let mut starts = vec![0usize];
         let mut line = 1;
         while line < lines {
-            let from = bark(*starts.last().unwrap_or(&0) as f32 * line_width);
-            if bark(line as f32 * line_width) - from >= STEP * 0.98 {
+            let from = functions.bark(*starts.last().unwrap_or(&0) as f32 * line_width);
+            if functions.bark(line as f32 * line_width) - from >= STEP * 0.98 {
                 starts.push(line);
             }
             line += 1;
         }
         // A narrow rest joins the last partition.
-        if starts.len() > 1 && bark(lines as f32 * line_width) - bark(starts[starts.len() - 1] as f32 * line_width) < STEP * 0.6 {
+        if starts.len() > 1 && functions.bark(lines as f32 * line_width) - functions.bark(starts[starts.len() - 1] as f32 * line_width) < STEP * 0.6 {
             starts.pop();
         }
         starts.push(lines);
         let count = starts.len() - 1;
         debug_assert!(count <= MAX_PARTITIONS);
-        let edge = |p: usize| bark(starts[p] as f32 * line_width);
+        let edge = |p: usize| functions.bark(starts[p] as f32 * line_width);
         let centres: Vec<f32> = (0..count)
             .map(|p| ((starts[p] + starts[p + 1]) as f32 / 2.0 * line_width).max(20.0))
             .collect();
-        let z: Vec<f32> = centres.iter().map(|&f| bark(f)).collect();
+        let z: Vec<f32> = centres.iter().map(|&f| functions.bark(f)).collect();
         let width: Vec<f32> = (0..count).map(|p| ((edge(p + 1) - edge(p)) / STEP).max(1.0)).collect();
 
         // A full-scale sine peaks at a quarter of the transform's length.
         let peak_power = (32768.0 * lines as f32 / 2.0).powi(2);
-        let scale = 10f32.powf(FULL_SCALE_LEVEL / 10.0) / peak_power;
+        let scale = functions.power(10.0, FULL_SCALE_LEVEL / 10.0) / peak_power;
         let weight = centres
             .iter()
             .map(|f| {
                 // The formula falls without end; past 24 kHz nothing is heard
                 // anyway.
                 let k = f.min(24_000.0) / 1000.0;
-                let db = -0.6 * 3.64 * k.powf(-0.8) + 6.5 * (-0.6 * (k - 3.3) * (k - 3.3)).exp() - 1e-3 * k.powf(3.6);
-                scale * 10f32.powf(db / 10.0)
+                let db = -0.6 * 3.64 * functions.power(k, -0.8) + 6.5 * functions.exp(-0.6 * (k - 3.3) * (k - 3.3)) - 1e-3 * functions.power(k, 3.6);
+                scale * functions.power(10.0, db / 10.0)
             })
             .collect();
-        let quiet = centres.iter().zip(&width).map(|(f, w)| w * 10f32.powf(0.4 * 0.364 * (f / 1000.0).powf(-0.8))).collect();
+        let quiet = centres.iter().zip(&width).map(|(f, w)| w * functions.power(10.0, 0.4 * 0.364 * functions.power(f / 1000.0, -0.8))).collect();
         let offset = z.iter().map(|&z| -LOG2_PER_DB * NOISE_OFFSET * (z / 12.0).max(1.0)).collect();
         let steps: Vec<f32> = (0..count).map(|p| if p + 1 < count { z[p + 1] - z[p] } else { STEP }).collect();
-        let down = steps.iter().map(|&s| 10f32.powf(-DOWN_SLOPE * s * ADDITION / 10.0)).collect();
+        let down = steps.iter().map(|&s| functions.power(10.0, -DOWN_SLOPE * s * ADDITION / 10.0)).collect();
         let slope = |row: usize| FLATTEST + 0.5 * row as f32;
         let up = (0..SLOPES)
             .map(|row| {
@@ -139,7 +175,7 @@ impl Ear {
                         let mut left = 1.0;
                         std::array::from_fn(|i| {
                             let step = steps.get(p + i).copied().unwrap_or(STEP);
-                            left *= 10f32.powf(-slope(row) * step * ADDITION / 10.0);
+                            left *= functions.power(10.0, -slope(row) * step * ADDITION / 10.0);
                             left
                         })
                     })
@@ -148,16 +184,16 @@ impl Ear {
             .collect();
         let peak = (0..SLOPES)
             .map(|row| {
-                let below = 10f32.powf(-DOWN_SLOPE * STEP / 10.0);
-                let above = 10f32.powf(-slope(row) * STEP / 10.0);
-                (1.0 / (1.0 / (1.0 - below) + above / (1.0 - above))).powf(ADDITION)
+                let below = functions.power(10.0, -DOWN_SLOPE * STEP / 10.0);
+                let above = functions.power(10.0, -slope(row) * STEP / 10.0);
+                functions.power(1.0 / (1.0 / (1.0 - below) + above / (1.0 - above)), ADDITION)
             })
             .collect();
         let keep = centres
             .iter()
             .map(|f| {
                 let seconds = 0.008 + 100.0 / f.max(100.0) * 0.022;
-                (-(lines as f32 / rate) / seconds).exp()
+                functions.exp(-(hop as f32 / rate) / seconds)
             })
             .collect();
         let mut ear = Ear {
@@ -184,6 +220,7 @@ impl Ear {
     }
 
     /// Spread the excitation of every partition over its neighbours.
+    #[inline(always)]
     fn spread(&self, excitation: &Partitions, out: &mut Partitions) {
         let count = self.partitions();
         // Room for the last step of four.
@@ -230,6 +267,11 @@ impl Ear {
     /// The noise power each partition hides, in units of the spectrum
     /// `power`, one value per line.
     pub(crate) fn thresholds(&self, power_spectrum: &[f32], memory: &mut Memory, out: &mut Partitions, tonal: &mut Partitions) {
+        avx2::run(Thresholds { ear: self, power_spectrum, memory, out, tonal });
+    }
+
+    #[inline(always)]
+    fn find_thresholds(&self, power_spectrum: &[f32], memory: &mut Memory, out: &mut Partitions, tonal: &mut Partitions) {
         let count = self.partitions();
         let lines = self.starts[count];
         let spectrum = &power_spectrum[..lines];
@@ -256,6 +298,7 @@ impl Ear {
     /// How much each partition's spectrum looks like tones, 0 to 1, by its
     /// flatness: the geometric over the arithmetic mean of the power of the
     /// lines in and around it. Noise has a flatness of -2.5 dB.
+    #[inline(always)]
     fn tonality(&self, spectrum: &[f32], out: &mut Partitions) {
         const NOISE: f32 = -4.0;
         const TONE: f32 = -14.0;
@@ -280,10 +323,30 @@ impl Ear {
     }
 }
 
+/// [`Ear::thresholds`], to be compiled twice.
+struct Thresholds<'a> {
+    ear: &'a Ear,
+    power_spectrum: &'a [f32],
+    memory: &'a mut Memory,
+    out: &'a mut Partitions,
+    tonal: &'a mut Partitions,
+}
+
+impl Kernel for Thresholds<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        self.ear.find_thresholds(self.power_spectrum, self.memory, self.out, self.tonal);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::aac::decoder::tables::SAMPLE_RATES;
+
+    const SAMPLE_RATES: [u32; 13] =
+        [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
     /// Thresholds, per line, of a spectrum heard for a while.
     fn thresholds(ear: &Ear, spectrum: &[f32]) -> Vec<f32> {

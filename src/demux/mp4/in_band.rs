@@ -6,12 +6,13 @@
 //! none there either, the record stays as it is, and the code that needs the
 //! sets reports the fault.
 //!
-//! MP3 and MP2 have no setup data at all: every packet starts with a header
-//! that says what it is.
+//! MP3, MP2, AC-3 and E-AC-3 have no setup data at all: every packet starts
+//! with a header that says what it is.
 
 use h264_reader::nal::sps::{ChromaFormat, SeqParameterSet};
 use h264_reader::nal::RefNal;
 
+use crate::codec::ac3::PacketInfo;
 use crate::codec::h265::hvcc;
 use crate::codec::mp3::{FrameHeader, Layer};
 use crate::media::{Codec, TrackKind};
@@ -19,7 +20,7 @@ use crate::Error;
 
 use super::{
     avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, video_display, video_entry,
-    TrackReader,
+    Source, TrackReader,
 };
 
 const SPS: u8 = 7;
@@ -27,7 +28,12 @@ const PPS: u8 = 8;
 
 /// Fill in `extra_data` from the first key frame when the sample entry holds
 /// an H.264 or H.265 record without an SPS.
-pub(super) fn complete_extra_data(data: &[u8], reader: &mut TrackReader) -> Result<(), Error> {
+/// `moov` is the box that `reader` was read from.
+pub(super) fn complete_extra_data(
+    moov: &[u8],
+    source: &Source,
+    reader: &mut TrackReader,
+) -> Result<(), Error> {
     let record = &reader.track.extra_data;
     let is_empty = match reader.track.codec {
         Codec::H264 => record.len() >= 6 && record[0] == 1 && record[5] & 0x1f == 0,
@@ -46,7 +52,7 @@ pub(super) fn complete_extra_data(data: &[u8], reader: &mut TrackReader) -> Resu
     let Some(index) = first_key.filter(|_| is_empty) else {
         return Ok(());
     };
-    let sample = reader.samples[index].bytes(data, index)?;
+    let sample = &reader.samples[index].bytes(source, index)?;
     let is_h264 = reader.track.codec == Codec::H264;
     let complete = if is_h264 {
         complete_avcc(record, sample)
@@ -65,10 +71,10 @@ pub(super) fn complete_extra_data(data: &[u8], reader: &mut TrackReader) -> Resu
     // The colour and pixel shape that the container leaves open come from
     // the SPS, which only now is there to ask.
     let (entry_body, entry_end) = reader.entry;
-    let (.., children) = video_entry(data, entry_body, "video")?;
+    let (.., children) = video_entry(moov, entry_body, "video")?;
     if let TrackKind::Video { display, .. } = &mut reader.track.kind {
         let rotation = display.rotation;
-        *display = video_display(data, children, entry_end, colour, aspect);
+        *display = video_display(moov, children, entry_end, colour, aspect);
         display.rotation = rotation;
     }
     reader.track.extra_data = complete;
@@ -79,20 +85,41 @@ pub(super) fn complete_extra_data(data: &[u8], reader: &mut TrackReader) -> Resu
 /// first packet. The sample entry says nothing about the first, and is often
 /// wrong about the others. Without a header there it has to do, and the
 /// decoder reports the fault.
-pub(super) fn read_mpeg_audio_header(data: &[u8], reader: &mut TrackReader) -> Result<(), Error> {
+pub(super) fn read_mpeg_audio_header(
+    source: &Source,
+    reader: &mut TrackReader,
+) -> Result<(), Error> {
     if reader.track.codec != Codec::Mp3 {
         return Ok(());
     }
     let Some(first) = reader.samples.first() else {
         return Ok(());
     };
-    if let Some(header) = FrameHeader::parse(first.bytes(data, 0)?) {
+    if let Some(header) = FrameHeader::parse(&first.bytes(source, 0)?) {
         if header.layer != Layer::III {
             reader.track.codec = Codec::Mp2;
         }
         reader.track.kind = TrackKind::Audio {
             sample_rate: header.sample_rate,
             channels: header.channels,
+        };
+    }
+    Ok(())
+}
+
+/// Take the sample rate and channels of an AC-3 or E-AC-3 track from its first
+/// packet: the sample entry always says that there are two channels.
+pub(super) fn read_ac3_header(source: &Source, reader: &mut TrackReader) -> Result<(), Error> {
+    if !matches!(reader.track.codec, Codec::Ac3 | Codec::Eac3) {
+        return Ok(());
+    }
+    let Some(first) = reader.samples.first() else {
+        return Ok(());
+    };
+    if let Some(info) = PacketInfo::read(&first.bytes(source, 0)?) {
+        reader.track.kind = TrackKind::Audio {
+            sample_rate: info.sample_rate,
+            channels: info.channels(),
         };
     }
     Ok(())

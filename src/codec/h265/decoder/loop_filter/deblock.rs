@@ -10,6 +10,7 @@
 //! No two edges of one direction touch the same samples, so their order does
 //! not matter. The tests hold the clauses as they are written, and compare.
 
+use crate::avx2::{self, Kernel};
 use super::super::filter_map::{CtbFilter, FilterMap};
 use super::super::intra::riffle;
 use super::super::sample::{Depth, Sample};
@@ -301,6 +302,7 @@ fn to_lines<S: Sample>(s: &Across<S>) -> [[S; 8]; LINES] {
 /// The first `N` lines of `samples`, `width` samples long, cut into pieces of
 /// `W` samples from `skip` on. Lines from `count` on are empty: they lie below
 /// the picture.
+#[inline(always)]
 fn pieces<S, const N: usize, const W: usize>(
     samples: &mut [S],
     stride: usize,
@@ -341,53 +343,70 @@ pub(super) fn vertical_edges<S: Sample, const KEEP: bool>(
     map: &FilterMap,
     y: usize,
 ) {
-    let edges = map.width / 8;
-    let bs: [&[u8]; 4] = std::array::from_fn(|group| {
-        let row = y / 4 + group;
-        if row < map.height / 4 { &map.vertical[row * map.vertical_stride..][..edges] } else { &[] }
-    });
-    let bs = |edge: usize| bs.map(|bs| bs.get(edge).copied().unwrap_or(0));
+    avx2::run(Vertical::<S, KEEP> { window, map, y });
+}
 
-    // Each piece has four samples from both sides of an edge.
-    let (strides, depths) = (window.strides, window.depths);
-    let [luma, cb, cr] = window.starting_at([y, y / 2, y / 2]);
-    let count = map.height - y;
-    let mut lines: [&mut [[S; 8]]; LINES] = pieces(luma, strides[0], (map.width, count), 4);
-    for edge in 1..edges {
-        let bs = bs(edge);
-        if bs == [0; 4] {
-            continue;
-        }
-        let samples = std::array::from_fn(|i| lines[i].get(edge - 1).copied().unwrap_or_default());
-        let mut s = from_lines(&samples);
-        let stretch = Stretch::new(map, (edge * 8, y), true);
-        if stretch.filter_luma::<S, KEEP>(bs, &mut s, depths[0]) {
-            for (line, samples) in lines.iter_mut().zip(to_lines(&s)) {
-                if let Some(line) = line.get_mut(edge - 1) {
-                    *line = samples;
+/// The arguments of [`vertical_edges`].
+struct Vertical<'a, S, const KEEP: bool> {
+    window: &'a mut Window<S>,
+    map: &'a FilterMap,
+    y: usize,
+}
+
+impl<S: Sample, const KEEP: bool> Kernel for Vertical<'_, S, KEEP> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { window, map, y } = self;
+        let edges = map.width / 8;
+        let bs: [&[u8]; 4] = std::array::from_fn(|group| {
+            let row = y / 4 + group;
+            if row < map.height / 4 { &map.vertical[row * map.vertical_stride..][..edges] } else { &[] }
+        });
+        let bs = |edge: usize| bs.map(|bs| bs.get(edge).copied().unwrap_or(0));
+
+        // Each piece has four samples from both sides of an edge.
+        let (strides, depths) = (window.strides, window.depths);
+        let [luma, cb, cr] = window.starting_at([y, y / 2, y / 2]);
+        let count = map.height - y;
+        let mut lines: [&mut [[S; 8]]; LINES] = pieces(luma, strides[0], (map.width, count), 4);
+        for edge in 1..edges {
+            let bs = bs(edge);
+            if bs == [0; 4] {
+                continue;
+            }
+            let samples = std::array::from_fn(|i| lines[i].get(edge - 1).copied().unwrap_or_default());
+            let mut s = from_lines(&samples);
+            let stretch = Stretch::new(map, (edge * 8, y), true);
+            if stretch.filter_luma::<S, KEEP>(bs, &mut s, depths[0]) {
+                for (line, samples) in lines.iter_mut().zip(to_lines(&s)) {
+                    if let Some(line) = line.get_mut(edge - 1) {
+                        *line = samples;
+                    }
                 }
             }
         }
-    }
 
-    // Chroma edges lie on a grid of 8 chroma samples, so on every second luma
-    // edge, and are filtered only with `bS` 2.
-    let size = (map.width / 2, count / 2);
-    let mut lines: [[&mut [[S; 8]]; LINES / 2]; 2] =
-        [pieces(cb, strides[1], size, 4), pieces(cr, strides[2], size, 4)];
-    for edge in (2..edges).step_by(2) {
-        let bs = bs(edge);
-        let bs = [bs[0], bs[2]].map(|bs| if bs == 2 { 2 } else { 0 });
-        if bs == [0; 2] {
-            continue;
-        }
-        let lines = lines.as_flattened_mut();
-        let samples = std::array::from_fn(|i| lines[i].get(edge / 2 - 1).copied().unwrap_or_default());
-        let mut s = from_lines(&samples);
-        Stretch::new(map, (edge * 8, y), true).filter_chroma::<S, KEEP>(bs, &mut s, depths[1]);
-        for (line, samples) in lines.iter_mut().zip(to_lines(&s)) {
-            if let Some(line) = line.get_mut(edge / 2 - 1) {
-                *line = samples;
+        // Chroma edges lie on a grid of 8 chroma samples, so on every second luma
+        // edge, and are filtered only with `bS` 2.
+        let size = (map.width / 2, count / 2);
+        let mut lines: [[&mut [[S; 8]]; LINES / 2]; 2] =
+            [pieces(cb, strides[1], size, 4), pieces(cr, strides[2], size, 4)];
+        for edge in (2..edges).step_by(2) {
+            let bs = bs(edge);
+            let bs = [bs[0], bs[2]].map(|bs| if bs == 2 { 2 } else { 0 });
+            if bs == [0; 2] {
+                continue;
+            }
+            let lines = lines.as_flattened_mut();
+            let samples = std::array::from_fn(|i| lines[i].get(edge / 2 - 1).copied().unwrap_or_default());
+            let mut s = from_lines(&samples);
+            Stretch::new(map, (edge * 8, y), true).filter_chroma::<S, KEEP>(bs, &mut s, depths[1]);
+            for (line, samples) in lines.iter_mut().zip(to_lines(&s)) {
+                if let Some(line) = line.get_mut(edge / 2 - 1) {
+                    *line = samples;
+                }
             }
         }
     }
@@ -400,47 +419,64 @@ pub(super) fn horizontal_edges<S: Sample, const KEEP: bool>(
     map: &FilterMap,
     y: usize,
 ) {
-    let bs = &map.horizontal[y / 8 * map.horizontal_stride..][..map.width / 4];
-    let (strides, depths) = (window.strides, window.depths);
-    let [luma, cb, cr] = window.starting_at([y - 4, y / 2 - 2, y / 2 - 2]);
-    let mut rows: [&mut [[S; 8]]; 8] = pieces(luma, strides[0], (map.width, 8), 0);
-    for (i, bs) in bs.chunks(4).enumerate() {
-        let bs: [u8; 4] = std::array::from_fn(|group| bs.get(group).copied().unwrap_or(0));
-        if bs == [0; 4] {
-            continue;
-        }
-        let mut s: Across<S> = [[S::default(); LINES]; 8];
-        for (s, row) in s.iter_mut().zip(&rows) {
-            s.as_chunks_mut().0.copy_from_slice(&two(&row[2 * i..]));
-        }
-        if Stretch::new(map, (i * 16, y), false).filter_luma::<S, KEEP>(bs, &mut s, depths[0]) {
-            for (s, row) in s.iter().zip(&mut rows).take(7).skip(1) {
-                put_two(&mut row[2 * i..], s.as_chunks().0);
-            }
-        }
-    }
+    avx2::run(Horizontal::<S, KEEP> { window, map, y });
+}
 
-    if !y.is_multiple_of(16) {
-        return;
-    }
-    let size = (map.width / 2, 4);
-    let mut rows: [[&mut [[S; 4]]; 4]; 2] =
-        [pieces(cb, strides[1], size, 0), pieces(cr, strides[2], size, 0)];
-    for (i, bs) in bs.chunks(4).enumerate() {
-        let bs = [0, 2].map(|group| if bs.get(group) == Some(&2) { 2 } else { 0 });
-        if bs == [0; 2] {
-            continue;
-        }
-        let mut s: Across<S> = [[S::default(); LINES]; 8];
-        for (plane, rows) in rows.iter().enumerate() {
-            for (s, row) in s[2..6].iter_mut().zip(rows) {
-                s[plane * 8..][..8].as_chunks_mut().0.copy_from_slice(&two(&row[2 * i..]));
+/// The arguments of [`horizontal_edges`].
+struct Horizontal<'a, S, const KEEP: bool> {
+    window: &'a mut Window<S>,
+    map: &'a FilterMap,
+    y: usize,
+}
+
+impl<S: Sample, const KEEP: bool> Kernel for Horizontal<'_, S, KEEP> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { window, map, y } = self;
+        let bs = &map.horizontal[y / 8 * map.horizontal_stride..][..map.width / 4];
+        let (strides, depths) = (window.strides, window.depths);
+        let [luma, cb, cr] = window.starting_at([y - 4, y / 2 - 2, y / 2 - 2]);
+        let mut rows: [&mut [[S; 8]]; 8] = pieces(luma, strides[0], (map.width, 8), 0);
+        for (i, bs) in bs.chunks(4).enumerate() {
+            let bs: [u8; 4] = std::array::from_fn(|group| bs.get(group).copied().unwrap_or(0));
+            if bs == [0; 4] {
+                continue;
+            }
+            let mut s: Across<S> = [[S::default(); LINES]; 8];
+            for (s, row) in s.iter_mut().zip(&rows) {
+                s.as_chunks_mut().0.copy_from_slice(&two(&row[2 * i..]));
+            }
+            if Stretch::new(map, (i * 16, y), false).filter_luma::<S, KEEP>(bs, &mut s, depths[0]) {
+                for (s, row) in s.iter().zip(&mut rows).take(7).skip(1) {
+                    put_two(&mut row[2 * i..], s.as_chunks().0);
+                }
             }
         }
-        Stretch::new(map, (i * 16, y), false).filter_chroma::<S, KEEP>(bs, &mut s, depths[1]);
-        for (plane, rows) in rows.iter_mut().enumerate() {
-            for (s, row) in s[3..5].iter().zip(&mut rows[1..3]) {
-                put_two(&mut row[2 * i..], s[plane * 8..].as_chunks().0);
+
+        if !y.is_multiple_of(16) {
+            return;
+        }
+        let size = (map.width / 2, 4);
+        let mut rows: [[&mut [[S; 4]]; 4]; 2] =
+            [pieces(cb, strides[1], size, 0), pieces(cr, strides[2], size, 0)];
+        for (i, bs) in bs.chunks(4).enumerate() {
+            let bs = [0, 2].map(|group| if bs.get(group) == Some(&2) { 2 } else { 0 });
+            if bs == [0; 2] {
+                continue;
+            }
+            let mut s: Across<S> = [[S::default(); LINES]; 8];
+            for (plane, rows) in rows.iter().enumerate() {
+                for (s, row) in s[2..6].iter_mut().zip(rows) {
+                    s[plane * 8..][..8].as_chunks_mut().0.copy_from_slice(&two(&row[2 * i..]));
+                }
+            }
+            Stretch::new(map, (i * 16, y), false).filter_chroma::<S, KEEP>(bs, &mut s, depths[1]);
+            for (plane, rows) in rows.iter_mut().enumerate() {
+                for (s, row) in s[3..5].iter().zip(&mut rows[1..3]) {
+                    put_two(&mut row[2 * i..], s[plane * 8..].as_chunks().0);
+                }
             }
         }
     }

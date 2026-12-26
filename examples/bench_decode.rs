@@ -3,7 +3,7 @@
 //!
 //! Reads raw H.264 (`.h264`), H.265 (`.hevc`), VP9 (`.ivf`), AAC (`.aac`) and
 //! FLAC (`.flac`). Prints the CPU time and the wall time of the fastest pass
-//! of each. Only H.264 and H.265 use more than one thread so far.
+//! of each. H.264, H.265 and VP9 can use more than one thread.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use lite_encoder::codec::aac::adts::AdtsReader;
 use lite_encoder::codec::aac::decoder::AacDecoder;
 use lite_encoder::codec::flac::FlacReader;
-use lite_encoder::codec::vp9::Vp9Decoder;
+use lite_encoder::codec::vp9;
 use lite_encoder::codec::{h264, h265};
 use lite_encoder::demux::ivf::IvfReader;
 use lite_encoder::demux::Demuxer;
@@ -65,9 +65,16 @@ fn decode(kind: &str, data: &[u8], threads: usize) -> Result<(u64, f64), Failure
         }
         "ivf" => {
             let mut reader = IvfReader::new(data)?;
-            let mut decoder = Vp9Decoder::new();
+            let mut decoder = vp9::frontend::Frontend::with_threads(threads);
             while let Some(packet) = reader.read_packet()? {
-                count += black_box(decoder.decode(&packet.data)?).len() as u64;
+                count += black_box(decoder.decode_packet(&packet.data, packet.pts)?).len() as u64;
+            }
+            loop {
+                let frames = black_box(decoder.flush()?);
+                if frames.is_empty() {
+                    return Ok((count, cpu_seconds()?));
+                }
+                count += frames.len() as u64;
             }
         }
         "aac" => {

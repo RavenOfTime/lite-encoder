@@ -14,10 +14,11 @@ use std::time::Duration;
 use crate::audio::format::SampleFormat;
 use crate::audio::SampleClock;
 pub use crate::codec::flac::PcmBlock;
-use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
+use crate::media::tags::{id3, info};
+use crate::media::{Codec, Metadata, Packet, Track, TrackId, TrackKind};
 use crate::Error;
 
-use super::{no_usable_track, Demuxer, SkippedKind, SkippedTrack};
+use super::{no_usable_track, Demuxer, SkippedKind, SkippedTrack, Source};
 
 /// `fmt ` format tags.
 pub const FORMAT_PCM: u16 = 1;
@@ -34,6 +35,8 @@ pub const SUBFORMAT_GUID_TAIL: [u8; 14] = [
 const MAX_BLOCK_BYTES: usize = 1 << 20;
 /// Most sample frames one block holds.
 const MAX_BLOCK_FRAMES: usize = 4096;
+/// Most chunks that are looked at for tags.
+const MAX_CHUNKS: usize = 1000;
 
 fn bad(message: impl Into<String>) -> Error {
     Error::Demux(message.into())
@@ -97,7 +100,7 @@ impl WavFormat {
 }
 
 /// ffmpeg's name for a format tag, for the formats that turn up most.
-fn format_name(tag: u16) -> String {
+pub(super) fn format_name(tag: u16) -> String {
     match tag {
         0x02 => "adpcm_ms".into(),
         0x06 => "pcm_alaw".into(),
@@ -163,7 +166,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 /// Reads a `fmt ` chunk body (at most its first 40 bytes are needed).
-fn parse_format(body: &[u8], chunk_len: u32) -> Result<(WavFormat, bool), Error> {
+pub(super) fn parse_format(body: &[u8], chunk_len: u32) -> Result<(WavFormat, bool), Error> {
     if chunk_len < 16 || body.len() < 16 {
         return Err(bad(format!("WAV fmt chunk of {chunk_len} bytes is too short")));
     }
@@ -387,12 +390,17 @@ impl<R: Read> WavReader<R> {
 /// The track's codec says how they are stored, and its extra data is the
 /// speaker mask as four bytes, little-endian, when the file has one.
 pub struct WavDemuxer {
-    /// The samples, without the headers.
-    data: bytes::Bytes,
+    source: Source,
+    /// Where the samples are that have not been read yet.
+    left: std::ops::Range<u64>,
+    /// Where the samples start, and where the chunk with them ends if the file
+    /// says so. `None` for bare samples, which have no chunks.
+    data: Option<(u64, Option<u64>)>,
     tracks: Vec<Track>,
     clock: SampleClock,
     block_align: usize,
     packet_bytes: usize,
+    damage: Option<&'static str>,
 }
 
 impl WavDemuxer {
@@ -402,24 +410,63 @@ impl WavDemuxer {
 
     /// Read from `data`, with each packet's bytes a slice of the same buffer.
     pub fn from_bytes(data: bytes::Bytes) -> Result<Self, Error> {
-        let reader = WavReader::new(io::Cursor::new(&data[..]))?;
-        let start = reader.input.position() as usize;
-        let left = data.len() - start;
-        let length = match reader.data_left {
-            None => left,
-            Some(stated) => usize::try_from(stated)
-                .ok()
-                .filter(|&stated| stated <= left)
-                .ok_or_else(|| bad("WAV data chunk is cut short"))?,
+        Self::from_source(data.into())
+    }
+
+    /// Read from `source`, each packet's bytes when it is its turn.
+    pub fn from_source(source: Source) -> Result<Self, Error> {
+        let reader = WavReader::new(source.reader())?;
+        let start = reader.input.position;
+        let left = source.len() - start;
+        let (format, stated) = (reader.format, reader.data_left);
+        let length = stated.unwrap_or(left).min(left);
+        let whole = length - length % format.block_align() as u64;
+        let mut demuxer = Self::with_format(source, start..start + whole, format)?;
+        let end = |length: u64| start.checked_add(length)?.checked_add(length % 2);
+        demuxer.data = Some((start, stated.and_then(end)));
+        if stated.is_some_and(|stated| stated > left) {
+            demuxer.damage = Some("the file has been cut short; what is there is read");
+        } else if whole < length {
+            demuxer.damage = Some("the file ends inside a sample, which is left out");
+        }
+        Ok(demuxer)
+    }
+
+    /// Samples without a header, which somebody has to describe. What is left
+    /// of the last one at the end is not read.
+    pub fn bare(
+        source: Source,
+        format: SampleFormat,
+        channels: u8,
+        sample_rate: u32,
+    ) -> Result<Self, Error> {
+        if channels == 0 || sample_rate == 0 {
+            return Err(bad("sound needs at least one channel and a sample rate"));
+        }
+        let bits = format.bytes() as u16 * 8;
+        let format = WavFormat {
+            channels: channels.into(),
+            sample_rate,
+            bits_per_sample: bits,
+            valid_bits: bits,
+            float: format.is_float(),
+            channel_mask: None,
         };
-        let format = reader.format;
+        let length = source.len() - source.len() % format.block_align() as u64;
+        Self::with_format(source, 0..length, format)
+    }
+
+    fn with_format(
+        source: Source,
+        samples: std::ops::Range<u64>,
+        format: WavFormat,
+    ) -> Result<Self, Error> {
         let channels = u8::try_from(format.channels)
             .map_err(|_| bad(format!("{} channels are not supported", format.channels)))?;
-        if !length.is_multiple_of(format.block_align()) {
-            return Err(bad("WAV data ends inside a sample frame"));
-        }
         Ok(WavDemuxer {
-            data: data.slice(start..start + length),
+            left: samples,
+            data: None,
+            source,
             tracks: vec![Track {
                 id: TrackId(1),
                 codec: Codec::Pcm(format.sample_format()),
@@ -434,6 +481,7 @@ impl WavDemuxer {
             clock: SampleClock::new(format.sample_rate, Duration::ZERO),
             block_align: format.block_align(),
             packet_bytes: format.block_frames() * format.block_align(),
+            damage: None,
         })
     }
 }
@@ -444,10 +492,22 @@ impl Demuxer for WavDemuxer {
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
-        if self.data.is_empty() {
+        if self.left.is_empty() {
             return Ok(None);
         }
-        let data = self.data.split_to(self.packet_bytes.min(self.data.len()));
+        let end = self.left.end.min(self.left.start + self.packet_bytes as u64);
+        let data = if self.source.reaches(end)? {
+            self.source.read(self.left.start..end)?
+        } else {
+            // A pipe that ends.
+            let data = self.source.read_up_to(self.left.start, end - self.left.start)?;
+            if data.len() < self.block_align {
+                self.left = end..end;
+                return Ok(None);
+            }
+            data.slice(..data.len() - data.len() % self.block_align)
+        };
+        self.left.start = end;
         let pts = self.clock.time(self.clock.count());
         self.clock.advance((data.len() / self.block_align) as u64);
         Ok(Some(Packet {
@@ -456,6 +516,56 @@ impl Demuxer for WavDemuxer {
             keyframe: true,
             data,
         }))
+    }
+
+    fn damage(&self) -> Option<&str> {
+        self.damage
+    }
+
+    /// From an `INFO` list and an ID3 tag, which can be on either side of the
+    /// samples.
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        let Some((samples, samples_end)) = self.data else {
+            return Ok(Metadata::default());
+        };
+        let mut about = Metadata::default();
+        let mut list = Vec::new();
+        // Behind `RIFF`, the size, and `WAVE`.
+        let mut at = 12;
+        for _ in 0..MAX_CHUNKS {
+            let head = self.source.read_up_to(at, 8)?;
+            if head.len() < 8 {
+                break;
+            }
+            let (start, length) = (at + 8, u64::from(u32_at(&head, 4)));
+            if start == samples {
+                let Some(end) = samples_end else {
+                    break;
+                };
+                at = end;
+                continue;
+            }
+            match &head[..4] {
+                b"LIST" => {
+                    if &self.source.read_up_to(start, 4)?[..] == info::MARK {
+                        list.push(self.source.read_up_to(start + 4, length.saturating_sub(4))?);
+                    }
+                }
+                b"id3 " | b"ID3 " => {
+                    let tag = id3::read(&self.source.read_up_to(start, length)?);
+                    about.tags.fill_from(&tag.tags);
+                    about.chapters.extend(tag.chapters);
+                    about.covers.extend(tag.covers);
+                }
+                _ => {}
+            }
+            at = start + length + length % 2;
+        }
+        // ID3 keeps several values apart, and says which characters it means.
+        for list in list {
+            about.tags.fill_from(&info::read(&list));
+        }
+        Ok(about)
     }
 }
 
@@ -588,10 +698,23 @@ mod tests {
         let error = |file: &[u8]| WavDemuxer::new(file).err().unwrap().to_string();
         let mu_law = wav(7, 1, 8, &[], &[0; 4]);
         assert!(error(&mu_law).contains("no usable track (found pcm_mulaw audio)"));
+    }
+
+    #[test]
+    fn a_file_that_was_cut_short_is_read_as_far_as_it_goes() {
+        let read = |file: &[u8]| {
+            let mut demuxer = WavDemuxer::new(file).unwrap();
+            let damage = demuxer.damage().unwrap().to_string();
+            (demuxer.read_packet().unwrap().unwrap().data.len(), damage)
+        };
         let mut cut = wav(FORMAT_PCM, 1, 16, &[], &[0; 8]);
-        cut.truncate(cut.len() - 2);
-        assert!(error(&cut).contains("cut short"));
-        let odd = wav(FORMAT_PCM, 2, 16, &[], &[0; 6]);
-        assert!(error(&odd).contains("inside a sample frame"));
+        cut.truncate(cut.len() - 3);
+        let (length, damage) = read(&cut);
+        assert_eq!(length, 4);
+        assert!(damage.contains("cut short"));
+        let (length, damage) = read(&wav(FORMAT_PCM, 2, 16, &[], &[0; 6]));
+        assert_eq!(length, 4);
+        assert!(damage.contains("inside a sample"));
+        assert!(WavDemuxer::new(&wav(FORMAT_PCM, 2, 16, &[], &[0; 8])).unwrap().damage().is_none());
     }
 }

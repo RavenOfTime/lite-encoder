@@ -1,45 +1,51 @@
-//! What decoding a frame builds up: its samples, and what the filters and
-//! later blocks have to know about each block (`YModes`, `MiSizes`,
-//! `SegmentIds` and the other arrays that 5.11.5 fills).
+//! What parsing a frame builds up and the filters and later blocks have to
+//! know about each block (`YModes`, `MiSizes`, `SegmentIds` and the other
+//! arrays that 5.11.5 fills), and the form that samples are kept in.
 
 use super::header::FrameHeader;
 use super::sequence::SequenceHeader;
 
-/// One plane of samples. Its rows are stored with whole superblocks, so
-/// that a block at the edge of the picture can be written like any other.
+/// Rows of one plane of samples, from row `top` on. They are stored with
+/// whole superblocks, so that a block at the edge of the picture can be
+/// written like any other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plane {
     pub data: Vec<u16>,
     pub stride: usize,
-    /// The part that belongs to the picture.
+    /// The part of the whole plane that belongs to the picture.
     pub width: usize,
     pub height: usize,
+    /// Which row of the plane `data` starts with.
+    pub top: usize,
 }
 
 impl Plane {
     #[cfg(test)]
     pub fn new(width: usize, height: usize, padded: (usize, usize)) -> Plane {
-        Plane::with_buffer(Vec::new(), (width, height), padded)
+        Plane { data: vec![0; padded.0 * padded.1], stride: padded.0, width, height, top: 0 }
     }
 
-    /// A plane that has room for `padded` samples. The buffer `data` keeps
-    /// what it held: all of it is written before it is read.
-    pub fn with_buffer(
-        mut data: Vec<u16>,
-        (width, height): (usize, usize),
-        padded: (usize, usize),
-    ) -> Plane {
-        data.resize(padded.0 * padded.1, 0);
-        Plane { data, stride: padded.0, width, height }
+    /// The place of a sample in `data`.
+    #[inline(always)]
+    pub fn at(&self, x: usize, y: usize) -> usize {
+        (y - self.top) * self.stride + x
+    }
+
+    /// Whether row `y` is in `data`.
+    pub fn holds(&self, y: usize) -> bool {
+        y >= self.top && self.at(0, y) < self.data.len()
     }
 
     /// Row `y` with its padding.
+    #[inline]
     pub fn row(&self, y: usize) -> &[u16] {
-        &self.data[y * self.stride..][..self.stride]
+        &self.data[self.at(0, y)..][..self.stride]
     }
 
+    #[inline]
     pub fn row_mut(&mut self, y: usize) -> &mut [u16] {
-        &mut self.data[y * self.stride..][..self.stride]
+        let at = self.at(0, y);
+        &mut self.data[at..][..self.stride]
     }
 }
 
@@ -97,12 +103,10 @@ fn count_units(unit_size: usize, frame_size: usize) -> usize {
 /// A 4x4 block that isn't decoded yet, in [`Frame::map`].
 const NOT_DECODED: u32 = u32::MAX;
 
-/// The frame being decoded. Its buffers are used for one frame after the
-/// other, but for the planes.
+/// The frame being decoded, without its samples. Its buffers are used for one
+/// frame after the other.
 #[derive(Default)]
 pub struct Frame {
-    /// `CurrFrame`.
-    pub planes: [Plane; 3],
     /// `NumPlanes`.
     pub plane_count: usize,
     pub mi_cols: usize,
@@ -123,42 +127,29 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Starts a frame, with `buffers` for its samples.
-    pub fn start(&mut self, seq: &SequenceHeader, header: &FrameHeader, buffers: [Vec<u16>; 3]) {
+    /// Starts a frame.
+    pub fn start(&mut self, seq: &SequenceHeader, header: &FrameHeader) {
         let size = &header.size;
         let (mi_cols, mi_rows) = (size.mi_cols as usize, size.mi_rows as usize);
         (self.mi_cols, self.mi_rows, self.plane_count) = (mi_cols, mi_rows, seq.planes());
         (self.sub_x, self.sub_y) =
             (usize::from(seq.subsampling_x), usize::from(seq.subsampling_y));
-        // Whole superblocks of the larger size.
-        let mut padded =
-            ((mi_cols * 4).next_multiple_of(128), (mi_rows * 4).next_multiple_of(128));
-        if padded.0 % 1024 == 0 {
-            // The samples of a column would share a few cache lines.
-            padded.0 += 64;
-        }
-        for (plane, buffer) in buffers.into_iter().enumerate() {
+        for plane in 0..3 {
             let (sx, sy) = self.subsampling(plane);
             let own = &mut self.restoration[plane];
+            own.units.clear();
             if plane >= self.plane_count {
-                self.planes[plane] = Plane::default();
                 self.tx_sizes[plane].clear();
-                own.units.clear();
                 continue;
             }
-            let (width, height) = (size.width as usize, size.height as usize);
-            let area = (width.div_ceil(1 << sx), height.div_ceil(1 << sy));
-            self.planes[plane] =
-                Plane::with_buffer(buffer, area, (padded.0 >> sx, padded.1 >> sy));
             self.tx_sizes[plane].resize((mi_cols >> sx) * (mi_rows >> sy), 0);
             let unit = header.restoration.unit_size[plane] as usize;
             (own.cols, own.rows) = (0, 0);
             if unit != 0 {
-                let upscaled = size.upscaled_width as usize;
-                own.cols = count_units(unit, upscaled.div_ceil(1 << sx));
-                own.rows = count_units(unit, area.1);
+                let (width, height) = (size.upscaled_width as usize, size.height as usize);
+                own.cols = count_units(unit, width.div_ceil(1 << sx));
+                own.rows = count_units(unit, height.div_ceil(1 << sy));
             }
-            own.units.clear();
             own.units.resize(own.cols * own.rows, RestorationUnit::None);
         }
         self.blocks.clear();

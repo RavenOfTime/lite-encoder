@@ -61,6 +61,17 @@ impl Thresholds {
         }
     }
 
+    /// The same for [`super::two_edges`], with `tC0` for these two strengths.
+    pub fn limits(&self, strengths: [u8; 2]) -> super::two_edges::Limits {
+        let fours = |value: u8| u32::from_ne_bytes([value; 4]);
+        super::two_edges::Limits {
+            alpha: fours(self.alpha as u8),
+            beta: fours(self.beta as u8),
+            weak: fours(self.tc0[usize::from(strengths[0])]),
+            coded: fours(self.tc0[usize::from(strengths[1])]),
+        }
+    }
+
     /// `tC0` for a given boundary strength. Only defined for `bs` 1..=3.
     #[inline]
     fn tc0(&self, bs: u8) -> i32 {

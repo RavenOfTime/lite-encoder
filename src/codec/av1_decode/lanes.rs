@@ -28,17 +28,6 @@ pub fn transpose<T: Copy>(rows: &mut [T; 64]) {
     *rows = other;
 }
 
-/// The first eight samples of each row, to be written.
-#[inline(always)]
-pub fn lines_mut(mut data: &mut [u16], stride: usize) -> impl Iterator<Item = &mut [u16; 8]> {
-    std::iter::from_fn(move || {
-        let all = std::mem::take(&mut data);
-        let (line, rest) = all.split_at_mut(stride.min(all.len()));
-        data = rest;
-        line.first_chunk_mut()
-    })
-}
-
 /// The sum of eight products.
 #[inline(never)]
 pub fn weighted_sum(values: &[i16; 8], weights: &[i16; 8]) -> i32 {

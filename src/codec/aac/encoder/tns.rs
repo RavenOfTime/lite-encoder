@@ -6,9 +6,9 @@
 //! Only long windows use it. In short ones, which follow the sound in time
 //! themselves, it took more bits than it was worth on the test pieces.
 
-use super::bits::BitWriter;
+use crate::codec::sound_coding::bits::BitWriter;
 use super::filterbank::FRAME;
-use super::math::sum_of;
+use crate::codec::sound_coding::math::sum_of;
 use crate::codec::aac::decoder::ics::tns_coefficient;
 use crate::codec::aac::decoder::tables::TNS_MAX_ORDER_LONG as ORDER;
 

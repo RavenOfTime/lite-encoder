@@ -4,21 +4,23 @@
 //! filters between samples are in [`super::filters`], the masks in
 //! [`super::masks`], the warps in [`super::warp`].
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::filters::{predict_scaled, predict_unscaled, Buffers, Rounding};
-use super::frame::{BlockInfo, Plane};
+use super::frame::BlockInfo;
 use super::header::{relative_dist, FrameHeader, FrameSize, WarpType, INTRA_FRAME, LAST_FRAME};
 use super::inter_info::{Compound, InterIntra, MotionMode};
 use super::inter_tables::*;
 use super::masks::{self, Blend};
 use super::motion_field::MotionField;
 use super::mvpred::Mv;
+use super::picture::{Band, Picture};
+use super::reconstruct::Reconstructor;
 use super::sequence::SequenceHeader;
 use super::tables::*;
-use super::tile::{Block, TileDecoder};
+use super::tile::Block;
 use super::warp::{self, Warp};
-use super::Picture;
 
 /// `REF_SCALE_SHIFT` (3): the scale of a reference as large as the frame.
 const REF_SCALE_SHIFT: u32 = 14;
@@ -102,18 +104,42 @@ fn scale_of(frame: &FrameSize, reference: &FrameSize) -> Option<[i64; 2]> {
     (scales != [1 << REF_SCALE_SHIFT; 2]).then_some(scales)
 }
 
+/// Rows of a reference that lie in several places.
+pub struct Pieces<'a> {
+    /// From the first sample on, with the number of rows. The highest block
+    /// with the 7 rows more that a filter needs has 135 of them, and bands
+    /// have at least 64 but for the first and the last one.
+    list: [(&'a [u16], usize); 4],
+    count: usize,
+    pub stride: usize,
+}
+
+impl Pieces<'_> {
+    /// The data and the rows of each piece.
+    #[inline(always)]
+    pub fn iter(&self) -> impl Iterator<Item = (&[u16], Range<usize>)> {
+        let mut end = 0;
+        self.list[..self.count].iter().map(move |&(data, count)| {
+            end += count;
+            (data, end - count..end)
+        })
+    }
+}
+
 /// The samples of one plane of a reference.
 #[derive(Clone, Copy)]
 pub struct Source<'a> {
-    pub plane: &'a Plane,
+    pub picture: &'a Picture,
+    pub plane: usize,
     /// The subsampling shifts of the plane.
     pub sub: (usize, usize),
 }
 
 impl Source<'_> {
     /// The `w` by `h` samples at (`x`, `y`) with their stride: in place
-    /// where they all exist, and otherwise a copy in `edge` with every
-    /// coordinate clamped to the picture (`lastX`, `lastY`).
+    /// where they all exist and are in one band, and otherwise a copy in
+    /// `edge` with every coordinate clamped to the picture (`lastX`,
+    /// `lastY`). Waits for bands that are not there yet.
     #[inline]
     pub fn area<'b>(
         &'b self,
@@ -124,43 +150,99 @@ impl Source<'_> {
         edge: &'b mut [u16],
         edge_stride: usize,
     ) -> (&'b [u16], usize) {
-        let plane = self.plane;
+        let layout = &self.picture.layout;
+        let shape = &layout.shapes[self.plane];
         if x >= 0
             && y >= 0
-            && x as usize + w <= plane.width
-            && y as usize + h <= plane.height
+            && x as usize + w <= shape.width
+            && y as usize + h <= shape.height
         {
-            return (&plane.data[y as usize * plane.stride + x as usize..], plane.stride);
+            let (x, y) = (x as usize, y as usize);
+            let band = layout.band_of(self.plane, y);
+            if band == layout.band_of(self.plane, y + h - 1) {
+                let rows = &self.picture.band(band)[self.plane];
+                return (&rows.data[rows.at(x, y)..], rows.stride);
+            }
         }
-        copy_area(plane, x, y, w, h, edge, edge_stride);
+        self.copy_area(x, y, w, h, edge, edge_stride);
         (edge, edge_stride)
     }
-}
 
-/// The copy of [`Source::area`].
-fn copy_area(
-    plane: &Plane,
-    x: i32,
-    y: i32,
-    w: usize,
-    h: usize,
-    edge: &mut [u16],
-    edge_stride: usize,
-) {
-    let (last_x, last_y) = (plane.width as i32 - 1, plane.height as i32 - 1);
-    // Of each row, `before` samples lie left of the picture and `inside` in
-    // it. The rest lies to the right.
-    let before = x.saturating_neg().clamp(0, w as i32) as usize;
-    let inside = (last_x + 1 - x.max(0)).clamp(0, (w - before) as i32) as usize;
-    let from = x.max(0) as usize;
-    for (i, out) in edge.chunks_mut(edge_stride).take(h).enumerate() {
-        let row = (y + i as i32).clamp(0, last_y) as usize;
-        let row = &plane.data[row * plane.stride..][..plane.width];
-        out[..before].fill(row[0]);
-        if inside > 0 {
-            out[before..before + inside].copy_from_slice(&row[from..from + inside]);
+    /// The same without a copy where the samples are in several bands: a
+    /// piece for each of them.
+    #[inline]
+    pub fn pieces<'b>(
+        &'b self,
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+        edge: &'b mut [u16],
+        edge_stride: usize,
+    ) -> Pieces<'b> {
+        let layout = &self.picture.layout;
+        let shape = &layout.shapes[self.plane];
+        let mut pieces = Pieces { list: [(&[], 0); 4], count: 1, stride: shape.stride };
+        if x < 0
+            || y < 0
+            || x as usize + w > shape.width
+            || y as usize + h > shape.height
+        {
+            self.copy_area(x, y, w, h, edge, edge_stride);
+            pieces.list[0] = (edge, h);
+            pieces.stride = edge_stride;
+            return pieces;
         }
-        out[before + inside..w].fill(row[last_x as usize]);
+        let (x, y) = (x as usize, y as usize);
+        let first = layout.band_of(self.plane, y);
+        pieces.count = layout.band_of(self.plane, y + h - 1) - first + 1;
+        let (mut from, end) = (y, y + h);
+        for (i, piece) in pieces.list[..pieces.count].iter_mut().enumerate() {
+            let to = layout.rows(self.plane, first + i).end.min(end);
+            let rows = &self.picture.band(first + i)[self.plane];
+            *piece = (&rows.data[rows.at(x, from)..], to - from);
+            from = to;
+        }
+        pieces
+    }
+
+    /// The copy of [`Self::area`].
+    fn copy_area(
+        &self,
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+        edge: &mut [u16],
+        edge_stride: usize,
+    ) {
+        let layout = &self.picture.layout;
+        let shape = &layout.shapes[self.plane];
+        let (last_x, last_y) = (shape.width as i32 - 1, shape.height as i32 - 1);
+        // Of each row, `before` samples lie left of the picture and `inside`
+        // in it. The rest lies to the right.
+        let before = x.saturating_neg().clamp(0, w as i32) as usize;
+        let inside = (last_x + 1 - x.max(0)).clamp(0, (w - before) as i32) as usize;
+        let from = x.max(0) as usize;
+        let row_of = |i: usize| (y + i as i32).clamp(0, last_y) as usize;
+        let mut band = layout.band_of(self.plane, row_of(0));
+        let mut end = layout.rows(self.plane, band).end;
+        let mut rows = &self.picture.band(band)[self.plane];
+        for (i, out) in edge.chunks_mut(edge_stride).take(h).enumerate() {
+            let row = row_of(i);
+            if row >= end {
+                // Rows go up by one at a time.
+                band += 1;
+                end = layout.rows(self.plane, band).end;
+                rows = &self.picture.band(band)[self.plane];
+            }
+            let row = &rows.row(row)[..shape.width];
+            out[..before].fill(row[0]);
+            if inside > 0 {
+                out[before..before + inside].copy_from_slice(&row[from..from + inside]);
+            }
+            out[before + inside..w].fill(row[last_x as usize]);
+        }
     }
 }
 
@@ -244,7 +326,7 @@ impl Prediction<'_> {
         buffers: &mut Buffers,
     ) {
         let rounding = Rounding::<PREP> { bit_depth };
-        let source = Source { plane: &self.reference.picture.planes[at.plane], sub: at.sub };
+        let source = Source { picture: &self.reference.picture, plane: at.plane, sub: at.sub };
         let size = (at.w, at.h);
         if let Some(warp) = self.warp.filter(|_| at.w >= 8 && at.h >= 8) {
             warp::predict(rounding, warp, &source, (at.x, at.y), size, out, out_stride);
@@ -269,13 +351,11 @@ impl Prediction<'_> {
     }
 }
 
-impl TileDecoder<'_> {
+impl Reconstructor<'_> {
     /// The inter part of `compute_prediction()` (5.11.33) for all planes.
     pub fn predict_inter(&mut self, b: &Block) {
-        let local_warp = match b.motion_mode {
-            MotionMode::LocalWarp => warp::local_warp(b),
-            _ => None,
-        };
+        let records = self.records;
+        let local_warp = b.local_warp.map(|at| &records.warps[at as usize]);
         for plane in 0..if b.has_chroma { 3 } else { 1 } {
             let sub = self.frame.subsampling(plane);
             let (w4, h4) = if plane == 0 {
@@ -290,11 +370,11 @@ impl TileDecoder<'_> {
                 continue;
             }
             if let Some(inter_intra) = &b.inter_intra {
-                self.predict_inter_intra(b, inter_intra, at, local_warp.as_ref());
+                self.predict_inter_intra(b, inter_intra, at, local_warp);
             } else if b.ref_frame[1] > 0 {
                 self.predict_compound(b, at);
             } else {
-                self.predict_single(b, at, local_warp.as_ref());
+                self.predict_single(b, at, local_warp);
             }
             if b.motion_mode == MotionMode::Obmc {
                 self.predict_overlaps(b, at);
@@ -323,9 +403,7 @@ impl TileDecoder<'_> {
     /// One reference, straight into the picture.
     fn predict_single(&mut self, b: &Block, at: Region, local_warp: Option<&Warp>) {
         let Some(prediction) = Self::prediction_of(self.refs, b, 0, local_warp) else { return };
-        let to = &mut self.frame.planes[at.plane];
-        let stride = to.stride;
-        let out = &mut to.data[at.y * stride + at.x..];
+        let (out, stride) = target(&mut self.window.planes, at);
         prediction.predict::<false>(at, self.seq.bit_depth, out, stride, &mut self.work.inter.filters);
     }
 
@@ -376,9 +454,7 @@ impl TileDecoder<'_> {
             prediction.predict::<false>(at, bit_depth, buffer, at.w, buffers);
             return;
         }
-        let to = &mut self.frame.planes[at.plane];
-        let stride = to.stride;
-        let out = &mut to.data[at.y * stride + at.x..];
+        let (out, stride) = target(&mut self.window.planes, at);
         prediction.predict::<false>(at, bit_depth, out, stride, buffers);
     }
 
@@ -394,9 +470,7 @@ impl TileDecoder<'_> {
         let area = at.w * at.h;
         let [first, second] = preds.each_ref().map(|pred| &pred[..area]);
         let [luma_mask, chroma_mask] = &mut self.work.inter.masks;
-        let to = &mut self.frame.planes[at.plane];
-        let stride = to.stride;
-        let out = &mut to.data[at.y * stride + at.x..];
+        let (out, stride) = target(&mut self.window.planes, at);
         let blend = Blend { bit_depth, w: at.w, out_stride: stride };
         match b.compound {
             Compound::Average => blend.average(first, second, out),
@@ -460,9 +534,8 @@ impl TileDecoder<'_> {
             }
             None => masks::inter_intra_mask(inter_intra.mode, (at.w, at.h), mask),
         }
-        let to = &mut self.frame.planes[at.plane];
-        let stride = to.stride;
-        let out = to.data[at.y * stride + at.x..].chunks_mut(stride);
+        let (out, stride) = target(&mut self.window.planes, at);
+        let out = out.chunks_mut(stride);
         for ((out, inter), mask) in
             out.zip(inter.chunks_exact(at.w)).zip(mask.chunks_exact(at.w))
         {
@@ -523,13 +596,20 @@ impl TileDecoder<'_> {
     /// The overlap blending process (7.11.3.10). `mask` gives the weight of
     /// what is in the picture by row and column.
     fn blend_overlap(&mut self, at: Region, buffer: &[u16], mask: impl Fn(usize, usize) -> u8) {
-        let to = &mut self.frame.planes[at.plane];
-        let stride = to.stride;
-        let rows = to.data[at.y * stride + at.x..].chunks_mut(stride);
+        let (out, stride) = target(&mut self.window.planes, at);
+        let rows = out.chunks_mut(stride);
         for (row, (out, other)) in rows.zip(buffer.chunks_exact(at.w)).take(at.h).enumerate() {
             masks::blend_samples(&mut out[..at.w], other, |i| mask(row, i));
         }
     }
+}
+
+/// The samples of a plane from the first one of a region on, with their
+/// stride.
+fn target(planes: &mut Band, at: Region) -> (&mut [u16], usize) {
+    let plane = &mut planes[at.plane];
+    let (from, stride) = (plane.at(at.x, at.y), plane.stride);
+    (&mut plane.data[from..], stride)
 }
 
 /// `get_obmc_mask()` (7.11.3.9).
@@ -618,15 +698,16 @@ mod tests {
         // The samples along the first row and the first column of a block of
         // 64x64 that was 100 everywhere, one for every 8.
         let blend = |inter: &dyn Fn(usize) -> bool, size: usize, (up, left): (bool, bool)| {
-            testing::with_references(&parts.seq, &header, &refs, &[], |decoder| {
+            let neighbours = |frame: &mut super::super::frame::Frame| {
                 for i in 0..22 {
                     let reference = i8::from(inter(i));
                     let block = block_info(BLOCK_8X8, reference, [0; 2]);
-                    decoder.frame.add_block(14, 2 * i, (2, 2), block);
-                    decoder.frame.add_block(2 * i, 14, (2, 2), block);
+                    frame.add_block(14, 2 * i, (2, 2), block);
+                    frame.add_block(2 * i, 14, (2, 2), block);
                 }
-                let plane = &mut decoder.frame.planes[0];
-                plane.data.fill(100);
+            };
+            testing::with_reconstructor(&parts, &header, &refs, 1, neighbours, |decoder| {
+                decoder.window.planes[0].data.fill(100);
                 let (w4, h4) = block_size4(size);
                 let b = Block {
                     row: 16,
@@ -641,26 +722,26 @@ mod tests {
                 let (w, h) = (w4 * 4, h4 * 4);
                 let at = Region { plane: 0, sub: (0, 0), x: 64, y: 64, w, h };
                 decoder.predict_overlaps(&b, at);
-                let plane = &decoder.frame.planes[0];
-                let row: Vec<u16> = plane.row(64)[64..136].iter().copied().step_by(8).collect();
-                let col: Vec<u16> = (64..136).step_by(8).map(|y| plane.row(y)[64]).collect();
+                let plane = &decoder.window.planes[0];
+                let row: Vec<u16> = plane.row(64)[64..128].iter().copied().step_by(8).collect();
+                let col: Vec<u16> = (64..128).step_by(8).map(|y| plane.row(y)[64]).collect();
                 (row, col)
             })
         };
         // The first of 32 weights is 33: 33 * 100 and 31 * 200 make 148.
         let all: &dyn Fn(usize) -> bool = &|_| true;
         let (row, col) = blend(all, BLOCK_64X64, (true, false));
-        assert_eq!(row, [148, 148, 148, 148, 100, 100, 100, 100, 100]);
+        assert_eq!(row, [148, 148, 148, 148, 100, 100, 100, 100]);
         // Down the first column it fades out within 24 samples.
         assert!(col[..4].is_sorted_by(|a, b| a > b));
-        assert_eq!(col[3..], [100; 6]);
+        assert_eq!(col[3..], [100; 5]);
         // Intra blocks don't count, but take up their place.
         let (row, _) = blend(&|i| i != 9 && i != 10, BLOCK_64X64, (true, false));
-        assert_eq!(row, [148, 100, 100, 148, 148, 148, 100, 100, 100]);
+        assert_eq!(row, [148, 100, 100, 148, 148, 148, 100, 100]);
         // From the left it is the same, with the rows.
         let (row, col) = blend(all, BLOCK_64X64, (false, true));
-        assert_eq!(col, [148, 148, 148, 148, 100, 100, 100, 100, 100]);
-        assert!(row[..4].is_sorted_by(|a, b| a > b) && row[3..] == [100; 6]);
+        assert_eq!(col, [148, 148, 148, 148, 100, 100, 100, 100]);
+        assert!(row[..4].is_sorted_by(|a, b| a > b) && row[3..] == [100; 5]);
         // One neighbour for 8 samples, two for 16 and three for 32.
         for (size, count) in [(BLOCK_8X8, 1), (BLOCK_16X16, 2), (BLOCK_32X32, 3)] {
             let (row, _) = blend(all, size, (true, false));

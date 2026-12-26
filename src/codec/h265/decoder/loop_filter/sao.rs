@@ -10,6 +10,7 @@
 //! so a block may be done in two parts. The tests hold the clauses as they
 //! are written, and compare.
 
+use crate::avx2::{self, Kernel};
 use std::ops::Range;
 
 use super::super::filter_map::{FilterMap, Sao, NEIGHBOURS};
@@ -94,7 +95,6 @@ impl<S: Sample> Offsetter<S> {
         if rows.is_empty() {
             return;
         }
-        let plane_depth = plane.depth;
         let last = (rows.len() - 1) * plane.stride;
         self.next_above.clear();
         self.next_above.extend_from_slice(&plane.samples[last..last + plane.width]);
@@ -139,16 +139,14 @@ impl<S: Sample> Offsetter<S> {
             match sao {
                 Sao::Off => continue,
                 Sao::Band { first, offsets } => {
-                    for row in part.rows(plane) {
-                        band(&mut row[part.x..][..part.width], first, offsets, plane_depth);
-                    }
+                    avx2::run(Band { plane, part: &part, first, offsets });
                 }
                 Sao::Edge { class, offsets } => {
                     let class = usize::from(class & 3);
                     match part.width {
-                        ..=16 => self.edge::<16>(plane, &part, class, offsets),
-                        17..=32 => self.edge::<32>(plane, &part, class, offsets),
-                        _ => self.edge::<MAX_CTB>(plane, &part, class, offsets),
+                        ..=16 => avx2::run(Edge::<S, 16> { from: self, plane, part: &part, class, offsets }),
+                        17..=32 => avx2::run(Edge::<S, 32> { from: self, plane, part: &part, class, offsets }),
+                        _ => avx2::run(Edge::<S, MAX_CTB> { from: self, plane, part: &part, class, offsets }),
                     }
                 }
             }
@@ -192,6 +190,7 @@ impl<S: Sample> Offsetter<S> {
 
     /// Edge offset, `SaoTypeIdx` 2, once the part is copied. `WIDTH` is a
     /// multiple of [`LANES`], and the part is that wide or less.
+    #[inline(always)]
     fn edge<const WIDTH: usize>(&self, plane: &mut Plane<S>, part: &Part, class: usize, offsets: [i8; 4]) {
         let (h, v) = FIRST_NEIGHBOUR[class];
         let offsets = EdgeOffsets::<S>::new(offsets);
@@ -347,7 +346,47 @@ impl<S: Sample> EdgeOffsets<S> {
     }
 }
 
-/// Band offset of a row of samples, `SaoTypeIdx` 1.
+/// The arguments of [`Offsetter::edge`].
+struct Edge<'a, 'p, S, const WIDTH: usize> {
+    from: &'a Offsetter<S>,
+    plane: &'a mut Plane<'p, S>,
+    part: &'a Part,
+    class: usize,
+    offsets: [i8; 4],
+}
+
+impl<S: Sample, const WIDTH: usize> Kernel for Edge<'_, '_, S, WIDTH> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        self.from.edge::<WIDTH>(self.plane, self.part, self.class, self.offsets);
+    }
+}
+
+/// Band offset, `SaoTypeIdx` 1, for all rows of a part.
+struct Band<'a, 'p, S> {
+    plane: &'a mut Plane<'p, S>,
+    part: &'a Part,
+    first: u8,
+    offsets: [i8; 4],
+}
+
+impl<S: Sample> Kernel for Band<'_, '_, S> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { plane, part, first, offsets } = self;
+        let depth = plane.depth;
+        for row in part.rows(plane) {
+            band(&mut row[part.x..][..part.width], first, offsets, depth);
+        }
+    }
+}
+
+/// Band offset of a row of samples.
+#[inline(always)]
 fn band<S: Sample>(row: &mut [S], first: u8, offsets: [i8; 4], depth: Depth<S>) {
     let band_shift = depth.bits() - 5;
     let first = S::from_u16(u16::from(first));

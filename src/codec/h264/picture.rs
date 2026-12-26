@@ -6,8 +6,9 @@
 
 use std::sync::Arc;
 
-use super::inter::Lines;
+use super::inter::{Tiles, TILE};
 use super::state::NO_REF;
+use super::turns;
 use crate::codec::frame_threads::{BandWriter, Bands, Stash};
 
 /// What a coded picture is: a whole frame, or one of the two fields an
@@ -70,29 +71,44 @@ impl ColocatedMb {
 /// Lines per macroblock row in each plane, 4:2:0.
 pub const MB_LINES: [usize; 3] = [16, 8, 8];
 
-/// One macroblock row of a finished picture: deblocked samples, whole lines
-/// without padding, and the motion direct prediction reads.
+/// One macroblock row of a finished picture: deblocked samples, and the motion
+/// direct prediction reads.
+///
+/// The samples lie in tiles of [`TILE`] columns, all lines of the first one,
+/// then all of the second one. The rows of a block to predict from are then
+/// next to each other in memory, which the processor notices: it loads the
+/// lower ones in advance. In whole lines each row of the block is at a place of
+/// its own, and prediction waits for one after the other.
 ///
 /// More rows to a band would mean fewer blocks that lie in two of them, but a
 /// picture that waits for a row would also wait for the others of its band.
 #[derive(Debug, Default)]
 pub struct Band {
-    pub planes: [Vec<u8>; 3],
+    luma: Vec<[u8; TILE]>,
+    /// Half a tile of Cb and beside it the same place in Cr: they are always
+    /// read together.
+    chroma: Vec<[u8; TILE]>,
+    /// How many lines of each plane are there.
+    written: [usize; 3],
     /// One entry per macroblock.
     pub motion: Vec<ColocatedMb>,
+    /// For each macroblock pair that starts in this row, whether it is two
+    /// field macroblocks. Empty if the picture is not coded in pairs.
+    field_pairs: Vec<bool>,
 }
 
 impl Band {
     /// An empty band with room for `width_mbs` macroblocks, in a used buffer if
-    /// there is one.
+    /// there is one. Samples it held before stay until others replace them.
     fn empty(spare: Option<Band>, width_mbs: usize) -> Self {
         let mut band = spare.unwrap_or_default();
-        for (plane, lines) in band.planes.iter_mut().zip(MB_LINES) {
-            plane.clear();
-            plane.reserve_exact(width_mbs * lines * lines);
-        }
+        let tiles = (width_mbs * MB_LINES[0]).div_ceil(TILE);
+        band.luma.resize(tiles * MB_LINES[0], [128; TILE]);
+        band.chroma.resize(tiles * MB_LINES[1], [128; TILE]);
+        band.written = [0; 3];
         band.motion.clear();
         band.motion.reserve_exact(width_mbs);
+        band.field_pairs.clear();
         band
     }
 
@@ -102,11 +118,63 @@ impl Band {
     /// being decoded is then visibly wrong rather than plausibly dark.
     fn grey(spare: Option<Band>, width_mbs: usize) -> Self {
         let mut band = Self::empty(spare, width_mbs);
-        for (plane, lines) in band.planes.iter_mut().zip(MB_LINES) {
-            plane.resize(width_mbs * lines * lines, 128);
-        }
+        band.luma.fill([128; TILE]);
+        band.chroma.fill([128; TILE]);
         band.motion.resize(width_mbs, ColocatedMb::EMPTY);
         band
+    }
+
+    /// Appends whole lines of `width` samples to a plane.
+    fn put(&mut self, plane: usize, width: usize, samples: &[u8]) {
+        let from = self.written[plane];
+        self.written[plane] += samples.len() / width;
+        match plane {
+            0 => put_lines::<TILE>(&mut self.luma, MB_LINES[0], (from, 0), width, samples),
+            _ => {
+                let side = (plane - 1) * CHROMA_PART;
+                put_lines::<CHROMA_PART>(&mut self.chroma, MB_LINES[1], (from, side), width, samples);
+            }
+        }
+    }
+
+    /// Both chroma planes if the band has `LINES` lines of them, or luma.
+    #[inline(always)]
+    fn samples<const LINES: usize>(&self) -> &[[u8; TILE]] {
+        if LINES == MB_LINES[0] {
+            &self.luma
+        } else {
+            &self.chroma
+        }
+    }
+}
+
+/// How many columns of each chroma plane a tile has.
+const CHROMA_PART: usize = TILE / 2;
+
+/// How many columns a tile has of a plane with so many lines to a band.
+const fn part<const LINES: usize>() -> usize {
+    if LINES == MB_LINES[0] { TILE } else { CHROMA_PART }
+}
+
+/// Puts whole lines of a plane of `width` columns into tiles of `size` lines,
+/// from line `line` on and `PART` samples per tile, at `side` of its line.
+fn put_lines<const PART: usize>(
+    tiles: &mut [[u8; TILE]],
+    size: usize,
+    (line, side): (usize, usize),
+    width: usize,
+    samples: &[u8],
+) {
+    for (tile, x) in tiles.chunks_exact_mut(size).zip((0..width).step_by(PART)) {
+        let rows = tile[line..].iter_mut().zip(samples.chunks_exact(width));
+        for (to, row) in rows {
+            let to = &mut to[side..][..PART];
+            match row[x..].first_chunk::<PART>() {
+                Some(from) => to.copy_from_slice(from),
+                // The last tile can be wider than what is left.
+                None => to[..width - x].copy_from_slice(&row[x..]),
+            }
+        }
     }
 }
 
@@ -201,30 +269,30 @@ impl Picture {
     }
 
     /// The luma plane, as inter prediction wants it.
-    pub fn luma(&self) -> BandedPlane<'_> {
-        BandedPlane {
-            bands: &self.bands,
-            plane: 0,
-            width: self.width_mbs * MB_LINES[0],
-            height: self.height_mbs * MB_LINES[0],
-        }
+    #[inline(always)]
+    pub fn luma(&self) -> BandedPlane<'_, 16> {
+        self.plane()
     }
 
-    /// One chroma plane, `comp` being 0 for U and 1 for V.
-    pub fn chroma(&self, comp: usize) -> BandedPlane<'_> {
-        let plane = comp + 1;
+    /// Both chroma planes.
+    #[inline(always)]
+    pub fn chroma(&self) -> BandedPlane<'_, 8> {
+        self.plane()
+    }
+
+    #[inline(always)]
+    fn plane<const LINES: usize>(&self) -> BandedPlane<'_, LINES> {
         BandedPlane {
             bands: &self.bands,
-            plane,
-            width: self.width_mbs * MB_LINES[plane],
-            height: self.height_mbs * MB_LINES[plane],
+            width: self.width_mbs * LINES,
+            height: self.height_mbs * LINES,
         }
     }
 
     /// The motion of the macroblock at column `x` of row `y`, for direct
     /// prediction. Waits until that row is there.
     pub fn motion(&self, x: usize, y: usize) -> &ColocatedMb {
-        &self.bands.wait(y).motion[x]
+        &row(&self.bands, y).motion[x]
     }
 
     /// Whether this frame was decoded as two fields.
@@ -234,7 +302,13 @@ impl Picture {
 
     /// As [`Self::motion`], from one field of a frame that was decoded as two.
     pub fn field_motion(&self, parity: usize, x: usize, y: usize) -> &ColocatedMb {
-        &self.field_bands(parity).wait(y).motion[x]
+        &row(self.field_bands(parity), y).motion[x]
+    }
+
+    /// Whether the macroblocks in rows `2 * pair_row` and the one after it at
+    /// column `x` are field macroblocks of a frame.
+    pub fn is_field_pair(&self, x: usize, pair_row: usize) -> bool {
+        !self.is_in_fields() && row(&self.bands, 2 * pair_row).field_pairs.get(x) == Some(&true)
     }
 
     fn field_bands(&self, parity: usize) -> &Bands<Band> {
@@ -263,6 +337,12 @@ fn new_bands(
     (bands, writer)
 }
 
+/// The band at `index`. If it is not there yet, others get to work until it is.
+#[inline(always)]
+fn row(bands: &Bands<Band>, index: usize) -> &Band {
+    bands.get(index).unwrap_or_else(|| turns::pause(|| bands.wait(index)))
+}
+
 /// What an entry of a reference list stands for: a picture, or one field of
 /// it.
 #[derive(Debug, Clone, Copy)]
@@ -277,19 +357,25 @@ impl<'a> RefPicture<'a> {
         part_name(self.picture.id, self.part.mask())
     }
 
-    /// One plane of it, as inter prediction wants it. Plane 0 is luma.
-    pub fn plane(&self, plane: usize) -> PartPlane<'a> {
+    /// The luma plane of it, as inter prediction wants it.
+    pub fn luma(&self) -> PartPlane<'a, 16> {
+        self.plane()
+    }
+
+    /// Both chroma planes.
+    pub fn chroma(&self) -> PartPlane<'a, 8> {
+        self.plane()
+    }
+
+    fn plane<const LINES: usize>(&self) -> PartPlane<'a, LINES> {
         let picture = self.picture;
-        let size = MB_LINES[plane];
-        let width = picture.width_mbs * size;
-        let lines = size.trailing_zeros();
+        let lines = LINES.trailing_zeros();
         let whole = PartPlane {
             bands: &picture.bands,
             woven_with: None,
-            plane,
-            width,
-            height: picture.height_mbs * size,
-            stride: width,
+            width: picture.width_mbs * LINES,
+            height: picture.height_mbs * LINES,
+            step: 1,
             first: 0,
             piece_shift: lines,
         };
@@ -303,8 +389,8 @@ impl<'a> RefPicture<'a> {
             // Every other line of the bands of the frame.
             (part, None) => PartPlane {
                 height: whole.height / 2,
-                stride: 2 * width,
-                first: part.parity() * width,
+                step: 2,
+                first: part.parity(),
                 piece_shift: lines - 1,
                 ..whole
             },
@@ -315,6 +401,25 @@ impl<'a> RefPicture<'a> {
             },
         }
     }
+
+    /// One sample of it. Plane 0 is luma.
+    #[cfg(test)]
+    pub fn sample(&self, plane: usize, x: usize, y: usize) -> u8 {
+        match plane {
+            0 => sample(&self.luma(), x / TILE, x % TILE, y),
+            _ => {
+                let side = (plane - 1) * CHROMA_PART;
+                sample(&self.chroma(), x / CHROMA_PART, side + x % CHROMA_PART, y)
+            }
+        }
+    }
+}
+
+/// The sample in column `x` of line `y` of a column of tiles.
+#[cfg(test)]
+fn sample(lines: &impl Tiles, tile: usize, x: usize, y: usize) -> u8 {
+    let per_piece = 1 << lines.piece_shift();
+    lines.tile(y / per_piece, tile)[y % per_piece * lines.step()][x]
 }
 
 /// The [`RefPicture::name`] of the part `mask`, see [`Structure::mask`], of the
@@ -323,24 +428,25 @@ pub fn part_name(id: u32, mask: u8) -> u32 {
     id << 2 | u32::from(mask)
 }
 
-/// One plane of a picture of an interlaced video or of one of its fields,
-/// whichever way it was decoded. Like [`BandedPlane`] otherwise.
+/// Luma or both chroma planes of a picture of an interlaced video or of one of
+/// its fields, whichever way it was decoded. Like [`BandedPlane`] otherwise.
 #[derive(Debug, Clone, Copy)]
-pub struct PartPlane<'a> {
+pub struct PartPlane<'a, const LINES: usize> {
     bands: &'a Bands<Band>,
     /// The bottom field, if this is a frame that was decoded as two fields.
     /// `bands` is the top field then, and each line is a piece of its own.
     woven_with: Option<&'a Bands<Band>>,
-    plane: usize,
     width: usize,
     height: usize,
-    stride: usize,
-    /// Where the first line starts in each band.
+    step: usize,
+    /// The first line in each band.
     first: usize,
     piece_shift: u32,
 }
 
-impl Lines for PartPlane<'_> {
+impl<const LINES: usize> Tiles for PartPlane<'_, LINES> {
+    const PART: usize = part::<LINES>();
+
     #[inline(always)]
     fn width(&self) -> usize {
         self.width
@@ -349,11 +455,6 @@ impl Lines for PartPlane<'_> {
     #[inline(always)]
     fn height(&self) -> usize {
         self.height
-    }
-
-    #[inline(always)]
-    fn stride(&self) -> usize {
-        self.stride
     }
 
     #[inline(always)]
@@ -362,27 +463,36 @@ impl Lines for PartPlane<'_> {
     }
 
     #[inline(always)]
-    fn piece(&self, index: usize) -> &[u8] {
+    fn step(&self) -> usize {
+        self.step
+    }
+
+    #[inline(always)]
+    fn tile(&self, piece: usize, tile: usize) -> &[[u8; TILE]] {
         let Some(bottom) = self.woven_with else {
-            return &self.bands.wait(index).planes[self.plane][self.first..];
+            let lines = &row(self.bands, piece).samples::<LINES>()[tile * LINES..][..LINES];
+            return &lines[self.first..];
         };
-        let field = if index.is_multiple_of(2) { self.bands } else { bottom };
-        let (line, size) = (index / 2, MB_LINES[self.plane]);
-        &field.wait(line / size).planes[self.plane][line % size * self.width..]
+        let field = if piece.is_multiple_of(2) { self.bands } else { bottom };
+        let line = piece / 2;
+        let lines = &row(field, line / LINES).samples::<LINES>()[tile * LINES..][..LINES];
+        &lines[line % LINES..]
     }
 }
 
-/// One plane of a reference picture. Reading a line waits until its band is
-/// published; there is no way to read one before that.
+/// Luma, with 16 lines to a macroblock row, or both chroma planes, with 8, of a
+/// reference picture. Reading a line waits until its band is published; there
+/// is no way to read one before that.
 #[derive(Debug, Clone, Copy)]
-pub struct BandedPlane<'a> {
+pub struct BandedPlane<'a, const LINES: usize> {
     bands: &'a Bands<Band>,
-    plane: usize,
     width: usize,
     height: usize,
 }
 
-impl Lines for BandedPlane<'_> {
+impl<const LINES: usize> Tiles for BandedPlane<'_, LINES> {
+    const PART: usize = part::<LINES>();
+
     #[inline(always)]
     fn width(&self) -> usize {
         self.width
@@ -394,18 +504,18 @@ impl Lines for BandedPlane<'_> {
     }
 
     #[inline(always)]
-    fn stride(&self) -> usize {
-        self.width
-    }
-
-    #[inline(always)]
     fn piece_shift(&self) -> u32 {
-        MB_LINES[self.plane].trailing_zeros()
+        LINES.trailing_zeros()
     }
 
     #[inline(always)]
-    fn piece(&self, index: usize) -> &[u8] {
-        &self.bands.wait(index).planes[self.plane]
+    fn step(&self) -> usize {
+        1
+    }
+
+    #[inline(always)]
+    fn tile(&self, piece: usize, tile: usize) -> &[[u8; TILE]] {
+        &row(self.bands, piece).samples::<LINES>()[tile * LINES..][..LINES]
     }
 }
 
@@ -428,7 +538,8 @@ impl PictureWriter {
 
     /// Appends whole lines to a plane.
     pub fn lines(&mut self, plane: usize, lines: &[u8]) {
-        self.open().planes[plane].extend_from_slice(lines);
+        let width = self.width_mbs * MB_LINES[plane];
+        self.open().put(plane, width, lines);
     }
 
     /// Appends the motion of the next macroblocks.
@@ -436,9 +547,20 @@ impl PictureWriter {
         self.open().motion.extend(motion);
     }
 
+    /// Appends whether the next macroblock pairs are field macroblocks.
+    pub fn field_pairs(&mut self, field_pairs: impl Iterator<Item = bool>) {
+        self.open().field_pairs.extend(field_pairs);
+    }
+
     /// Publishes the row that was handed over.
     pub fn end_row(&mut self) {
         if let Some(band) = self.open.take() {
+            // A buffer that was used before would show old samples there. Some
+            // tests hand over motion and no samples at all.
+            debug_assert!(
+                [MB_LINES, [0; 3]].contains(&band.written),
+                "a part of the row is missing"
+            );
             self.writer.publish(band);
         }
     }
@@ -517,13 +639,9 @@ mod tests {
         writer.motion([moving; 2].into_iter());
         writer.end_row();
         drop(writer);
-        let sample = |plane: &BandedPlane, y: usize| {
-            let lines = 1 << plane.piece_shift();
-            plane.piece(y / lines)[y % lines * plane.stride()]
-        };
-        let (luma, chroma) = (picture.luma(), picture.chroma(1));
-        assert_eq!((sample(&luma, 15), sample(&chroma, 7)), (9, 9));
-        assert_eq!((sample(&luma, 47), sample(&chroma, 23)), (128, 128));
+        let frame = RefPicture { picture: &picture, part: Structure::Frame };
+        assert_eq!((frame.sample(0, 0, 15), frame.sample(2, 0, 7)), (9, 9));
+        assert_eq!((frame.sample(0, 0, 47), frame.sample(2, 0, 23)), (128, 128));
         assert_eq!(*picture.motion(1, 0), moving);
         assert_eq!(*picture.motion(1, 2), ColocatedMb::EMPTY);
     }
@@ -545,25 +663,26 @@ mod tests {
         let (picture, writer) = Picture::new(1, 2, &stash);
         drop(writer);
         assert!(stash.is_empty(), "the spare buffers were not taken");
-        assert!(picture.luma().piece(0).iter().all(|&sample| sample == 128));
+        assert!(picture.luma().tile(0, 0).iter().flatten().all(|&sample| sample == 128));
     }
 
     /// However a frame was decoded, it and its fields read the same.
     #[test]
     fn fields_and_frames_have_the_same_lines_whichever_way_they_were_decoded() {
         let sample = |plane: usize, x: usize, y: usize| (plane * 90 + y * 5 + x) as u8;
-        let whole = Picture::ready(2, 4, sample);
-        let (halves, writers) = Picture::in_fields(2, 4, &Arc::default());
+        // Five macroblocks, so that there are two tiles.
+        let whole = Picture::ready(5, 4, sample);
+        let (halves, writers) = Picture::in_fields(5, 4, &Arc::default());
         for (parity, mut writer) in writers.into_iter().enumerate() {
             for row in 0..2 {
                 for (plane, size) in MB_LINES.into_iter().enumerate() {
                     for y in row * size..(row + 1) * size {
                         let line: Vec<u8> =
-                            (0..2 * size).map(|x| sample(plane, x, 2 * y + parity)).collect();
+                            (0..5 * size).map(|x| sample(plane, x, 2 * y + parity)).collect();
                         writer.lines(plane, &line);
                     }
                 }
-                writer.motion([ColocatedMb::EMPTY; 2].into_iter());
+                writer.motion([ColocatedMb::EMPTY; 5].into_iter());
                 writer.end_row();
             }
         }
@@ -571,15 +690,14 @@ mod tests {
             assert_eq!(picture.is_in_fields(), in_fields);
             for part in [Structure::Frame, Structure::Top, Structure::Bottom] {
                 let step = if part == Structure::Frame { 1 } else { 2 };
+                let of = RefPicture { picture, part };
+                let sizes = [(of.luma().width(), of.luma().height()), (of.chroma().width(), of.chroma().height())];
+                assert_eq!(sizes, [(80, 64 / step), (40, 32 / step)]);
                 for (plane, size) in MB_LINES.into_iter().enumerate() {
-                    let lines = RefPicture { picture, part }.plane(plane);
-                    assert_eq!((lines.width(), lines.height()), (2 * size, 4 * size / step));
-                    let per_piece = 1 << lines.piece_shift();
-                    for y in 0..lines.height() {
-                        for x in 0..lines.width() {
-                            let at = y % per_piece * lines.stride() + x;
+                    for y in 0..4 * size / step {
+                        for x in 0..5 * size {
                             assert_eq!(
-                                lines.piece(y / per_piece)[at],
+                                of.sample(plane, x, y),
                                 sample(plane, x, y * step + part.parity()),
                                 "{part:?} of a frame in fields: {in_fields}, plane {plane}: {x}, {y}"
                             );
@@ -601,23 +719,22 @@ mod tests {
         let moving = ColocatedMb { ref_id: [7; 4], ref_idx: [0; 4], mv: [[1, 2]; 16] };
         top.motion([moving].into_iter());
         top.end_row();
-        let field = |part| RefPicture { picture: &picture, part }.plane(0);
-        assert_eq!(field(Structure::Top).piece(0)[0], 9);
+        let sample = |part, y| RefPicture { picture: &picture, part }.sample(0, 15, y);
+        assert_eq!(sample(Structure::Top, 0), 9);
         assert_eq!(*picture.field_motion(0, 0, 0), moving);
         drop(bottom);
-        assert_eq!(field(Structure::Bottom).piece(0)[0], 128);
+        assert_eq!(sample(Structure::Bottom, 0), 128);
         assert_eq!(*picture.field_motion(1, 0, 0), ColocatedMb::EMPTY);
-        let frame = field(Structure::Frame);
-        assert_eq!([0, 1, 30, 31].map(|line| frame.piece(line)[15]), [9, 128, 9, 128]);
+        assert_eq!([0, 1, 30, 31].map(|y| sample(Structure::Frame, y)), [9, 128, 9, 128]);
     }
 
     #[test]
     fn the_planes_report_their_own_dimensions_for_edge_clamping() {
         let (p, _) = Picture::new(4, 3, &Arc::default());
         let luma = p.luma();
-        assert_eq!((luma.width(), luma.height(), luma.stride()), (64, 48, 64));
-        let chroma = p.chroma(1);
-        assert_eq!((chroma.width(), chroma.height(), chroma.stride()), (32, 24, 32));
+        assert_eq!((luma.width(), luma.height()), (64, 48));
+        let chroma = p.chroma();
+        assert_eq!((chroma.width(), chroma.height()), (32, 24));
     }
 
     /// The case every 1080p stream hits: 1080 is not a multiple of 16, so the

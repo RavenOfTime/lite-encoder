@@ -398,10 +398,10 @@ fn nth_start(data: &[u8], on: u16, n: usize) -> usize {
 
 #[test]
 fn other_programs_and_streams_are_left_alone() {
-    let ac3: &[u8] = &[0x6a, 1, 0];
+    let dts: &[u8] = &[0x7b, 1, 0];
     let mut ts = Builder::default();
     ts.table(0, 0, 1, &[0, 9, 0xe0, 0x90, 0, 1, 0xf0, 0]);
-    ts.pmt(&[(2, 0x200, &[]), (6, 0x201, ac3), (0x1b, VIDEO, &[]), (0x86, 0x202, &[])]);
+    ts.pmt(&[(2, 0x200, &[]), (6, 0x201, dts), (0x1b, VIDEO, &[]), (0x86, 0x202, &[])]);
     for i in 0..20 {
         ts.pes(VIDEO, 0xe0, Some(i * FRAME), &picture(i));
         ts.pes(0x200, 0xe1, Some(i * FRAME), &[0, 0, 1, 0xb3]);
@@ -417,7 +417,7 @@ fn other_programs_and_streams_are_left_alone() {
         .collect();
     let expected = [
         (1, SkippedKind::Video, "mpeg2video"),
-        (2, SkippedKind::Audio, "ac-3"),
+        (2, SkippedKind::Audio, "dts"),
         (4, SkippedKind::Other, "scte-35"),
     ];
     assert_eq!(skipped, expected);

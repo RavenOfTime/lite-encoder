@@ -66,8 +66,8 @@ fn fixture_round_trips_through_mkv_without_decoding() {
             .read_packet()
             .unwrap()
             .expect("round trip must not lose packets");
-        // Matroska's times are whole milliseconds.
-        assert_eq!(rt_pkt.pts.as_millis(), orig_pkt.pts.as_millis());
+        // Matroska has whole milliseconds, the nearest ones.
+        assert!(rt_pkt.pts.abs_diff(orig_pkt.pts).as_micros() <= 500);
         assert_eq!(rt_pkt.keyframe, orig_pkt.keyframe);
         assert_eq!(
             rt_pkt.data, orig_pkt.data,

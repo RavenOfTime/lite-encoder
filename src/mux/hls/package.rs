@@ -193,7 +193,7 @@ fn with_record(tracks: &[Track], pictures: Option<&Pictures>) -> Result<Vec<Trac
 }
 
 enum Kind {
-    Ts(TsWriter),
+    Ts(Box<TsWriter>),
     Mp4(Box<Fragments>),
 }
 
@@ -211,7 +211,7 @@ impl Packager {
         let coded = tracks.iter().find(|track| matches!(track.codec, Codec::H264 | Codec::H265));
         let pictures = coded.map(|track| Pictures::new(track, format)).transpose()?;
         let kind = match format {
-            SegmentFormat::Ts => Kind::Ts(TsWriter::new(&tracks)?),
+            SegmentFormat::Ts => Kind::Ts(Box::new(TsWriter::new(&tracks)?)),
             SegmentFormat::Mp4 => {
                 let tracks = with_record(&tracks, pictures.as_ref())?;
                 Kind::Mp4(Box::new(Fragments::new(tracks, stem, 0)?))

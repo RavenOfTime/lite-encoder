@@ -13,8 +13,8 @@
 use std::collections::VecDeque;
 
 use super::filterbank::FRAME;
-use super::frame::Element;
 use super::{AacRate, AacSettings, Format, Frame};
+use crate::codec::sound_coding::price::lowest_affordable;
 
 /// Most bits of a raw data block for each full channel (ISO/IEC 14496-3,
 /// subpart 4, section 4.5.3: the decoder's input buffer).
@@ -32,9 +32,6 @@ const RESERVOIR_SECONDS: f64 = 0.15;
 /// after the last frame it knows.
 const FULL_AT_START: f64 = 0.8;
 const FULL_AFTER_PLAN: f64 = 0.5;
-/// Prices are searched between these, in log2.
-const LOWEST_PRICE: f32 = -30.0;
-const HIGHEST_PRICE: f32 = 30.0;
 /// How fast the estimate of bits follows what frames really took.
 const LEARNING: f64 = 0.1;
 /// Estimates below this say nothing about how good estimates are.
@@ -112,53 +109,6 @@ impl Reservoir {
     }
 }
 
-/// How many bits a frame takes at different prices, as far as worked out.
-#[derive(Default)]
-pub(super) struct BitCurve {
-    /// Bits by whole steps of the price's log2.
-    points: Vec<(i32, f32)>,
-}
-
-impl BitCurve {
-    pub(super) fn clear(&mut self) {
-        self.points.clear();
-    }
-
-    fn point(&mut self, step: i32, elements: &[Element]) -> f32 {
-        if let Some(&(_, bits)) = self.points.iter().find(|(s, _)| *s == step) {
-            return bits;
-        }
-        let price = (step as f32).exp2();
-        let bits = elements
-            .iter()
-            .flat_map(|e| e.channels.iter().map(|c| (c, &e.layout.offsets)))
-            .map(|(channel, offsets)| channel.entropy(offsets, price))
-            .sum();
-        self.points.push((step, bits));
-        bits
-    }
-
-    /// Bits at a price given in log2, before correction.
-    fn bits(&mut self, price: f32, elements: &[Element]) -> f64 {
-        let step = price.floor();
-        let low = self.point(step as i32, elements);
-        let high = self.point(step as i32 + 1, elements);
-        f64::from(low + (high - low) * (price - step))
-    }
-}
-
-/// The next price to try, in log2, when a frame is too big at `price`, having
-/// started from `planned`. The steps grow, and at an infinite price nothing is
-/// sent, so this ends.
-pub(super) fn raise(planned: f32, price: f32) -> f32 {
-    let next = price + (0.5 * (price - planned)).max(0.25);
-    if next > HIGHEST_PRICE + 20.0 {
-        f32::INFINITY
-    } else {
-        next
-    }
-}
-
 pub(super) struct RateControl {
     /// log2 of the price the next frame is coded at.
     price: f32,
@@ -217,7 +167,7 @@ impl RateControl {
         if self.reservoir.is_none() || !price.is_finite() {
             return;
         }
-        let estimate = frame.curve.bits(price, &frame.elements);
+        let estimate = frame.bits(price);
         if estimate > MEANINGFUL_BITS {
             let ratio = (used as f64 / estimate).clamp(0.5, 3.0);
             self.correction += LEARNING * (ratio - self.correction);
@@ -230,10 +180,10 @@ impl RateControl {
         let Some(reservoir) = &self.reservoir else {
             return;
         };
-        let mut affordable = |price: f32| {
+        let affordable = |price: f32| {
             let mut fill = reservoir.fill;
             for frame in frames.iter_mut() {
-                let bits = frame.curve.bits(price, &frame.elements) * self.correction;
+                let bits = frame.bits(price) * self.correction;
                 fill += reservoir.mean - bits;
                 if fill < 0.0 || bits > self.most_bits as f64 {
                     return false;
@@ -242,36 +192,7 @@ impl RateControl {
             }
             fill >= reservoir.capacity * FULL_AFTER_PLAN
         };
-        // Whole steps from the last price on, whose bits are likely known,
-        // then ever smaller ones.
-        let mut high = self.price.round();
-        let mut low;
-        if affordable(high) {
-            loop {
-                low = high - 1.0;
-                if low < LOWEST_PRICE || !affordable(low) {
-                    break;
-                }
-                high = low;
-            }
-        } else {
-            loop {
-                low = high;
-                high += 1.0;
-                if high > HIGHEST_PRICE || affordable(high) {
-                    break;
-                }
-            }
-        }
-        for _ in 0..6 {
-            let middle = 0.5 * (low + high);
-            if affordable(middle) {
-                high = middle;
-            } else {
-                low = middle;
-            }
-        }
-        self.price = high;
+        self.price = lowest_affordable(self.price, affordable);
     }
 }
 
@@ -281,21 +202,6 @@ mod tests {
 
     fn settings(rate: AacRate) -> AacSettings {
         AacSettings { sample_rate: 48000, channels: 2, rate, bandwidth: None }
-    }
-
-    #[test]
-    fn a_raised_price_ends_at_infinity() {
-        for planned in [LOWEST_PRICE, 0.0, HIGHEST_PRICE] {
-            let mut price = planned;
-            let mut steps = 0;
-            while price.is_finite() {
-                let next = raise(planned, price);
-                assert!(next > price);
-                price = next;
-                steps += 1;
-            }
-            assert!(steps < 25, "{steps} steps from {planned}");
-        }
     }
 
     #[test]

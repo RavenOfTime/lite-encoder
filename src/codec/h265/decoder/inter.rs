@@ -14,7 +14,9 @@
 //! what goes into it is split in two, see [`Part`]. The spec's own per-sample
 //! wording is kept in the tests, and the fast paths are checked against it.
 
+use std::marker::PhantomData;
 use std::sync::atomic::{Ordering, compiler_fence};
+use crate::avx2::{self, Kernel};
 use crate::Error;
 use crate::codec::h265::slice::{SliceHeader, SLICE_B};
 
@@ -277,20 +279,39 @@ impl<'a> Rows<'a> {
 /// Copy `whole` samples of each row, a multiple of 8, for a part of a block
 /// that lies in one piece in the picture.
 fn fetch_piece<S: Sample>(from: &[S], stride: usize, whole: usize, shift1: u32, src: Rows) {
-    // The widths of square blocks, with and without a filter's margin.
-    match whole {
-        8 => fetch_rows::<S, 8>(from, stride, shift1, src),
-        16 => fetch_rows::<S, 16>(from, stride, shift1, src),
-        24 => fetch_rows::<S, 24>(from, stride, shift1, src),
-        32 => fetch_rows::<S, 32>(from, stride, shift1, src),
-        40 => fetch_rows::<S, 40>(from, stride, shift1, src),
-        64 => fetch_rows::<S, 64>(from, stride, shift1, src),
-        72 => fetch_rows::<S, 72>(from, stride, shift1, src),
-        _ => {
-            for (row, (high, low)) in src.high.iter_mut().zip(src.low).enumerate() {
-                let line = &from[row * stride..][..whole];
-                for x in (0..whole).step_by(8) {
-                    S::split::<8>(strip(line, x), shift1, strip_mut(high, x), strip_mut(low, x));
+    avx2::run(Piece { from, stride, whole, shift1, src });
+}
+
+/// The arguments of [`fetch_piece`].
+struct Piece<'a, S> {
+    from: &'a [S],
+    stride: usize,
+    whole: usize,
+    shift1: u32,
+    src: Rows<'a>,
+}
+
+impl<S: Sample> Kernel for Piece<'_, S> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { from, stride, whole, shift1, src } = self;
+        // The widths of square blocks, with and without a filter's margin.
+        match whole {
+            8 => fetch_rows::<S, 8>(from, stride, shift1, src),
+            16 => fetch_rows::<S, 16>(from, stride, shift1, src),
+            24 => fetch_rows::<S, 24>(from, stride, shift1, src),
+            32 => fetch_rows::<S, 32>(from, stride, shift1, src),
+            40 => fetch_rows::<S, 40>(from, stride, shift1, src),
+            64 => fetch_rows::<S, 64>(from, stride, shift1, src),
+            72 => fetch_rows::<S, 72>(from, stride, shift1, src),
+            _ => {
+                for (row, (high, low)) in src.high.iter_mut().zip(src.low).enumerate() {
+                    let line = &from[row * stride..][..whole];
+                    for x in (0..whole).step_by(8) {
+                        S::split::<8>(strip(line, x), shift1, strip_mut(high, x), strip_mut(low, x));
+                    }
                 }
             }
         }
@@ -298,7 +319,7 @@ fn fetch_piece<S: Sample>(from: &[S], stride: usize, whole: usize, shift1: u32, 
 }
 
 /// Copy `W` samples of each row.
-#[inline(never)]
+#[inline(always)]
 fn fetch_rows<S: Sample, const W: usize>(from: &[S], stride: usize, shift1: u32, src: Rows) {
     for (row, (high, low)) in src.high.iter_mut().zip(src.low).enumerate() {
         S::split::<W>(strip(from, row * stride), shift1, strip_mut(high, 0), strip_mut(low, 0));
@@ -516,38 +537,60 @@ fn interpolate<S: Sample, const LUMA: bool>(
     let (y, src_h) = if fy != 0 { (source.y - before, h + taps - 1) } else { (source.y, h) };
     let shift1 = depth.bits() - 8;
     fetch(&source.plane, (x, y), src_w, src_h, shift1, src);
-    let (src, out) = (&*src, &mut out[..h]);
-    // Groups of 8 columns, 16 at a time where the width allows.
-    let whole = w.next_multiple_of(8);
-    // `$pass` with the filter of phase `$phase` as a type of its own.
-    macro_rules! pass {
-        (@$type:expr, |$filter:ident, $x:ident, $width:ident| $pass:expr) => {{
-            let $filter = $type;
-            for_each_strip!(whole, |$x, $width| $pass)
-        }};
-        ($phase:expr, |$filter:ident, $x:ident, $width:ident| $pass:expr) => {
-            match (LUMA, $phase) {
-                (_, 0) => pass!(@Whole, |$filter, $x, $width| $pass),
-                (true, 1) => pass!(@Luma::<1>, |$filter, $x, $width| $pass),
-                (true, 2) => pass!(@Luma::<2>, |$filter, $x, $width| $pass),
-                (true, _) => pass!(@Luma::<3>, |$filter, $x, $width| $pass),
-                (false, 1) => pass!(@Chroma::<1>, |$filter, $x, $width| $pass),
-                (false, 2) => pass!(@Chroma::<2>, |$filter, $x, $width| $pass),
-                (false, 3) => pass!(@Chroma::<3>, |$filter, $x, $width| $pass),
-                (false, 4) => pass!(@Chroma::<4>, |$filter, $x, $width| $pass),
-                (false, 5) => pass!(@Chroma::<5>, |$filter, $x, $width| $pass),
-                (false, 6) => pass!(@Chroma::<6>, |$filter, $x, $width| $pass),
-                (false, _) => pass!(@Chroma::<7>, |$filter, $x, $width| $pass),
-            }
-        };
-    }
-    if fy == 0 {
-        pass!(fx, |filter, x, W| along_rows::<S, _, W>(filter, src, x, shift1, out));
-    } else if fx == 0 {
-        pass!(fy, |filter, x, W| down_columns::<S, _, W>(filter, src, x, shift1, out));
-    } else {
-        pass!(fx, |filter, x, W| first_pass::<S, _, W>(filter, src, x, shift1, (src_h, first)));
-        pass!(fy, |filter, x, W| second_pass::<_, W>(filter, first, x, out));
+    let out = &mut out[..h];
+    avx2::run(Filtered::<S, LUMA> { src, src_h, frac: [fx, fy], w, shift1, first, out, of: PhantomData });
+}
+
+/// The filters of [`interpolate`], once the samples are fetched.
+struct Filtered<'a, S, const LUMA: bool> {
+    src: &'a Parts<SRC_ROW>,
+    src_h: usize,
+    frac: [usize; 2],
+    w: usize,
+    shift1: u32,
+    first: &'a mut Parts<MAX_PB>,
+    out: &'a mut [[i16; MAX_PB]],
+    of: PhantomData<S>,
+}
+
+impl<S: Sample, const LUMA: bool> Kernel for Filtered<'_, S, LUMA> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { src, src_h, frac: [fx, fy], w, shift1, first, out, .. } = self;
+        // Groups of 8 columns, 16 at a time where the width allows.
+        let whole = w.next_multiple_of(8);
+        // `$pass` with the filter of phase `$phase` as a type of its own.
+        macro_rules! pass {
+            (@$type:expr, |$filter:ident, $x:ident, $width:ident| $pass:expr) => {{
+                let $filter = $type;
+                for_each_strip!(whole, |$x, $width| $pass)
+            }};
+            ($phase:expr, |$filter:ident, $x:ident, $width:ident| $pass:expr) => {
+                match (LUMA, $phase) {
+                    (_, 0) => pass!(@Whole, |$filter, $x, $width| $pass),
+                    (true, 1) => pass!(@Luma::<1>, |$filter, $x, $width| $pass),
+                    (true, 2) => pass!(@Luma::<2>, |$filter, $x, $width| $pass),
+                    (true, _) => pass!(@Luma::<3>, |$filter, $x, $width| $pass),
+                    (false, 1) => pass!(@Chroma::<1>, |$filter, $x, $width| $pass),
+                    (false, 2) => pass!(@Chroma::<2>, |$filter, $x, $width| $pass),
+                    (false, 3) => pass!(@Chroma::<3>, |$filter, $x, $width| $pass),
+                    (false, 4) => pass!(@Chroma::<4>, |$filter, $x, $width| $pass),
+                    (false, 5) => pass!(@Chroma::<5>, |$filter, $x, $width| $pass),
+                    (false, 6) => pass!(@Chroma::<6>, |$filter, $x, $width| $pass),
+                    (false, _) => pass!(@Chroma::<7>, |$filter, $x, $width| $pass),
+                }
+            };
+        }
+        if fy == 0 {
+            pass!(fx, |filter, x, W| along_rows::<S, _, W>(filter, src, x, shift1, out));
+        } else if fx == 0 {
+            pass!(fy, |filter, x, W| down_columns::<S, _, W>(filter, src, x, shift1, out));
+        } else {
+            pass!(fx, |filter, x, W| first_pass::<S, _, W>(filter, src, x, shift1, (src_h, first)));
+            pass!(fy, |filter, x, W| second_pass::<_, W>(filter, first, x, out));
+        }
     }
 }
 
@@ -610,7 +653,7 @@ fn average_rows<'a, 'b, S: Sample>(
     for (out, (a, b)) in out.zip(lines) {
         let (a, b) = (&a[..w], &b[..w]);
         for_each_strip!(w, |x, W| {
-            let (a, b): (&[S; W], &[S; W]) = (strip(a, x), strip(b, x));
+            let (a, b): ([S; W], [S; W]) = (*strip(a, x), *strip(b, x));
             let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
                 out[i] = S::from_u16((a[i].to_u16() + b[i].to_u16() + 1) >> 1);
@@ -636,13 +679,14 @@ impl<'a, S: Sample> Target<'a, S> {
 /// Default weighting of one list (spec 8.5.3.3.4.2): `(pred + 32) >> 6` for 8
 /// bits, clipped. The sum saturates, which only happens far above the largest
 /// sample.
+#[inline(always)]
 fn put_one<S: Sample>(pred: &Prediction, w: usize, h: usize, out: Target<S>) {
     let depth = out.depth;
     let shift1 = 14 - depth.bits();
     let round = BIAS as i16 + (1 << (shift1 - 1));
     for (pred, out) in pred.iter().zip(out.rows()).take(h) {
         for_each_strip!(w, |x, W| {
-            let pred: &[i16; W] = strip(pred, x);
+            let pred: [i16; W] = *strip(pred, x);
             let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
                 out[i] = depth.clip(pred[i].saturating_add(round) >> shift1);
@@ -654,6 +698,7 @@ fn put_one<S: Sample>(pred: &Prediction, w: usize, h: usize, out: Target<S>) {
 /// Default weighting of two lists: `(pred0 + pred1 + 64) >> 7` for 8 bits,
 /// clipped. Both sums saturate, the first at either end; either way the result
 /// is already past 0 or at the largest sample by then.
+#[inline(always)]
 fn put_two<S: Sample>(preds: &[Prediction; 2], w: usize, h: usize, out: Target<S>) {
     let depth = out.depth;
     let shift2 = 15 - depth.bits();
@@ -661,7 +706,7 @@ fn put_two<S: Sample>(preds: &[Prediction; 2], w: usize, h: usize, out: Target<S
     let [first, second] = preds;
     for ((a, b), out) in first.iter().zip(second).zip(out.rows()).take(h) {
         for_each_strip!(w, |x, W| {
-            let (a, b): (&[i16; W], &[i16; W]) = (strip(a, x), strip(b, x));
+            let (a, b): ([i16; W], [i16; W]) = (*strip(a, x), *strip(b, x));
             let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
                 let sum = a[i].saturating_add(b[i]).saturating_add(round);
@@ -673,6 +718,7 @@ fn put_two<S: Sample>(preds: &[Prediction; 2], w: usize, h: usize, out: Target<S
 
 /// Explicit weighting of one list (spec 8.5.3.3.4.3). The offset is added
 /// before the shift, which comes to the same.
+#[inline(always)]
 fn put_one_weighted<S: Sample>(
     pred: &Prediction,
     log2_wd: u32,
@@ -687,7 +733,7 @@ fn put_one_weighted<S: Sample>(
     let weight = narrow(weight);
     for (pred, out) in pred.iter().zip(out.rows()).take(h) {
         for_each_strip!(w, |x, W| {
-            let pred: &[i16; W] = strip(pred, x);
+            let pred: [i16; W] = *strip(pred, x);
             let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
                 let value = (i32::from(pred[i]) * i32::from(weight) + round) >> log2_wd;
@@ -698,6 +744,7 @@ fn put_one_weighted<S: Sample>(
 }
 
 /// Explicit weighting of two lists (spec 8.5.3.3.4.3).
+#[inline(always)]
 fn put_two_weighted<S: Sample>(
     preds: &[Prediction; 2],
     weights: &Weights,
@@ -713,7 +760,7 @@ fn put_two_weighted<S: Sample>(
     let (w0, w1) = (narrow(w0), narrow(w1));
     for ((a, b), out) in first.iter().zip(second).zip(out.rows()).take(h) {
         for_each_strip!(w, |x, W| {
-            let (a, b): (&[i16; W], &[i16; W]) = (strip(a, x), strip(b, x));
+            let (a, b): ([i16; W], [i16; W]) = (*strip(a, x), *strip(b, x));
             let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
                 let sum = i32::from(a[i]) * i32::from(w0) + i32::from(b[i]) * i32::from(w1);
@@ -756,18 +803,54 @@ fn predict_plane<S: Sample, const LUMA: bool>(
             interpolate::<S, LUMA>(source, (w, h), out.depth, src, first, pred);
         }
     }
-    match (sources, weights) {
-        ([Some(_), Some(_)], None) => put_two(pred, w, h, out),
-        ([Some(_), Some(_)], Some(weights)) => put_two_weighted(pred, weights, w, h, out),
-        _ => {
-            let list = usize::from(sources[0].is_none());
-            match weights {
-                None => put_one(&pred[list], w, h, out),
-                Some(weights) => {
-                    let Weights { log2_wd, lists } = *weights;
-                    put_one_weighted(&pred[list], log2_wd, lists[list], w, h, out);
-                }
+    // One function for each way: in one for all of them, the compiler gives up
+    // on vector instructions for some.
+    let (both, size) = (sources.iter().all(Option::is_some), (w, h));
+    let list = usize::from(sources[0].is_none());
+    match (both, weights) {
+        (false, None) => avx2::run(Combined::<S, ONE> { pred, list, weights: &EVEN, size, out }),
+        (true, None) => avx2::run(Combined::<S, TWO> { pred, list, weights: &EVEN, size, out }),
+        (false, Some(weights)) => {
+            avx2::run(Combined::<S, ONE_WEIGHTED> { pred, list, weights, size, out });
+        }
+        (true, Some(weights)) => {
+            avx2::run(Combined::<S, TWO_WEIGHTED> { pred, list, weights, size, out });
+        }
+    }
+}
+
+/// The ways of [`Combined`].
+const ONE: u8 = 0;
+const TWO: u8 = 1;
+const ONE_WEIGHTED: u8 = 2;
+const TWO_WEIGHTED: u8 = 3;
+
+/// For the ways that have no weights and don't read them.
+const EVEN: Weights = Weights { log2_wd: 0, lists: [(1, 0); 2] };
+
+/// The end of [`predict_plane`]: makes samples of what the lists in use gave.
+struct Combined<'a, S, const WAY: u8> {
+    pred: &'a [Prediction; 2],
+    /// The list in use, if it is only one.
+    list: usize,
+    weights: &'a Weights,
+    size: (usize, usize),
+    out: Target<'a, S>,
+}
+
+impl<S: Sample, const WAY: u8> Kernel for Combined<'_, S, WAY> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { pred, list, weights, size: (w, h), out } = self;
+        match WAY {
+            ONE => put_one(&pred[list], w, h, out),
+            TWO => put_two(pred, w, h, out),
+            ONE_WEIGHTED => {
+                put_one_weighted(&pred[list], weights.log2_wd, weights.lists[list], w, h, out);
             }
+            _ => put_two_weighted(pred, weights, w, h, out),
         }
     }
 }

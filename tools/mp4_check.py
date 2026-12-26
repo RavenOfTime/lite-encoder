@@ -115,7 +115,14 @@ def descriptor(buf, pos, end):
     return tag, p, p + length
 
 
-def check_esds(buf, esds):
+# Object types whose set-up is in the stream: MPEG audio and DTS.
+SELF_DESCRIBING = (0x69, 0x6B, 0xA9)
+AUDIO_TYPES = (0x40, 0x66, 0x67, 0x68) + SELF_DESCRIBING
+# MPEG-4, MPEG-2 and MPEG-1 video.
+VIDEO_TYPES = (0x20, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x6A)
+
+
+def check_esds(buf, esds, known=AUDIO_TYPES):
     pos = esds.body + 4
     if pos > esds.end:
         errors.append("truncated esds box")
@@ -150,8 +157,13 @@ def check_esds(buf, esds):
     if s4 + 13 > e4:
         errors.append("truncated DecoderConfigDescriptor")
         return
-    if buf[s4] not in (0x40, 0x66, 0x67, 0x68):
-        errors.append("esds object type 0x%02x is not AAC" % buf[s4])
+    if buf[s4] not in known:
+        errors.append("esds object type 0x%02x is not one for this entry" % buf[s4])
+        return
+    stream_type = 4 if known is VIDEO_TYPES else 5
+    if buf[s4 + 1] != stream_type << 2 | 1:
+        errors.append("esds stream type byte is 0x%02x" % buf[s4 + 1])
+    if buf[s4] in SELF_DESCRIBING or known is VIDEO_TYPES:
         return
     d5 = descriptor(buf, s4 + 13, e4)
     if d5 is None or d5[0] != 5:
@@ -439,6 +451,30 @@ def check_stsd(buf, stsd, handler):
             else:
                 check_vpcc(buf, config)
             check_pasp_colr(buf, entry, children, name)
+        elif entry.fourcc == b"mp4v":
+            seen.add(b"vide")
+            descriptions.append((entry.fourcc, None))
+            if entry.body + 78 > entry.end:
+                errors.append("truncated mp4v sample entry")
+                continue
+            children = read_boxes(buf, entry.body + 78, entry.end)
+            esds = find(children, b"esds")
+            if esds is None:
+                errors.append("mp4v sample entry has no esds box")
+            else:
+                check_esds(buf, esds, VIDEO_TYPES)
+            check_pasp_colr(buf, entry, children, "mp4v")
+        elif entry.fourcc == b"alac":
+            seen.add(b"soun")
+            descriptions.append((entry.fourcc, None))
+            if entry.body + 28 > entry.end:
+                errors.append("truncated alac sample entry")
+                continue
+            cookie = find(read_boxes(buf, entry.body + 28, entry.end), b"alac")
+            if cookie is None:
+                errors.append("alac sample entry has no alac box")
+            elif cookie.end - cookie.body < 4 + 24:
+                errors.append("alac box is too short")
         elif entry.fourcc == b"Opus":
             seen.add(b"soun")
             descriptions.append((entry.fourcc, None))
@@ -450,6 +486,24 @@ def check_stsd(buf, stsd, handler):
                 errors.append("Opus sample entry has no dOps box")
             else:
                 descriptions[-1] = (entry.fourcc, check_dops(buf, entry, dops))
+        elif entry.fourcc == b"fLaC":
+            seen.add(b"soun")
+            descriptions.append((entry.fourcc, None))
+            if entry.body + 28 > entry.end:
+                errors.append("truncated fLaC sample entry")
+                continue
+            dfla = find(read_boxes(buf, entry.body + 28, entry.end), b"dfLa")
+            if dfla is None:
+                errors.append("fLaC sample entry has no dfLa box")
+            elif dfla.end - dfla.body < 4 + 4 + 34:
+                errors.append("dfLa box is too short")
+        elif entry.fourcc == b"text":
+            # The names of chapters: 43 bytes of layout and the name of a font.
+            seen.add(b"text")
+            descriptions.append((entry.fourcc, None))
+            font = entry.body + 8 + 43
+            if font >= entry.end or font + 1 + buf[font] > entry.end:
+                errors.append("truncated text sample entry")
         else:
             errors.append("stsd has unknown sample entry %r" % entry.fourcc)
             descriptions.append((entry.fourcc, None))
@@ -475,6 +529,10 @@ def check_sample(buf, start, size, fourcc, length_size, mdats, track, sample, is
             errors.append("%s holds a temporal delimiter OBU" % name)
         if is_sync and 1 not in types:
             errors.append("%s is a sync sample without a sequence header" % name)
+        return
+    if fourcc == b"text":
+        if size < 2 or 2 + u16(buf, start) > size:
+            errors.append("sample %d of %r track is shorter than its text" % (sample, track))
         return
     if fourcc in (b"vp09", b"Opus", b"mp4a") or length_size is None:
         return
@@ -1097,6 +1155,10 @@ def check_trak(data, trak, name, mdats, trex, is_fragmented):
     elif handler == b"vide":
         if find(minf_boxes, b"vmhd") is None:
             errors.append("video track missing vmhd box")
+    elif handler == b"text":
+        gmhd = find(minf_boxes, b"gmhd")
+        if gmhd is None or find(read_boxes(data, gmhd.body, gmhd.end), b"gmin") is None:
+            errors.append("text track missing gmhd box with gmin")
     else:
         errors.append("mdia hdlr %r is not video or audio" % handler)
     stbl = find(minf_boxes, b"stbl")

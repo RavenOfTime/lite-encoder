@@ -1,9 +1,10 @@
 //! Turning a track's packets into what a transport stream carries: pictures
 //! as Annex B with all that is needed to start at a key picture, AAC as ADTS
-//! frames, Opus behind control headers.
+//! frames, Opus behind control headers, and other sound as it is.
 
 use std::borrow::Cow;
 
+use crate::codec::ac3::PacketInfo;
 use crate::codec::h264::avcc;
 use crate::codec::h265::hvcc;
 use crate::codec::mp3::FrameHeader;
@@ -72,6 +73,16 @@ impl Pictures {
     /// here, then the picture. What the packet has of these already isn't
     /// written twice.
     fn access_unit(&mut self, packet: &Packet) -> Result<Vec<u8>, Error> {
+        self.write(packet, true)
+    }
+
+    /// The same as it is in a file of its own, where a delimiter only stands
+    /// if the packet has one.
+    pub(crate) fn bare_access_unit(&mut self, packet: &Packet) -> Result<Vec<u8>, Error> {
+        self.write(packet, false)
+    }
+
+    fn write(&mut self, packet: &Packet, adds_delimiter: bool) -> Result<Vec<u8>, Error> {
         let nals = self.framing.split(&packet.data)?;
         let kinds: Vec<NalKind> = nals.iter().map(|nal| nal_kind(self.codec, nal)).collect();
         for (nal, kind) in nals.iter().zip(&kinds) {
@@ -94,7 +105,11 @@ impl Pictures {
 
         let mut out = Vec::with_capacity(packet.data.len() + 256);
         let own = kinds.iter().position(|&kind| kind == NalKind::Delimiter);
-        push_nal(&mut out, own.map_or(nal::delimiter(self.codec), |i| nals[i]));
+        match own {
+            Some(own) => push_nal(&mut out, nals[own]),
+            None if adds_delimiter => push_nal(&mut out, nal::delimiter(self.codec)),
+            None => {}
+        }
         if adds_sets {
             self.sets.write_annexb(&mut out);
         }
@@ -125,6 +140,8 @@ pub(crate) enum Carriage {
     Adts([u8; ADTS_HEADER]),
     /// MPEG audio frames, which start with a header of their own.
     Frames,
+    /// AC-3 or E-AC-3 frames, which are sent as they are too.
+    Ac3,
     Opus(OpusStart),
 }
 
@@ -155,6 +172,14 @@ impl Carriage {
                 let low = matches!(track.kind, TrackKind::Audio { sample_rate, .. } if sample_rate < 32_000);
                 (Carriage::Frames, if low { 4 } else { 3 })
             }
+            // As ATSC does it: A/52, annexes A and G. The descriptor makes the
+            // private types known.
+            Codec::Ac3 | Codec::Eac3 => {
+                let is_plain = track.codec == Codec::Ac3;
+                descriptors = vec![opus::REGISTRATION, 4];
+                descriptors.extend_from_slice(if is_plain { b"AC-3" } else { b"EAC3" });
+                (Carriage::Ac3, if is_plain { 0x81 } else { 0x87 })
+            }
             Codec::Opus => {
                 let head = OpusHead::parse(&track.extra_data)
                     .map_err(|error| Error::Mux(format!("invalid Opus setup data: {error}")))?;
@@ -166,7 +191,7 @@ impl Carriage {
             }
             other => {
                 return Err(Error::Mux(format!(
-                    "a transport stream cannot hold {} here (H.264 or H.265 video and AAC, MP3, MP2 or Opus audio only)",
+                    "a transport stream cannot hold {} here (H.264 or H.265 video and AAC, MP3, MP2, Opus, AC-3 or E-AC-3 audio only)",
                     other.name()
                 )));
             }
@@ -188,6 +213,15 @@ impl Carriage {
                 if FrameHeader::parse(&packet.data).is_none() {
                     return Err(Error::Mux(format!(
                         "the MPEG audio packet at {:?} is not a frame",
+                        packet.pts
+                    )));
+                }
+                Ok(Cow::Borrowed(&packet.data))
+            }
+            Carriage::Ac3 => {
+                if PacketInfo::read(&packet.data).is_none() {
+                    return Err(Error::Mux(format!(
+                        "the AC-3 packet at {:?} does not start with a frame",
                         packet.pts
                     )));
                 }

@@ -6,10 +6,13 @@
 //! does.
 
 use std::io::{Seek, SeekFrom, Write};
+use std::time::Duration;
 
+use crate::audio::frames_to_time;
 use crate::codec::mp3::{FrameHeader, Layer};
 use crate::demux::mpeg_audio::LAYER3_DECODER_DELAY;
-use crate::media::{Codec, Packet, Track};
+use crate::media::tags::id3;
+use crate::media::{Codec, Metadata, Packet, Track};
 use crate::Error;
 
 use super::{only_track, Trim};
@@ -29,8 +32,12 @@ const MAX_FIELD: u32 = 0xfff;
 pub struct Mp3Muxer<W: Write + Seek> {
     out: W,
     track: Track,
-    /// Where in `out` the file starts.
-    origin: u64,
+    /// Where in `out` the frames start, if `out` can go back to it.
+    origin: Option<u64>,
+    /// What the tag in front of them is to say, as long as it isn't written, and
+    /// then how long that is.
+    about: Metadata,
+    tag_length: u64,
     trim: Trim,
     /// The Info frame's header, once the first packet is there, and how long
     /// that frame is. The rest of it waits for [`Self::finalize`].
@@ -48,9 +55,27 @@ impl<W: Write + Seek> Mp3Muxer<W> {
     /// `trim` counts from the decoder's first sample, its own delay
     /// included. Only one that [`Self::can_state`] is written.
     pub fn new(mut out: W, tracks: Vec<Track>, trim: Trim) -> Result<Self, Error> {
+        let origin = out.stream_position()?;
+        Self::with_origin(out, tracks, trim, Some(origin))
+    }
+
+    /// For an output that can't go back, such as a pipe. It gets no Info
+    /// frame, so nothing says how long the sound is or what to leave out.
+    pub fn new_stream(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        Self::with_origin(out, tracks, Trim::default(), None)
+    }
+
+    fn with_origin(
+        out: W,
+        tracks: Vec<Track>,
+        trim: Trim,
+        origin: Option<u64>,
+    ) -> Result<Self, Error> {
         let track = only_track(tracks, "an MP3 file", |codec| codec == Codec::Mp3)?;
         Ok(Mp3Muxer {
-            origin: out.stream_position()?,
+            origin,
+            about: Metadata::default(),
+            tag_length: 0,
             out,
             track,
             trim,
@@ -72,6 +97,24 @@ impl<W: Write + Seek> Mp3Muxer<W> {
             && trim.end <= MAX_FIELD - LAYER3_DECODER_DELAY
     }
 
+    /// What the file is to say about itself: an ID3 tag of version 2.4, if there
+    /// is anything to say. Nothing happens once there is a packet.
+    pub fn set_metadata(&mut self, metadata: Metadata) {
+        if self.offsets.is_empty() {
+            self.about = metadata;
+        }
+    }
+
+    /// The tag of a file that is heard from `start` on.
+    fn write_tag(&mut self, start: Duration) -> Result<(), Error> {
+        let tag = id3::write(&std::mem::take(&mut self.about).counted_from(start));
+        self.out.write_all(&tag)?;
+        self.tag_length += tag.len() as u64;
+        // The Info frame counts from itself on.
+        self.origin = self.origin.map(|origin| origin + tag.len() as u64);
+        Ok(())
+    }
+
     pub fn write_packet(&mut self, packet: &Packet) -> Result<(), Error> {
         if packet.track != self.track.id {
             return Err(Error::Mux(format!("unknown track {:?}", packet.track)));
@@ -83,9 +126,11 @@ impl<W: Write + Seek> Mp3Muxer<W> {
             })?;
         if self.offsets.is_empty() {
             self.bitrate = header.bitrate;
-            if Self::can_state(self.trim) {
+            if self.origin.is_some() && Self::can_state(self.trim) {
                 self.info = info_header(&packet.data);
             }
+            let hidden = self.info.map_or(0, |_| self.trim.start);
+            self.write_tag(packet.pts + frames_to_time(hidden.into(), header.sample_rate))?;
             if let Some((bytes, length)) = self.info {
                 // Silence, until the end shows what to say.
                 let mut frame = bytes.to_vec();
@@ -102,6 +147,18 @@ impl<W: Write + Seek> Mp3Muxer<W> {
         Ok(())
     }
 
+    /// [`Self::write_packet`] for the last packet of sound whose length was not
+    /// known before: `padding` samples at its end are not heard.
+    pub fn write_last_packet(&mut self, packet: &Packet, padding: u32) -> Result<(), Error> {
+        self.write_packet(packet)?;
+        let trim = Trim { end: padding, ..self.trim };
+        // It says nothing of the end rather than something wrong.
+        if Self::can_state(trim) {
+            self.trim = trim;
+        }
+        Ok(())
+    }
+
     pub fn flush(&mut self) -> Result<(), Error> {
         self.out.flush()?;
         Ok(())
@@ -109,14 +166,15 @@ impl<W: Write + Seek> Mp3Muxer<W> {
 
     /// Fill in the Info frame, close the file and report its size.
     pub fn finalize(mut self) -> Result<u64, Error> {
-        if let Some((bytes, length)) = self.info {
+        self.write_tag(Duration::ZERO)?;
+        if let (Some((bytes, length)), Some(origin)) = (self.info, self.origin) {
             let frame = self.info_frame(bytes, length);
-            self.out.seek(SeekFrom::Start(self.origin))?;
+            self.out.seek(SeekFrom::Start(origin))?;
             self.out.write_all(&frame)?;
-            self.out.seek(SeekFrom::Start(self.origin + self.bytes_written))?;
+            self.out.seek(SeekFrom::Start(origin + self.bytes_written))?;
         }
         self.out.flush()?;
-        Ok(self.bytes_written)
+        Ok(self.tag_length + self.bytes_written)
     }
 
     fn info_frame(&self, bytes: [u8; 4], length: usize) -> Vec<u8> {
@@ -255,6 +313,31 @@ mod tests {
         assert!(state(529 + 4095, 4095 - 529));
         assert!(!state(529 + 4096, 0));
         assert!(!state(529, 4096 - 529));
+    }
+
+    #[test]
+    fn the_last_packet_can_say_where_the_sound_ends() {
+        let (track, packets) = source(STEREO);
+        let write = |trim: Trim, end: Option<u32>| {
+            let mut out = Cursor::new(Vec::new());
+            let mut muxer = Mp3Muxer::new(&mut out, vec![track.clone()], trim).unwrap();
+            let (last, others) = packets.split_last().unwrap();
+            for packet in others {
+                muxer.write_packet(packet).unwrap();
+            }
+            match end {
+                Some(end) => muxer.write_last_packet(last, end).unwrap(),
+                None => muxer.write_packet(last).unwrap(),
+            }
+            muxer.finalize().unwrap();
+            out.into_inner()
+        };
+        let known = write(Trim { start: 1105, end: 281 }, None);
+        assert!(known == write(Trim { start: 1105, end: 0 }, Some(281)));
+        // More than the tag has room for.
+        let unknown = write(Trim { start: 1105, end: 0 }, None);
+        assert!(known != unknown);
+        assert!(unknown == write(Trim { start: 1105, end: 0 }, Some(4_000)));
     }
 
     #[test]

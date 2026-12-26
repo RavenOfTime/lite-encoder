@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use super::cdf::{Cdf, Cdfs};
 use super::frame::{BlockInfo, Frame, Plane};
-use super::header::{FrameHeader, FrameType};
+use super::header::{FrameHeader, FrameType, HeaderReader};
 use super::inter::References;
+use super::job::Factory;
+use super::picture::{Layout, Parsed, Picture};
+use super::reconstruct::{Buffers, Reconstructor, Window};
+use super::records::Records;
 use super::sequence::SequenceHeader;
 use super::stream::{Sink, StreamReader};
 use super::tables::{DC_PRED, GLOBALMV};
 use super::tile::{TileDecoder, Work};
-use super::Picture;
 use crate::Error;
 
 pub const DEFAULT: &[u8] = include_bytes!("../../../tests/fixtures/av1-default-176x144.ivf");
@@ -43,7 +46,14 @@ struct Collector {
 }
 
 impl Sink for Collector {
-    fn show_existing(&mut self, _: usize, _: FrameType, _: u32) -> Result<(), Error> {
+    fn show_existing(
+        &mut self,
+        _: &Arc<SequenceHeader>,
+        _: usize,
+        _: FrameType,
+        _: u32,
+        _: HeaderReader,
+    ) -> Result<(), Error> {
         panic!("the unit shows an existing frame");
     }
 
@@ -63,7 +73,7 @@ impl Sink for Collector {
         Ok(())
     }
 
-    fn frame_end(&mut self) -> Result<(), Error> {
+    fn frame_end(&mut self, _: HeaderReader) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -96,10 +106,39 @@ pub fn with_references<T>(
     test: impl FnOnce(&mut TileDecoder) -> T,
 ) -> T {
     let (mut frame, mut work) = (Frame::default(), Work::default());
-    frame.start(seq, header, Default::default());
+    let mut records = Records::default();
+    frame.start(seq, header);
     work.start(header, seq.planes());
     let mut cdfs = Cdfs::new(header.quant.base_q_idx);
-    test(&mut TileDecoder::new(seq, header, &mut frame, &mut work, &mut cdfs, refs, 0, data))
+    let (frame, work, cdfs) = (&mut frame, &mut work, &mut cdfs);
+    test(&mut TileDecoder::new(seq, header, frame, &mut records, work, cdfs, refs, 0, data))
+}
+
+/// Hands `test` what reconstructs row `row` of the superblocks of a frame, in
+/// which `prepare` has put blocks. The window has no rows but its own.
+pub fn with_reconstructor<T>(
+    parts: &Parts,
+    header: &FrameHeader,
+    refs: &References,
+    row: usize,
+    prepare: impl FnOnce(&mut Frame),
+    test: impl FnOnce(&mut Reconstructor) -> T,
+) -> T {
+    let mut frame = Frame::default();
+    frame.start(&parts.seq, header);
+    prepare(&mut frame);
+    let layout = Layout::new(&parts.seq, header, false);
+    let mut window = Window::default();
+    window.start(&layout, row, Default::default());
+    test(&mut Reconstructor {
+        seq: &parts.seq,
+        frame: &frame,
+        records: &Records::default(),
+        refs,
+        picture: &picture(&parts.seq, header, 0),
+        window: &mut window,
+        work: &mut Buffers::default(),
+    })
 }
 
 /// The header of an inter frame of the size of [`DEFAULT`], whose references
@@ -114,17 +153,31 @@ pub fn inter_header(parts: &Parts) -> FrameHeader {
 
 /// A picture of the frame `header`, with every sample `value`.
 pub fn picture(seq: &Arc<SequenceHeader>, header: &FrameHeader, value: u16) -> Picture {
-    let mut frame = Frame::default();
-    frame.start(seq, header, Default::default());
-    let planes = frame.planes.map(|plane| Plane { data: vec![value; plane.data.len()], ..plane });
-    Picture {
-        seq: seq.clone(),
-        header: Arc::new(header.clone()),
-        planes,
-        cdfs: Default::default(),
-        segment_ids: Vec::new(),
-        saved_mvs: Vec::new(),
-    }
+    finished(seq, header, |_, _, _| value, Parsed::default())
+}
+
+/// A finished picture with the samples that `sample` gives for a plane, a
+/// column and a row.
+pub fn finished(
+    seq: &Arc<SequenceHeader>,
+    header: &FrameHeader,
+    sample: impl Fn(usize, usize, usize) -> u16,
+    parsed: Parsed,
+) -> Picture {
+    let (picture, writers) = Factory::new(1).picture(seq, &Arc::new(header.clone()));
+    let layout = picture.layout;
+    let bands = (0..layout.count).map(|band| {
+        let mut planes = layout.blank(band);
+        for (i, plane) in planes.iter_mut().enumerate().take(layout.plane_count) {
+            let Plane { stride, top, .. } = *plane;
+            for (at, to) in plane.data.iter_mut().enumerate() {
+                *to = sample(i, at % stride, top + at / stride);
+            }
+        }
+        planes
+    });
+    writers.publish(parsed, bands);
+    picture
 }
 
 /// What the neighbours of a block see of an intra block, or of an inter

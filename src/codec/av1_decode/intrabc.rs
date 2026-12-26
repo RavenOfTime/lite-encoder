@@ -2,7 +2,9 @@
 //! may point (6.10.25), and the copy (7.11.3 with the bilinear filter of
 //! 7.11.3.4).
 
-use super::tables::block_size4;
+use super::frame::Plane;
+use super::reconstruct::Reconstructor;
+use super::tables::{block_size4, subsampled_size};
 use super::tile::{err, Block, TileDecoder};
 use crate::Error;
 
@@ -75,6 +77,9 @@ impl TileDecoder<'_> {
         Ok(())
     }
 
+}
+
+impl Reconstructor<'_> {
     /// The prediction of a block with intra block copy: 5.11.33, and 7.11.3
     /// for a vector of whole luma samples. Subsampled planes can point
     /// between two samples; the filter takes their average there.
@@ -84,7 +89,7 @@ impl TileDecoder<'_> {
             let (w4, h4) = if plane == 0 {
                 (b.w4, b.h4)
             } else {
-                block_size4(super::tables::subsampled_size(b.size, sx == 1, sy == 1))
+                block_size4(subsampled_size(b.size, sx == 1, sy == 1))
             };
             let (x, y) = ((b.col >> sx) * 4, (b.row >> sy) * 4);
             // Eighths of a luma sample are sixteenths of a halved plane.
@@ -95,8 +100,12 @@ impl TileDecoder<'_> {
             // lastX and lastY (7.11.3.3): the edges of the coded picture.
             let last_x = ((self.frame.mi_cols * 4) >> sx) - 1;
             let last_y = ((self.frame.mi_rows * 4) >> sy) - 1;
+            let layout = &self.picture.layout;
+            let published =
+                |y: usize| self.picture.band(layout.band_of(plane, y))[plane].row(y);
             copy_block(
-                &mut self.frame.planes[plane],
+                &mut self.window.planes[plane],
+                published,
                 (from_x, from_y),
                 (x, y),
                 (w4 * 4, h4 * 4),
@@ -111,30 +120,34 @@ impl TileDecoder<'_> {
 /// position 0 or 8, and the rounding of 7.11.3.2 for intra block copy. With
 /// half a sample both ways the two stages of the filter keep all bits, so
 /// one rounding at the end gives the same.
-fn copy_block(
-    plane: &mut super::frame::Plane,
+///
+/// Frames that use this have no filters, so all rows are as they will be.
+/// `published` gives those above the ones in `plane`.
+fn copy_block<'a>(
+    plane: &mut Plane,
+    published: impl Fn(usize) -> &'a [u16],
     (from_x, from_y): (usize, usize),
     (x, y): (usize, usize),
     (w, h): (usize, usize),
     (half_x, half_y): (bool, bool),
     (last_x, last_y): (usize, usize),
 ) {
-    let stride = plane.stride;
     // Samples and rows of the source, with one more where it is halved.
     let mut line = [0u16; 129];
     let mut next = [0u16; 129];
-    let load = |data: &[u16], row: usize, line: &mut [u16; 129]| {
-        let row = &data[(from_y + row).min(last_y) * stride..][..stride];
+    let load = |plane: &Plane, row: usize, line: &mut [u16; 129]| {
+        let y = (from_y + row).min(last_y);
+        let row = if y < plane.top { published(y) } else { plane.row(y) };
         let inside = (last_x + 1).saturating_sub(from_x).min(w + 1);
         line[..inside].copy_from_slice(&row[from_x..from_x + inside]);
         line[inside..=w].fill(row[last_x]);
     };
-    load(&plane.data, 0, &mut line);
+    load(plane, 0, &mut line);
     for row in 0..h {
         if half_y || row + 1 < h {
-            load(&plane.data, row + 1, &mut next);
+            load(plane, row + 1, &mut next);
         }
-        let to = &mut plane.data[(y + row) * stride + x..][..w];
+        let to = &mut plane.row_mut(y + row)[x..][..w];
         match (half_x, half_y) {
             (false, false) => to.copy_from_slice(&line[..w]),
             (true, false) => {

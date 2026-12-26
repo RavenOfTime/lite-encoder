@@ -7,6 +7,7 @@
 
 mod bands;
 mod bits;
+pub mod encoder;
 mod header;
 mod huffman;
 mod huffman_tables;

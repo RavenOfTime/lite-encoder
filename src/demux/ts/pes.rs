@@ -14,18 +14,18 @@ fn time_stamp(bytes: &[u8]) -> Option<i64> {
 
 /// A PES packet without its header.
 #[derive(Debug, Default)]
-pub(super) struct Pes {
+pub(in crate::demux) struct Pes {
     /// When the first picture or frame of sound that starts in it is shown
     /// and decoded, on the stream's own clock.
-    pub(super) pts: Option<i64>,
-    pub(super) dts: Option<i64>,
-    pub(super) data: BytesMut,
+    pub(in crate::demux) pts: Option<i64>,
+    pub(in crate::demux) dts: Option<i64>,
+    pub(in crate::demux) data: BytesMut,
     /// Where in the data something is missing.
-    pub(super) gaps: Vec<usize>,
+    pub(in crate::demux) gaps: Vec<usize>,
     /// Something is missing between the PES packet before and this one.
-    pub(super) is_after_gap: bool,
+    pub(in crate::demux) is_after_gap: bool,
     /// So is the start of another PES packet between them.
-    pub(super) is_after_headless: bool,
+    pub(in crate::demux) is_after_headless: bool,
 }
 
 /// Gathers the PES packets of one PID.

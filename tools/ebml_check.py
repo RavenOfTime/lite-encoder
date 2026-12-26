@@ -13,7 +13,7 @@ MASTER = {
     0x1654AE6B: "Tracks", 0xAE: "TrackEntry", 0xE0: "Video", 0xE1: "Audio",
     0x55B0: "Colour", 0x7670: "Projection",
     0x1F43B675: "Cluster", 0x1C53BB6B: "Cues", 0xBB: "CuePoint",
-    0xB7: "CueTrackPositions",
+    0xB7: "CueTrackPositions", 0x114D9B74: "SeekHead", 0x4DBB: "Seek",
 }
 NAMES = {
     0x4282: "DocType", 0x2AD7B1: "TimestampScale", 0x4D80: "MuxingApp",
@@ -29,10 +29,13 @@ NAMES = {
     0x55BA: "TransferCharacteristics", 0x55BB: "Primaries",
     0x7671: "ProjectionType", 0x7673: "ProjectionPoseYaw",
     0x7674: "ProjectionPosePitch", 0x7675: "ProjectionPoseRoll",
+    0xEC: "Void", 0x4489: "Duration", 0x23E383: "DefaultDuration",
+    0x53AB: "SeekID", 0x53AC: "SeekPosition", 0xB3: "CueTime",
+    0xF7: "CueTrack", 0xF1: "CueClusterPosition",
 }
 
 errors = []
-stats = {"clusters": 0, "blocks": 0, "elements": 0}
+stats = {"clusters": 0, "blocks": 0, "elements": 0, "cues": 0}
 
 
 def read_vint(buf, pos, keep_marker):
@@ -128,6 +131,80 @@ def track_info(buf, start, end):
     return codec, private
 
 
+def children(buf, start, end):
+    """The elements in a body that `walk` has found sound: (id, body, end)."""
+    pos = start
+    while pos < end:
+        eid, idlen = read_vint(buf, pos, True)
+        size, szlen = read_vint(buf, pos + idlen, False)
+        body = pos + idlen + szlen
+        stop = end if size is None else body + size
+        yield eid, pos, body, stop
+        pos = stop
+
+
+def number(buf, start, end, wanted):
+    """The unsigned integer in child `wanted`, or None."""
+    for eid, _, body, stop in children(buf, start, end):
+        if eid == wanted:
+            return int.from_bytes(buf[body:stop], "big")
+    return None
+
+
+def check_places(buf):
+    """Everything the SeekHead and the Cues point at has to be there."""
+    segment = next(c for c in children(buf, 0, len(buf)) if c[0] == 0x18538067)
+    _, _, origin, end = segment
+    # Without a size for each cluster this can't be told.
+    top = {}
+    for eid, pos, body, stop in children(buf, origin, end):
+        top[pos - origin] = (eid, body, stop)
+    for eid, body, stop in list(top.values()):
+        if eid == 0x114D9B74:
+            for seek, _, start, close in children(buf, body, stop):
+                if seek != 0x4DBB:
+                    continue
+                wanted = number(buf, start, close, 0x53AB)
+                place = number(buf, start, close, 0x53AC)
+                if place not in top or top[place][0] != wanted:
+                    errors.append("SeekHead: no element %s at %s" % (hex(wanted), place))
+        if eid == 0x1C53BB6B:
+            last = -1
+            for point, _, start, close in children(buf, body, stop):
+                if point != 0xBB:
+                    continue
+                time = number(buf, start, close, 0xB3)
+                if time < last:
+                    errors.append("Cues: %d comes behind %d" % (time, last))
+                last = time
+                for kind, _, inner, outer in children(buf, start, close):
+                    if kind != 0xB7:
+                        continue
+                    track = number(buf, inner, outer, 0xF7)
+                    place = number(buf, inner, outer, 0xF1)
+                    if place not in top or top[place][0] != 0x1F43B675:
+                        errors.append("Cues: no cluster at %s" % place)
+                    elif not has_key(buf, top[place], track, time):
+                        errors.append("Cues: track %d has no key at %d ms" % (track, time))
+                    stats["cues"] += 1
+
+
+def has_key(buf, cluster, track, time):
+    _, start, stop = cluster
+    base = number(buf, start, stop, 0xE7)
+    for eid, _, body, _ in children(buf, start, stop):
+        if eid == 0xA3:
+            block_track, length = read_vint(buf, body, False)
+            relative = int.from_bytes(buf[body + length:body + length + 2], "big", signed=True)
+            is_key = buf[body + length + 2] & 0x80
+            if block_track == track and is_key and base + relative == time:
+                return True
+        elif eid == 0xA0:
+            # Only the last block of a sound track is written this way.
+            return True
+    return False
+
+
 def walk(buf, start, end, depth, path):
     pos = start
     while pos < end:
@@ -193,8 +270,11 @@ def main():
     if i < 0 or (b"webm" not in window and b"matroska" not in window):
         errors.append("DocType is neither 'webm' nor 'matroska'")
 
-    print("\nparsed %d elements, %d clusters, %d blocks over %d bytes"
-          % (stats["elements"], stats["clusters"], stats["blocks"], len(data)))
+    if not errors:
+        check_places(data)
+
+    print("\nparsed %d elements, %d clusters, %d blocks, %d cues over %d bytes"
+          % (stats["elements"], stats["clusters"], stats["blocks"], stats["cues"], len(data)))
     if errors:
         print("\nFAIL")
         for e in errors[:20]:

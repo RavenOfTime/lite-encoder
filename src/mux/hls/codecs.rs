@@ -40,6 +40,8 @@ pub(super) fn codec_name(track: &Track, sets: Option<&ParameterSets>) -> Option<
         Codec::Mp3 => "mp4a.40.34".into(),
         Codec::Opus => "opus".into(),
         Codec::Flac => "fLaC".into(),
+        Codec::Ac3 => "ac-3".into(),
+        Codec::Eac3 => "ec-3".into(),
         _ => return None,
     })
 }
@@ -83,6 +85,7 @@ mod tests {
         assert_eq!(name(Codec::Aac, &[0x11, 0x90]).unwrap(), "mp4a.40.2");
         assert_eq!(name(Codec::Aac, &[0xf9, 0x40]).unwrap(), "mp4a.40.42");
         assert_eq!(name(Codec::Av1, &[0x81, 0x08, 0x40, 0]).unwrap(), "av01.0.08M.10");
+        assert_eq!(name(Codec::Eac3, &[]).unwrap(), "ec-3");
         assert_eq!(name(Codec::Vp9, &[]), None);
         let mut sets = ParameterSets::from_extra_data(Codec::H264, &[]).unwrap();
         sets.note(&[0x67, 0x64, 0, 0x1f, 0xac]);

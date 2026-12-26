@@ -13,7 +13,7 @@ use lite_encoder::codec::h265::frontend::{AnyFrame, Frontend};
 use lite_encoder::codec::h265::{annexb, hvcc};
 use lite_encoder::demux::{AnnexBDemuxer, Demuxer, MkvDemuxer};
 use lite_encoder::media::{
-    Codec, Display, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
+    Carried, Codec, Display, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
 };
 use lite_encoder::mux::MkvMuxer;
 
@@ -452,26 +452,21 @@ fn assert_refused(input: &[u8], extension: &str, flags: &[&str], output: &str, m
 #[test]
 fn what_y4m_cannot_hold_is_refused_before_the_output_exists() {
     let raw_flags = ["-an", "-c:v", "rawvideo"];
+    let run = liteenc(&two_track_mkv(), "mkv", &[], &raw_flags, "out.y4m");
+    assert!(run.stderr.contains("format holds one video track"), "{}", run.stderr);
     assert_refused(
         HEVC_MP4,
         "mp4",
-        &["-c:v", "rawvideo"],
+        &["-map", "0"],
         "out.y4m",
-        "a .y4m file cannot hold sound; add -an to leave it out",
-    );
-    assert_refused(
-        &two_track_mkv(),
-        "mkv",
-        &raw_flags,
-        "out.y4m",
-        "a .y4m file holds one video track; the input has 2",
+        "a file in y4m format only holds video, and `-map` chooses track 2",
     );
     assert_refused(
         HEVC_MP4,
         "mp4",
         &raw_flags,
         "out.mkv",
-        "cannot write rawvideo into matroska; name the output .y4m, or add -f y4m",
+        "cannot write rawvideo into matroska; name the output .y4m or .yuv",
     );
     for codec in ["copy", "av1"] {
         assert_refused(
@@ -479,7 +474,7 @@ fn what_y4m_cannot_hold_is_refused_before_the_output_exists() {
             "mp4",
             &["-an", "-c:v", codec],
             "out.y4m",
-            "a .y4m file only holds raw video; add -c:v rawvideo",
+            "a file in y4m format only holds raw video, which is -c:v rawvideo",
         );
     }
 }
@@ -492,20 +487,47 @@ fn what_cannot_be_read_is_refused_before_the_output_exists() {
         "y4m",
         &["-c", "copy"],
         "out.mkv",
-        "this build writes .y4m files but cannot read them",
+        "the input has raw pictures, which matroska doesn't hold; name a codec with -c:v",
     );
     assert_refused(
-        &vp8_mkv(),
+        &mpeg4_mkv(),
         "mkv",
         &raw_flags,
         "out.y4m",
-        "cannot decode vp8; this build decodes h264, h265, vp9, av1 and mjpeg",
+        "cannot decode mpeg4; this build decodes h264, h265, vp8, vp9, av1 and mjpeg",
     );
 }
 
-fn vp8_mkv() -> Vec<u8> {
+/// With several threads a picture comes some packets after its own, and has to
+/// bring its time along. The Matroska file shows both.
+#[test]
+fn av1_and_vp9_decode_the_same_on_any_number_of_threads() {
+    for (name, input) in [
+        ("av1", &include_bytes!("fixtures/mp4-av1-opus.mp4")[..]),
+        ("vp9", &include_bytes!("fixtures/mp4-vp9.mp4")[..]),
+    ] {
+        let convert = |threads: &str| {
+            let after = ["-threads", threads, "-an", "-c:v", "h264", "-qp", "20"];
+            let run = liteenc(input, "mp4", &[], &after, "out.mkv");
+            assert_eq!(run.code, 0, "{name}: {}", run.stderr);
+            run.output.expect("output file")
+        };
+        let one = convert("1");
+        let mut packets = 0;
+        let mut demuxer = MkvDemuxer::new(&one).expect("MKV output");
+        while demuxer.read_packet().expect("read packet").is_some() {
+            packets += 1;
+        }
+        assert!(packets > 8, "{name}: {packets} pictures");
+        for threads in ["2", "7", "0"] {
+            assert!(convert(threads) == one, "{name} on {threads} threads");
+        }
+    }
+}
+
+fn mpeg4_mkv() -> Vec<u8> {
     let (mut track, packets) = annexb_packets(HEVC_PB);
-    track.codec = Codec::Vp8;
+    track.codec = Codec::Carried(Carried::Mpeg4Video);
     track.extra_data = Vec::new();
     mkv(track, &packets)
 }
@@ -546,7 +568,7 @@ fn a_format_the_track_does_not_show_is_an_error_when_it_comes() {
 }
 
 #[test]
-fn dash_f_names_the_format_and_probe_refuses_y4m() {
+fn dash_f_names_the_format() {
     let run = liteenc(
         HEVC_2997,
         "hevc",
@@ -562,5 +584,6 @@ fn dash_f_names_the_format_and_probe_refuses_y4m() {
         .args(["probe", "-f", "y4m", "tests/fixtures/x265-hevc-2997-64x64.hevc"])
         .output()
         .expect("run liteenc probe");
-    assert_eq!(probe.status.code(), Some(3));
+    assert_eq!(probe.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&probe.stderr).contains("Y4M"));
 }

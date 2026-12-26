@@ -12,6 +12,9 @@
 //! tests cannot see that coming. Diffing every frame against a decoder that
 //! is known-correct can.
 
+// Calls into the C library. `tests/unsafe_rule.rs` has the only exceptions.
+#![allow(unsafe_code)]
+
 use std::os::raw::c_int;
 use std::time::Duration;
 

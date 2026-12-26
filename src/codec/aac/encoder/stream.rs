@@ -1,7 +1,7 @@
 //! Writing `raw_data_block()` and what is in it (ISO/IEC 14496-3, subpart 4,
 //! section 4.4.2): the mirror image of the decoder's `ics`.
 
-use super::bits::BitWriter;
+use crate::codec::sound_coding::bits::BitWriter;
 use super::frame::{Element, Layout};
 use super::quantise::{bits_by_codebook, write_values, BOOKS, IMPOSSIBLE};
 use super::search::{Choice, Kind, MAX_BANDS};

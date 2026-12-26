@@ -20,13 +20,27 @@
 //!
 //! # Scope
 //!
-//! Frame macroblocks only, and one slice group. Interlacing would double
-//! every derivation in clause 6.4 (each has a separate MBAFF branch), and
-//! flexible macroblock ordering would replace raster neighbour arithmetic
-//! with a slice-group map. Both are rejected at the parameter-set stage; see
-//! [`super`].
+//! One slice group: flexible macroblock ordering would replace raster
+//! neighbour arithmetic with a slice-group map. It is rejected at the
+//! parameter-set stage; see [`super`].
+//!
+//! # Macroblock pairs
+//!
+//! A frame of interlaced video can be coded in pairs of macroblocks, one above
+//! the other (MBAFF). Each pair is either two frame macroblocks, or two field
+//! macroblocks that both cover all of its 32 lines, one the even and one the
+//! odd lines. So the macroblock next to another can have twice as many or half
+//! as many lines in the same place. Table 6-4 spells out what that means for
+//! every combination, but all of it comes down to one rule: the neighbour is
+//! whatever lies in that place of the frame. The place above a macroblock is
+//! one of its own lines higher, which for a field macroblock is two lines of
+//! the frame.
 
 /// A macroblock address: its index in raster scan order across the picture.
+///
+/// In a frame of macroblock pairs, the top field's macroblock counts as the
+/// upper one. The standard numbers those frames pair by pair, which is also
+/// the order they are decoded in.
 pub type MbAddr = usize;
 
 /// A neighbouring block, wherever it turned out to live.
@@ -68,6 +82,10 @@ pub struct Neighbourhood<const INTERLACED: bool = false> {
     /// Column and row of every macroblock. Every neighbour query needs them,
     /// and a table is much cheaper than a division.
     position: Vec<(u16, u16)>,
+    /// Whether the picture is coded in macroblock pairs.
+    pairs: bool,
+    /// Whether each macroblock is a field macroblock. Only used if `pairs`.
+    field: Vec<bool>,
 }
 
 impl Neighbourhood {
@@ -87,6 +105,8 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
             position: (0..height)
                 .flat_map(|y| (0..width).map(move |x| (x as u16, y as u16)))
                 .collect(),
+            pairs: false,
+            field: Vec::new(),
         }
     }
 
@@ -138,6 +158,22 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
             && self.slice_of(addr) == self.slice_of(curr)
     }
 
+    /// The macroblock that was decoded just before `curr`, if it is in the same
+    /// slice.
+    pub fn before(&self, curr: MbAddr) -> Option<MbAddr> {
+        let before = if self.in_pairs() {
+            match self.pair_of(curr) {
+                (top, 1) => top,
+                // The end of the row of pairs above.
+                (top, _) if self.mb_x(top) == 0 => top.checked_sub(1)?,
+                (top, _) => top - 1 + self.width,
+            }
+        } else {
+            curr.checked_sub(1)?
+        };
+        self.available(before, curr).then_some(before)
+    }
+
     /// Column of `addr`, spec `mbAddrX % PicWidthInMbs`.
     pub fn mb_x(&self, addr: MbAddr) -> usize {
         usize::from(self.position[addr].0)
@@ -157,6 +193,9 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
 
     /// Spec 6.4.11.1 `mbAddrA`: the macroblock to the left.
     pub fn mb_a(&self, curr: MbAddr) -> Option<MbAddr> {
+        if self.in_pairs() {
+            return self.location_in_pairs(curr, -1, 0, 16).map(|at| at.mb);
+        }
         // A macroblock in column zero has no left neighbour, and the raster
         // address that would be one is the last macroblock of the row above.
         (self.mb_x(curr) > 0)
@@ -166,11 +205,15 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
 
     /// Spec 6.4.11.1 `mbAddrB`: the macroblock above.
     pub fn mb_b(&self, curr: MbAddr) -> Option<MbAddr> {
+        if self.in_pairs() {
+            return self.location_in_pairs(curr, 0, -1, 16).map(|at| at.mb);
+        }
         curr.checked_sub(self.width)
             .filter(|&n| self.available(n, curr))
     }
 
-    /// Spec 6.4.11.1 `mbAddrC`: the macroblock above and to the right.
+    /// Spec 6.4.11.1 `mbAddrC`: the macroblock above and to the right. Not for
+    /// frames of macroblock pairs.
     pub fn mb_c(&self, curr: MbAddr) -> Option<MbAddr> {
         (self.mb_x(curr) + 1 < self.width)
             .then(|| curr.checked_sub(self.width - 1))
@@ -178,7 +221,8 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
             .filter(|&n| self.available(n, curr))
     }
 
-    /// Spec 6.4.11.1 `mbAddrD`: the macroblock above and to the left.
+    /// Spec 6.4.11.1 `mbAddrD`: the macroblock above and to the left. Not for
+    /// frames of macroblock pairs.
     pub fn mb_d(&self, curr: MbAddr) -> Option<MbAddr> {
         (self.mb_x(curr) > 0)
             .then(|| curr.checked_sub(self.width + 1))
@@ -206,6 +250,9 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
     #[inline(always)]
     fn location<const SIZE: usize>(&self, curr: MbAddr, x: i32, y: i32) -> Option<SampleRef> {
         let size = SIZE as i32;
+        if self.in_pairs() {
+            return self.location_in_pairs(curr, x, y, size);
+        }
         let mb = match (x < 0, x >= size, y < 0, y >= size) {
             // Below the macroblock, or right of it on the same rows: those
             // samples are not yet decoded, whichever macroblock holds them.
@@ -244,6 +291,9 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
     /// order.
     #[inline]
     pub fn luma_4x4_a(&self, curr: MbAddr, blk: u8) -> Option<BlockRef> {
+        if self.in_pairs() {
+            return self.luma_4x4_neighbour(curr, blk, -1, 0);
+        }
         let mb = if IN_LEFT_COLUMN >> blk & 1 == 1 { self.mb_a(curr)? } else { curr };
         Some(BlockRef { mb, blk: LEFT_OF[usize::from(blk)] })
     }
@@ -251,6 +301,9 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
     /// Block B: the 4x4 luma block above.
     #[inline]
     pub fn luma_4x4_b(&self, curr: MbAddr, blk: u8) -> Option<BlockRef> {
+        if self.in_pairs() {
+            return self.luma_4x4_neighbour(curr, blk, 0, -1);
+        }
         let mb = if IN_TOP_ROW >> blk & 1 == 1 { self.mb_b(curr)? } else { curr };
         Some(BlockRef { mb, blk: ABOVE[usize::from(blk)] })
     }
@@ -330,11 +383,110 @@ impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
     }
 }
 
+/// Frames of macroblock pairs. A pair is named by its upper macroblock.
+impl<const INTERLACED: bool> Neighbourhood<INTERLACED> {
+    /// For the frames of a sequence that are coded in macroblock pairs.
+    pub(super) fn with_pairs(width: usize, height: usize) -> Self {
+        let mut neighbourhood = Self::with_size(width, height);
+        neighbourhood.pairs = true;
+        neighbourhood.field = vec![false; width * height];
+        neighbourhood
+    }
+
+    #[inline(always)]
+    pub fn in_pairs(&self) -> bool {
+        INTERLACED && self.pairs
+    }
+
+    /// The pair `addr` is in, and 0 for its upper or 1 for its lower
+    /// macroblock.
+    pub fn pair_of(&self, addr: MbAddr) -> (MbAddr, usize) {
+        let half = self.mb_y(addr) % 2;
+        (addr - half * self.width, half)
+    }
+
+    /// Records that `pair` is being decoded as part of slice `slice_id`. Until
+    /// [`Self::set_field`] it is what 7.4.4 has it inferred to be.
+    pub fn begin_pair(&mut self, pair: MbAddr, slice_id: u32) {
+        for addr in [pair, pair + self.width] {
+            self.slice[addr] = Some(slice_id);
+        }
+        let model = self.left_pair(pair).or_else(|| self.pair_above(pair, 0));
+        self.set_field(pair, model.is_some_and(|model| self.field[model]));
+    }
+
+    pub fn set_field(&mut self, pair: MbAddr, field: bool) {
+        for addr in [pair, pair + self.width] {
+            self.field[addr] = field;
+        }
+    }
+
+    /// Whether `addr` is a field macroblock of a frame.
+    pub fn is_field(&self, addr: MbAddr) -> bool {
+        self.in_pairs() && self.field[addr]
+    }
+
+    /// How many of the pairs to the left and above are field pairs.
+    pub fn field_pairs_around(&self, pair: MbAddr) -> usize {
+        [self.left_pair(pair), self.pair_above(pair, 0)]
+            .into_iter()
+            .flatten()
+            .filter(|&other| self.field[other])
+            .count()
+    }
+
+    /// `mbAddrA` of 6.4.10.
+    fn left_pair(&self, pair: MbAddr) -> Option<MbAddr> {
+        (self.mb_x(pair) > 0)
+            .then(|| pair - 1)
+            .filter(|&other| self.available(other, pair))
+    }
+
+    /// `mbAddrD`, `mbAddrB` and `mbAddrC` of 6.4.10 for column -1, 0 and 1.
+    fn pair_above(&self, pair: MbAddr, column: i32) -> Option<MbAddr> {
+        let x = self.mb_x(pair).checked_add_signed(column as isize)?;
+        (x < self.width)
+            .then(|| (pair + x).checked_sub(2 * self.width + self.mb_x(pair)))
+            .flatten()
+            .filter(|&other| self.available(other, pair))
+    }
+
+    /// Table 6-4, for macroblocks of `size` samples. `x` and `y` are less than
+    /// one macroblock outside, and `y` is not above -1.
+    fn location_in_pairs(&self, curr: MbAddr, x: i32, y: i32, size: i32) -> Option<SampleRef> {
+        if y >= size {
+            return None;
+        }
+        let (pair, half) = self.pair_of(curr);
+        // Counted from the first line of the pair, in lines of the frame.
+        let line = match self.field[curr] {
+            true => 2 * y + half as i32,
+            false => y + half as i32 * size,
+        };
+        let column = x.div_euclid(size);
+        let (pair, line) = match (column, line >= 0) {
+            (0, true) => (pair, line),
+            (-1, true) => (self.left_pair(pair)?, line),
+            (_, true) => return None,
+            (_, false) => (self.pair_above(pair, column)?, line + 2 * size),
+        };
+        let (half, y) = match self.field[pair] {
+            true => (line % 2, line / 2),
+            false => (line / size, line % size),
+        };
+        Some(SampleRef {
+            mb: pair + half as usize * self.width,
+            x: x.rem_euclid(size) as usize,
+            y: y as usize,
+        })
+    }
+}
+
 /// The 4x4 luma block to the left of each one and the one above it. For blocks
 /// in the left column and top row, one bit each in `IN_LEFT_COLUMN` and
 /// `IN_TOP_ROW`, that is a block of the neighbouring macroblock.
-const LEFT_OF: [u8; 16] = [5, 0, 7, 2, 1, 4, 3, 6, 13, 8, 15, 10, 9, 12, 11, 14];
-const ABOVE: [u8; 16] = [10, 11, 0, 1, 14, 15, 4, 5, 2, 3, 8, 9, 6, 7, 12, 13];
+pub(super) const LEFT_OF: [u8; 16] = [5, 0, 7, 2, 1, 4, 3, 6, 13, 8, 15, 10, 9, 12, 11, 14];
+pub(super) const ABOVE: [u8; 16] = [10, 11, 0, 1, 14, 15, 4, 5, 2, 3, 8, 9, 6, 7, 12, 13];
 const IN_LEFT_COLUMN: u16 = 1 << 0 | 1 << 2 | 1 << 8 | 1 << 10;
 const IN_TOP_ROW: u16 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5;
 
@@ -689,5 +841,140 @@ mod tests {
         assert_eq!(n.origin(3), (48, 0));
         assert_eq!(n.origin(4), (0, 16));
         assert_eq!(n.origin(11), (48, 32));
+    }
+
+    /// Which macroblock of table 6-4 a place is in: a pair by its column and
+    /// whether it is above, and the half of it; and `yM`.
+    type Entry = ((i32, bool), usize, i32);
+
+    /// Table 6-4 line by line, for a macroblock of `max_h` lines. `is_frame`
+    /// tells `mbAddrXFrameFlag` of a pair.
+    fn table_6_4(
+        (x, y): (i32, i32),
+        max_h: i32,
+        curr_is_frame: bool,
+        curr_is_top: bool,
+        is_frame: impl Fn((i32, bool)) -> bool,
+    ) -> Option<Entry> {
+        const A: (i32, bool) = (-1, false);
+        const CURR: (i32, bool) = (0, false);
+        if y >= max_h || (x >= max_h && y >= 0) {
+            return None;
+        }
+        if y < 0 {
+            // `mbAddrD`, `mbAddrB` or `mbAddrC`.
+            let above = (x.div_euclid(max_h), true);
+            return Some(match (curr_is_frame, curr_is_top) {
+                (true, true) => (above, 1, y),
+                (true, false) if x < 0 => match is_frame(A) {
+                    true => (A, 0, y),
+                    // The top left sample's line is 15 of the pair.
+                    false => (A, 1, (y + max_h) >> 1),
+                },
+                (true, false) if x < max_h => (CURR, 0, y),
+                (true, false) => return None,
+                (false, true) => match is_frame(above) {
+                    true => (above, 1, 2 * y),
+                    false => (above, 0, y),
+                },
+                (false, false) => (above, 1, y),
+            });
+        }
+        if x >= 0 {
+            return Some((CURR, usize::from(!curr_is_top), y));
+        }
+        let odd = (y % 2) as usize;
+        Some(match (curr_is_frame, curr_is_top, is_frame(A)) {
+            (true, true, true) => (A, 0, y),
+            (true, true, false) => (A, odd, y >> 1),
+            (true, false, true) => (A, 1, y),
+            (true, false, false) => (A, odd, (y + max_h) >> 1),
+            (false, true, true) if y < max_h / 2 => (A, 0, y << 1),
+            (false, true, true) => (A, 1, (y << 1) - max_h),
+            (false, true, false) => (A, 0, y),
+            (false, false, true) if y < max_h / 2 => (A, 0, (y << 1) + 1),
+            (false, false, true) => (A, 1, (y << 1) + 1 - max_h),
+            (false, false, false) => (A, 1, y),
+        })
+    }
+
+    /// Three columns of pairs in two rows, all in one slice, decoded up to and
+    /// including the middle one of the second row. The pairs set in `fields`
+    /// are field macroblocks.
+    fn pairs(fields: u32) -> Neighbourhood<true> {
+        let mut n = Neighbourhood::with_pairs(3, 4);
+        for (at, pair) in [0, 1, 2, 6, 7].into_iter().enumerate() {
+            n.begin_pair(pair, 0);
+            n.set_field(pair, fields >> at & 1 == 1);
+        }
+        n
+    }
+
+    /// The rule by which places in pairs are found gives what table 6-4 says,
+    /// for luma and chroma, every place around both macroblocks, and every
+    /// combination of frame and field pairs.
+    #[test]
+    fn neighbours_in_pairs_are_those_of_table_6_4() {
+        for fields in 0..32 {
+            let n = pairs(fields);
+            for (half, max_h) in [(0, 16), (1, 16), (0, 8), (1, 8)] {
+                let curr = 7 + 3 * half;
+                for (x, y) in (-1..=max_h).flat_map(|y| (-1..=max_h).map(move |x| (x, y))) {
+                    let pair_at = |(column, above): (i32, bool)| {
+                        (if above { 1 } else { 7 } as usize).strict_add_signed(column as isize)
+                    };
+                    let is_frame = |pair| !n.field[pair_at(pair)];
+                    let is_frame_mb = !n.field[curr];
+                    let entry = table_6_4((x, y), max_h, is_frame_mb, half == 0, is_frame);
+                    let want = entry.map(|(pair, half, line)| SampleRef {
+                        mb: pair_at(pair) + 3 * half,
+                        x: x.rem_euclid(max_h) as usize,
+                        y: line.rem_euclid(max_h) as usize,
+                    });
+                    let got = match max_h {
+                        16 => n.luma_location(curr, x, y),
+                        _ => n.chroma_location(curr, x, y),
+                    };
+                    assert_eq!(got, want, "fields {fields:05b}, half {half}, ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    /// 7.4.4: a pair that does not say what it is takes after the one to its
+    /// left, or else the one above, of the same slice.
+    #[test]
+    fn a_pair_is_inferred_from_the_left_and_then_from_above() {
+        let mut n = Neighbourhood::<true>::with_pairs(3, 4);
+        let mut begin = |pair, slice, says: Option<bool>| {
+            n.begin_pair(pair, slice);
+            let inferred = (n.is_field(pair), n.field_pairs_around(pair));
+            if let Some(field) = says {
+                n.set_field(pair, field);
+            }
+            assert_eq!(n.is_field(pair), n.is_field(pair + 3));
+            inferred
+        };
+        assert_eq!(begin(0, 0, Some(true)), (false, 0), "nothing around");
+        assert_eq!(begin(1, 0, None), (true, 1));
+        assert_eq!(begin(2, 0, Some(false)), (true, 1));
+        assert_eq!(begin(6, 0, Some(false)), (true, 1), "only one above");
+        assert_eq!(begin(7, 0, None), (false, 1), "the left one goes first");
+        assert_eq!(begin(8, 1, None), (false, 0), "another slice does not count");
+    }
+
+    /// The quantiser and the context of its difference go from macroblock to
+    /// macroblock in decoding order, which is pair by pair.
+    #[test]
+    fn the_macroblock_before_is_the_one_decoded_before() {
+        let n = pairs(0);
+        let before = [0, 3, 1, 4, 2, 5, 6, 9, 7, 10].map(|addr| n.before(addr));
+        let order = [0, 3, 1, 4, 2, 5, 6, 9, 7].map(Some);
+        assert_eq!(before[0], None);
+        assert_eq!(before[1..], order);
+        let mut n = full();
+        n.begin_macroblock(5, 1);
+        assert_eq!([4, 5, 6].map(|addr| n.before(addr)), [Some(3), None, None]);
+        assert_eq!(n.before(8), Some(7));
     }
 }

@@ -31,14 +31,14 @@ pub enum Mode {
 
 /// Bit rates in kbit/s by `bitrate_index` 1 to 14, for MPEG-1 Layers I, II
 /// and III.
-const BITRATES_MPEG1: [[u32; 14]; 3] = [
+pub(super) const BITRATES_MPEG1: [[u32; 14]; 3] = [
     [32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
     [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
     [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
 ];
 
 /// The same for MPEG-2 and 2.5. Layers II and III share a row.
-const BITRATES_LSF: [[u32; 14]; 3] = [
+pub(super) const BITRATES_LSF: [[u32; 14]; 3] = [
     [32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
     [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
     [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],

@@ -8,7 +8,7 @@ use lite_encoder::media::Frame;
 use lite_encoder::Error;
 
 use Matrix::{Bt2020Ncl, Bt601, Bt709};
-use PixelFormat::{Bgra, Gray, Nv12, Rgb24, Rgba, Yuv420p, Yuv420p10, Yuv422p, Yuv444p};
+use PixelFormat::{Bgr24, Bgra, Gray, Nv12, Rgb24, Rgba, Yuv420p, Yuv420p10, Yuv422p, Yuv444p};
 use Range::{Full, Limited};
 
 const LANCZOS: Kernel = Kernel::Lanczos { taps: 3 };
@@ -210,7 +210,7 @@ fn a_flat_picture_stays_flat() {
             };
             let pixels = |picture: &Picture| -> Vec<Vec<u8>> {
                 let size = match picture.format {
-                    Rgb24 => 3,
+                    Rgb24 | Bgr24 => 3,
                     Rgba | Bgra => 4,
                     Yuv420p10 => 2,
                     _ => 1,

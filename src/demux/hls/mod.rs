@@ -507,7 +507,7 @@ fn open_group(files: &Files, base: &Path, group: &Group) -> Result<Box<dyn Demux
         return Ok(Box::new(Mp4Demuxer::from_bytes(data.into())?));
     }
     if first.first() == Some(&0x47) || is_transport_stream(first) {
-        return Ok(Box::new(TsDemuxer::from_parts(data.into(), &parts)?));
+        return Ok(Box::new(TsDemuxer::from_parts(bytes::Bytes::from(data).into(), &parts)?));
     }
     Err(Error::Demux(format!(
         "the HLS segment {:?} is neither an MPEG transport stream nor a fragmented MP4",
