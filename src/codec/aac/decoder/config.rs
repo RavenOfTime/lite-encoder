@@ -128,7 +128,7 @@ fn slots_from_positions(elements: &[Placed]) -> Vec<Slot> {
 /// The elements of channel configurations 1 to 7 (subpart 1, table 1.19),
 /// in bitstream order. The places in configuration 7 are not the table's, see
 /// there.
-fn fixed_layout(configuration: u32) -> Vec<Slot> {
+pub(crate) fn fixed_layout(configuration: u32) -> Vec<Slot> {
     use ElementKind::*;
     use Position::*;
     let elements: &[Placed] = match configuration {

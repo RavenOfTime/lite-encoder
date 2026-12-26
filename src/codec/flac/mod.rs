@@ -27,7 +27,7 @@ pub mod residual;
 pub mod subframe;
 
 pub use decoder::FlacReader;
-pub use encoder::FlacEncoder;
+pub use encoder::{FlacEncoder, FrameEncoder};
 pub use metadata::StreamInfo;
 
 /// Interleaved integer PCM samples.

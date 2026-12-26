@@ -2,6 +2,8 @@
 //! version. Smooth pictures hide mistakes, so the samples are either any
 //! value at all or only the two extremes.
 
+use super::sample::{Depth, Sample};
+
 /// A small generator (xorshift64*) with a fixed sequence per seed.
 pub struct Noise(u64);
 
@@ -23,17 +25,17 @@ impl Noise {
     }
 
     /// Any sample value.
-    pub fn sample(&mut self) -> u8 {
-        self.next() as u8
+    pub fn sample<S: Sample>(&mut self, depth: Depth<S>) -> S {
+        S::from_i16(self.next() as i16 & depth.max())
     }
 
-    /// 0 or 255.
-    pub fn extreme(&mut self) -> u8 {
-        if self.next() & 1 == 0 { 0 } else { 255 }
+    /// 0 or the largest sample.
+    pub fn extreme<S: Sample>(&mut self, depth: Depth<S>) -> S {
+        if self.next() & 1 == 0 { S::default() } else { S::from_i16(depth.max()) }
     }
 
     /// `count` samples: extremes only, or any values.
-    pub fn samples(&mut self, count: usize, extremes: bool) -> Vec<u8> {
-        (0..count).map(|_| if extremes { self.extreme() } else { self.sample() }).collect()
+    pub fn samples<S: Sample>(&mut self, count: usize, extremes: bool, depth: Depth<S>) -> Vec<S> {
+        (0..count).map(|_| if extremes { self.extreme(depth) } else { self.sample(depth) }).collect()
     }
 }

@@ -1,192 +1,348 @@
 //! Picture-level macroblock decode loop.
 //!
-//! This is the seam between parsed slice headers and reconstruction: the
-//! header's `PictureConfig` creates the three per-picture stores together,
-//! then every macroblock is made available only after its samples exist. The
+//! This is the seam between parsed slice headers and reconstruction. A
+//! [`PictureJob`] holds everything one picture needs, worked out beforehand in
+//! decoding order: its slices, what each of them predicts from, and shares in
+//! the reference pictures. Decoding it touches nothing else, so it can run on
+//! any thread while other pictures are decoded.
+//!
+//! Every macroblock is made available only after its samples exist. The
 //! macroblock loop is shared by CABAC and CAVLC through `Entropy`.
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use super::cabac::{ArithDecoder, ContextState, ContextVariant};
 use super::cavlc::Cavlc;
 use super::entropy::{Cabac, Entropy};
 use super::inter;
-use super::loopfilter::{self, FilterParams};
+use super::loopfilter::{self, SliceFilter};
 use super::mb::{self, BSubMbType, Lists, MbType, Partitioning};
-use super::neighbour::MbAddr;
-use super::picture::{ColocatedMb, Cropping, Dpb, Picture, RefMarking};
+use super::neighbour::{luma_4x4_index, MbAddr};
+use super::colocated::{self, Position};
+use super::dpb::{Current, Dpb, Reference};
+use super::picture::{
+    part_name, ColocatedMb, Cropping, Picture, PictureWriter, RefPicture, Structure,
+};
 use super::recon::{self, ImplicitWeights, PredictionWeights, ReconParams, Residual};
-use super::slice::{Deblocking, PictureConfig, Slice, SliceInfo, SliceKind};
+use super::slice::{PictureConfig, Slice, SliceInfo, SliceKind};
 use super::state::{MbInfo, PictureState, DC_PRED_MODE, NO_REF};
 use super::syntax::MbContext;
+use super::window::{Finished, Window};
+use crate::codec::frame_threads::Stop;
 use crate::media::Frame;
 use crate::Error;
-use std::time::Duration;
 
-/// What a finished picture hands back, so the next one can reuse it.
-pub struct Finished {
-    /// The picture cropped to its display rectangle.
-    pub frame: Frame,
-    pub dpb: Dpb,
-    /// The macroblock state store, to be reset and used again.
-    pub state: PictureState,
-    /// Picture buffers the DPB no longer needs (MMCO and/or sliding window).
-    pub recycled: Vec<Picture>,
+/// What one slice predicts from.
+#[derive(Debug)]
+pub struct SliceReferences {
+    /// Reference lists 0 and 1.
+    lists: [Vec<Reference>; 2],
+    weights: PredictionWeights,
+    /// Temporal scale for each list 0 entry, `None` when `td` is 0 or the entry
+    /// is a long-term reference. Empty when the slice does not use temporal
+    /// direct prediction.
+    scales: Vec<Option<i32>>,
+    /// Whether the first picture of list 1 is a short-term reference.
+    colocated_is_short_term: bool,
+    /// The field of the first picture of list 1 whose order count is closest
+    /// to that of the slice's picture.
+    colocated_field: Structure,
 }
 
-/// The mutable state of one picture.  Keeping these fields together prevents
-/// accidental dimension mismatches between sample storage and neighbour state.
-pub struct PictureDecoder {
-    config: PictureConfig,
-    pub picture: Picture,
-    pub state: PictureState,
-    pub dpb: Dpb,
-    params: ReconParams,
-    /// Deblocking control per slice, in slice-id order. Collected during
-    /// decode because the filter runs after the last slice, by which point
-    /// the headers that carry these are gone.
-    deblocking: Vec<Deblocking>,
-    /// The current picture's decoding picture order count, used to order B
-    /// slice reference lists.
-    curr_poc: i64,
-}
-
-impl PictureDecoder {
-    pub fn new(config: PictureConfig) -> Self {
-        Self {
-            picture: Picture::new(config.width_mbs, config.height_mbs),
-            state: PictureState::new(config.width_mbs, config.height_mbs),
-            dpb: Dpb::new(config.max_refs, config.max_frame_num),
-            config,
-            params: ReconParams {
-                scaling: Default::default(),
-                chroma_qp_offset: [0, 0],
-                constrained_intra: false,
-                weights: PredictionWeights::None,
-            },
-            deblocking: Vec::new(),
-            curr_poc: 0,
-        }
-    }
-
-    /// Sets the current picture's decoding picture order count before its
-    /// slices are decoded.
-    pub fn set_curr_poc(&mut self, poc: i64) {
-        self.curr_poc = poc;
-    }
-
-    /// Decodes into buffers an earlier picture finished with.
-    ///
-    /// `picture` and `state` must already be reset and sized for `config`;
-    /// they are handed in rather than allocated because at 1080p allocating
-    /// them per picture costs more than the entire deblocking filter.
-    pub fn with_resources(
-        config: PictureConfig,
-        dpb: Dpb,
-        picture: Picture,
-        state: PictureState,
-    ) -> Self {
-        debug_assert!(picture.is_sized(config.width_mbs, config.height_mbs));
-        // Build directly rather than through `Self::new`, whose throwaway
-        // picture and macroblock state would allocate and fill megabytes
-        // only to be overwritten by the reused buffers just supplied.
-        Self {
-            config,
-            picture,
-            state,
-            dpb,
-            params: ReconParams {
-                scaling: Default::default(),
-                chroma_qp_offset: [0, 0],
-                constrained_intra: false,
-                weights: PredictionWeights::None,
-            },
-            deblocking: Vec::new(),
-            curr_poc: 0,
-        }
-    }
-
-    /// Decodes one slice into this picture.  The caller supplies a
-    /// stable id for the slice; it is used by availability derivation.
-    pub fn decode_slice(&mut self, slice: &Slice, slice_id: u32) -> Result<(), Error> {
-        if slice.info.picture != self.config {
-            return Err(Error::Decode(
-                "slice picture configuration changed mid-picture".into(),
-            ));
-        }
-        if slice.info.idr {
-            self.dpb.clear();
-        }
-        self.picture.frame_num = slice.info.frame_num;
-        self.params.scaling = slice.scaling.clone();
-        self.params.chroma_qp_offset = slice.info.chroma_qp_offset;
-        self.params.constrained_intra = slice.info.constrained_intra;
-        // Indexed by slice id, so a gap would silently shift every later
-        // slice's filter settings onto the wrong macroblocks.
-        if self.deblocking.len() <= slice_id as usize {
-            self.deblocking
-                .resize(slice_id as usize + 1, Deblocking::default());
-        }
-        self.deblocking[slice_id as usize] = slice.info.deblocking;
-        let refs = match slice.info.kind {
-            SliceKind::B => self.dpb.b_lists(
-                slice.info.frame_num,
-                self.curr_poc,
-                [
-                    slice.list_mods[0].as_slice(),
-                    slice.list_mods[1].as_slice(),
-                ],
-                [slice.info.num_ref_idx_l0, slice.info.num_ref_idx_l1],
-            )?,
+impl SliceReferences {
+    /// Builds the slice's reference lists from the pictures `dpb` holds now.
+    /// `curr_poc` is the decoding picture order count of the slice's picture.
+    pub fn new(slice: &Slice, dpb: &Dpb, curr_poc: i64) -> Result<Self, Error> {
+        let current = Current {
+            frame_num: slice.info.frame_num,
+            structure: slice.info.structure,
+            poc: curr_poc,
+        };
+        let active = [slice.info.num_ref_idx_l0, slice.info.num_ref_idx_l1];
+        let lists = match slice.info.kind {
+            SliceKind::B => {
+                let mods = slice.list_mods.each_ref().map(Vec::as_slice);
+                dpb.b_lists(current, mods, active)?
+            }
             SliceKind::P => [
-                self.dpb.list0(
-                    slice.info.frame_num,
-                    &slice.list_mods[0],
-                    slice.info.num_ref_idx_l0,
-                )?,
+                dpb.p_list(current, &slice.list_mods[0], active[0])?,
                 Vec::new(),
             ],
             SliceKind::I => [Vec::new(), Vec::new()],
         };
-        self.params.weights = match slice.info.kind {
-            SliceKind::P => match &slice.weights {
-                Some(table) => PredictionWeights::Explicit(table.clone()),
-                None => PredictionWeights::None,
-            },
-            SliceKind::B if slice.info.weighted_bipred_idc == 2 => PredictionWeights::Implicit(
-                ImplicitWeights::new(self.curr_poc, &refs[0], &refs[1]),
-            ),
-            _ => PredictionWeights::None,
-        };
-        // Resolve each list entry to its buffer position once per slice;
-        // deblocking compares pictures, and two indices can name the same one.
-        let mut ref_pics: [Vec<i8>; 2] = [Vec::new(), Vec::new()];
-        for (positions, entries) in ref_pics.iter_mut().zip(refs.iter()) {
-            for picture in entries {
-                let position = self.dpb.position(picture).ok_or_else(|| {
-                    Error::Decode("reference list entry is not in the buffer".into())
-                })?;
-                positions.push(
-                    i8::try_from(position)
-                        .map_err(|_| Error::Decode("reference picture position exceeds i8".into()))?,
-                );
-            }
-        }
-        let colocated = refs[1].first().copied();
-        let list0_ids: Vec<u32> = refs[0].iter().map(|picture| picture.id).collect();
-        let scales = if slice.info.direct_spatial || refs[1].is_empty() {
-            Vec::new()
+        // Order counts only matter for short-term references.
+        let pocs = lists.each_ref().map(|list| -> Vec<Option<i64>> {
+            list.iter()
+                .map(|&entry| (!entry.long_term).then(|| dpb.poc(entry)))
+                .collect()
+        });
+        let weights = if let Some(tables) = &slice.weights {
+            PredictionWeights::Explicit(tables.clone())
+        } else if slice.info.kind == SliceKind::B && slice.info.weighted_bipred_idc == 2 {
+            PredictionWeights::Implicit(ImplicitWeights::new(
+                curr_poc,
+                pocs.each_ref().map(Vec::as_slice),
+            ))
         } else {
-            let poc1 = refs[1][0].poc;
-            refs[0]
+            PredictionWeights::None
+        };
+        let scales = match lists[1].first() {
+            Some(&second) if !slice.info.direct_spatial => {
+                let second = dpb.poc(second);
+                pocs[0]
+                    .iter()
+                    .map(|&first| super::direct::temporal_scale(curr_poc, first?, second))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let colocated = lists[1].first();
+        let distances = colocated
+            .map_or([0; 2], |&entry| dpb.field_pocs(entry).map(|poc| poc.abs_diff(curr_poc)));
+        Ok(Self {
+            weights,
+            scales,
+            colocated_is_short_term: colocated.is_some_and(|entry| !entry.long_term),
+            colocated_field: match distances[0] < distances[1] {
+                true => Structure::Top,
+                false => Structure::Bottom,
+            },
+            lists,
+        })
+    }
+}
+
+/// A list entry as one number, which deblocking compares: it wants to know
+/// whether two blocks have the same pictures, and two indices can name the
+/// same one. `NO_REF` stands for a picture that is not there.
+fn reference_code<const INTERLACED: bool>(entry: &Reference) -> Result<i8, Error> {
+    if entry.is_missing {
+        return Ok(NO_REF);
+    }
+    let code = match INTERLACED {
+        true => 4 * entry.position + usize::from(entry.part.mask()),
+        false => entry.position,
+    };
+    i8::try_from(code).map_err(|_| Error::Decode("reference picture position exceeds i8".into()))
+}
+
+/// One picture, ready to be decoded.
+#[derive(Debug)]
+pub struct PictureJob {
+    pub config: PictureConfig,
+    /// Whether this is a whole frame or one field.
+    pub structure: Structure,
+    pub pts: Duration,
+    pub slices: Arc<Vec<Slice>>,
+    /// What each slice predicts from, up to the first that could not be worked
+    /// out.
+    pub slice_references: Vec<SliceReferences>,
+    /// Why it could not be for the slice after those. The slices before it
+    /// are decoded first, since an error in one of them comes first too.
+    pub broken: Option<Error>,
+    /// The pictures of the decoded picture buffer, in its order, from when
+    /// this job was made. The buffer itself has moved on by the time the job
+    /// runs.
+    pub references: Vec<Picture>,
+    /// Publishes this picture for others, if it is a reference picture.
+    pub writer: Option<PictureWriter>,
+    /// Test hook: panic after all slices are decoded, when most rows are
+    /// published and the last ones are not.
+    #[cfg(test)]
+    pub panics: bool,
+}
+
+/// The buffers pictures are decoded in, kept for the next one. Those a stream
+/// has no use for stay empty.
+#[derive(Debug, Default)]
+pub struct Workspace {
+    progressive: Option<Buffers<false>>,
+    /// For the frames and the fields of interlaced video.
+    frames: Option<Buffers<true>>,
+    fields: Option<Buffers<true>>,
+}
+
+#[derive(Debug)]
+struct Buffers<const INTERLACED: bool> {
+    window: Window<INTERLACED>,
+    state: PictureState<INTERLACED>,
+}
+
+impl<const INTERLACED: bool> Buffers<INTERLACED> {
+    fn new(width_mbs: usize, height_mbs: usize) -> Self {
+        Self {
+            window: Window::sliding(width_mbs, height_mbs),
+            state: PictureState::sliding(width_mbs, height_mbs),
+        }
+    }
+}
+
+impl PictureJob {
+    /// Decodes the picture and returns it cropped to its display rectangle. A
+    /// field comes out as a frame of half the height.
+    ///
+    /// Rows are published while it runs. If it fails, the rows that are
+    /// missing are published grey when the job is dropped.
+    pub fn run(self, workspace: &mut Workspace, stop: &Stop) -> Result<Frame, Error> {
+        let is_field = self.structure != Structure::Frame;
+        let PictureConfig { width_mbs, height_mbs, crop, .. } = self.config;
+        let (height_mbs, crop) = match is_field {
+            true => (height_mbs / 2, crop.of_field()),
+            false => (height_mbs, crop),
+        };
+        if !self.config.interlaced {
+            let buffers = &mut workspace.progressive;
+            return self.run_in(
+                buffers.get_or_insert_with(|| Buffers::new(width_mbs, height_mbs)),
+                crop,
+                stop,
+            );
+        }
+        let buffers = match is_field {
+            true => &mut workspace.fields,
+            false => &mut workspace.frames,
+        };
+        self.run_in(
+            buffers.get_or_insert_with(|| Buffers::new(width_mbs, height_mbs)),
+            crop,
+            stop,
+        )
+    }
+
+    /// Decodes the picture in `buffers`, which have its size.
+    fn run_in<const INTERLACED: bool>(
+        self,
+        buffers: &mut Buffers<INTERLACED>,
+        crop: Cropping,
+        stop: &Stop,
+    ) -> Result<Frame, Error> {
+        let Self {
+            config: _,
+            structure,
+            pts,
+            slices,
+            slice_references,
+            broken,
+            references,
+            writer,
+            #[cfg(test)]
+            panics,
+        } = self;
+        let Buffers { window, state } = buffers;
+        let (width_mbs, height_mbs) = (state.neighbours.width_mbs(), state.neighbours.height_mbs());
+        window.begin_picture();
+        state.begin_picture();
+        let mut decoder = PictureDecoder {
+            window,
+            state,
+            structure,
+            references: &references,
+            filters: slices
                 .iter()
-                .map(|picture| {
-                    super::direct::temporal_scale(self.curr_poc, picture.poc, poc1)
+                .map(|slice| SliceFilter {
+                    control: slice.info.deblocking,
+                    chroma_qp_offset: slice.info.chroma_qp_offset,
+                })
+                .collect(),
+            finished: Finished::new(width_mbs, height_mbs, crop, writer),
+            concealed_macroblocks: 0,
+            stop,
+        };
+        // For each slice, the first row any later slice starts in.
+        let mut open_from = vec![usize::MAX; slices.len()];
+        for later in (1..slices.len()).rev() {
+            let row = slices[later].info.first_mb / width_mbs;
+            open_from[later - 1] = open_from[later].min(row);
+        }
+        for (slice_id, references) in slice_references.into_iter().enumerate() {
+            let slice = &slices[slice_id];
+            decoder.decode_slice(slice, slice_id as u32, references, open_from[slice_id])?;
+        }
+        if let Some(error) = broken {
+            return Err(error);
+        }
+        #[cfg(test)]
+        assert!(!panics, "a test asked for this panic");
+        decoder.finish_rest()?;
+        Ok(decoder
+            .finished
+            .into_frame(pts, decoder.concealed_macroblocks))
+    }
+}
+
+/// A picture while its slices are being decoded.
+struct PictureDecoder<'a, const INTERLACED: bool> {
+    window: &'a mut Window<INTERLACED>,
+    state: &'a mut PictureState<INTERLACED>,
+    structure: Structure,
+    references: &'a [Picture],
+    /// Deblocking settings per slice, in slice-id order.
+    filters: Vec<SliceFilter>,
+    finished: Finished,
+    concealed_macroblocks: u32,
+    stop: &'a Stop,
+}
+
+impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
+    /// Decodes one slice into this picture. `slice_id` is its place among the
+    /// picture's slices; it is used by availability derivation. No later slice
+    /// starts above macroblock row `open_from`.
+    fn decode_slice(
+        &mut self,
+        slice: &Slice,
+        slice_id: u32,
+        references: SliceReferences,
+        open_from: usize,
+    ) -> Result<(), Error> {
+        let SliceReferences {
+            lists: entries,
+            weights,
+            scales,
+            colocated_is_short_term,
+            colocated_field,
+        } = references;
+        let pictures = self.references;
+        // Some of these are not there. A macroblock that refers to one is an
+        // error, but the list has to keep its length.
+        let lists = entries.each_ref().map(|list| -> Vec<RefPicture<'_>> {
+            list.iter()
+                .map(|entry| RefPicture {
+                    picture: &pictures[entry.position],
+                    part: entry.part,
                 })
                 .collect()
+        });
+        let codes = |list: &[Reference]| -> Result<Vec<i8>, Error> {
+            list.iter().map(reference_code::<INTERLACED>).collect()
         };
-        let direct_context = DirectContext {
-            colocated,
-            list0_ids,
-            scales,
+        let codes = [codes(&entries[0])?, codes(&entries[1])?];
+        let context = SliceContext {
+            slice,
+            slice_id,
+            open_from,
+            params: ReconParams {
+                scaling: slice.scaling.clone(),
+                chroma_qp_offset: slice.info.chroma_qp_offset,
+                constrained_intra: slice.info.constrained_intra,
+                structure: self.structure,
+                weights,
+            },
+            codes,
+            direct: DirectContext {
+                colocated: lists[1].first().copied(),
+                list0_ids: lists[0]
+                    .iter()
+                    .map(|entry| match INTERLACED {
+                        true => entry.name(),
+                        false => entry.picture.id,
+                    })
+                    .collect(),
+                scales,
+                colocated_is_short_term,
+                colocated_field,
+            },
+            lists,
         };
         if slice.info.cabac {
             let d = ArithDecoder::new_at_bit(&slice.data, slice.bit_offset as usize)
@@ -200,162 +356,164 @@ impl PictureDecoder {
                 },
                 i32::from(slice.info.slice_qp),
             );
-            let mut entropy = Cabac::new(d, cx);
-            decode_slice_macroblocks(
-                &mut self.picture,
-                &mut self.state,
-                &self.params,
-                &mut entropy,
-                slice,
-                slice_id,
-                &refs,
-                &ref_pics,
-                &direct_context,
-            )
+            self.decode_macroblocks(&mut Cabac::new(d, cx), &context)
         } else {
             let bits = super::cavlc::Bits::new(&slice.data, slice.bit_offset)?;
-            let total = self.config.width_mbs * self.config.height_mbs;
-            let counts = self.state.take_counts(total);
+            let counts = self.state.take_counts(self.state.neighbours.len());
             let mut entropy = Cavlc::new(bits, counts);
-            let result = decode_slice_macroblocks(
-                &mut self.picture,
-                &mut self.state,
-                &self.params,
-                &mut entropy,
-                slice,
-                slice_id,
-                &refs,
-                &ref_pics,
-                &direct_context,
-            );
-            let counts = entropy.into_counts();
-            self.state.put_counts(counts);
+            let result = self.decode_macroblocks(&mut entropy, &context);
+            self.state.put_counts(entropy.into_counts());
             result
         }
     }
 
-    /// Deblocks this picture and hands out the displayable frame. Reference
-    /// pictures become reference zero for a following P picture; disposable
-    /// pictures are returned immediately for buffer reuse. Call only after
-    /// every slice was decoded.
-    ///
-    /// The filter runs here rather than per macroblock because it reads
-    /// samples from the macroblocks below and to the right of the one it is
-    /// filtering, which do not exist until the picture is complete.
-    ///
-    /// Cropping to the display rectangle copies the samples out, so the coded
-    /// picture itself can then move into the DPB rather than being cloned into
-    /// it. The order matters only for cost, not for correctness: both the
-    /// frame and the reference are the deblocked picture.
-    pub fn finish(
-        mut self,
-        crop: Cropping,
-        pts: Duration,
-        marking: &RefMarking,
-    ) -> Result<Finished, Error> {
-        // Concealment before the filter: unclaimed macroblocks must not keep
-        // whatever samples a recycled buffer held, and the filter already
-        // skips them so greying first is order-independent for correctness
-        // but keeps a damaged picture's holes from looking like old video.
-        let concealed_macroblocks = self.picture.grey_uncovered(&self.state.neighbours);
-        if !matches!(marking, RefMarking::None) {
-            fill_colocated(&mut self.picture, &self.state, &self.dpb);
-        }
-        loopfilter::filter_picture(
-            &mut self.picture,
-            &self.state,
-            &FilterParams {
-                slices: &self.deblocking,
-                chroma_qp_offset: self.params.chroma_qp_offset,
-            },
-        );
-        let frame = self.picture.to_frame(crop, pts, concealed_macroblocks);
-        let recycled = match marking {
-            RefMarking::None => vec![self.picture],
-            marking => self.dpb.mark_reference(self.picture, marking)?,
-        };
-        Ok(Finished {
-            frame,
-            dpb: self.dpb,
-            state: self.state,
-            recycled,
-        })
-    }
-}
-
-/// Decodes the macroblocks of one slice in stream order.
-#[allow(clippy::too_many_arguments)]
-fn decode_slice_macroblocks<E: Entropy>(
-    picture: &mut Picture,
-    state: &mut PictureState,
-    params: &ReconParams,
-    entropy: &mut E,
-    slice: &Slice,
-    slice_id: u32,
-    refs: &[Vec<&Picture>; 2],
-    ref_pics: &[Vec<i8>; 2],
-    direct_context: &DirectContext<'_>,
-) -> Result<(), Error> {
-    let total = state.neighbours.len();
-    let mut qp = slice.info.slice_qp;
-    // One residual scratch for the whole slice: every coded block fills
-    // its own slice of it, and reconstruction ignores uncoded blocks, so
-    // clearing the whole struct for every macroblock is wasted work.
-    let mut residual = Residual::default();
-    let placeholder = MbInfo::skipped();
-    for addr in slice.info.first_mb..total {
-        state.begin_macroblock(addr, slice_id);
-        let mut info = decode_macroblock(
-            picture,
-            state,
-            params,
-            entropy,
-            addr,
-            qp,
-            &slice.info,
-            &mut residual,
-            &placeholder,
-            direct_context,
-        )?;
-        if info.mb_type != MbType::IPcm {
-            qp = info.qp;
-        }
-        recon::reconstruct(
-            picture,
-            state,
-            [refs[0].as_slice(), refs[1].as_slice()],
-            addr,
-            &info,
-            &residual,
-            params,
-        )
-        .map_err(|error| Error::Decode(format!("macroblock {addr} {info:?}: {error}")))?;
-        for (list, positions) in ref_pics.iter().enumerate() {
-            for part in 0..4 {
-                let ref_idx = info.ref_idx[list][part];
-                info.ref_pic[list][part] = if ref_idx == NO_REF {
-                    NO_REF
-                } else {
-                    *positions.get(ref_idx as usize).ok_or_else(|| {
-                        Error::Decode(format!(
-                            "macroblock {addr} references index {ref_idx}, which is not in list {list}"
-                        ))
-                    })?
-                };
+    /// Decodes the macroblocks of one slice in stream order.
+    fn decode_macroblocks<E: Entropy>(
+        &mut self,
+        entropy: &mut E,
+        context: &SliceContext<'_>,
+    ) -> Result<(), Error> {
+        let slice = &context.slice.info;
+        let slice_id = context.slice_id;
+        let mut qp = slice.slice_qp;
+        // One residual scratch for the whole slice: every coded block fills
+        // its own slice of it, and reconstruction ignores uncoded blocks, so
+        // clearing the whole struct for every macroblock is wasted work.
+        let mut residual = Residual::default();
+        let placeholder = MbInfo::skipped();
+        // Filled in place, because it is big enough for copies to show.
+        let mut info = MbInfo::skipped();
+        for addr in slice.first_mb..self.state.neighbours.len() {
+            let x = self.state.neighbours.mb_x(addr);
+            if x == 0 || addr == slice.first_mb {
+                self.enter_row(self.state.neighbours.mb_y(addr), context.open_from)?;
+            }
+            self.state.begin_macroblock(addr, slice_id);
+            decode_macroblock(
+                self.window,
+                self.state,
+                &context.params,
+                entropy,
+                addr,
+                qp,
+                slice,
+                &mut residual,
+                &placeholder,
+                &context.direct,
+                &mut info,
+            )?;
+            if info.mb_type != MbType::IPcm {
+                qp = info.qp;
+            }
+            if !info.is_intra() {
+                info.pieces = info.motion_pieces();
+            }
+            recon::reconstruct(
+                self.window,
+                self.state,
+                [context.lists[0].as_slice(), context.lists[1].as_slice()],
+                addr,
+                &info,
+                &residual,
+                &context.params,
+            )
+            .map_err(|error| Error::Decode(format!("macroblock {addr} {info:?}: {error}")))?;
+            for (list, codes) in context.codes.iter().enumerate() {
+                for part in 0..4 {
+                    let ref_idx = info.ref_idx[list][part];
+                    info.ref_pic[list][part] = if ref_idx == NO_REF {
+                        NO_REF
+                    } else {
+                        let code = codes.get(ref_idx as usize).copied();
+                        code.filter(|&code| code != NO_REF).ok_or_else(|| {
+                            Error::Decode(format!(
+                                "macroblock {addr} references index {ref_idx}, which is not in list {list}"
+                            ))
+                        })?
+                    };
+                }
+            }
+            self.state.put(addr, slice_id, info);
+            if entropy.slice_ends()? {
+                break;
             }
         }
-        state.put(addr, slice_id, info);
-        if entropy.slice_ends()? {
-            break;
-        }
+        entropy.finish()
     }
-    entropy.finish()
+
+    /// Gets ready to decode macroblock row `row`: finishes the rows above it
+    /// that nothing can change any more, and makes room.
+    ///
+    /// Rows from `open_from` on stay, because a later slice starts there. If
+    /// `row` is below that, the slice being decoded has run into a later one
+    /// or the slices are out of order, and the rest of the picture has to be
+    /// held until all slices are decoded. See [`super::window`].
+    fn enter_row(&mut self, row: usize, open_from: usize) -> Result<(), Error> {
+        self.stop.check()?;
+        if self.window.holds(row) {
+            return Ok(());
+        }
+        while self.window.first_row() < row.min(open_from) {
+            self.finish_first_row();
+        }
+        if !self.window.holds(row) {
+            self.window.grow();
+            self.state.grow();
+        }
+        Ok(())
+    }
+
+    /// Finishes the first row of the window and moves on to the next one.
+    fn finish_first_row(&mut self) {
+        self.window.keep_unfiltered();
+        self.window.restore_filtered();
+        self.finish_row(self.window.first_row());
+        self.window.slide();
+        self.state.slide();
+    }
+
+    /// Finishes every row that is left once all slices are decoded.
+    fn finish_rest(&mut self) -> Result<(), Error> {
+        let height = self.state.neighbours.height_mbs();
+        while !self.window.holds(height - 1) {
+            self.stop.check()?;
+            self.finish_first_row();
+        }
+        self.window.restore_filtered();
+        for row in self.window.first_row()..height {
+            self.stop.check()?;
+            self.finish_row(row);
+        }
+        Ok(())
+    }
+
+    /// Conceals, deblocks and hands on one reconstructed row.
+    fn finish_row(&mut self, row: usize) {
+        self.concealed_macroblocks += self.window.grey_unclaimed(row, &self.state.neighbours);
+        loopfilter::filter_row(self.window, self.state, &self.filters, row);
+        let width = self.state.neighbours.width_mbs();
+        let motion = (row * width..(row + 1) * width)
+            .map(|addr| colocated_motion(self.state, self.references, addr));
+        self.finished.take_row(self.window, row, motion);
+    }
+}
+
+/// Everything that stays the same for the macroblocks of one slice.
+struct SliceContext<'a> {
+    slice: &'a Slice,
+    slice_id: u32,
+    open_from: usize,
+    params: ReconParams,
+    lists: [Vec<RefPicture<'a>>; 2],
+    /// The same lists as [`reference_code`] has them.
+    codes: [Vec<i8>; 2],
+    direct: DirectContext<'a>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_macroblock<E: Entropy>(
-    picture: &mut Picture,
-    state: &PictureState,
+fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
+    picture: &mut Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
     params: &ReconParams,
     entropy: &mut E,
     addr: MbAddr,
@@ -364,7 +522,8 @@ fn decode_macroblock<E: Entropy>(
     residual: &mut Residual,
     placeholder: &MbInfo,
     direct_context: &DirectContext<'_>,
-) -> Result<MbInfo, Error> {
+    info: &mut MbInfo,
+) -> Result<(), Error> {
     let SliceInfo {
         kind,
         transform_8x8_enabled: allow_8x8,
@@ -372,6 +531,7 @@ fn decode_macroblock<E: Entropy>(
         num_ref_idx_l1,
         ..
     } = *slice;
+    let field = INTERLACED && params.structure != Structure::Frame;
     let skip = match kind {
         SliceKind::I => false,
         SliceKind::P | SliceKind::B => {
@@ -386,22 +546,24 @@ fn decode_macroblock<E: Entropy>(
     };
     if skip {
         if kind == SliceKind::B {
-            let mut info = MbInfo::new(MbType::BSkip, qp);
+            *info = MbInfo::new(MbType::BSkip, qp);
+            info.field = field;
             apply_direct(
                 state,
                 addr,
-                &mut info,
+                info,
                 slice,
                 direct_context,
                 0x0f,
             )?;
-            return Ok(info);
+            return Ok(());
         }
-        let mut info = MbInfo::skipped();
+        *info = MbInfo::skipped();
+        info.field = field;
         info.qp = qp;
         let mv = skip_mv(state, addr, placeholder);
         info.fill_motion(0, 0, 0, 16, 16, [mv.0 as i16, mv.1 as i16]);
-        return Ok(info);
+        return Ok(());
     }
     let ty = {
         let c = MbContext {
@@ -415,11 +577,14 @@ fn decode_macroblock<E: Entropy>(
     if ty == MbType::IPcm {
         let raw = entropy.raw_block(addr)?;
         recon::write_pcm(picture, state, addr, &raw);
-        return Ok(MbInfo::new(MbType::IPcm, 0));
+        *info = MbInfo::new(MbType::IPcm, 0);
+        info.field = field;
+        return Ok(());
     }
-    let mut info = MbInfo::new(ty, qp);
+    *info = MbInfo::new(ty, qp);
+    info.field = field;
     if ty == MbType::BDirect16x16 {
-        apply_direct(state, addr, &mut info, slice, direct_context, 0x0f)?;
+        apply_direct(state, addr, info, slice, direct_context, 0x0f)?;
     }
     if let MbType::Intra16x16 {
         cbp_luma,
@@ -437,7 +602,7 @@ fn decode_macroblock<E: Entropy>(
         if allow_8x8 && ty == MbType::IntraNxN {
             let c = MbContext {
                 state,
-                cur: &info,
+                cur: info,
                 addr,
                 constrained_intra: params.constrained_intra,
             };
@@ -448,7 +613,7 @@ fn decode_macroblock<E: Entropy>(
             entropy,
             state,
             addr,
-            &mut info,
+            info,
             params.constrained_intra,
             use_8x8,
         )?;
@@ -460,7 +625,7 @@ fn decode_macroblock<E: Entropy>(
                 entropy,
                 state,
                 addr,
-                &mut info,
+                info,
                 shape,
                 num_ref_idx_l0,
             )?;
@@ -470,7 +635,7 @@ fn decode_macroblock<E: Entropy>(
                 entropy,
                 state,
                 addr,
-                &mut info,
+                info,
                 shape,
                 Some(lists),
                 [num_ref_idx_l0, num_ref_idx_l1],
@@ -483,7 +648,7 @@ fn decode_macroblock<E: Entropy>(
                 entropy,
                 state,
                 addr,
-                &mut info,
+                info,
                 Partitioning::P8x8,
                 None,
                 [num_ref_idx_l0, num_ref_idx_l1],
@@ -496,7 +661,7 @@ fn decode_macroblock<E: Entropy>(
     if ty.has_coded_block_pattern() {
         let c = MbContext {
             state,
-            cur: &info,
+            cur: info,
             addr,
             constrained_intra: params.constrained_intra,
         };
@@ -521,7 +686,7 @@ fn decode_macroblock<E: Entropy>(
     {
         let c = MbContext {
             state,
-            cur: &info,
+            cur: info,
             addr,
             constrained_intra: params.constrained_intra,
         };
@@ -543,66 +708,71 @@ fn decode_macroblock<E: Entropy>(
     entropy.residual(
         state,
         addr,
-        &mut info,
+        info,
         params.constrained_intra,
         residual,
-    )?;
-    Ok(info)
+    )
 }
 
-/// Records the motion direct prediction will read from this reference
-/// picture: each 8x8 block's list 0 motion, or list 1 when it does not use
-/// list 0. Intra and uncovered macroblocks carry no reference and zero
-/// vectors.
-fn fill_colocated(picture: &mut Picture, state: &PictureState, dpb: &Dpb) {
-    let total = picture.motion.len();
-    for addr in 0..total {
-        let mb = if state.neighbours.slice_of(addr).is_none() {
-            ColocatedMb::EMPTY
-        } else {
-            let info = state.get(addr);
-            let mut col = ColocatedMb::EMPTY;
-            if !info.is_intra() {
-                for q in 0..4 {
-                    let list = if info.ref_idx[0][q] != NO_REF {
-                        0
-                    } else if info.ref_idx[1][q] != NO_REF {
-                        1
-                    } else {
-                        continue;
-                    };
-                    col.ref_idx[q] = info.ref_idx[list][q];
-                    let position = info.ref_pic[list][q];
-                    if position != NO_REF {
-                        col.ref_id[q] = dpb
-                            .get(position as usize)
-                            .map_or(0, |reference| reference.id);
-                    }
-                    for blk in q * 4..q * 4 + 4 {
-                        col.mv[blk] = info.mv[list][blk];
-                    }
-                }
-            }
-            col
-        };
-        picture.motion[addr] = mb;
+/// The motion direct prediction will read from the macroblock at `addr` of
+/// this reference picture: each 8x8 block's list 0 motion, or list 1 when it
+/// does not use list 0. Intra and uncovered macroblocks carry no reference and
+/// zero vectors.
+fn colocated_motion<const INTERLACED: bool>(
+    state: &PictureState<INTERLACED>,
+    references: &[Picture],
+    addr: MbAddr,
+) -> ColocatedMb {
+    let mut col = ColocatedMb::EMPTY;
+    if state.neighbours.slice_of(addr).is_none() {
+        return col;
     }
+    let info = state.get(addr);
+    if info.is_intra() {
+        return col;
+    }
+    for q in 0..4 {
+        let list = if info.ref_idx[0][q] != NO_REF {
+            0
+        } else if info.ref_idx[1][q] != NO_REF {
+            1
+        } else {
+            continue;
+        };
+        col.ref_idx[q] = info.ref_idx[list][q];
+        let code = info.ref_pic[list][q];
+        if code != NO_REF {
+            let position = if INTERLACED { code >> 2 } else { code };
+            let id = references.get(position as usize).map_or(0, |reference| reference.id);
+            col.ref_id[q] = match INTERLACED {
+                true => part_name(id, code as u8 & 3),
+                false => id,
+            };
+        }
+        for blk in q * 4..q * 4 + 4 {
+            col.mv[blk] = info.mv[list][blk];
+        }
+    }
+    col
 }
 
 /// What direct prediction needs from the slice and its reference lists.
 struct DirectContext<'a> {
     /// The first picture of list 1, which holds the co-located macroblock.
-    colocated: Option<&'a Picture>,
-    /// Picture ids in list 0, in list order.
+    colocated: Option<RefPicture<'a>>,
+    /// The pictures of list 0, in list order: their ids, or their
+    /// [names](RefPicture::name) in interlaced video.
     list0_ids: Vec<u32>,
-    /// Temporal scale for each list 0 entry, `None` when `td` is 0.
+    /// See [`SliceReferences`].
     scales: Vec<Option<i32>>,
+    colocated_is_short_term: bool,
+    colocated_field: Structure,
 }
 
 /// Fills the direct blocks of `info` with direct-predicted references and
 /// vectors. `direct` has one bit per 8x8 block predicted with direct.
-fn apply_direct(
-    state: &PictureState,
+fn apply_direct<const INTERLACED: bool>(
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &mut MbInfo,
     slice: &SliceInfo,
@@ -612,12 +782,27 @@ fn apply_direct(
     if direct == 0 {
         return Ok(());
     }
-    let colocated_picture = context.colocated.ok_or_else(|| {
+    let reference = context.colocated.ok_or_else(|| {
         Error::Decode("B slice has no list 1 reference for direct prediction".into())
     })?;
-    let colocated = colocated_picture.motion.get(addr).ok_or_else(|| {
-        Error::Decode("co-located macroblock is missing from its reference picture".into())
-    })?;
+    let (x, y) = (state.neighbours.mb_x(addr), state.neighbours.mb_y(addr));
+    let found;
+    let colocated = if INTERLACED {
+        let at = match slice.structure {
+            Structure::Frame => Position { part: Structure::Frame, x, pair_row: y / 2, half: y % 2 },
+            part => Position { part, x, pair_row: y, half: 0 },
+        };
+        let other = colocated::find(reference, at, context.colocated_field);
+        found = match slice.direct_spatial {
+            // This only asks whether there is any motion, in lines of the
+            // other picture.
+            true => other.motion,
+            false => other.converted(),
+        };
+        &found
+    } else {
+        reference.picture.motion(x, y)
+    };
     let motion = if slice.direct_spatial {
         let neighbours = [0, 1].map(|list| {
             let (a, b, c) = partition_neighbours(state, addr, info, list, 0, 0, 16);
@@ -626,6 +811,7 @@ fn apply_direct(
         super::direct::spatial(
             neighbours,
             colocated,
+            context.colocated_is_short_term,
             slice.direct_8x8_inference,
             direct,
         )
@@ -652,7 +838,7 @@ fn apply_direct(
     Ok(())
 }
 
-fn skip_mv(state: &PictureState, addr: MbAddr, placeholder: &MbInfo) -> (i32, i32) {
+fn skip_mv<const INTERLACED: bool>(state: &PictureState<INTERLACED>, addr: MbAddr, placeholder: &MbInfo) -> (i32, i32) {
     // P_Skip predicts as one 16x16 partition, so its neighbour C is the
     // macroblock above and to the right, not a block inside the one above.
     // A skipped macroblock has no earlier partition of its own, and all
@@ -667,8 +853,8 @@ fn skip_mv(state: &PictureState, addr: MbAddr, placeholder: &MbInfo) -> (i32, i3
 /// C falls back to D when it is unavailable, which spec 8.4.1.3.2 requires and
 /// which happens for every partition along the right edge of a picture as well
 /// as for any partition whose above-right block is not yet decoded.
-fn partition_neighbours(
-    state: &PictureState,
+fn partition_neighbours<const INTERLACED: bool>(
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     cur: &MbInfo,
     list: usize,
@@ -677,15 +863,17 @@ fn partition_neighbours(
     width: usize,
 ) -> (inter::Neighbour, inter::Neighbour, inter::Neighbour) {
     let n = &state.neighbours;
+    // The block in the partition's top left corner has the same A and B.
+    let first = luma_4x4_index(x, y);
     (
         state.motion(
-            n.luma_partition_neighbour(addr, x, y, -1, 0),
+            n.luma_4x4_a(addr, first),
             addr,
             cur,
             list,
         ),
         state.motion(
-            n.luma_partition_neighbour(addr, x, y, 0, -1),
+            n.luma_4x4_b(addr, first),
             addr,
             cur,
             list,
@@ -700,9 +888,9 @@ fn partition_neighbours(
     )
 }
 
-fn decode_intra<E: Entropy>(
+fn decode_intra<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &mut MbInfo,
     constrained: bool,
@@ -782,9 +970,9 @@ fn decode_intra<E: Entropy>(
     Ok(())
 }
 
-fn decode_inter<E: Entropy>(
+fn decode_inter<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &mut MbInfo,
     shape: Partitioning,
@@ -876,9 +1064,9 @@ fn decode_inter<E: Entropy>(
 /// `lists` is `Some` for `InterB` and `None` for `InterB8x8`, whose list
 /// usage comes from the four sub-partition types instead.
 #[allow(clippy::too_many_arguments)]
-fn decode_inter_b<E: Entropy>(
+fn decode_inter_b<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &mut MbInfo,
     shape: Partitioning,
@@ -1025,9 +1213,9 @@ fn decode_inter_b<E: Entropy>(
 
 /// `ref_idx` for the partition whose top-left corner is at (`x`, `y`).
 #[allow(clippy::too_many_arguments)]
-fn decode_ref_idx<E: Entropy>(
+fn decode_ref_idx<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &MbInfo,
     list: usize,
@@ -1045,9 +1233,9 @@ fn decode_ref_idx<E: Entropy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_motion<E: Entropy>(
+fn decode_motion<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
-    state: &PictureState,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &mut MbInfo,
     list: usize,
@@ -1082,13 +1270,15 @@ fn decode_motion<E: Entropy>(
 #[cfg(test)]
 mod tests {
     use super::super::output::OutputDelay;
-    use super::super::picture::MmcoOp;
+    use super::super::picture::Cropping;
+    use super::super::slice::Deblocking;
     use super::*;
 
-    fn config() -> PictureConfig {
+    fn config(width_mbs: usize, height_mbs: usize) -> PictureConfig {
         PictureConfig {
-            width_mbs: 1,
-            height_mbs: 1,
+            width_mbs,
+            height_mbs,
+            interlaced: false,
             max_refs: 1,
             max_frame_num: 16,
             crop: Cropping::default(),
@@ -1100,84 +1290,106 @@ mod tests {
         }
     }
 
+    /// Macroblocks no slice covered are counted and grey, wherever they are,
+    /// and none of a finished picture is missing.
     #[test]
-    fn finish_reports_concealed_macroblock_count() {
-        let config = PictureConfig {
-            width_mbs: 2,
-            height_mbs: 2,
-            max_refs: 1,
-            max_frame_num: 16,
-            crop: Cropping::default(),
-            delay: OutputDelay {
-                depth: 0,
-                release_next: false,
-            },
-            gaps_allowed: false,
+    fn holes_are_grey_and_counted() {
+        let config = config(2, 3);
+        let Buffers::<false> { mut window, mut state } = Buffers::new(2, 3);
+        window.planes.iter_mut().for_each(|plane| plane.fill(77));
+        window.begin_picture();
+        state.begin_picture();
+        let (picture, writer) =
+            Picture::new(config.width_mbs, config.height_mbs, &Default::default());
+        let mut decoder = PictureDecoder {
+            window: &mut window,
+            state: &mut state,
+            structure: Structure::Frame,
+            references: &[],
+            filters: vec![SliceFilter {
+                control: Deblocking {
+                    disable_idc: 1,
+                    alpha_offset: 0,
+                    beta_offset: 0,
+                },
+                chroma_qp_offset: [0; 2],
+            }],
+            finished: Finished::new(2, 3, config.crop, Some(writer)),
+            concealed_macroblocks: 0,
+            stop: &Stop::default(),
         };
-        let mut decoder = PictureDecoder::new(config);
-        decoder.state.begin_macroblock(0, 0);
-        decoder.state.begin_macroblock(3, 0);
+        // One macroblock in each of the first two rows, the last row empty.
+        for (addr, row) in [(0, 0), (3, 1)] {
+            decoder.enter_row(row, usize::MAX).unwrap();
+            decoder.window.planes.iter_mut().for_each(|plane| plane.fill(77));
+            decoder.state.put(addr, 0, MbInfo::skipped());
+        }
+        decoder.finish_rest().unwrap();
+        assert_eq!(picture.rows_there(), 3);
+        let concealed = decoder.concealed_macroblocks;
+        let frame = decoder.finished.into_frame(Duration::from_millis(40), concealed);
+        assert_eq!(frame.concealed_macroblocks, 4);
+        assert_eq!(frame.pts, Duration::from_millis(40));
+        for (addr, want) in [77, 128, 128, 77, 128, 128].into_iter().enumerate() {
+            let (x, y) = (addr % 2, addr / 2);
+            assert_eq!(frame.planes[0][(y * 16 + 5) * 32 + x * 16 + 5], want, "{addr}");
+            assert_eq!(frame.planes[2][(y * 8 + 5) * 16 + x * 8 + 5], want, "{addr}");
+        }
+    }
 
-        let finished = decoder
-            .finish(
-                Cropping::default(),
-                Duration::from_millis(40),
-                &RefMarking::SlidingWindow,
-            )
-            .expect("finish");
-
-        assert_eq!(finished.frame.concealed_macroblocks, 2);
-        assert_eq!(finished.frame.pts, Duration::from_millis(40));
+    /// A row stays in the window while a later slice can still start in it or
+    /// above it.
+    #[test]
+    fn a_row_is_kept_while_a_later_slice_can_reach_it() {
+        let config = config(2, 6);
+        let Buffers::<false> { mut window, mut state } = Buffers::new(2, 6);
+        let (picture, writer) = Picture::new(2, 6, &Default::default());
+        let mut decoder = PictureDecoder {
+            window: &mut window,
+            state: &mut state,
+            structure: Structure::Frame,
+            references: &[],
+            filters: Vec::new(),
+            finished: Finished::new(2, 6, config.crop, Some(writer)),
+            concealed_macroblocks: 0,
+            stop: &Stop::default(),
+        };
+        // Some later slice starts in row 3: up to there rows leave.
+        for row in 0..=3 {
+            decoder.enter_row(row, 3).unwrap();
+            assert_eq!(decoder.window.first_row(), row);
+        }
+        // The slice runs past it: row 3 stays and the rest comes in.
+        decoder.enter_row(4, 3).unwrap();
+        assert_eq!(decoder.window.first_row(), 3);
+        assert!(decoder.window.holds(3) && decoder.window.holds(5));
+        assert!(picture.rows_there() <= 2, "row 2 waits for row 3");
+        // The later slice, after which nothing holds rows back.
+        decoder.enter_row(3, usize::MAX).unwrap();
+        decoder.enter_row(5, usize::MAX).unwrap();
+        decoder.finish_rest().unwrap();
+        assert_eq!(picture.rows_there(), 6);
     }
 
     #[test]
-    fn reference_picture_enters_the_dpb() {
-        let finished = PictureDecoder::new(config())
-            .finish(
-                Cropping::default(),
-                Duration::ZERO,
-                &RefMarking::SlidingWindow,
-            )
-            .expect("finish");
-        assert_eq!(finished.dpb.len(), 1);
-        assert!(finished.recycled.is_empty());
-    }
-
-    #[test]
-    fn disposable_picture_is_recycled_without_displacing_a_reference() {
-        let mut decoder = PictureDecoder::new(config());
-        let mut reference = Picture::new(1, 1);
-        reference.frame_num = 7;
-        let _ = decoder.dpb.push(reference);
-        decoder.picture.frame_num = 8;
-
-        let finished = decoder
-            .finish(Cropping::default(), Duration::ZERO, &RefMarking::None)
-            .expect("finish");
-
-        assert_eq!(finished.dpb.len(), 1);
-        assert_eq!(finished.dpb.get(0).unwrap().frame_num, 7);
-        assert_eq!(finished.recycled[0].frame_num, 8);
-    }
-
-    #[test]
-    fn adaptive_mmco_marks_prior_reference_unused() {
-        let mut decoder = PictureDecoder::new(config());
-        let mut prior = Picture::new(1, 1);
-        prior.frame_num = 0;
-        let _ = decoder.dpb.push(prior);
-        decoder.picture.frame_num = 1;
-
-        let marking = RefMarking::Adaptive(vec![MmcoOp::ShortTermUnused {
-            difference_of_pic_nums_minus1: 0,
-        }]);
-        let finished = decoder
-            .finish(Cropping::default(), Duration::ZERO, &marking)
-            .expect("finish");
-
-        assert_eq!(finished.dpb.len(), 1);
-        assert_eq!(finished.dpb.get(0).unwrap().frame_num, 1);
-        assert_eq!(finished.recycled.len(), 1);
-        assert_eq!(finished.recycled[0].frame_num, 0);
+    fn a_cancelled_job_ends_at_the_next_row() {
+        let config = config(1, 4);
+        let (picture, writer) = Picture::new(1, 4, &Default::default());
+        let job = PictureJob {
+            config,
+            structure: Structure::Frame,
+            pts: Duration::ZERO,
+            slices: Arc::default(),
+            slice_references: Vec::new(),
+            broken: None,
+            references: Vec::new(),
+            writer: Some(writer),
+            panics: false,
+        };
+        let stop = Stop::default();
+        stop.set();
+        let error = job.run(&mut Workspace::default(), &stop).unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert_eq!(picture.rows_there(), 4, "whoever waits must not wait forever");
     }
 }

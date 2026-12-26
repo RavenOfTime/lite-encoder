@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use lite_encoder::codec::h264::annexb;
 use lite_encoder::codec::h264::decoder::Frontend;
-use lite_encoder::codec::h264::picture::RefMarking;
+use lite_encoder::codec::h264::dpb::RefMarking;
 
 const REF3_FIXTURE: &[u8] = include_bytes!("fixtures/x264-352x288-ref3-cabac.h264");
 

@@ -1136,3 +1136,264 @@ done
 `-request_sample_fmt flt` matters: without it, ffmpeg asks libopus for 16-bit
 samples. ffmpeg can't read `.bit` files. For the switching stream, its packets
 were first copied into a Matroska file.
+
+# AV1 decoder fixtures
+
+Short IVF files, made with ffmpeg 8.1 from its own test patterns, and tiny
+random streams. First the six files of key frames, all 4:2:0:
+
+| File | Contents | Frames | Size |
+|---|---|---|---|
+| `av1-default-176x144.ivf` | libaom's defaults, 8 bits | 3 | 7 451 |
+| `av1-10bit-272x176.ivf` | 10 bits, 128x128 superblocks, delta Q and delta LF, two to four CDEF strengths | 2 | 5 849 |
+| `av1-grain-176x144.ivf` | Film grain (libaom's test 16), two tiles, Wiener filter | 2 | 4 918 |
+| `av1-lossless-77x59.ivf` | Lossless, an odd size | 2 | 6 923 |
+| `av1-screen-208x144.ivf` | Palettes, intra block copy, quantizer matrices | 1 | 1 104 |
+| `av1-superres-240x136.ivf` | SVT-AV1: super-resolution by 13/8, both restoration filters | 2 | 4 554 |
+
+The expected MD5 of each picture (visible rows of Y, U and V, with 10-bit
+samples as 16-bit little-endian) is that of libdav1d. The grain file has a
+second set without film grain, from libdav1d's `-export_side_data
+film_grain`. The tests also use the AV1 track of `mp4-av1-opus.mp4`.
+
+Ten files with inter frames, 176x144, 8 bits and 4:2:0 if not said otherwise:
+
+| File | Contents | Frames | Size |
+|---|---|---|---|
+| `av1-inter-176x144.ivf` | libaom, a turning picture: hidden frames, global motion, OBMC, warped blocks | 10 | 5 503 |
+| `av1-inter-10bit-176x144.ivf` | The same with 10 bits | 8 | 5 054 |
+| `av1-inter-444-176x144.ivf` | The same in 4:4:4 | 6 | 7 673 |
+| `av1-compound-176x144.ivf` | A box that moves over a still picture: compound prediction with its masks, inter-intra, skip mode | 12 | 3 807 |
+| `av1-obmc-warp-176x144.ivf` | Much OBMC and local warp, no global motion, no hidden frames | 8 | 7 606 |
+| `av1-scene-cut-176x144.ivf` | A cut with a second key frame | 10 | 6 041 |
+| `av1-resilient-176x144.ivf` | Error-resilient frames | 8 | 7 255 |
+| `av1-switch-176x144.ivf` | SVT-AV1: a switch frame | 12 | 6 875 |
+| `av1-resize-176x144.ivf` | SVT-AV1: the frame size changes on the way, scaled references | 10 | 4 115 |
+| `av1-superres-inter-176x144.ivf` | SVT-AV1: super-resolution by several factors | 10 | 6 193 |
+
+The 22 files in `av1-random/` (320 to 3 356 bytes, 8 or 12 frames each) hold
+what no encoder here writes: header bits and symbols are chosen at random
+within the rules of the specification. Together they use every inter tool,
+such as segment features and their prediction in time, warps that are not
+valid, all filter pairs and larger and smaller references, in all chroma
+formats and bit depths. The names give format, bit depth
+and size. The program that wrote them is not in this repository: it is this
+decoder with a range encoder in the place of its symbol reader. libaom and
+libdav1d agree on every picture.
+
+`av1-inter-md5s.txt` has a line for every picture of these 32 files: file,
+size, format and the MD5 of libdav1d's picture.
+
+Regression coverage (`tests/av1_decode.rs`): every picture of all files,
+the configuration of an MP4 track, the error for an inter frame without its
+references, damaged and cut units, OBUs to skip, spatial layers and operating points, and
+the size limit. The unit tests in `src/codec/av1_decode/` change the headers
+of the default and the grain file for what no encoder here writes: hidden key
+frames that are shown later, and the choice of the tile whose CDFs are kept.
+
+Make the files again with:
+
+```console
+key="-c:v libaom-av1 -g 1 -b:v 0 -threads 1"
+cd tests/fixtures
+ffmpeg -f lavfi -i mandelbrot=s=176x144:r=25 -frames:v 3 -pix_fmt yuv420p \
+  $key -cpu-used 2 -crf 30 av1-default-176x144.ivf
+ffmpeg -f lavfi -i mandelbrot=s=272x176:r=25 -frames:v 2 -pix_fmt yuv420p10le \
+  $key -cpu-used 2 -crf 32 \
+  -aom-params sb-size=128:deltaq-mode=3:enable-tpl-model=1:delta-lf-mode=1 \
+  av1-10bit-272x176.ivf
+ffmpeg -f lavfi -i mandelbrot=s=176x144:r=25 -frames:v 2 -pix_fmt yuv420p \
+  $key -cpu-used 3 -crf 32 -tiles 2x1 -aom-params film-grain-test=16 \
+  av1-grain-176x144.ivf
+ffmpeg -f lavfi -i mandelbrot=s=77x59:r=25 -frames:v 2 -pix_fmt yuv420p \
+  $key -cpu-used 2 -aom-params lossless=1 av1-lossless-77x59.ivf
+ffmpeg -f lavfi -i "color=white:s=208x144:r=25,\
+drawgrid=w=16:h=12:t=1:c=black,drawbox=x=40:y=40:w=30:h=20:c=blue:t=fill,\
+drawgrid=x=5:y=3:w=22:h=36:t=2:c=red,drawbox=x=100:y=60:w=60:h=50:c=yellow@0.6:t=5" \
+  -frames:v 1 -pix_fmt yuv420p $key -cpu-used 1 -crf 25 -aom-params \
+  tune-content=screen:enable-intrabc=1:enable-palette=1:enable-qm=1:qm-min=4:qm-max=10 \
+  av1-screen-208x144.ivf
+ffmpeg -f lavfi -i mandelbrot=s=240x136:r=25 -frames:v 2 -pix_fmt yuv420p \
+  -c:v libsvtav1 -g 1 -preset 3 -crf 40 -svtav1-params \
+  superres-mode=1:superres-denom=13:superres-kf-denom=13:lp=1 \
+  av1-superres-240x136.ivf
+```
+
+the files with inter frames with:
+
+```console
+turn="mandelbrot=s=320x256:r=25:end_scale=3:end_pts=1000,rotate=a=0.02*n:c=gray,\
+crop=176:144:x=(iw-ow)/2+10*sin(n/3):y=(ih-oh)/2+8*cos(n/2),noise=alls=4:allf=t"
+box="testsrc2=s=176x144:r=25,trim=end_frame=1,loop=-1:1,setpts=N/25/TB[a];\
+mandelbrot=s=64x48:r=25[b];[a][b]overlay=x=mod(n*7\,110):y=40+30*sin(n/3)"
+cut="$box,trim=end_frame=5[c];$turn,trim=end_frame=5[d];[c][d]concat"
+aom="-pix_fmt yuv420p -c:v libaom-av1 -b:v 0 -threads 1 -cpu-used 1"
+svt="-pix_fmt yuv420p -c:v libsvtav1"
+ffmpeg -f lavfi -i "$turn" -frames:v 10 $aom -crf 40 av1-inter-176x144.ivf
+ffmpeg -f lavfi -i "$turn" -frames:v 8 $aom -crf 40 -pix_fmt yuv420p10le \
+  av1-inter-10bit-176x144.ivf
+ffmpeg -f lavfi -i "$turn" -frames:v 6 $aom -crf 42 -pix_fmt yuv444p \
+  av1-inter-444-176x144.ivf
+ffmpeg -filter_complex_threads 1 -f lavfi -i "$box" -frames:v 12 $aom -crf 38 \
+  -aom-params enable-global-motion=0:enable-warped-motion=0:enable-obmc=0 \
+  av1-compound-176x144.ivf
+ffmpeg -f lavfi -i "$turn" -frames:v 8 $aom -crf 42 -lag-in-frames 0 \
+  -aom-params enable-global-motion=0:enable-masked-comp=0 av1-obmc-warp-176x144.ivf
+ffmpeg -filter_complex_threads 1 -f lavfi -i "$cut" -frames:v 10 $aom -crf 42 \
+  -g 100 av1-scene-cut-176x144.ivf
+ffmpeg -f lavfi -i "$turn" -frames:v 8 $aom -crf 44 -lag-in-frames 0 \
+  -error-resilience default av1-resilient-176x144.ivf
+ffmpeg -f lavfi -i "$turn" -frames:v 12 $svt -preset 6 -crf 48 -svtav1-params \
+  pred-struct=1:sframe-dist=4:sframe-mode=1:lp=1 av1-switch-176x144.ivf
+ffmpeg -f lavfi -i "$turn" -frames:v 10 $svt -preset 5 -crf 45 \
+  -svtav1-params resize-mode=2:lp=1 av1-resize-176x144.ivf
+ffmpeg -f lavfi -i "$turn" -frames:v 10 $svt -preset 5 -crf 45 \
+  -svtav1-params superres-mode=2:lp=1 av1-superres-inter-176x144.ivf
+```
+
+and the MD5s with `ffmpeg -c:v libdav1d -i FILE -fps_mode passthrough
+-noautoscale -f framemd5 -`.
+
+# Sound conversion fixtures
+
+Four files for reading sound out of containers, made with ffmpeg 8.1.
+
+| File | Contents | Packets | Heard | Size |
+|---|---|---|---|---|
+| `mp4-mp3-44k.mp4` | `mp3-stereo-44k.mp3` in MP4, its delay in the edit list | 28 | 31 151 samples, from 1105 | 9 607 |
+| `mkv-mp3-44k.mka` | Half a second of a rising tone, `CodecDelay` and `DiscardPadding` | 21 | 22 050 of 24 192 samples | 3 944 |
+| `mp4-flac-32k.mp4` | Half a second of FLAC, 32 kHz stereo | 7 | 16 000 samples | 11 430 |
+| `x264-flac-late-64x48.mkv` | One second of H.264, and FLAC that starts at 0.4 s | 25 and 9 | 38 400 samples | 14 399 |
+
+The first keeps 281 samples of padding, which are in the MP3's LAME tag but not
+in the edit list that ffmpeg wrote.
+
+Regression coverage (`tests/audio_convert.rs`): every test there runs the
+`liteenc` program on these files, on the MP3, MP2, Opus, AAC, FLAC and WAV
+fixtures above, and on files that the test builds with this crate's own muxers:
+gaps, overlaps, unusual speakers, damaged packets, two sound tracks. Lossy
+sound is compared with the expected samples of the decoder tests, moved by the
+delay that the container states. The unit tests in `src/demux/mp4/`
+use the two MP4 files as well.
+
+Make the files again with:
+
+```console
+cd tests/fixtures
+ffmpeg -i mp3-stereo-44k.mp3 -c copy -fflags +bitexact mp4-mp3-44k.mp4
+ffmpeg -f lavfi -i "aevalsrc=0.4*sin(500*t+800*t*t):s=44100:d=0.5" \
+  -c:a libmp3lame -b:a 48k -fflags +bitexact mkv-mp3-44k.mka
+ffmpeg -f lavfi -i "aevalsrc=0.4*sin(500*t+800*t*t)|0.3*sin(3000*t):s=32000:d=0.5" \
+  -af aformat=sample_fmts=s16 -c:a flac -fflags +bitexact mp4-flac-32k.mp4
+ffmpeg -f lavfi -i testsrc2=s=64x48:r=25:d=1 -itsoffset 0.4 \
+  -f lavfi -i "aevalsrc=0.4*sin(500*t+800*t*t):s=48000:d=0.8" \
+  -af aformat=sample_fmts=s16 -c:v libx264 -preset veryslow -crf 40 -bf 2 \
+  -x264-params keyint=10 -c:a flac -fflags +bitexact x264-flac-late-64x48.mkv
+```
+
+# MPEG transport stream fixtures
+
+| File | What it is |
+| --- | --- |
+| `ts-h264-aac-wrap.ts` | H.264 96x80 at 25 fps, open groups of 20 pictures with 2 B-frames, and AAC stereo at 44.1 kHz. The 33-bit clock starts again in the middle. |
+| `ts-h265-mp2.m2ts` | H.265 96x80 at 29.97 fps with 3 B-frames, and MP2 mono at 48 kHz, in packets of 192 bytes. The table lists the sound only as private data. |
+| `ts-opus.ts` | Opus stereo. |
+
+All were written by ffmpeg n8.1. Next to each is a `.csv` with the packets as
+ffprobe lists them: stream, time in ticks of 90 kHz, size, flags, CRC-32.
+
+Regression coverage (`tests/ts_read.rs`): every packet of these files is
+compared with its list. The other tests there, in `tests/ts_write.rs`, in
+`tests/ts_remux.rs`, in `tests/hls.rs` and in `tests/transcode_ts.rs` build
+their streams from the fixtures above, with this crate's writers or with the
+small one in `tests/ts_tools`.
+
+Make the files again with:
+
+```console
+cd tests/fixtures
+ffmpeg -f lavfi -i testsrc2=s=96x80:r=25 -f lavfi -i "sine=f=300:b=2:r=44100" -t 2 \
+  -c:v libx264 -preset veryfast -crf 34 -g 20 -bf 2 -x264-params open-gop=1 \
+  -c:a aac -b:a 32k -ac 2 -output_ts_offset 95441.3 -f mpegts ts-h264-aac-wrap.ts
+ffmpeg -f lavfi -i testsrc2=s=96x80:r=30000/1001 -f lavfi -i "sine=f=300:b=2:r=48000" -t 1.2 \
+  -c:v libx265 -preset ultrafast -crf 36 \
+  -x265-params keyint=15:min-keyint=15:bframes=3:log-level=error \
+  -c:a mp2 -b:a 48k -ac 1 -mpegts_m2ts_mode 1 -f mpegts ts-h265-mp2.m2ts
+ffmpeg -f lavfi -i "sine=f=300:b=2:r=48000" -t 1 -c:a libopus -b:a 24k -ac 2 \
+  -f mpegts ts-opus.ts
+ffprobe -v error -show_entries packet=stream_index,pts,size,flags,data_hash \
+  -show_data_hash CRC32 -of csv=p=0 ts-opus.ts > ts-opus.csv
+```
+
+# Still picture fixtures
+
+`png-*.png`, `jpeg-*.jpg` and `gif-*.gif` are for `tests/images.rs`. All show
+patterns that were computed for them, and none is a picture of something.
+
+| File | Contents | Made with |
+|---|---|---|
+| `png-interlaced-37x23.png` | RGB, interlaced, all filter types | ffmpeg n8.1, `-flags +ildct -pred mixed` |
+| `png-palette-37x23.png` | 13 colours in 4 bits, three of them with alpha | Pillow, `bits=4`, `transparency=` |
+| `png-animation-33x21.png` | seven pictures with every disposal and blending | Pillow, `save_all=True` |
+| `jpeg-progressive-45x35.jpg` | progressive 4:2:0 with restarts, Exif orientation 6, 72x144 dpi and an ICC segment | Pillow (libjpeg-turbo), `progressive=True` |
+| `jpeg-restarts-45x35.jpg` | baseline 4:2:2, a restart after every second block | Pillow, `restart_marker_blocks=2` |
+| `jpeg-cmyk-17x11.jpg` | CMYK as Adobe stores it | Pillow, mode `CMYK` |
+| `gif-interlaced-90x80.gif` | noise, interlaced, more than 4,096 codes in the picture | Pillow, `interlace=1` |
+| `gif-animation-60x46.gif` | six pictures with transparent pixels, plays three times | ffmpeg n8.1, see below |
+
+Regression coverage: the tests compare the decoded samples with the CRC-32 of
+what ffmpeg, Pillow or Chrome make of the same file. The other files in these
+tests are put together by the tests.
+
+```console
+ffmpeg -f lavfi -i testsrc2=s=61x47:r=10:d=0.6 \
+  -vf "split[a][b];[a]palettegen=max_colors=32[p];[b][p]paletteuse=dither=none" \
+  -loop 2 -fflags +bitexact gif-animation-60x46.gif
+```
+
+## `x264-open-gop-160x96.h264`
+
+48 pictures with an I picture every 16, of which only the first is an IDR
+picture, and B pictures across the others: for decoding that starts in the
+middle. Made with ffmpeg n8.1 and x264 (its SEI is taken out):
+
+```console
+ffmpeg -f lavfi -i testsrc2=s=160x96:r=25 -frames:v 48 -c:v libx264 -crf 30 \
+  -x264-params open-gop=1:keyint=16:min-keyint=16:scenecut=0:bframes=3:b-adapt=0:b-pyramid=normal:ref=4:weightp=1 \
+  -bsf:v filter_units=remove_types=6 x264-open-gop-160x96.h264
+```
+
+# Main 10 H.265 fixtures
+
+For `tests/hevc_main10.rs`. x265 put a checksum of the samples into every
+picture (`hash=3`), and the tests compare each decoded picture with it, on one
+thread and on several. Pictures of 128x96 and 96x64 have no cropping, so the
+checksum is that of the whole output.
+
+| File | Contents |
+|---|---|
+| `x265-hevc-main10-pb-hlg-128x96.hevc` | 9 pictures, I, P and B with B as references, two slices each, 32x32 CTBs, BT.2020 with HLG |
+| `x265-hevc-main10-weighted-128x96.hevc` | 8 pictures that fade in and out, weighted P and B prediction, 16x16 CTBs |
+| `x265-hevc-main10-fine-pq-96x64.hevc` | 3 pictures with quantization parameters below 0, which only more than 8 bits have, BT.2020 with PQ |
+
+`x265-hevc-main10-sar16x11.mkv` above is decoded too, in
+`tests/hevc_decode.rs`, against the CRC-32 of ffmpeg's samples.
+
+Not smaller than 96x64 on purpose: where a single 64x64 CTB is the whole
+picture, x265's checksums of P and B pictures are wrong, at 8 bits as well.
+
+Made with ffmpeg n8.1 and x265:
+
+```console
+S="testsrc2=s=130x98:r=25,scroll=h=0.02:v=0.013,format=yuv420p10le,scale=128:96:flags=bicubic"
+O="-pix_fmt yuv420p10le -bitexact -c:v libx265"
+ffmpeg -f lavfi -i "$S" -frames:v 9 $O -x265-params \
+  "hash=3:crf=24:ctu=32:bframes=4:b-adapt=0:slices=2:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc" \
+  x265-hevc-main10-pb-hlg-128x96.hevc
+ffmpeg -f lavfi -i "$S,fade=in:0:4,fade=out:4:4" -frames:v 8 $O -x265-params \
+  "hash=3:crf=26:ctu=16:weightp=1:weightb=1:bframes=2:b-adapt=0" \
+  x265-hevc-main10-weighted-128x96.hevc
+ffmpeg -f lavfi -i "$S,crop=96:64" -frames:v 3 $O -x265-params \
+  "hash=3:crf=-8:bframes=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc" \
+  x265-hevc-main10-fine-pq-96x64.hevc
+```

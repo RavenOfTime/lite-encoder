@@ -12,7 +12,9 @@ use super::filter_map::{CtbFilter, Sao, NEIGHBOURS};
 use super::inter::Scratch;
 use super::intra_mode::INTRA_DC;
 use super::motion::InterSlice;
-use super::picture::{Picture, BIT_DEPTH, NOT_DECODED};
+use super::reference::Format;
+use super::picture::{Picture, NOT_DECODED};
+use super::sample::{Sample, MAX_BIT_DEPTH};
 use super::scaling::ScalingFactors;
 use super::tiles::TileLayout;
 use crate::codec::h264::cabac::{ArithDecoder, Context};
@@ -20,16 +22,14 @@ use crate::codec::h265::params::{Pps, Sps};
 use crate::codec::h265::slice::SliceHeader;
 use crate::Error;
 
-/// `QpBdOffsetY`.
-const QP_BD_OFFSET_Y: i32 = 6 * (BIT_DEPTH as i32 - 8);
-
 /// What slice data decoding needs of the active parameter sets, with the
 /// derived variables of 7.4.3.2.1 and 7.4.3.3.1 worked out.
 pub struct Settings {
     pub tiles: TileLayout,
     pub scaling_factors: Option<ScalingFactors>,
-    pub width: usize,
-    pub height: usize,
+    pub format: Format,
+    /// `QpBdOffsetY` and `QpBdOffsetC`.
+    pub qp_bd_offset: [i32; 2],
     /// `CtbLog2SizeY`, `MinCbLog2SizeY`, `MinTbLog2SizeY`,
     /// `MaxTbLog2SizeY` and `Log2MinCuQpDeltaSize`.
     pub log2_ctb: u32,
@@ -73,8 +73,12 @@ impl Settings {
         Settings {
             tiles,
             scaling_factors: ScalingFactors::of_picture(sps, pps),
-            width: usize::from(sps.pic_width_in_luma_samples),
-            height: usize::from(sps.pic_height_in_luma_samples),
+            format: Format {
+                width: usize::from(sps.pic_width_in_luma_samples),
+                height: usize::from(sps.pic_height_in_luma_samples),
+                bit_depths: sps.bit_depths(),
+            },
+            qp_bd_offset: sps.bit_depths().map(|bits| 6 * (bits as i32 - 8)),
             log2_ctb,
             log2_min_cb: sps.min_cb_log2_size_y(),
             log2_min_tb,
@@ -175,35 +179,34 @@ impl Default for Workspace {
 impl Workspace {
     pub fn begin_picture(&mut self, settings: &Settings) {
         self.units_above.clear();
-        self.units_above.resize(settings.width.div_ceil(8), NearbyUnit::default());
+        self.units_above.resize(settings.format.width.div_ceil(8), NearbyUnit::default());
         self.reconstructed.begin_picture(settings.tiles.width);
-        self.edges.begin_picture(settings.width, settings.height);
+        self.edges.begin_picture(settings.format.width, settings.format.height);
         self.after_second_ctb = None;
         self.after_segment = None;
     }
 }
 
 /// A slice segment to decode.
-#[derive(Clone, Copy)]
-pub struct Segment<'a> {
+pub struct Segment<'a, S> {
     pub header: &'a SliceHeader,
     /// `slice_segment_data()` and what follows it, without emulation
     /// prevention bytes.
     pub data: &'a [u8],
     /// `CtbAddrInTs` of its first coding tree block.
     pub start: usize,
-    pub inter: &'a InterSlice,
+    pub inter: &'a InterSlice<S>,
 }
 
 /// Decodes the coding units of one slice segment.
-pub struct SliceDecoder<'a> {
+pub struct SliceDecoder<'a, S> {
     pub(super) cabac: ArithDecoder<'a>,
     pub(super) contexts: Contexts,
     pub(super) data: &'a [u8],
     pub(super) set: &'a Settings,
     pub(super) header: &'a SliceHeader,
-    pub(super) inter: &'a InterSlice,
-    pub(super) pic: &'a mut Picture,
+    pub(super) inter: &'a InterSlice<S>,
+    pub(super) pic: &'a mut Picture<S>,
     pub(super) work: &'a mut Workspace,
     /// Whether samples are wanted, and not only the syntax parsed.
     pub(super) reconstruct: bool,
@@ -227,11 +230,11 @@ fn damaged(what: &str) -> Error {
 ///
 /// With `reconstruct` off only the syntax is parsed, and the data has to
 /// end at its trailing bits to the bit.
-pub fn decode_slice_segment(
-    pic: &mut Picture,
+pub fn decode_slice_segment<S: Sample>(
+    pic: &mut Picture<S>,
     work: &mut Workspace,
     set: &Settings,
-    segment: &Segment,
+    segment: &Segment<S>,
     reconstruct: bool,
 ) -> Result<usize, Error> {
     let header = segment.header;
@@ -256,7 +259,7 @@ pub fn decode_slice_segment(
     decoder.slice_segment_data(segment.start)
 }
 
-impl SliceDecoder<'_> {
+impl<S: Sample> SliceDecoder<'_, S> {
     #[inline]
     pub(super) fn bypass(&mut self) -> bool {
         self.cabac.decode_bypass() != 0
@@ -329,6 +332,7 @@ impl SliceDecoder<'_> {
         let set = self.set;
         let tiles = &set.tiles;
         let rs = tiles.ts_to_rs[ts] as usize;
+        self.pic.enter_row(rs / tiles.width)?;
         let slice_addr = self.header.slice_addr;
         let first_in_tile =
             ts == 0 || tiles.tile_id[tiles.ts_to_rs[ts - 1] as usize] != tiles.tile_id[rs];
@@ -360,7 +364,7 @@ impl SliceDecoder<'_> {
             self.last_qp_y = last_qp_y;
         }
 
-        let columns = ctb.x / 8..((ctb.x + ctb.size).min(set.width)).div_ceil(8);
+        let columns = ctb.x / 8..((ctb.x + ctb.size).min(set.format.width)).div_ceil(8);
         if !ctb.above {
             self.work.units_above[columns].fill(NearbyUnit::default());
         }
@@ -459,18 +463,18 @@ impl SliceDecoder<'_> {
         }
         let mut sao = [Sao::Off; 3];
         if self.header.slice_sao_luma_flag != 0 {
-            sao[0] = self.sao_component(None);
+            sao[0] = self.sao_component(0, None);
         }
         if self.header.slice_sao_chroma_flag != 0 {
-            sao[1] = self.sao_component(None);
-            sao[2] = self.sao_component(Some(sao[1]));
+            sao[1] = self.sao_component(1, None);
+            sao[2] = self.sao_component(2, Some(sao[1]));
         }
         self.pic.filter.ctbs[rs].sao = sao;
     }
 
     /// The offsets of one colour component. Cr takes its type and edge
     /// class from Cb.
-    fn sao_component(&mut self, cb: Option<Sao>) -> Sao {
+    fn sao_component(&mut self, component: usize, cb: Option<Sao>) -> Sao {
         // SaoTypeIdx 1 is a band offset and 2 an edge offset.
         let edge = match cb {
             Some(Sao::Off) => return Sao::Off,
@@ -484,10 +488,11 @@ impl SliceDecoder<'_> {
             }
         };
         // log2OffsetScale is 0 without the range extension.
-        const C_MAX: i8 = (1 << (if BIT_DEPTH < 10 { BIT_DEPTH } else { 10 } - 5)) - 1;
+        const { assert!(MAX_BIT_DEPTH <= 10, "the offsets would need scaling") };
+        let c_max = (1i8 << (self.pic.window.depths[component].bits() - 5)) - 1;
         let mut offsets = [0i8; 4];
         for offset in &mut offsets {
-            while *offset < C_MAX && self.bypass() {
+            while *offset < c_max && self.bypass() {
                 *offset += 1;
             }
         }
@@ -519,7 +524,7 @@ impl SliceDecoder<'_> {
         let set = self.set;
         let size = 1usize << log2_cb_size;
         let split = if log2_cb_size > set.log2_min_cb {
-            if x0 + size <= set.width && y0 + size <= set.height {
+            if x0 + size <= set.format.width && y0 + size <= set.format.height {
                 let above = self.work.units_above[x0 / 8];
                 let left = self.work.units_left[(y0 - self.ctb.y) / 8];
                 let ctx_inc = usize::from(left.ct_depth > cqt_depth)
@@ -541,7 +546,7 @@ impl SliceDecoder<'_> {
         }
         let half = size / 2;
         for (x, y) in [(x0, y0), (x0 + half, y0), (x0, y0 + half), (x0 + half, y0 + half)] {
-            if x < set.width && y < set.height {
+            if x < set.format.width && y < set.format.height {
                 self.coding_quadtree(x, y, log2_cb_size - 1, cqt_depth + 1)?;
             }
         }
@@ -583,15 +588,13 @@ impl SliceDecoder<'_> {
         }
         let cu_qp_delta_val = if abs != 0 && self.bypass() { -abs } else { abs };
         // Its range is given in 7.4.9.14.
-        const HALF_OFFSET: i32 = QP_BD_OFFSET_Y / 2;
-        if !(-(26 + HALF_OFFSET)..=25 + HALF_OFFSET).contains(&cu_qp_delta_val) {
+        let qp_bd_offset = self.set.qp_bd_offset[0];
+        if !(-(26 + qp_bd_offset / 2)..=25 + qp_bd_offset / 2).contains(&cu_qp_delta_val) {
             return Err(Error::Decode(format!(
                 "H.265 CuQpDeltaVal {cu_qp_delta_val} is out of range"
             )));
         }
-        self.qp_y = (self.qp_y_pred + cu_qp_delta_val + 52 + 2 * QP_BD_OFFSET_Y)
-            % (52 + QP_BD_OFFSET_Y)
-            - QP_BD_OFFSET_Y;
+        self.qp_y = (self.qp_y_pred + cu_qp_delta_val + 52 + 2 * qp_bd_offset) % (52 + qp_bd_offset) - qp_bd_offset;
         Ok(())
     }
 }
@@ -609,7 +612,7 @@ mod tests {
     use crate::codec::h265::slice::SLICE_I;
 
     /// Parameter sets with any mix of the tools of intra pictures.
-    fn parameter_sets(noise: &mut Noise) -> (Sps, Pps) {
+    fn parameter_sets(noise: &mut Noise, bit_depths: [u32; 2]) -> (Sps, Pps) {
         let mut flag = || noise.between(0, 1) as u8;
         let mut pps = Pps {
             sign_data_hiding_enabled_flag: flag(),
@@ -625,6 +628,8 @@ mod tests {
         };
         let mut sps = Sps {
             chroma_format_idc: 1,
+            bit_depth_luma_minus8: bit_depths[0] as u8 - 8,
+            bit_depth_chroma_minus8: bit_depths[1] as u8 - 8,
             pcm_enabled_flag: flag(),
             pcm_loop_filter_disabled_flag: flag(),
             strong_intra_smoothing_enabled_flag: flag(),
@@ -647,8 +652,8 @@ mod tests {
         sps.log2_min_pcm_luma_coding_block_size_minus3 = log2_min_pcm - 3;
         sps.log2_diff_max_min_pcm_luma_coding_block_size =
             noise.between(0, i32::from(log2_ctb.min(5) - log2_min_pcm)) as u8;
-        sps.pcm_sample_bit_depth_luma_minus1 = noise.between(0, 7) as u8;
-        sps.pcm_sample_bit_depth_chroma_minus1 = noise.between(0, 7) as u8;
+        sps.pcm_sample_bit_depth_luma_minus1 = noise.between(0, bit_depths[0] as i32 - 1) as u8;
+        sps.pcm_sample_bit_depth_chroma_minus1 = noise.between(0, bit_depths[1] as i32 - 1) as u8;
         let mut side = || noise.between(1, 160 >> log2_min_cb) as u16 * (1 << log2_min_cb);
         sps.pic_width_in_luma_samples = side();
         sps.pic_height_in_luma_samples = side();
@@ -660,7 +665,8 @@ mod tests {
             pps.num_tile_columns_minus1 = noise.between(0, most(sps.pic_width_in_ctbs_y())) as u8;
             pps.num_tile_rows_minus1 = noise.between(0, most(sps.pic_height_in_ctbs_y())) as u8;
         }
-        pps.init_qp_minus26 = noise.between(-26, 25) as i8;
+        // From `-QpBdOffsetY` on (7.4.3.3.1).
+        pps.init_qp_minus26 = noise.between(-26 - 6 * (bit_depths[0] as i32 - 8), 25) as i8;
         (sps, pps)
     }
 
@@ -713,7 +719,7 @@ mod tests {
                     slice_loop_filter_across_slices_enabled_flag: flag(),
                     slice_beta_offset_div2: noise.between(-6, 6) as i8,
                     slice_tc_offset_div2: noise.between(-6, 6) as i8,
-                    slice_qp_delta: (noise.between(0, 51) - set.init_qp) as _,
+                    slice_qp_delta: (noise.between(-6 * (set.format.bit_depths[0] as i32 - 8), 51) - set.init_qp) as _,
                     ..SliceHeader::default()
                 };
                 slice_starts_inside = !new_row(start);
@@ -749,7 +755,7 @@ mod tests {
             (expected.slice_addr[from] == expected.slice_addr[to] || across[later])
                 && (tiles.tile_id[from] == tiles.tile_id[to] || set.loop_filter_across_tiles)
         };
-        let (width, height) = (set.width, set.height);
+        let (width, height) = (set.format.width, set.format.height);
         let mut vertical = vec![0; width / 8 * (height / 4)];
         let mut horizontal = vec![0; width / 4 * (height / 8)];
         for &(x, y, size, segment) in &expected.blocks {
@@ -783,16 +789,23 @@ mod tests {
     /// segment has to end where it was written to end.
     #[test]
     fn written_pictures_are_understood() {
+        written_pictures::<u8>([8, 8], 300);
+        for bit_depths in [[10, 10], [9, 10], [10, 8]] {
+            written_pictures::<u16>(bit_depths, 100);
+        }
+    }
+
+    fn written_pictures<S: Sample>(bit_depths: [u32; 2], rounds: usize) {
         let mut noise = Noise::new(21);
         let mut work = Workspace::default();
-        let mut pic = Picture::default();
+        let mut pic = Picture::<S>::default();
         let inter = InterSlice::default();
-        for round in 0..300 {
-            let (sps, pps) = parameter_sets(&mut noise);
+        for round in 0..rounds {
+            let (sps, pps) = parameter_sets(&mut noise, bit_depths);
             let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
             let (segments, expected) = write_picture(&mut noise, &set);
             for reconstruct in [true, false] {
-                pic.begin(&sps, &pps, 0, None);
+                pic.begin_whole(&sps, &pps, 0);
                 work.begin_picture(&set);
                 for (i, written) in segments.iter().enumerate() {
                     let segment = Segment {
@@ -827,8 +840,9 @@ mod tests {
                 let found: Vec<_> = filter.ctbs.iter().map(|ctb| ctb.readable).collect();
                 assert_eq!(found, readable, "round {round}");
                 for &(component, x, y, value) in &expected.pcm {
-                    let found = pic.planes[component][y * pic.strides[component] + x];
-                    assert_eq!(found, value, "round {round}, {component}: {x}, {y}");
+                    let at = pic.window.at(component, x, y);
+                    let found = pic.window.plane(component)[at];
+                    assert_eq!(found.to_u16(), value, "round {round}, {component}: {x}, {y}");
                 }
             }
         }
@@ -844,14 +858,14 @@ mod tests {
         let inter = InterSlice::default();
         let mut changed = [false; 2];
         for round in 0..30 {
-            let (sps, mut pps) = parameter_sets(&mut noise);
+            let (sps, mut pps) = parameter_sets(&mut noise, [8, 8]);
             let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
             let (segments, _) = write_picture(&mut noise, &set);
             let mut decode = |of_picture: [i8; 2], of_slice: [i8; 2]| {
                 [pps.pps_cb_qp_offset, pps.pps_cr_qp_offset] = of_picture;
                 let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
-                let mut pic = Picture::default();
-                pic.begin(&sps, &pps, 0, None);
+                let mut pic = Picture::<u8>::default();
+                pic.begin_whole(&sps, &pps, 0);
                 work.begin_picture(&set);
                 for written in &segments {
                     let mut header = written.header.clone();
@@ -860,7 +874,7 @@ mod tests {
                     let segment = Segment { header: &header, data, start, inter: &inter };
                     decode_slice_segment(&mut pic, &mut work, &set, &segment, true).unwrap();
                 }
-                pic.planes
+                [0, 1, 2].map(|i| pic.window.plane(i).to_vec())
             };
             let whole = decode([5, -7], [0, 0]);
             assert!(whole == decode([2, 1], [3, -8]), "round {round}");
@@ -879,15 +893,15 @@ mod tests {
     fn data_that_ends_early_is_an_error() {
         let mut noise = Noise::new(22);
         let mut work = Workspace::default();
-        let mut pic = Picture::default();
+        let mut pic = Picture::<u8>::default();
         let inter = InterSlice::default();
         for _ in 0..60 {
-            let (sps, pps) = parameter_sets(&mut noise);
+            let (sps, pps) = parameter_sets(&mut noise, [8, 8]);
             let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
             let (segments, _) = write_picture(&mut noise, &set);
             let written = &segments[0];
             for cut in [1, 2, written.data.len() / 2] {
-                pic.begin(&sps, &pps, 0, None);
+                pic.begin_whole(&sps, &pps, 0);
                 work.begin_picture(&set);
                 let data = &written.data[..written.data.len().saturating_sub(cut)];
                 let segment = Segment { header: &written.header, data, start: 0, inter: &inter };
@@ -903,11 +917,11 @@ mod tests {
     fn a_dependent_segment_needs_the_one_before() {
         let mut noise = Noise::new(23);
         let mut work = Workspace::default();
-        let mut pic = Picture::default();
+        let mut pic = Picture::<u8>::default();
         let inter = InterSlice::default();
         let mut tried = 0;
         while tried < 10 {
-            let (sps, pps) = parameter_sets(&mut noise);
+            let (sps, pps) = parameter_sets(&mut noise, [8, 8]);
             let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
             let (segments, _) = write_picture(&mut noise, &set);
             let inside_row = |written: &&Written| {
@@ -916,7 +930,7 @@ mod tests {
             };
             let Some(written) = segments.iter().find(inside_row) else { continue };
             tried += 1;
-            pic.begin(&sps, &pps, 0, None);
+            pic.begin_whole(&sps, &pps, 0);
             work.begin_picture(&set);
             let segment = Segment {
                 header: &written.header,

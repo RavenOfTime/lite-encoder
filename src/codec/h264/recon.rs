@@ -11,9 +11,8 @@
 //! block's residual has to be added before the next block predicts from it.
 //! That is why reconstruction walks blocks in decoding order and writes
 //! straight into the picture rather than assembling a macroblock off to one
-//! side. The deblocking filter, by contrast, must *not* run until the whole
-//! picture is reconstructed, since it reads across macroblock edges in both
-//! directions.
+//! side. "The picture" is a [`Window`] on the rows being decoded, which also
+//! says when the deblocking filter may run.
 //!
 //! # Speed
 //!
@@ -28,10 +27,11 @@ use super::inter::{Weight, WeightTable};
 use super::intra::{self, Intra16x16Mode, IntraChromaMode, IntraNxNMode, Neighbours};
 use super::mb::{self, MbType};
 use super::neighbour::{luma_4x4_index, luma_4x4_origin, luma_8x8_origin, MbAddr};
-use super::picture::Picture;
-use super::residual::{ZIGZAG_4X4, ZIGZAG_8X8};
-use super::state::{MbInfo, PictureState, NO_REF};
+use super::picture::{BandedPlane, PartPlane, RefPicture, Structure};
+use super::residual::{FIELD_SCAN_4X4, FIELD_SCAN_8X8, ZIGZAG_4X4, ZIGZAG_8X8};
+use super::state::{MbInfo, MotionPieces, PictureState, NO_REF};
 use super::transform;
+use super::window::Window;
 use crate::Error;
 
 /// One scaling list as the SPS/PPS syntax delivers it, before fallback rules
@@ -214,8 +214,8 @@ fn scan_to_raster_8x8(scan: &[u8; 64]) -> [u8; 64] {
 pub enum PredictionWeights {
     /// No weights: bi-predicted blocks average their two predictions.
     None,
-    /// Explicit weights from a P slice's weight table, by `ref_idx_l0`.
-    Explicit(WeightTable),
+    /// The slice's own weight tables, for lists 0 and 1.
+    Explicit([WeightTable; 2]),
     /// Implicit B-slice weights, for every pair of reference indices.
     Implicit(ImplicitWeights),
 }
@@ -229,18 +229,19 @@ pub struct ImplicitWeights {
 }
 
 impl ImplicitWeights {
-    pub fn new(curr_poc: i64, list0: &[&Picture], list1: &[&Picture]) -> Self {
-        let pairs = list0
+    /// `lists` are the order counts of the pictures in lists 0 and 1, `None`
+    /// for a long-term reference: those are plainly averaged.
+    pub fn new(curr_poc: i64, lists: [&[Option<i64>]; 2]) -> Self {
+        let scale = |first: Option<i64>, second: Option<i64>| {
+            super::direct::temporal_scale(curr_poc, first?, second?)
+        };
+        let pairs = lists[0]
             .iter()
-            .map(|first| {
-                list1
+            .map(|&first| {
+                lists[1]
                     .iter()
-                    .map(|second| {
-                        let Some(scale) = super::direct::temporal_scale(
-                            curr_poc,
-                            first.poc,
-                            second.poc,
-                        ) else {
+                    .map(|&second| {
+                        let Some(scale) = scale(first, second) else {
                             return (32, 32);
                         };
                         let w1 = scale >> 2;
@@ -273,6 +274,8 @@ pub struct ReconParams {
     /// differently, which is why this is a pair and not one value.
     pub chroma_qp_offset: [i32; 2],
     pub constrained_intra: bool,
+    /// Whether the picture is a frame or a field.
+    pub structure: Structure,
     /// Weighting for the current slice.
     pub weights: PredictionWeights,
 }
@@ -310,14 +313,46 @@ impl Default for Residual {
     }
 }
 
+/// Where a macroblock's samples are in one plane of the picture.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// The index of the top left sample.
+    first: usize,
+    /// How far apart two lines of the macroblock are.
+    stride: usize,
+}
+
+impl Place {
+    #[inline(always)]
+    fn of<const INTERLACED: bool>(
+        picture: &Window<INTERLACED>,
+        state: &PictureState<INTERLACED>,
+        addr: MbAddr,
+        plane: usize,
+    ) -> Self {
+        let (x, y) = state.neighbours.origin(addr);
+        let (x, y) = if plane == 0 { (x, y) } else { (x / 2, y / 2) };
+        Self {
+            first: picture.at(plane, x, y),
+            stride: picture.strides[plane],
+        }
+    }
+
+    /// The index of the sample in column `x` of line `y` of the macroblock.
+    #[inline(always)]
+    fn at(self, x: usize, y: usize) -> usize {
+        self.first + y * self.stride + x
+    }
+}
+
 /// Reconstructs one macroblock into `picture`.
 ///
 /// `info` must already hold the macroblock's decoded prediction data: type,
 /// intra modes, motion vectors and reference indices.
-pub fn reconstruct(
-    picture: &mut Picture,
-    state: &PictureState,
-    refs: [&[&Picture]; 2],
+pub fn reconstruct<const INTERLACED: bool>(
+    picture: &mut Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
+    refs: [&[RefPicture<'_>]; 2],
     addr: MbAddr,
     info: &MbInfo,
     residual: &Residual,
@@ -326,7 +361,7 @@ pub fn reconstruct(
     if info.is_intra() {
         predict_intra_luma(picture, state, addr, info, residual, params)?;
     } else {
-        predict_inter(picture, refs, state, addr, info, &params.weights)?;
+        predict_inter(picture, refs, state, addr, info, params)?;
         add_luma_residual(picture, state, addr, info, residual, params);
     }
     reconstruct_chroma(picture, state, addr, info, residual, params)
@@ -336,37 +371,29 @@ pub fn reconstruct(
 ///
 /// The 384 bytes are 16 rows of 16 luma samples, then eight rows of eight
 /// Cb samples, then eight rows of eight Cr samples.
-pub fn write_pcm(picture: &mut Picture, state: &PictureState, addr: MbAddr, raw: &[u8; 384]) {
-    let (mb_x, mb_y) = state.neighbours.origin(addr);
-    let stride = picture.strides[0];
-    for row in 0..16 {
-        let dst = (mb_y + row) * stride + mb_x;
-        let src = row * 16;
-        picture.planes[0][dst..dst + 16].copy_from_slice(&raw[src..src + 16]);
-    }
-    let (cx, cy) = (mb_x / 2, mb_y / 2);
-    for comp in 0..2 {
-        let plane = comp + 1;
-        let stride = picture.strides[plane];
-        for row in 0..8 {
-            let dst = (cy + row) * stride + cx;
-            let src = 256 + comp * 64 + row * 8;
-            picture.planes[plane][dst..dst + 8].copy_from_slice(&raw[src..src + 8]);
-        }
+pub fn write_pcm<const INTERLACED: bool>(
+    picture: &mut Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
+    addr: MbAddr,
+    raw: &[u8; 384],
+) {
+    for (plane, size, from) in [(0, 16, 0), (1, 8, 256), (2, 8, 320)] {
+        let place = Place::of(picture, state, addr, plane);
+        blit(picture, plane, place, (0, 0), size, &raw[from..from + size * size]);
     }
 }
 
 // -- Intra luma -----------------------------------------------------------
 
-fn predict_intra_luma(
-    picture: &mut Picture,
-    state: &PictureState,
+fn predict_intra_luma<const INTERLACED: bool>(
+    picture: &mut Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &MbInfo,
     residual: &Residual,
     params: &ReconParams,
 ) -> Result<(), Error> {
-    let (mb_x, mb_y) = state.neighbours.origin(addr);
+    let place = Place::of(picture, state, addr, 0);
 
     match info.mb_type {
         MbType::Intra16x16 { mode, .. } => {
@@ -379,7 +406,7 @@ fn predict_intra_luma(
             if !intra::predict_16x16(mode, &n, &mut pred) {
                 return Err(unavailable(mode));
             }
-            blit(picture, 0, mb_x, mb_y, 16, 16, &pred);
+            blit(picture, 0, place, (0, 0), 16, &pred);
             add_intra_16x16_residual(picture, addr, state, info, residual, params);
         }
         MbType::IntraNxN if info.transform_8x8 => {
@@ -404,17 +431,16 @@ fn predict_intra_luma(
                 if !intra::predict_8x8(mode, &n, &mut pred) {
                     return Err(unavailable(mode));
                 }
-                blit(picture, 0, mb_x + bx, mb_y + by, 8, 8, &pred);
+                blit(picture, 0, place, (bx, by), 8, &pred);
 
                 if info.luma_cbf(blk * 4) {
-                    let mut block = dezigzag_8x8(&residual.luma_8x8[blk as usize]);
+                    let mut block = unscan_8x8::<INTERLACED>(&residual.luma_8x8[blk as usize], info.field);
                     transform::dequant_8x8(&mut block, info.qp, params.scaling.list_8x8(true));
                     transform::inverse_8x8(&mut block);
-                    let offset = (mb_y + by) * picture.strides[0] + mb_x + bx;
                     transform::add_residual_8x8(
                         &mut picture.planes[0],
-                        offset,
-                        picture.strides[0],
+                        place.at(bx, by),
+                        place.stride,
                         &block,
                     );
                 }
@@ -433,10 +459,10 @@ fn predict_intra_luma(
                 if !intra::predict_4x4(mode, &n, &mut pred) {
                     return Err(unavailable(mode));
                 }
-                blit(picture, 0, mb_x + bx, mb_y + by, 4, 4, &pred);
+                blit(picture, 0, place, (bx, by), 4, &pred);
 
                 if info.luma_cbf(blk) {
-                    let mut block = dezigzag_4x4(&residual.luma[blk as usize]);
+                    let mut block = unscan_4x4::<INTERLACED>(&residual.luma[blk as usize], info.field);
                     transform::dequant_4x4(
                         &mut block,
                         info.qp,
@@ -444,11 +470,10 @@ fn predict_intra_luma(
                         false,
                     );
                     transform::inverse_4x4(&mut block);
-                    let offset = (mb_y + by) * picture.strides[0] + mb_x + bx;
                     transform::add_residual_4x4(
                         &mut picture.planes[0],
-                        offset,
-                        picture.strides[0],
+                        place.at(bx, by),
+                        place.stride,
                         &block,
                     );
                 }
@@ -463,24 +488,22 @@ fn predict_intra_luma(
 
 /// Adds the residual of an `I_16x16` macroblock, whose DC coefficients went
 /// through a second transform of their own.
-fn add_intra_16x16_residual(
-    picture: &mut Picture,
+fn add_intra_16x16_residual<const INTERLACED: bool>(
+    picture: &mut Window<INTERLACED>,
     addr: MbAddr,
-    state: &PictureState,
+    state: &PictureState<INTERLACED>,
     info: &MbInfo,
     residual: &Residual,
     params: &ReconParams,
 ) {
-    let (mb_x, mb_y) = state.neighbours.origin(addr);
+    let place = Place::of(picture, state, addr, 0);
     let weights = params.scaling.list_4x4(true, 0);
 
     // The DC stage runs once for the whole macroblock; its outputs become
     // position 0 of each 4x4 block.
     let mut dc = [0i16; 16];
     if info.cbf_luma_dc {
-        for (scan, &level) in residual.luma_dc.iter().enumerate() {
-            dc[ZIGZAG_4X4[scan]] = level;
-        }
+        dc = unscan_4x4::<INTERLACED>(&residual.luma_dc, info.field);
     }
     transform::dequant_luma_dc(&mut dc, info.qp, weights);
 
@@ -491,7 +514,7 @@ fn add_intra_16x16_residual(
         // macroblock left there.
         let coded = info.luma_cbf(blk);
         let mut block = if coded {
-            dezigzag_4x4(&residual.luma[blk as usize])
+            unscan_4x4::<INTERLACED>(&residual.luma[blk as usize], info.field)
         } else {
             [0i16; 16]
         };
@@ -502,8 +525,7 @@ fn add_intra_16x16_residual(
         // laid out as a 4x4 grid of blocks.
         block[0] = dc[dc_index(blk)];
         transform::inverse_4x4(&mut block);
-        let offset = (mb_y + by) * picture.strides[0] + mb_x + bx;
-        transform::add_residual_4x4(&mut picture.planes[0], offset, picture.strides[0], &block);
+        transform::add_residual_4x4(&mut picture.planes[0], place.at(bx, by), place.stride, &block);
     }
 }
 
@@ -554,22 +576,43 @@ struct MotionRect {
     motion: BlockMotion,
 }
 
-/// The rectangles of equal motion that make up an inter macroblock, and how
-/// many there are.
-fn motion_rects(info: &MbInfo) -> ([MotionRect; 16], usize) {
-    // Most macroblocks move as one piece, which is quicker to see than to
-    // find by merging blocks.
-    if info.moves_as_one() {
-        let whole = MotionRect {
-            x: 0,
-            y: 0,
-            width: 16,
-            height: 16,
-            motion: block_motion(info, 0),
-        };
-        return ([whole; 16], 1);
+/// Calls `each` with the rectangles of equal motion that make up an inter
+/// macroblock.
+///
+/// Most macroblocks move as one piece and most others as two or four, which is
+/// quicker to see than to find by merging blocks.
+fn for_each_motion_rect(
+    info: &MbInfo,
+    mut each: impl FnMut(&MotionRect) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut rect = |x: usize, y: usize, width: usize, height: usize| {
+        let motion = block_motion(info, luma_4x4_index(x, y));
+        each(&MotionRect { x, y, width, height, motion })
+    };
+    match info.pieces {
+        MotionPieces::Whole => rect(0, 0, 16, 16),
+        MotionPieces::Quarters => {
+            let quarter = |q: u8| block_motion(info, q * 4);
+            let [a, b, c, d] = [quarter(0), quarter(1), quarter(2), quarter(3)];
+            if a == c && b == d {
+                rect(0, 0, 8, 16)?;
+                return rect(8, 0, 8, 16);
+            }
+            for (y, wide) in [(0, a == b), (8, c == d)] {
+                if wide {
+                    rect(0, y, 16, 8)?;
+                } else {
+                    rect(0, y, 8, 8)?;
+                    rect(8, y, 8, 8)?;
+                }
+            }
+            Ok(())
+        }
+        MotionPieces::Blocks => {
+            let (rects, count) = merge_motion(&motion_grid(info));
+            rects[..count].iter().try_for_each(each)
+        }
     }
-    merge_motion(&motion_grid(info))
 }
 
 /// The motion of one 4x4 block.
@@ -664,48 +707,55 @@ fn merge_motion(grid: &[BlockMotion; 16]) -> ([MotionRect; 16], usize) {
 }
 
 /// Predicts an inter macroblock in all three planes.
-fn predict_inter(
-    picture: &mut Picture,
-    refs: [&[&Picture]; 2],
-    state: &PictureState,
+fn predict_inter<const INTERLACED: bool>(
+    picture: &mut Window<INTERLACED>,
+    refs: [&[RefPicture<'_>]; 2],
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &MbInfo,
-    weights: &PredictionWeights,
+    params: &ReconParams,
 ) -> Result<(), Error> {
     let origin = state.neighbours.origin(addr);
-    let (rects, count) = motion_rects(info);
-    for rect in &rects[..count] {
-        let inputs = PredictionInputs::new(refs, addr, &rect.motion, weights)?;
+    let part = params.structure;
+    for_each_motion_rect(info, |rect| {
+        let inputs = PredictionInputs::new(refs, addr, &rect.motion, &params.weights)?;
         // The width picks the code, so that every loop over a row knows its
         // length. Chroma uses the same rectangles at half position and size:
         // each 4x4 luma block's vector moves its own 2x2 chroma block, spec
         // 8.4.1.4.
         match rect.width {
-            16 => predict_rect::<16, 8>(picture, origin, rect, &inputs),
-            12 => predict_rect::<12, 6>(picture, origin, rect, &inputs),
-            8 => predict_rect::<8, 4>(picture, origin, rect, &inputs),
-            _ => predict_rect::<4, 2>(picture, origin, rect, &inputs),
+            16 => predict_rect::<INTERLACED, 16, 8>(picture, origin, part, rect, &inputs),
+            12 => predict_rect::<INTERLACED, 12, 6>(picture, origin, part, rect, &inputs),
+            8 => predict_rect::<INTERLACED, 8, 4>(picture, origin, part, rect, &inputs),
+            _ => predict_rect::<INTERLACED, 4, 2>(picture, origin, part, rect, &inputs),
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A picture to predict from, and the vector into it.
-type Source<'a> = (&'a Picture, (i32, i32));
+type Source<'a> = (RefPicture<'a>, (i32, i32));
 
 /// What a rectangle is predicted from, looked up once for all three planes.
 struct PredictionInputs<'a> {
     first: Source<'a>,
-    /// The second prediction, and the weights of both unless they are plainly
-    /// averaged.
-    second: Option<(Source<'a>, Option<(i32, i32)>)>,
-    /// Explicit weights per plane, for a single prediction.
-    explicit: [Option<Weight>; 3],
+    second: Option<Source<'a>>,
+    weights: BlockWeights,
+}
+
+/// How the predictions of one rectangle become samples.
+enum BlockWeights {
+    /// As they are, or their average.
+    Plain,
+    Implicit(i32, i32),
+    /// Per plane, the weights of the first prediction and of the second if
+    /// there is one. A plane without has plain prediction.
+    Explicit([Option<[Weight; 2]>; 3]),
 }
 
 impl<'a> PredictionInputs<'a> {
     fn new(
-        refs: [&[&'a Picture]; 2],
+        refs: [&[RefPicture<'a>]; 2],
         addr: MbAddr,
         motion: &BlockMotion,
         weights: &PredictionWeights,
@@ -724,28 +774,37 @@ impl<'a> PredictionInputs<'a> {
         let mut inputs = Self {
             first: source(first)?,
             second: None,
-            explicit: [None; 3],
+            weights: BlockWeights::Plain,
         };
         if motion.uses_both() {
-            let pair = match weights {
-                PredictionWeights::Implicit(table) => {
+            inputs.second = Some(source(1)?);
+        }
+        match weights {
+            PredictionWeights::None => {}
+            PredictionWeights::Implicit(table) => {
+                if motion.uses_both() {
                     let [l0, l1] = motion.ref_idx;
-                    let pair = table.pair(l0, l1).ok_or_else(|| {
+                    let (w0, w1) = table.pair(l0, l1).ok_or_else(|| {
                         Error::Decode(format!(
                             "macroblock {addr} has no implicit weights for references ({l0}, {l1})"
                         ))
                     })?;
-                    // Even weights are the plain average.
-                    (pair != (32, 32)).then_some(pair)
+                    if w0 != w1 {
+                        inputs.weights = BlockWeights::Implicit(w0, w1);
+                    }
                 }
-                _ => None,
-            };
-            inputs.second = Some((source(1)?, pair));
-        } else if let PredictionWeights::Explicit(table) = weights {
-            // Only P slices carry explicit weights, so this is list 0.
-            let ref_idx = motion.ref_idx[first];
-            inputs.explicit =
-                [table.luma(ref_idx), table.chroma(ref_idx, 0), table.chroma(ref_idx, 1)];
+            }
+            PredictionWeights::Explicit(tables) => {
+                let own = tables[first].planes(motion.ref_idx[first]);
+                let other = if motion.uses_both() {
+                    tables[1].planes(motion.ref_idx[1])
+                } else {
+                    [None; 3]
+                };
+                inputs.weights = BlockWeights::Explicit(std::array::from_fn(|plane| {
+                    explicit_pair(own[plane], other[plane])
+                }));
+            }
         }
         Ok(inputs)
     }
@@ -753,67 +812,135 @@ impl<'a> PredictionInputs<'a> {
     /// Predicts one block of plane `plane` into the picture. `predict` does
     /// one motion-compensated prediction.
     #[inline(always)]
-    fn block<const W: usize>(
+    fn block<const W: usize, const INTERLACED: bool>(
         &self,
-        picture: &mut Picture,
+        picture: &mut Window<INTERLACED>,
         plane: usize,
         (x, y): (usize, usize),
         height: usize,
-        predict: impl Fn(&Picture, (i32, i32), &mut [[u8; W]]),
+        predict: impl Fn(RefPicture<'_>, (i32, i32), &mut [[u8; W]]),
     ) {
         let mut block = [[0u8; W]; 16];
         let block = &mut block[..height];
         predict(self.first.0, self.first.1, block);
-        if let Some(((reference, mv), pair)) = self.second {
+        let explicit = match &self.weights {
+            BlockWeights::Explicit(planes) => planes[plane],
+            _ => None,
+        };
+        if let Some((reference, mv)) = self.second {
             let mut other = [[0u8; W]; 16];
             let other = &mut other[..height];
             predict(reference, mv, other);
             let (block, other) = (block.as_flattened_mut(), other.as_flattened());
-            match pair {
-                Some((w0, w1)) => super::inter::implicit_average(block, other, w0, w1),
-                None => super::inter::average(block, other),
+            match (&self.weights, explicit) {
+                (&BlockWeights::Implicit(w0, w1), _) => {
+                    super::inter::implicit_average(block, other, w0, w1);
+                }
+                (_, Some([own, second])) => {
+                    super::inter::explicit_average(block, other, own, second);
+                }
+                _ => super::inter::average(block, other),
             }
-        } else if let Some(weight) = self.explicit[plane] {
+        } else if let Some([weight, _]) = explicit {
             super::inter::apply_weight(block.as_flattened_mut(), weight);
         }
         let stride = picture.strides[plane];
-        let start = y * stride + x;
-        let lines = picture.planes[plane][start..].chunks_mut(stride);
-        for (line, row) in lines.zip(block.iter()) {
-            line[..W].copy_from_slice(row);
+        let mut at = picture.at(plane, x, y);
+        for row in block {
+            picture.planes[plane][at..at + W].copy_from_slice(row);
+            at += stride;
         }
     }
 }
 
-/// Predicts one rectangle, `L` luma and `C` chroma samples wide.
-fn predict_rect<const L: usize, const C: usize>(
-    picture: &mut Picture,
+/// The explicit weights of two predictions in one plane. One the slice sent no
+/// weight for counts once, and if that is so for both there is nothing to do.
+fn explicit_pair(first: Option<Weight>, second: Option<Weight>) -> Option<[Weight; 2]> {
+    let log2_denom = first.or(second)?.log2_denom;
+    let one = Weight {
+        log2_denom,
+        weight: 1 << log2_denom,
+        offset: 0,
+    };
+    Some([first.unwrap_or(one), second.unwrap_or(one)])
+}
+
+/// Predicts one rectangle, `L` luma and `C` chroma samples wide. `part` is what
+/// the macroblock is part of: the frame or a field.
+fn predict_rect<const INTERLACED: bool, const L: usize, const C: usize>(
+    picture: &mut Window<INTERLACED>,
     origin: (usize, usize),
+    part: Structure,
     rect: &MotionRect,
     inputs: &PredictionInputs<'_>,
 ) {
     let (x, y) = (origin.0 + rect.x, origin.1 + rect.y);
-    inputs.block::<L>(picture, 0, (x, y), rect.height, |reference, mv, out| {
-        super::inter::luma_block(&reference.luma(), x as i32, y as i32, mv, out);
+    inputs.block::<L, INTERLACED>(picture, 0, (x, y), rect.height, |reference, mv, out| {
+        match reference_plane::<INTERLACED>(reference, 0) {
+            ReferencePlane::Frame(plane) => super::inter::luma_block(&plane, x as i32, y as i32, mv, out),
+            ReferencePlane::Part(plane) => super::inter::luma_block(&plane, x as i32, y as i32, mv, out),
+        }
     });
     let (x, y) = (x / 2, y / 2);
-    for comp in 0..2 {
-        inputs.block::<C>(picture, 1 + comp, (x, y), rect.height / 2, |reference, mv, out| {
-            super::inter::chroma_block(&reference.chroma(comp), x as i32, y as i32, mv, out);
+    for plane in 1..3 {
+        inputs.block::<C, INTERLACED>(picture, plane, (x, y), rect.height / 2, |reference, mv, out| {
+            match reference_plane::<INTERLACED>(reference, plane) {
+                ReferencePlane::Frame(plane) => {
+                    super::inter::chroma_block(&plane, x as i32, y as i32, mv, out);
+                }
+                ReferencePlane::Part(plane) => {
+                    let mv = (mv.0, mv.1 + chroma_shift(part, reference.part));
+                    super::inter::chroma_block(&plane, x as i32, y as i32, mv, out);
+                }
+            }
         });
     }
 }
 
-fn add_luma_residual(
-    picture: &mut Picture,
-    state: &PictureState,
+/// A plane to predict from.
+enum ReferencePlane<'a> {
+    /// Of a frame of progressive video.
+    Frame(BandedPlane<'a>),
+    /// Of a frame of interlaced video, or of a field.
+    Part(PartPlane<'a>),
+}
+
+#[inline(always)]
+fn reference_plane<const INTERLACED: bool>(
+    reference: RefPicture<'_>,
+    plane: usize,
+) -> ReferencePlane<'_> {
+    if INTERLACED {
+        ReferencePlane::Part(reference.plane(plane))
+    } else if plane == 0 {
+        ReferencePlane::Frame(reference.picture.luma())
+    } else {
+        ReferencePlane::Frame(reference.picture.chroma(plane - 1))
+    }
+}
+
+/// What is added to the vertical part of a chroma vector, spec table 8-10.
+///
+/// A chroma line of a field does not lie in the middle of its two luma lines
+/// but a quarter of a chroma line off, up in one field and down in the other.
+/// That shows when one field is predicted from the other.
+fn chroma_shift(current: Structure, reference: Structure) -> i32 {
+    match (current, reference) {
+        (Structure::Top, Structure::Bottom) => -2,
+        (Structure::Bottom, Structure::Top) => 2,
+        _ => 0,
+    }
+}
+
+fn add_luma_residual<const INTERLACED: bool>(
+    picture: &mut Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &MbInfo,
     residual: &Residual,
     params: &ReconParams,
 ) {
-    let (mb_x, mb_y) = state.neighbours.origin(addr);
-    let stride = picture.strides[0];
+    let place = Place::of(picture, state, addr, 0);
 
     if info.transform_8x8 {
         for blk in 0..4u8 {
@@ -821,13 +948,13 @@ fn add_luma_residual(
                 continue;
             }
             let (bx, by) = luma_8x8_origin(blk);
-            let mut block = dezigzag_8x8(&residual.luma_8x8[blk as usize]);
+            let mut block = unscan_8x8::<INTERLACED>(&residual.luma_8x8[blk as usize], info.field);
             transform::dequant_8x8(&mut block, info.qp, params.scaling.list_8x8(false));
             transform::inverse_8x8(&mut block);
             transform::add_residual_8x8(
                 &mut picture.planes[0],
-                (mb_y + by) * stride + mb_x + bx,
-                stride,
+                place.at(bx, by),
+                place.stride,
                 &block,
             );
         }
@@ -839,7 +966,7 @@ fn add_luma_residual(
             continue;
         }
         let (bx, by) = luma_4x4_origin(blk);
-        let mut block = dezigzag_4x4(&residual.luma[blk as usize]);
+        let mut block = unscan_4x4::<INTERLACED>(&residual.luma[blk as usize], info.field);
         transform::dequant_4x4(
             &mut block,
             info.qp,
@@ -849,8 +976,8 @@ fn add_luma_residual(
         transform::inverse_4x4(&mut block);
         transform::add_residual_4x4(
             &mut picture.planes[0],
-            (mb_y + by) * stride + mb_x + bx,
-            stride,
+            place.at(bx, by),
+            place.stride,
             &block,
         );
     }
@@ -859,9 +986,9 @@ fn add_luma_residual(
 // -- Chroma ---------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn reconstruct_chroma(
-    picture: &mut Picture,
-    state: &PictureState,
+fn reconstruct_chroma<const INTERLACED: bool>(
+    picture: &mut Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     info: &MbInfo,
     residual: &Residual,
@@ -870,12 +997,9 @@ fn reconstruct_chroma(
     if info.mb_type == MbType::IPcm {
         return Ok(());
     }
-    let (mb_x, mb_y) = state.neighbours.origin(addr);
-    let (cx0, cy0) = (mb_x / 2, mb_y / 2);
-
     for comp in 0..2 {
         let plane = comp + 1;
-        let stride = picture.strides[plane];
+        let place = Place::of(picture, state, addr, plane);
 
         if info.is_intra() {
             let mode = IntraChromaMode::from_id(info.chroma_mode)
@@ -890,7 +1014,7 @@ fn reconstruct_chroma(
                     "chroma mode {mode:?} needs neighbours that macroblock {addr} does not have"
                 )));
             }
-            blit(picture, plane, cx0, cy0, 8, 8, &pred);
+            blit(picture, plane, place, (0, 0), 8, &pred);
         }
 
         if info.cbp_chroma == 0 {
@@ -915,8 +1039,11 @@ fn reconstruct_chroma(
             // and the coded-block flag says this block has coefficients.
             let coded_ac =
                 info.cbp_chroma == 2 && info.chroma_cbf(comp, blk as u8);
+            if !coded_ac && dc_level == 0 {
+                continue;
+            }
             let mut block = if coded_ac {
-                dezigzag_4x4(&residual.chroma[comp][blk])
+                unscan_4x4::<INTERLACED>(&residual.chroma[comp][blk], info.field)
             } else {
                 [0; 16]
             };
@@ -928,8 +1055,8 @@ fn reconstruct_chroma(
             let (bx, by) = ((blk % 2) * 4, (blk / 2) * 4);
             transform::add_residual_4x4(
                 &mut picture.planes[plane],
-                (cy0 + by) * stride + cx0 + bx,
-                stride,
+                place.at(bx, by),
+                place.stride,
                 &block,
             );
         }
@@ -946,9 +1073,9 @@ fn reconstruct_chroma(
 /// For a 16x16 prediction it is 0, which rejects the whole macroblock, as it
 /// should: an `I_16x16` prediction reads only outside itself.
 #[allow(clippy::too_many_arguments)]
-fn gather_luma_neighbours<'buf>(
-    picture: &Picture,
-    state: &PictureState,
+fn gather_luma_neighbours<'buf, const INTERLACED: bool>(
+    picture: &Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     bx: usize,
     by: usize,
@@ -971,7 +1098,7 @@ fn gather_luma_neighbours<'buf>(
     let mut top_len = 0;
     if by > 0 {
         let y = by - 1;
-        let row = (mb_y + y) * stride + mb_x;
+        let row = picture.at(0, mb_x, mb_y + y);
         if (0..size).all(|i| luma_4x4_index(bx + i, y) < blk) {
             top[..size].copy_from_slice(&plane[row + bx..row + bx + size]);
             top_len = size;
@@ -986,7 +1113,7 @@ fn gather_luma_neighbours<'buf>(
         let allowed = !constrained || state.at(at_ref(mb)).is_intra();
         if allowed {
             let (ox, oy) = n.origin(mb);
-            let row = (oy + 15) * stride + ox;
+            let row = picture.at(0, ox, oy + 15);
             top[..size].copy_from_slice(&plane[row + bx..row + bx + size]);
             top_len = size;
             let tr = bx + size;
@@ -999,7 +1126,7 @@ fn gather_luma_neighbours<'buf>(
                 let allowed = !constrained || state.at(at_ref(right)).is_intra();
                 if allowed {
                     let (rx, ry) = n.origin(right);
-                    let start = (ry + 15) * stride + rx + (tr - 16);
+                    let start = picture.at(0, rx + (tr - 16), ry + 15);
                     top[size..2 * size].copy_from_slice(&plane[start..start + size]);
                     top_len = 2 * size;
                 }
@@ -1009,11 +1136,11 @@ fn gather_luma_neighbours<'buf>(
 
     let has_left = if bx > 0 {
         let x = bx - 1;
-        let col = mb_x + x;
+        let first = picture.at(0, mb_x + x, mb_y + by);
         let available = (0..size).all(|i| luma_4x4_index(x, by + i) < blk);
         if available {
             for i in 0..size {
-                left[i] = plane[(mb_y + by + i) * stride + col];
+                left[i] = plane[first + i * stride];
             }
         }
         available
@@ -1023,9 +1150,9 @@ fn gather_luma_neighbours<'buf>(
             .filter(|&mb| !constrained || state.at(at_ref(mb)).is_intra());
         if let Some(mb) = allowed {
             let (ox, oy) = n.origin(mb);
-            let col = ox + 15;
+            let first = picture.at(0, ox + 15, oy + by);
             for i in 0..size {
-                left[i] = plane[(oy + by + i) * stride + col];
+                left[i] = plane[first + i * stride];
             }
             true
         } else {
@@ -1044,9 +1171,9 @@ fn gather_luma_neighbours<'buf>(
 /// The chroma counterpart. A chroma prediction covers the whole macroblock,
 /// so its neighbours are always in other macroblocks, and each edge is one
 /// contiguous row or column of the neighbouring chroma macroblock.
-fn gather_chroma_neighbours<'buf>(
-    picture: &Picture,
-    state: &PictureState,
+fn gather_chroma_neighbours<'buf, const INTERLACED: bool>(
+    picture: &Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     plane: usize,
     params: &ReconParams,
@@ -1061,7 +1188,7 @@ fn gather_chroma_neighbours<'buf>(
     let has_top = match n.mb_b(addr) {
         Some(mb) if !constrained || state.at(at_ref(mb)).is_intra() => {
             let (ox, oy) = n.origin(mb);
-            let row = (oy / 2 + 7) * stride + ox / 2;
+            let row = picture.at(plane, ox / 2, oy / 2 + 7);
             top[..8].copy_from_slice(&data[row..row + 8]);
             true
         }
@@ -1070,9 +1197,9 @@ fn gather_chroma_neighbours<'buf>(
     let has_left = match n.mb_a(addr) {
         Some(mb) if !constrained || state.at(at_ref(mb)).is_intra() => {
             let (ox, oy) = n.origin(mb);
-            let col = ox / 2 + 7;
+            let first = picture.at(plane, ox / 2 + 7, oy / 2);
             for i in 0..8 {
-                left[i] = data[(oy / 2 + i) * stride + col];
+                left[i] = data[first + i * stride];
             }
             true
         }
@@ -1094,9 +1221,9 @@ fn gather_chroma_neighbours<'buf>(
 /// of this macroblock that has not been reconstructed yet, or — under
 /// `constrained_intra_pred_flag` — in an inter-coded macroblock.
 #[inline]
-fn intra_sample(
-    picture: &Picture,
-    state: &PictureState,
+fn intra_sample<const INTERLACED: bool>(
+    picture: &Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     x: i32,
     y: i32,
@@ -1114,13 +1241,12 @@ fn intra_sample(
     }
 
     let (mb_x, mb_y) = state.neighbours.origin(at.mb);
-    let stride = picture.strides[0];
-    Some(picture.planes[0][(mb_y + at.y) * stride + mb_x + at.x])
+    Some(picture.planes[0][picture.at(0, mb_x + at.x, mb_y + at.y)])
 }
 
-fn chroma_sample(
-    picture: &Picture,
-    state: &PictureState,
+fn chroma_sample<const INTERLACED: bool>(
+    picture: &Window<INTERLACED>,
+    state: &PictureState<INTERLACED>,
     addr: MbAddr,
     x: i32,
     y: i32,
@@ -1135,8 +1261,7 @@ fn chroma_sample(
         return None;
     }
     let (mb_x, mb_y) = state.neighbours.origin(at.mb);
-    let stride = picture.strides[plane];
-    Some(picture.planes[plane][(mb_y / 2 + at.y) * stride + mb_x / 2 + at.x])
+    Some(picture.planes[plane][picture.at(plane, mb_x / 2 + at.x, mb_y / 2 + at.y)])
 }
 
 fn at_ref(mb: MbAddr) -> super::neighbour::BlockRef {
@@ -1145,12 +1270,18 @@ fn at_ref(mb: MbAddr) -> super::neighbour::BlockRef {
 
 // -- Helpers --------------------------------------------------------------
 
-/// Writes a predicted block into a picture plane.
-fn blit(picture: &mut Picture, plane: usize, x: usize, y: usize, w: usize, h: usize, src: &[u8]) {
-    let stride = picture.strides[plane];
-    for row in 0..h {
-        let dst = (y + row) * stride + x;
-        picture.planes[plane][dst..dst + w].copy_from_slice(&src[row * w..row * w + w]);
+/// Writes a predicted block, `size` samples wide and high, to `(x, y)` in a
+/// macroblock.
+fn blit<const INTERLACED: bool>(
+    picture: &mut Window<INTERLACED>,
+    plane: usize,
+    place: Place,
+    (x, y): (usize, usize),
+    size: usize,
+    src: &[u8],
+) {
+    for (row, src) in src.chunks_exact(size).enumerate() {
+        picture.planes[plane][place.at(x, y + row)..][..size].copy_from_slice(src);
     }
 }
 
@@ -1163,19 +1294,25 @@ fn blit(picture: &mut Picture, plane: usize, x: usize, y: usize, w: usize, h: us
 /// position further along the scan, which turns a horizontal frequency into a
 /// vertical one — invisible on symmetric content, and badly wrong on a
 /// vertical edge.
-fn dezigzag_4x4(levels: &[i16; 16]) -> [i16; 16] {
+///
+/// The scan is that of a field macroblock if `field` says so.
+#[inline(always)]
+fn unscan_4x4<const INTERLACED: bool>(levels: &[i16; 16], field: bool) -> [i16; 16] {
+    let scan = if INTERLACED && field { &FIELD_SCAN_4X4 } else { &ZIGZAG_4X4 };
     let mut block = [0i16; 16];
-    for (scan, &level) in levels.iter().enumerate() {
-        block[ZIGZAG_4X4[scan]] = level;
+    for (&position, &level) in scan.iter().zip(levels) {
+        block[position] = level;
     }
     block
 }
 
-fn dezigzag_8x8(levels: &[i16; 64]) -> [i16; 64] {
+#[inline(always)]
+fn unscan_8x8<const INTERLACED: bool>(levels: &[i16; 64], field: bool) -> [i16; 64] {
+    let scan = if INTERLACED && field { &FIELD_SCAN_8X8 } else { &ZIGZAG_8X8 };
     let mut block = [0i16; 64];
     // Most blocks have nothing but zeros in the later part of the scan, so
     // look at eight levels at a time first.
-    let positions = ZIGZAG_8X8.as_chunks::<8>().0;
+    let positions = scan.as_chunks::<8>().0;
     for (levels, positions) in levels.as_chunks::<8>().0.iter().zip(positions) {
         if levels.iter().fold(0, |any, &level| any | level) != 0 {
             for (&level, &position) in levels.iter().zip(positions) {
@@ -1203,7 +1340,7 @@ const _: fn(Intra16x16Mode) -> Error = unavailable;
 #[cfg(test)]
 mod tests {
     use super::super::mb::Partitioning;
-    use super::super::picture::Dpb;
+    use super::super::picture::Picture;
     use super::*;
 
     fn params() -> ReconParams {
@@ -1211,50 +1348,75 @@ mod tests {
             scaling: ScalingLists::default(),
             chroma_qp_offset: [0; 2],
             constrained_intra: false,
+            structure: Structure::Frame,
             weights: PredictionWeights::None,
         }
     }
 
-    fn picture_with_poc(poc: i64) -> Picture {
-        let mut picture = Picture::new(1, 1);
-        picture.poc = poc;
-        picture
-    }
-
     /// Implicit weights derive a pair for every list 0 and list 1 index,
-    /// defaulting to 32/32 when the pictures share a POC or the weight
-    /// falls outside the spec's range.
+    /// defaulting to 32/32 when the pictures share a POC, one of them is a
+    /// long-term reference, or the weight falls outside the spec's range.
     #[test]
     fn implicit_weights_are_a_table_for_every_pair_of_indices() {
-        let first = picture_with_poc(0);
-        let second = picture_with_poc(4);
-        let other = picture_with_poc(4);
-        let list0 = [&first, &second];
-        let list1 = [&other];
-        let weights = ImplicitWeights::new(4, &list0, &list1);
+        let weights =
+            ImplicitWeights::new(4, [&[Some(0), Some(4), None, Some(5)], &[Some(4), None]]);
         // cur 4, poc0 0, poc1 4 gives scale 256: w1 = 64, w0 = 0.
         assert_eq!(weights.pair(0, 0), Some((0, 64)));
         // cur 4, poc0 4, poc1 4 gives td 0: both 32.
         assert_eq!(weights.pair(1, 0), Some((32, 32)));
-        assert_eq!(weights.pair(2, 0), None);
-        assert_eq!(weights.pair(0, 1), None);
+        assert_eq!(weights.pair(2, 0), Some((32, 32)));
+        assert_eq!(weights.pair(0, 1), Some((32, 32)));
+        assert_eq!(weights.pair(3, 0), Some((0, 64)), "both on the same side");
+        assert_eq!(weights.pair(4, 0), None);
+        assert_eq!(weights.pair(0, 2), None);
         assert_eq!(weights.pair(-1, 0), None);
+        // Extrapolating five times the distance: 64 - 320 is out of range.
+        let far = ImplicitWeights::new(10, [&[Some(0)], &[Some(2)]]);
+        assert_eq!(far.pair(0, 0), Some((32, 32)));
+    }
+
+    fn frame(picture: &Picture) -> RefPicture<'_> {
+        RefPicture { picture, part: Structure::Frame }
+    }
+
+    /// One list has a weight for this picture and the other none: the block
+    /// that uses both still needs both, in the same denominator.
+    #[test]
+    fn explicit_weights_of_a_pair_are_filled_up_with_ones() {
+        let table = |weight: i32| WeightTable {
+            luma: vec![Some(Weight { log2_denom: 5, weight, offset: 3 }), None],
+            chroma: vec![None, None],
+        };
+        let weights = PredictionWeights::Explicit([table(20), table(-7)]);
+        let pictures = [100, 200].map(|sample| Picture::ready(1, 1, |_, _, _| sample));
+        let lists = pictures.each_ref().map(|picture| [frame(picture); 2]);
+        let predict = |ref_idx: [i8; 2]| {
+            let motion = BlockMotion { ref_idx, mv: [(0, 0); 2] };
+            let inputs =
+                PredictionInputs::new([&lists[0], &lists[1]], 0, &motion, &weights).unwrap();
+            let mut picture = Window::whole(1, 1);
+            let rect = MotionRect { x: 0, y: 0, width: 4, height: 4, motion };
+            predict_rect::<false, 4, 2>(&mut picture, (0, 0), Structure::Frame, &rect, &inputs);
+            [picture.planes[0][picture.at(0, 0, 0)], picture.planes[1][picture.at(1, 0, 0)]]
+        };
+        // ((100 * 20 + 200 * -7 + 32) >> 6) + ((3 + 3 + 1) >> 1), chroma plain.
+        assert_eq!(predict([0, 0]), [12, 150]);
+        // ((100 * 20 + 200 * 32 + 32) >> 6) + ((3 + 0 + 1) >> 1)
+        assert_eq!(predict([0, 1]), [133, 150]);
+        assert_eq!(predict([1, 1]), [150, 150]);
+        // One list alone: ((200 * -7 + 16) >> 5) + 3, clipped, and 62 + 3.
+        assert_eq!(predict([-1, 0]), [0, 200]);
+        assert_eq!(predict([0, -1]), [66, 100]);
     }
 
     /// Implicit weights apply only to blocks that use both lists. A block
     /// that uses one list keeps its unweighted prediction.
     #[test]
     fn implicit_weights_do_not_apply_to_a_block_using_one_list() {
-        let mut first = Picture::new(1, 1);
-        for plane in &mut first.planes {
-            plane.fill(100);
-        }
-        let mut second = Picture::new(1, 1);
-        for plane in &mut second.planes {
-            plane.fill(200);
-        }
-        let refs = [[&first], [&second]];
-        let mut picture = Picture::new(1, 1);
+        let first = Picture::ready(1, 1, |_, _, _| 100);
+        let second = Picture::ready(1, 1, |_, _, _| 200);
+        let refs = [[frame(&first)], [frame(&second)]];
+        let mut picture = Window::whole(1, 1);
         let mut state = PictureState::new(1, 1);
         state.begin_macroblock(0, 0);
         let mut info = MbInfo::new(
@@ -1269,6 +1431,7 @@ mod tests {
             scaling: ScalingLists::default(),
             chroma_qp_offset: [0; 2],
             constrained_intra: false,
+            structure: Structure::Frame,
             weights: PredictionWeights::Implicit(ImplicitWeights {
                 pairs: vec![vec![(32, 32)]],
             }),
@@ -1283,8 +1446,10 @@ mod tests {
             &params,
         )
         .expect("reconstruct");
-        assert!(picture.planes[0].iter().all(|&s| s == 100));
-        assert!(picture.planes[1].iter().all(|&s| s == 100));
+        for plane in 0..3 {
+            let from = picture.at(plane, 0, 0);
+            assert!(picture.planes[plane][from..].iter().all(|&s| s == 100));
+        }
     }
 
     /// De-zigzagging places every level at its scan position, and a block
@@ -1294,13 +1459,13 @@ mod tests {
     #[test]
     fn dezigzagging_places_every_level_at_its_scan_position() {
         let levels: [i16; 16] = std::array::from_fn(|i| i as i16 + 1);
-        let block = dezigzag_4x4(&levels);
+        let block = unscan_4x4::<false>(&levels, false);
         assert_eq!(block.iter().filter(|&&v| v != 0).count(), 16);
         assert_eq!(block[0], 1);
 
         let mut ac = levels;
         ac[0] = 0;
-        let ac = dezigzag_4x4(&ac);
+        let ac = unscan_4x4::<false>(&ac, false);
         assert_eq!(ac[0], 0, "an AC block must not write the DC position");
         assert_eq!(ac.iter().filter(|&&v| v != 0).count(), 15);
         // Scan position 1 is the first horizontal frequency, raster index 1.
@@ -1309,7 +1474,7 @@ mod tests {
 
         let levels: [i16; 64] = std::array::from_fn(|i| i as i16 + 1);
         assert_eq!(
-            dezigzag_8x8(&levels).iter().filter(|&&v| v != 0).count(),
+            unscan_8x8::<false>(&levels, false).iter().filter(|&&v| v != 0).count(),
             64
         );
     }
@@ -1337,7 +1502,7 @@ mod tests {
     /// works, which is why it is the substituted default everywhere.
     #[test]
     fn the_first_macroblock_predicts_dc_from_nothing() {
-        let mut picture = Picture::new(2, 2);
+        let mut picture = Window::whole(2, 2);
         let mut state = PictureState::new(2, 2);
         state.begin_macroblock(0, 0);
 
@@ -1363,7 +1528,7 @@ mod tests {
         // With no neighbours, DC prediction is the midpoint of the range.
         for y in 0..16 {
             for x in 0..16 {
-                assert_eq!(picture.planes[0][y * picture.strides[0] + x], 128);
+                assert_eq!(picture.planes[0][picture.at(0, x, y)], 128);
             }
         }
     }
@@ -1373,7 +1538,7 @@ mod tests {
     /// unable, and it must say so instead of predicting from zeroes.
     #[test]
     fn a_mode_without_its_neighbours_is_rejected() {
-        let mut picture = Picture::new(2, 2);
+        let mut picture = Window::whole(2, 2);
         let mut state = PictureState::new(2, 2);
         state.begin_macroblock(0, 0);
 
@@ -1403,15 +1568,11 @@ mod tests {
     /// fractional position can be.
     #[test]
     fn a_zero_vector_copies_the_reference_exactly() {
-        let mut reference = Picture::new(2, 2);
-        for (i, sample) in reference.planes[0].iter_mut().enumerate() {
-            *sample = (i % 251) as u8;
-        }
-        let mut dpb = Dpb::new(1, 16);
-        let _ = dpb.push(reference.clone());
-        let refs = dpb.list0(1, &[], 1).unwrap();
+        let sample = |plane: usize, x: usize, y: usize| ((y * 32 + x + plane) % 251) as u8;
+        let reference = Picture::ready(2, 2, sample);
+        let refs = [RefPicture { picture: &reference, part: Structure::Frame }];
 
-        let mut picture = Picture::new(2, 2);
+        let mut picture = Window::whole(2, 2);
         let mut state = PictureState::new(2, 2);
         state.begin_macroblock(1, 0);
 
@@ -1427,14 +1588,61 @@ mod tests {
         )
         .expect("reconstruct");
 
-        let stride = picture.strides[0];
-        for y in 0..16 {
-            for x in 16..32 {
-                assert_eq!(
-                    picture.planes[0][y * stride + x],
-                    reference.planes[0][y * stride + x],
-                    "sample ({x}, {y})"
-                );
+        for (plane, size) in [16, 8, 8].into_iter().enumerate() {
+            for y in 0..size {
+                for x in size..2 * size {
+                    assert_eq!(
+                        picture.planes[plane][picture.at(plane, x, y)],
+                        sample(plane, x, y),
+                        "plane {plane}, sample ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A field predicted from the other field: its chroma lines lie a quarter
+    /// of a line higher or lower than half of what the luma vector says, spec
+    /// table 8-10.
+    #[test]
+    fn chroma_moves_a_quarter_line_between_fields_of_different_parity() {
+        use Structure::{Bottom, Top};
+        // Of a frame of 4 rows: line y of a field has value 4y or 4y + 2.
+        let reference = Picture::ready(2, 4, |_, _, y| (2 * y) as u8);
+        let cases = [(Top, Top, 0), (Bottom, Bottom, 0), (Top, Bottom, -1), (Bottom, Top, 1)];
+        for (part, from, off) in cases {
+            let mut picture = Window::<true>::sliding(2, 2);
+            picture.grow();
+            let mut state = PictureState::<true>::sliding(2, 2);
+            state.grow();
+            state.begin_macroblock(3, 0);
+            let mut info = MbInfo::new(MbType::Inter(Partitioning::P16x16), 26);
+            info.field = true;
+            // Two lines up, so that nothing is off the picture.
+            info.fill_motion(0, 0, 0, 16, 16, [0, -8]);
+            let refs = [RefPicture { picture: &reference, part: from }];
+            let params = ReconParams { structure: part, ..params() };
+            reconstruct(
+                &mut picture,
+                &state,
+                [&refs[..], &[][..]],
+                3,
+                &info,
+                &Residual::default(),
+                &params,
+            )
+            .unwrap();
+            let line = |plane: usize, y: usize| {
+                let x = [16, 8, 8][plane];
+                i32::from(picture.planes[plane][picture.at(plane, x, y)])
+            };
+            let parity = 2 * from.parity() as i32;
+            for y in 8..15 {
+                // A line further is 4 more, so a quarter of a line is 1.
+                assert_eq!(line(1, y), 4 * (y as i32 - 1) + parity + off, "{part:?} from {from:?}");
+            }
+            for y in 16..30 {
+                assert_eq!(line(0, y), 4 * (y as i32 - 2) + parity, "{part:?} from {from:?}");
             }
         }
     }
@@ -1443,7 +1651,7 @@ mod tests {
     /// reason to predict from grey.
     #[test]
     fn inter_prediction_without_a_reference_is_an_error() {
-        let mut picture = Picture::new(2, 2);
+        let mut picture = Window::whole(2, 2);
         let mut state = PictureState::new(2, 2);
         state.begin_macroblock(0, 0);
         let info = MbInfo::new(MbType::Inter(Partitioning::P16x16), 26);

@@ -7,14 +7,19 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::flac::frame;
+use crate::codec::flac::metadata::{self, StreamInfo};
 use crate::codec::h265::hvcc;
 use crate::media::{Codec, Packet, Track, TrackKind};
+use crate::mux::Trim;
 use crate::Error;
 
 use super::{av1, opus, vp9};
 
-/// The video track timescale. Whole milliseconds are enough for video.
-const VIDEO_TIMESCALE: u32 = 1000;
+/// The video track timescale. Pictures at 24, 25, 30, 50, 60 or 120 a second,
+/// and at 1000/1001 of those rates, all last a whole number of ticks, and so
+/// does a millisecond.
+const VIDEO_TIMESCALE: u32 = 120_000;
 
 /// What a codec's setup data in `extra_data` holds.
 pub(super) enum Setup {
@@ -27,6 +32,7 @@ pub(super) enum Setup {
     Vp9,
     Aac(AudioSpecificConfig),
     Opus(opus::OpusConfig),
+    Flac(StreamInfo),
 }
 
 /// A track of a file being written.
@@ -38,6 +44,9 @@ pub(super) struct TrackWriter {
     /// Whether an H.265 sample held parameter sets or bad framing, which
     /// makes the track `hev1` with completeness 0.
     pub(super) has_in_band_sets: bool,
+    /// Samples at both ends of a sound track that are not meant to be heard.
+    /// At the start of an Opus track these are its pre-skip.
+    pub(super) trim: Trim,
     /// The first VP9 key frame's header, which `vpcC` repeats.
     pub(super) vp9_key: Option<vp9::KeyFrame>,
     /// The time of the last packet, in ticks, and for sound its length.
@@ -62,9 +71,10 @@ impl TrackWriter {
             Codec::Vp9 => ("VP9", true),
             Codec::Aac => ("AAC", false),
             Codec::Opus => ("Opus", false),
+            Codec::Flac => ("FLAC", false),
             other => {
                 return Err(Error::Mux(format!(
-                    "{other:?} is not carried by this MP4 muxer (H.264, H.265, AV1 or VP9 video and AAC or Opus audio only)"
+                    "{other:?} is not carried by this MP4 muxer (H.264, H.265, AV1 or VP9 video and AAC, Opus or FLAC audio only)"
                 )));
             }
         };
@@ -119,12 +129,25 @@ impl TrackWriter {
                 }
                 (Setup::Aac(config), config.sample_rate)
             }
+            Codec::Flac => {
+                let info = flac_info(&track.extra_data)?;
+                let rate = info.sample_rate;
+                (Setup::Flac(info), rate)
+            }
             _ => {
                 let config = opus::OpusConfig::from_head(&track.extra_data)?;
                 (Setup::Opus(config), opus::RATE)
             }
         };
+        let trim = match &setup {
+            Setup::Opus(config) => Trim {
+                start: u32::from(config.pre_skip),
+                end: 0,
+            },
+            _ => Trim::default(),
+        };
         Ok(TrackWriter {
+            trim,
             track,
             setup,
             timescale,
@@ -138,13 +161,19 @@ impl TrackWriter {
         matches!(self.track.kind, TrackKind::Audio { .. })
     }
 
+    /// The encoder's setup data, now that it is done.
+    pub(super) fn set_extra_data(&mut self, extra_data: Vec<u8>) -> Result<(), Error> {
+        if let Setup::Flac(info) = &mut self.setup {
+            *info = flac_info(&extra_data)?;
+        }
+        self.track.extra_data = extra_data;
+        Ok(())
+    }
+
     /// Samples at the start of the track that are only there to warm up the
     /// decoder, which an edit list has to skip.
     pub(super) fn pre_skip(&self) -> u32 {
-        match &self.setup {
-            Setup::Opus(config) => u32::from(config.pre_skip),
-            _ => 0,
-        }
+        self.trim.start
     }
 
     /// Get a packet ready to be stored, and note what the sample entry needs
@@ -166,6 +195,15 @@ impl TrackWriter {
                 }
             }
             Setup::Aac(config) => length = config.samples_per_packet,
+            Setup::Flac(_) => {
+                let header = frame::parse_header(&data).map_err(|error| {
+                    Error::Mux(format!(
+                        "the FLAC packet at {:?} is not a frame: {error}",
+                        pkt.pts
+                    ))
+                })?;
+                length = header.block_size;
+            }
             Setup::Opus(_) => {
                 length = opus::packet_duration(&data).ok_or_else(|| {
                     Error::Mux(format!(
@@ -199,10 +237,6 @@ impl TrackWriter {
     /// `pts` in the track's timescale.
     fn ticks(&self, pts: Duration) -> Result<u64, Error> {
         let overflow = || Error::Mux(format!("{:?} timestamp overflows", self.track.codec));
-        if !self.is_audio() {
-            // `VIDEO_TIMESCALE` is 1000, so each millisecond is one tick.
-            return u64::try_from(pts.as_millis()).map_err(|_| overflow());
-        }
         let rate = u128::from(self.timescale);
         let rounded = pts
             .as_nanos()
@@ -211,6 +245,9 @@ impl TrackWriter {
             .ok_or_else(overflow)?
             / 1_000_000_000;
         let real = u64::try_from(rounded).map_err(|_| overflow())?;
+        if !self.is_audio() {
+            return Ok(real);
+        }
         let Some((last, length)) = self.last else {
             return Ok(real);
         };
@@ -224,4 +261,19 @@ impl TrackWriter {
         // Times never go backwards.
         Ok(ticks.max(last))
     }
+}
+
+/// STREAMINFO from a FLAC track's setup data, which has to be in the form
+/// `dfLa` wants: the marker and the metadata blocks, and nothing else.
+fn flac_info(extra_data: &[u8]) -> Result<StreamInfo, Error> {
+    let bad = |what: String| Error::Mux(format!("invalid FLAC setup data: {what}"));
+    let metadata = metadata::read(extra_data).map_err(|error| bad(error.to_string()))?;
+    if metadata.frames_start != extra_data.len() {
+        return Err(bad("bytes after the last block".into()));
+    }
+    let info = metadata.stream_info;
+    if info.sample_rate == 0 {
+        return Err(bad("a sample rate of 0".into()));
+    }
+    Ok(info)
 }

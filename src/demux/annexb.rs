@@ -115,7 +115,8 @@ impl Demuxer for AnnexBDemuxer {
             nal_units(&data).any(|nal| nal.first().is_some_and(|b| b & 0x1f == 5))
         };
         let position = self.order[self.index];
-        let pts = Duration::from_millis(position as u64 * 1000 / self.frame_rate as u64);
+        let nanos = position as u64 * 1_000_000_000 / u64::from(self.frame_rate);
+        let pts = Duration::from_nanos(nanos);
         self.index += 1;
 
         Ok(Some(Packet {

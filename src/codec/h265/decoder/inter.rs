@@ -3,20 +3,25 @@
 //! prediction (8.5.3.3.4), and the explicit weights derived from the
 //! prediction weight table (7.4.7.3).
 //!
-//! Samples are 8-bit, so `shift1` is 0, `shift2` 6 and `shift3` 6.
+//! `shift1` is the bits a sample has beyond 8, `shift2` is 6, and `shift3` is
+//! what is left of 6 after `shift1`. So the predictions of all bit depths are of
+//! the same size, and only the last step, the weighting, brings them back to
+//! that of the samples.
 //!
 //! Blocks are filtered in 16-bit arithmetic, over strips of columns whose
 //! width is known when the code is compiled, so the compiler turns the
-//! loops into vector instructions by itself. The spec's own per-sample
+//! loops into vector instructions by itself. Where a sum could need more bits,
+//! what goes into it is split in two, see [`Part`]. The spec's own per-sample
 //! wording is kept in the tests, and the fast paths are checked against it.
 
 use std::sync::atomic::{Ordering, compiler_fence};
 use crate::Error;
 use crate::codec::h265::slice::{SliceHeader, SLICE_B};
 
-use super::dpb::RefPicture;
 use super::motion::{InterSlice, Mv, PredBlock, StoredMotion};
 use super::picture::Picture;
+use super::reference::{Near, RefPlane};
+use super::sample::{Depth, Filter, Part, Sample};
 use super::strips::{for_each_strip, strip, strip_mut};
 
 /// The largest prediction block side.
@@ -24,7 +29,8 @@ const MAX_PB: usize = 64;
 /// Reference rows and columns an 8-tap filter reads around a block.
 const MAX_SRC: usize = MAX_PB + 7;
 
-/// `wpOffsetHalfRangeC` for 8-bit chroma without high-precision offsets.
+/// `wpOffsetHalfRangeC` without high-precision offsets. Those are the only ones
+/// decoded, and are in units of 8-bit samples whatever the bit depth.
 const WP_OFFSET_HALF_RANGE_C: i32 = 128;
 
 /// Explicit weighted prediction tables of one slice (spec 7.4.7.3).
@@ -114,9 +120,10 @@ impl PredWeights {
         Ok(weights)
     }
 
-    /// The weights of plane `c_idx` for a block with these reference
-    /// indices. An index without an entry gets the default weight.
-    fn of_block(&self, c_idx: usize, ref_idx: [i8; 2]) -> Weights {
+    /// The weights of plane `c_idx`, of samples with `bit_depth`, for a block
+    /// with these reference indices. An index without an entry gets the default
+    /// weight.
+    fn of_block(&self, c_idx: usize, ref_idx: [i8; 2], bit_depth: u32) -> Weights {
         let denom = if c_idx == 0 { self.luma_log2_denom } else { self.chroma_log2_denom };
         let pick = |list: usize| {
             let index = ref_idx[list].max(0) as usize;
@@ -125,37 +132,29 @@ impl PredWeights {
             } else {
                 self.chroma[list].get(index).map(|pair| pair[c_idx - 1])
             };
-            entry.unwrap_or((1 << denom, 0))
+            let (weight, offset) = entry.unwrap_or((1 << denom, 0));
+            (weight, offset << (bit_depth - 8))
         };
         Weights {
-            log2_wd: denom + 6,
+            log2_wd: denom + 14 - bit_depth,
             lists: [pick(0), pick(1)],
         }
     }
-}
-
-/// One plane of a reference picture.
-#[derive(Clone, Copy)]
-struct RefPlane<'a> {
-    data: &'a [u8],
-    stride: usize,
-    width: usize,
-    height: usize,
 }
 
 /// Where one list's prediction of a block comes from: the reference plane,
 /// the integer position of the block's top-left sample in it, and the
 /// fractional phase, in quarter samples for luma and eighths for chroma.
 #[derive(Clone, Copy)]
-struct Source<'a> {
-    plane: RefPlane<'a>,
+struct Source<'a, S> {
+    plane: RefPlane<'a, S>,
     x: i64,
     y: i64,
     frac: [usize; 2],
 }
 
 /// The explicit weights of one block in one plane: `log2WD` and `(w, o)`
-/// per list (spec 8.5.3.3.4.3).
+/// per list (spec 8.5.3.3.4.3). The offsets are in units of samples.
 #[derive(Clone, Copy)]
 struct Weights {
     log2_wd: u32,
@@ -167,9 +166,9 @@ struct Weights {
 const SRC_ROW: usize = MAX_PB + 8;
 
 /// Predictions are kept this much below the spec's `predSamplesLX`. The
-/// spec's values can be anything from -16830 to 33150 (a block filtered
-/// both ways, with every sample at its worst), one bit too many for `i16`;
-/// moved down they lie in -25022..=24958.
+/// spec's values can be anything from -16880 to 33247 (a block filtered
+/// both ways, with every sample at its worst, and 10 bits), one bit too many for
+/// `i16`; moved down they lie in -25072..=25055.
 const BIAS: i32 = 8192;
 
 /// One list's prediction of a block, `predSamplesLX - BIAS`.
@@ -178,42 +177,47 @@ type Prediction = [[i16; MAX_PB]; MAX_PB];
 /// Working memory for the prediction of one block. It lives as long as the
 /// picture and is never cleared: each block writes the part it reads.
 pub struct Scratch {
-    /// The reference samples of the block with the filter's margin.
-    src: Box<[[i16; SRC_ROW]; MAX_SRC]>,
-    first: Box<FirstPass>,
+    /// The reference samples of the block with the filter's margin, split at
+    /// `shift1`. For 8 bits only the high part is used.
+    src: Parts<SRC_ROW>,
+    /// Results of the first of two filter passes: see [`first_pass`].
+    first: Parts<MAX_PB>,
     pred: Box<[Prediction; 2]>,
 }
 
-/// Results of the first of two filter passes, in two parts: see
-/// [`first_pass`].
-struct FirstPass {
-    high: [[i16; MAX_PB]; MAX_SRC],
-    low: [[i16; MAX_PB]; MAX_SRC],
+/// Numbers in two parts, for a filter to go over each: see [`Part`].
+struct Parts<const ROW: usize> {
+    high: Box<[[i16; ROW]; MAX_SRC]>,
+    low: Box<[[i16; ROW]; MAX_SRC]>,
+}
+
+impl<const ROW: usize> Parts<ROW> {
+    fn new() -> Self {
+        Parts { high: Box::new([[0; ROW]; MAX_SRC]), low: Box::new([[0; ROW]; MAX_SRC]) }
+    }
 }
 
 impl Default for Scratch {
     fn default() -> Self {
         Scratch {
-            src: Box::new([[0; SRC_ROW]; MAX_SRC]),
-            first: Box::new(FirstPass {
-                high: [[0; MAX_PB]; MAX_SRC],
-                low: [[0; MAX_PB]; MAX_SRC],
-            }),
+            src: Parts::new(),
+            first: Parts::new(),
             pred: Box::new([[[0; MAX_PB]; MAX_PB]; 2]),
         }
     }
 }
 
 /// Copy the `w` by `h` reference samples whose top-left is `(x0, y0)` into
-/// `src`. A position outside the plane takes the nearest sample inside it,
-/// so a vector may point anywhere. The rows are filled in groups of 8
-/// samples, so up to 7 more than `w` may be written.
-fn fetch(
-    plane: &RefPlane,
+/// `src`, split at `shift1`. A position outside the plane takes the nearest
+/// sample inside it, so a vector may point anywhere. The rows are filled in
+/// groups of 8 samples, so up to 7 more than `w` may be written.
+fn fetch<S: Sample>(
+    plane: &RefPlane<S>,
     (x0, y0): (i64, i64),
     w: usize,
     h: usize,
-    src: &mut [[i16; SRC_ROW]; MAX_SRC],
+    shift1: u32,
+    src: &mut Parts<SRC_ROW>,
 ) {
     let whole = w.next_multiple_of(8);
     let (max_x, max_y) = (plane.width as i64 - 1, plane.height as i64 - 1);
@@ -221,77 +225,106 @@ fn fetch(
         && y0 >= 0
         && x0 + whole as i64 - 1 <= max_x
         && y0 + h as i64 - 1 <= max_y;
+    let src = Rows { high: &mut src.high[..h], low: &mut src.low[..h] };
     if inside {
-        let from = &plane.data[y0 as usize * plane.stride + x0 as usize..];
-        let src = &mut src[..h];
-        // The widths of square blocks, with and without a filter's margin.
-        return match whole {
-            8 => fetch_rows::<8>(from, plane.stride, src),
-            16 => fetch_rows::<16>(from, plane.stride, src),
-            24 => fetch_rows::<24>(from, plane.stride, src),
-            32 => fetch_rows::<32>(from, plane.stride, src),
-            40 => fetch_rows::<40>(from, plane.stride, src),
-            64 => fetch_rows::<64>(from, plane.stride, src),
-            72 => fetch_rows::<72>(from, plane.stride, src),
-            _ => {
-                for (row, out) in src.iter_mut().enumerate() {
-                    let line = &from[row * plane.stride..][..whole];
-                    for x in (0..whole).step_by(8) {
-                        widen::<8>(strip(line, x), strip_mut(out, x));
-                    }
-                }
-            }
-        };
+        let (x, y) = (x0 as usize, y0 as usize);
+        if let Some(samples) = plane.piece(x, y, h) {
+            return fetch_piece(samples, plane.width, whole, shift1, src);
+        }
+        let (mut y, mut rest) = (y, src);
+        while !rest.high.is_empty() {
+            let (lines, count) = plane.lines_from(y);
+            let count = count.min(rest.high.len());
+            let (now, later) = rest.split_at(count);
+            fetch_piece(&lines[x..], plane.width, whole, shift1, now);
+            (y, rest) = (y + count, later);
+        }
+        return;
     }
     // The columns that repeat the first sample, and the end of those that
     // lie in the picture. The rest repeats the last sample.
     let left = (-x0).clamp(0, w as i64) as usize;
     let end = (max_x + 1 - x0).clamp(left as i64, w as i64) as usize;
     let x = x0.clamp(0, max_x) as usize;
-    for (row, out) in src[..h].iter_mut().enumerate() {
+    let mut out = [S::default(); SRC_ROW];
+    for (row, (high, low)) in src.high.iter_mut().zip(src.low).enumerate() {
         let y = (y0 + row as i64).clamp(0, max_y) as usize;
-        let line = &plane.data[y * plane.stride..][..plane.width];
-        let (before, rest) = out[..w].split_at_mut(left);
-        let (within, after) = rest.split_at_mut(end - left);
-        before.fill(i16::from(line[0]));
-        for (out, &sample) in within.iter_mut().zip(&line[x..]) {
-            *out = i16::from(sample);
+        let line = plane.line(y);
+        out[..left].fill(line[0]);
+        out[left..end].copy_from_slice(&line[x..x + end - left]);
+        out[end..w].fill(line[max_x as usize]);
+        for x in (0..whole).step_by(8) {
+            S::split::<8>(strip(&out, x), shift1, strip_mut(high, x), strip_mut(low, x));
         }
-        after.fill(i16::from(line[max_x as usize]));
     }
 }
 
-/// Copy `W` samples of each row, for a block that lies in the picture.
-fn fetch_rows<const W: usize>(from: &[u8], stride: usize, src: &mut [[i16; SRC_ROW]]) {
-    for (row, out) in src.iter_mut().enumerate() {
-        widen::<W>(strip(from, row * stride), strip_mut(out, 0));
+/// Some rows of [`Parts`].
+struct Rows<'a> {
+    high: &'a mut [[i16; SRC_ROW]],
+    low: &'a mut [[i16; SRC_ROW]],
+}
+
+impl<'a> Rows<'a> {
+    /// The first `count` rows, and those after them.
+    fn split_at(self, count: usize) -> (Rows<'a>, Rows<'a>) {
+        let (high, later_high) = self.high.split_at_mut(count);
+        let (low, later_low) = self.low.split_at_mut(count);
+        (Rows { high, low }, Rows { high: later_high, low: later_low })
     }
 }
 
-/// The same samples in 16 bits.
-#[inline(always)]
-fn widen<const W: usize>(from: &[u8; W], to: &mut [i16; W]) {
-    let mut wide = [0; W];
-    for (wide, &sample) in wide.iter_mut().zip(from) {
-        *wide = i16::from(sample);
+/// Copy `whole` samples of each row, a multiple of 8, for a part of a block
+/// that lies in one piece in the picture.
+fn fetch_piece<S: Sample>(from: &[S], stride: usize, whole: usize, shift1: u32, src: Rows) {
+    // The widths of square blocks, with and without a filter's margin.
+    match whole {
+        8 => fetch_rows::<S, 8>(from, stride, shift1, src),
+        16 => fetch_rows::<S, 16>(from, stride, shift1, src),
+        24 => fetch_rows::<S, 24>(from, stride, shift1, src),
+        32 => fetch_rows::<S, 32>(from, stride, shift1, src),
+        40 => fetch_rows::<S, 40>(from, stride, shift1, src),
+        64 => fetch_rows::<S, 64>(from, stride, shift1, src),
+        72 => fetch_rows::<S, 72>(from, stride, shift1, src),
+        _ => {
+            for (row, (high, low)) in src.high.iter_mut().zip(src.low).enumerate() {
+                let line = &from[row * stride..][..whole];
+                for x in (0..whole).step_by(8) {
+                    S::split::<8>(strip(line, x), shift1, strip_mut(high, x), strip_mut(low, x));
+                }
+            }
+        }
     }
-    *to = wide;
 }
 
-/// An interpolation filter over reference samples, 0 to 255. Its negative
-/// coefficients add up to at least -24 and its positive ones to at most 88,
-/// so no sum of any of its terms leaves -6120..=22440 and `i16` holds it.
-trait Filter: Copy {
-    const TAPS: usize;
-
-    /// The filter over `W` places at once: `s[k][i]` is the sample under
-    /// coefficient `k` at place `i`. Entries from `TAPS` on are not used.
-    ///
-    /// The result comes as an array of its own, not through a reference.
-    /// Then the compiler sees that writing it changes no sample, and makes
-    /// vector instructions of the loops.
-    fn sum<const W: usize>(self, s: [&[i16; W]; 8]) -> [i16; W];
+/// Copy `W` samples of each row.
+#[inline(never)]
+fn fetch_rows<S: Sample, const W: usize>(from: &[S], stride: usize, shift1: u32, src: Rows) {
+    for (row, (high, low)) in src.high.iter_mut().zip(src.low).enumerate() {
+        S::split::<W>(strip(from, row * stride), shift1, strip_mut(high, 0), strip_mut(low, 0));
+    }
 }
+
+/// The filter of an integer position, so that it is not a case of its own.
+#[derive(Clone, Copy)]
+struct Whole;
+
+impl Filter for Whole {
+    const TAPS: usize = 1;
+
+    #[inline(always)]
+    fn sum<const W: usize>(self, samples: [&[i16; W]; 8]) -> [i16; W] {
+        let mut sums = *samples[0];
+        for sum in &mut sums {
+            *sum <<= 6;
+        }
+        sums
+    }
+}
+
+// The filters below are for samples of 8 bits. Their negative coefficients add
+// up to at least -24 and their positive ones to at most 88, so no sum of any of
+// their terms leaves -6120..=22440 and `i16` holds it.
 
 /// The luma filter `fL` of quarter-sample phase 1, 2 or 3 (spec table
 /// 8-11), with like coefficients gathered to save multiplications.
@@ -367,67 +400,75 @@ fn down<F: Filter, const W: usize, const ROW: usize>(
     std::array::from_fn(|k| strip(&rows[k.min(F::TAPS - 1)], x))
 }
 
-/// Filter `W` columns along the rows of `src`, one output row for each row
-/// of `out`. `x` is the first output column, whose filter starts at source
+/// The results of [`along_rows`] and [`down_columns`] for one row.
+#[inline(always)]
+fn put_sums<const W: usize>(mut sums: [i16; W], x: usize, out: &mut [i16; MAX_PB]) {
+    for sum in &mut sums {
+        *sum -= BIAS as i16;
+    }
+    *strip_mut(out, x) = sums;
+    row_done();
+}
+
+/// Filter `W` columns along the first rows of `src`, one output row for each
+/// row of `out`. `x` is the first output column, whose filter starts at source
 /// column `x`.
 #[inline(always)]
-fn along_rows<F: Filter, const W: usize>(
+fn along_rows<S: Sample, F: Filter, const W: usize>(
     filter: F,
-    src: &[[i16; SRC_ROW]],
+    src: &Parts<SRC_ROW>,
     x: usize,
+    shift1: u32,
     out: &mut [[i16; MAX_PB]],
 ) {
-    for (src, out) in src.iter().zip(out) {
-        let mut sums = filter.sum::<W>(along::<F, W>(src, x));
-        for sum in &mut sums {
-            *sum -= BIAS as i16;
-        }
-        *strip_mut(out, x) = sums;
-        row_done();
+    for ((high, low), out) in src.high.iter().zip(src.low.iter()).zip(out) {
+        let part = |part| along::<F, W>(if part == Part::High { high } else { low }, x);
+        put_sums(S::filtered::<F, W>(filter, part, shift1), x, out);
     }
 }
 
 /// Filter `W` columns down the rows of `src`; the filter of an output row
 /// starts at the source row of the same number.
 #[inline(always)]
-fn down_columns<F: Filter, const W: usize>(
+fn down_columns<S: Sample, F: Filter, const W: usize>(
     filter: F,
-    src: &[[i16; SRC_ROW]],
+    src: &Parts<SRC_ROW>,
     x: usize,
+    shift1: u32,
     out: &mut [[i16; MAX_PB]],
 ) {
-    for (src, out) in src.windows(F::TAPS).zip(out) {
-        let mut sums = filter.sum::<W>(down::<F, W, SRC_ROW>(src, x));
-        for sum in &mut sums {
-            *sum -= BIAS as i16;
-        }
-        *strip_mut(out, x) = sums;
-        row_done();
+    let rows = src.high.windows(F::TAPS).zip(src.low.windows(F::TAPS));
+    for ((high, low), out) in rows.zip(out) {
+        let part = |part| down::<F, W, SRC_ROW>(if part == Part::High { high } else { low }, x);
+        put_sums(S::filtered::<F, W>(filter, part, shift1), x, out);
     }
 }
 
-/// The first of two passes over `W` columns: filter along the rows of
-/// `src`, unrounded, for [`second_pass`] to filter down the columns,
-/// `(sum of coefficient * row) >> 6`.
+/// The first of two passes over `W` columns and `rows` rows: filter along the
+/// rows of `src`, not rounded to samples, for [`second_pass`] to filter down
+/// the columns, `(sum of coefficient * row) >> 6`.
 ///
 /// That second sum needs more than 16 bits, so each result `t` of the first
 /// pass is kept in two parts, `64 * high + low`, and the second filter runs
 /// over each: `sum(c * t) >> 6` is exactly
 /// `sum(c * high) + (sum(c * low) >> 6)`. Taking the bias from `t` first
 /// takes it from the end result too, since the coefficients add up to 64.
-/// `high` then lies in -224..=222 and `low` in 0..=63, and since the
+/// `high` then lies in -224..=223 and `low` in 0..=63, and since the
 /// coefficients' sizes add up to at most 112, no partial sum leaves
 /// -25088..=25088.
 #[inline(always)]
-fn first_pass<F: Filter, const W: usize>(
+fn first_pass<S: Sample, F: Filter, const W: usize>(
     filter: F,
-    src: &[[i16; SRC_ROW]],
+    src: &Parts<SRC_ROW>,
     x: usize,
-    first: &mut FirstPass,
+    shift1: u32,
+    (rows, first): (usize, &mut Parts<MAX_PB>),
 ) {
-    let FirstPass { high, low } = first;
-    for ((src, high), low) in src.iter().zip(high).zip(low) {
-        let sums = filter.sum::<W>(along::<F, W>(src, x));
+    let Parts { high, low } = first;
+    let src = src.high.iter().zip(src.low.iter()).take(rows);
+    for (((src_high, src_low), high), low) in src.zip(high.iter_mut()).zip(low.iter_mut()) {
+        let part = |part| along::<F, W>(if part == Part::High { src_high } else { src_low }, x);
+        let sums = S::filtered::<F, W>(filter, part, shift1);
         let (mut highs, mut lows) = ([0; W], [0; W]);
         for (i, sum) in sums.iter().enumerate() {
             let t = sum - BIAS as i16;
@@ -440,22 +481,19 @@ fn first_pass<F: Filter, const W: usize>(
     }
 }
 
-/// The second pass, down the columns of what [`first_pass`] left.
+/// The second pass, down the columns of what [`first_pass`] left. It is the
+/// same for all samples.
 #[inline(always)]
 fn second_pass<F: Filter, const W: usize>(
     filter: F,
-    first: &FirstPass,
+    first: &Parts<MAX_PB>,
     x: usize,
     out: &mut [[i16; MAX_PB]],
 ) {
     let rows = first.high.windows(F::TAPS).zip(first.low.windows(F::TAPS));
     for ((high, low), out) in rows.zip(out) {
-        let mut sums = filter.sum::<W>(down::<F, W, MAX_PB>(high, x));
-        let lows = filter.sum::<W>(down::<F, W, MAX_PB>(low, x));
-        for (sum, low) in sums.iter_mut().zip(lows) {
-            *sum += low >> 6;
-        }
-        *strip_mut(out, x) = sums;
+        let part = |part| down::<F, W, MAX_PB>(if part == Part::High { high } else { low }, x);
+        *strip_mut(out, x) = u16::filtered::<F, W>(filter, part, 6);
         row_done();
     }
 }
@@ -463,12 +501,12 @@ fn second_pass<F: Filter, const W: usize>(
 /// `predSamplesLX - BIAS` of a `w` by `h` block (spec 8.5.3.3.3), into the
 /// top-left of `out`. Filters work on whole groups of 8 columns, so up to 7
 /// columns more than `w` are written.
-fn interpolate<const LUMA: bool>(
-    source: &Source,
-    w: usize,
-    h: usize,
-    src: &mut [[i16; SRC_ROW]; MAX_SRC],
-    first: &mut FirstPass,
+fn interpolate<S: Sample, const LUMA: bool>(
+    source: &Source<S>,
+    (w, h): (usize, usize),
+    depth: Depth<S>,
+    src: &mut Parts<SRC_ROW>,
+    first: &mut Parts<MAX_PB>,
     out: &mut Prediction,
 ) {
     let taps = if LUMA { 8 } else { 4 };
@@ -476,118 +514,158 @@ fn interpolate<const LUMA: bool>(
     let [fx, fy] = source.frac;
     let (x, src_w) = if fx != 0 { (source.x - before, w + taps - 1) } else { (source.x, w) };
     let (y, src_h) = if fy != 0 { (source.y - before, h + taps - 1) } else { (source.y, h) };
-    fetch(&source.plane, (x, y), src_w, src_h, src);
-    let (src, out) = (&src[..src_h], &mut out[..h]);
+    let shift1 = depth.bits() - 8;
+    fetch(&source.plane, (x, y), src_w, src_h, shift1, src);
+    let (src, out) = (&*src, &mut out[..h]);
     // Groups of 8 columns, 16 at a time where the width allows.
     let whole = w.next_multiple_of(8);
     // `$pass` with the filter of phase `$phase` as a type of its own.
     macro_rules! pass {
-        ($pass:ident, $phase:expr, $from:expr, $to:expr) => {
+        (@$type:expr, |$filter:ident, $x:ident, $width:ident| $pass:expr) => {{
+            let $filter = $type;
+            for_each_strip!(whole, |$x, $width| $pass)
+        }};
+        ($phase:expr, |$filter:ident, $x:ident, $width:ident| $pass:expr) => {
             match (LUMA, $phase) {
-                (true, 1) => pass!($pass as Luma<1>, $from, $to),
-                (true, 2) => pass!($pass as Luma<2>, $from, $to),
-                (true, _) => pass!($pass as Luma<3>, $from, $to),
-                (false, 1) => pass!($pass as Chroma<1>, $from, $to),
-                (false, 2) => pass!($pass as Chroma<2>, $from, $to),
-                (false, 3) => pass!($pass as Chroma<3>, $from, $to),
-                (false, 4) => pass!($pass as Chroma<4>, $from, $to),
-                (false, 5) => pass!($pass as Chroma<5>, $from, $to),
-                (false, 6) => pass!($pass as Chroma<6>, $from, $to),
-                (false, _) => pass!($pass as Chroma<7>, $from, $to),
+                (_, 0) => pass!(@Whole, |$filter, $x, $width| $pass),
+                (true, 1) => pass!(@Luma::<1>, |$filter, $x, $width| $pass),
+                (true, 2) => pass!(@Luma::<2>, |$filter, $x, $width| $pass),
+                (true, _) => pass!(@Luma::<3>, |$filter, $x, $width| $pass),
+                (false, 1) => pass!(@Chroma::<1>, |$filter, $x, $width| $pass),
+                (false, 2) => pass!(@Chroma::<2>, |$filter, $x, $width| $pass),
+                (false, 3) => pass!(@Chroma::<3>, |$filter, $x, $width| $pass),
+                (false, 4) => pass!(@Chroma::<4>, |$filter, $x, $width| $pass),
+                (false, 5) => pass!(@Chroma::<5>, |$filter, $x, $width| $pass),
+                (false, 6) => pass!(@Chroma::<6>, |$filter, $x, $width| $pass),
+                (false, _) => pass!(@Chroma::<7>, |$filter, $x, $width| $pass),
             }
-        };
-        ($pass:ident as $filter:ident<$phase:literal>, $from:expr, $to:expr) => {
-            for_each_strip!(whole, |x, W| $pass::<_, W>($filter::<$phase>, $from, x, $to))
         };
     }
-    if fx == 0 && fy == 0 {
-        for_each_strip!(whole, |x, W| for (src, out) in src.iter().zip(out.iter_mut()) {
-            let mut samples: [i16; W] = *strip(src, x);
-            for sample in &mut samples {
-                *sample = (*sample << 6) - BIAS as i16;
-            }
-            *strip_mut(out, x) = samples;
-        });
-    } else if fy == 0 {
-        pass!(along_rows, fx, src, out);
+    if fy == 0 {
+        pass!(fx, |filter, x, W| along_rows::<S, _, W>(filter, src, x, shift1, out));
     } else if fx == 0 {
-        pass!(down_columns, fy, src, out);
+        pass!(fy, |filter, x, W| down_columns::<S, _, W>(filter, src, x, shift1, out));
     } else {
-        pass!(first_pass, fx, src, first);
-        pass!(second_pass, fy, first, out);
+        pass!(fx, |filter, x, W| first_pass::<S, _, W>(filter, src, x, shift1, (src_h, first)));
+        pass!(fy, |filter, x, W| second_pass::<_, W>(filter, first, x, out));
     }
 }
 
 /// Copy a block at an integer position. Only for one list and no weights,
 /// where the prediction is the reference sample itself.
-fn copy_block(source: &Source, w: usize, h: usize, out: &mut [u8], out_stride: usize) {
+fn copy_block<S: Sample>(source: &Source<S>, w: usize, h: usize, out: &mut [S], out_stride: usize) {
     let plane = &source.plane;
     let (max_x, max_y) = (plane.width as i64 - 1, plane.height as i64 - 1);
-    let inside_x = source.x >= 0 && source.x + w as i64 - 1 <= max_x;
-    for (row, out) in out.chunks_mut(out_stride).take(h).enumerate() {
-        let y = (source.y + row as i64).clamp(0, max_y) as usize;
-        let line = &plane.data[y * plane.stride..][..plane.width];
-        if inside_x {
-            out[..w].copy_from_slice(&line[source.x as usize..][..w]);
-        } else {
-            for (col, out) in out[..w].iter_mut().enumerate() {
-                *out = line[(source.x + col as i64).clamp(0, max_x) as usize];
+    let out = out.chunks_mut(out_stride).take(h);
+    if source.is_whole(w, h) {
+        let (x, y) = (source.x as usize, source.y as usize);
+        match plane.piece(x, y, h) {
+            Some(samples) => {
+                for (out, line) in out.zip(samples.chunks(plane.width)) {
+                    out[..w].copy_from_slice(&line[..w]);
+                }
             }
+            None => {
+                for (out, line) in out.zip(plane.rows(x, y)) {
+                    out[..w].copy_from_slice(&line[..w]);
+                }
+            }
+        }
+        return;
+    }
+    for (row, out) in out.enumerate() {
+        let line = plane.line((source.y + row as i64).clamp(0, max_y) as usize);
+        for (col, out) in out[..w].iter_mut().enumerate() {
+            *out = line[(source.x + col as i64).clamp(0, max_x) as usize];
         }
     }
 }
 
 /// Average two blocks at integer positions inside their planes: what
-/// default bi-prediction comes to there, `(64a + 64b + 64) >> 7`.
-fn average_blocks(
-    [a, b]: [&Source; 2],
+/// default bi-prediction comes to there, `(64a + 64b + 64) >> 7` for 8 bits.
+fn average_blocks<S: Sample>(
+    [a, b]: [&Source<S>; 2],
     w: usize,
     h: usize,
-    out: &mut [u8],
+    out: &mut [S],
     out_stride: usize,
 ) {
-    let first = [a, b].map(|s| s.y as usize * s.plane.stride + s.x as usize);
-    for (row, out) in out.chunks_mut(out_stride).take(h).enumerate() {
-        let a = &a.plane.data[first[0] + row * a.plane.stride..][..w];
-        let b = &b.plane.data[first[1] + row * b.plane.stride..][..w];
+    let out = out.chunks_mut(out_stride).take(h);
+    let [piece_a, piece_b] = [a, b].map(|s| s.plane.piece(s.x as usize, s.y as usize, h));
+    if let (Some(piece_a), Some(piece_b)) = (piece_a, piece_b) {
+        let lines = piece_a.chunks(a.plane.width).zip(piece_b.chunks(b.plane.width));
+        return average_rows(lines, w, out);
+    }
+    let [a, b] = [a, b].map(|s| s.plane.rows(s.x as usize, s.y as usize));
+    average_rows(a.zip(b), w, out);
+}
+
+/// The rows of `out` decide how many there are: `lines` may have no end.
+#[inline(always)]
+fn average_rows<'a, 'b, S: Sample>(
+    lines: impl Iterator<Item = (&'a [S], &'a [S])>,
+    w: usize,
+    out: impl Iterator<Item = &'b mut [S]>,
+) {
+    for (out, (a, b)) in out.zip(lines) {
+        let (a, b) = (&a[..w], &b[..w]);
         for_each_strip!(w, |x, W| {
-            let (a, b): (&[u8; W], &[u8; W]) = (strip(a, x), strip(b, x));
-            let out: &mut [u8; W] = strip_mut(out, x);
+            let (a, b): (&[S; W], &[S; W]) = (strip(a, x), strip(b, x));
+            let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
-                out[i] = ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8;
+                out[i] = S::from_u16((a[i].to_u16() + b[i].to_u16() + 1) >> 1);
             }
         });
     }
 }
 
-/// Default weighting of one list (spec 8.5.3.3.4.2): `(pred + 32) >> 6`,
-/// clipped. The sum saturates, which only happens far above 255.
-fn put_one(pred: &Prediction, w: usize, h: usize, out: &mut [u8], out_stride: usize) {
-    const ROUND: i16 = BIAS as i16 + 32;
-    for (pred, out) in pred.iter().zip(out.chunks_mut(out_stride)).take(h) {
+/// Where the samples of a block go: from its first one on, the length of a row
+/// of the plane, and what the samples are like.
+struct Target<'a, S> {
+    samples: &'a mut [S],
+    stride: usize,
+    depth: Depth<S>,
+}
+
+impl<'a, S: Sample> Target<'a, S> {
+    fn rows(self) -> impl Iterator<Item = &'a mut [S]> {
+        self.samples.chunks_mut(self.stride)
+    }
+}
+
+/// Default weighting of one list (spec 8.5.3.3.4.2): `(pred + 32) >> 6` for 8
+/// bits, clipped. The sum saturates, which only happens far above the largest
+/// sample.
+fn put_one<S: Sample>(pred: &Prediction, w: usize, h: usize, out: Target<S>) {
+    let depth = out.depth;
+    let shift1 = 14 - depth.bits();
+    let round = BIAS as i16 + (1 << (shift1 - 1));
+    for (pred, out) in pred.iter().zip(out.rows()).take(h) {
         for_each_strip!(w, |x, W| {
             let pred: &[i16; W] = strip(pred, x);
-            let out: &mut [u8; W] = strip_mut(out, x);
+            let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
-                out[i] = (pred[i].saturating_add(ROUND) >> 6).clamp(0, 255) as u8;
+                out[i] = depth.clip(pred[i].saturating_add(round) >> shift1);
             }
         });
     }
 }
 
-/// Default weighting of two lists: `(pred0 + pred1 + 64) >> 7`, clipped.
-/// Both sums saturate, the first at either end; either way the result is
-/// already past 0 or 255 by then.
-fn put_two(preds: &[Prediction; 2], w: usize, h: usize, out: &mut [u8], out_stride: usize) {
-    const ROUND: i16 = 2 * BIAS as i16 + 64;
+/// Default weighting of two lists: `(pred0 + pred1 + 64) >> 7` for 8 bits,
+/// clipped. Both sums saturate, the first at either end; either way the result
+/// is already past 0 or at the largest sample by then.
+fn put_two<S: Sample>(preds: &[Prediction; 2], w: usize, h: usize, out: Target<S>) {
+    let depth = out.depth;
+    let shift2 = 15 - depth.bits();
+    let round = 2 * BIAS as i16 + (1 << (shift2 - 1));
     let [first, second] = preds;
-    for ((a, b), out) in first.iter().zip(second).zip(out.chunks_mut(out_stride)).take(h) {
+    for ((a, b), out) in first.iter().zip(second).zip(out.rows()).take(h) {
         for_each_strip!(w, |x, W| {
             let (a, b): (&[i16; W], &[i16; W]) = (strip(a, x), strip(b, x));
-            let out: &mut [u8; W] = strip_mut(out, x);
+            let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
-                let sum = a[i].saturating_add(b[i]).saturating_add(ROUND);
-                out[i] = (sum >> 7).clamp(0, 255) as u8;
+                let sum = a[i].saturating_add(b[i]).saturating_add(round);
+                out[i] = depth.clip(sum >> shift2);
             }
         });
     }
@@ -595,51 +673,51 @@ fn put_two(preds: &[Prediction; 2], w: usize, h: usize, out: &mut [u8], out_stri
 
 /// Explicit weighting of one list (spec 8.5.3.3.4.3). The offset is added
 /// before the shift, which comes to the same.
-fn put_one_weighted(
+fn put_one_weighted<S: Sample>(
     pred: &Prediction,
     log2_wd: u32,
     (weight, offset): (i32, i32),
     w: usize,
     h: usize,
-    out: &mut [u8],
-    out_stride: usize,
+    out: Target<S>,
 ) {
+    let max = i32::from(out.depth.max());
     let round = if log2_wd >= 1 { 1 << (log2_wd - 1) } else { 0 };
     let round = round + (offset << log2_wd) + BIAS * weight;
     let weight = narrow(weight);
-    for (pred, out) in pred.iter().zip(out.chunks_mut(out_stride)).take(h) {
+    for (pred, out) in pred.iter().zip(out.rows()).take(h) {
         for_each_strip!(w, |x, W| {
             let pred: &[i16; W] = strip(pred, x);
-            let out: &mut [u8; W] = strip_mut(out, x);
+            let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
                 let value = (i32::from(pred[i]) * i32::from(weight) + round) >> log2_wd;
-                out[i] = value.clamp(0, 255) as u8;
+                out[i] = S::from_i16(value.clamp(0, max) as i16);
             }
         });
     }
 }
 
 /// Explicit weighting of two lists (spec 8.5.3.3.4.3).
-fn put_two_weighted(
+fn put_two_weighted<S: Sample>(
     preds: &[Prediction; 2],
     weights: &Weights,
     w: usize,
     h: usize,
-    out: &mut [u8],
-    out_stride: usize,
+    out: Target<S>,
 ) {
+    let max = i32::from(out.depth.max());
     let [first, second] = preds;
     let [(w0, o0), (w1, o1)] = weights.lists;
     let shift = weights.log2_wd + 1;
     let round = ((o0 + o1 + 1) << weights.log2_wd) + BIAS * (w0 + w1);
     let (w0, w1) = (narrow(w0), narrow(w1));
-    for ((a, b), out) in first.iter().zip(second).zip(out.chunks_mut(out_stride)).take(h) {
+    for ((a, b), out) in first.iter().zip(second).zip(out.rows()).take(h) {
         for_each_strip!(w, |x, W| {
             let (a, b): (&[i16; W], &[i16; W]) = (strip(a, x), strip(b, x));
-            let out: &mut [u8; W] = strip_mut(out, x);
+            let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
                 let sum = i32::from(a[i]) * i32::from(w0) + i32::from(b[i]) * i32::from(w1);
-                out[i] = ((sum + round) >> shift).clamp(0, 255) as u8;
+                out[i] = S::from_i16(((sum + round) >> shift).clamp(0, max) as i16);
             }
         });
     }
@@ -654,21 +732,20 @@ fn narrow(weight: i32) -> i16 {
 /// Predict one plane of a block, `w` by `h` samples, into the top-left of
 /// `out`: interpolate from each list in use, then combine with the default
 /// weights (spec 8.5.3.3.4.2) or the explicit ones (8.5.3.3.4.3).
-fn predict_plane<const LUMA: bool>(
-    sources: &[Option<Source>; 2],
+fn predict_plane<S: Sample, const LUMA: bool>(
+    sources: &[Option<Source<S>>; 2],
     weights: Option<&Weights>,
     (w, h): (usize, usize),
     scratch: &mut Scratch,
-    out: &mut [u8],
-    out_stride: usize,
+    out: Target<S>,
 ) {
     if weights.is_none() {
         match sources {
             [Some(source), None] | [None, Some(source)] if source.frac == [0, 0] => {
-                return copy_block(source, w, h, out, out_stride);
+                return copy_block(source, w, h, out.samples, out.stride);
             }
             [Some(a), Some(b)] if a.is_whole(w, h) && b.is_whole(w, h) => {
-                return average_blocks([a, b], w, h, out, out_stride);
+                return average_blocks([a, b], w, h, out.samples, out.stride);
             }
             _ => {}
         }
@@ -676,28 +753,26 @@ fn predict_plane<const LUMA: bool>(
     let Scratch { src, first, pred } = scratch;
     for (source, pred) in sources.iter().zip(pred.iter_mut()) {
         if let Some(source) = source {
-            interpolate::<LUMA>(source, w, h, src, first, pred);
+            interpolate::<S, LUMA>(source, (w, h), out.depth, src, first, pred);
         }
     }
     match (sources, weights) {
-        ([Some(_), Some(_)], None) => put_two(pred, w, h, out, out_stride),
-        ([Some(_), Some(_)], Some(weights)) => {
-            put_two_weighted(pred, weights, w, h, out, out_stride);
-        }
+        ([Some(_), Some(_)], None) => put_two(pred, w, h, out),
+        ([Some(_), Some(_)], Some(weights)) => put_two_weighted(pred, weights, w, h, out),
         _ => {
             let list = usize::from(sources[0].is_none());
             match weights {
-                None => put_one(&pred[list], w, h, out, out_stride),
+                None => put_one(&pred[list], w, h, out),
                 Some(weights) => {
                     let Weights { log2_wd, lists } = *weights;
-                    put_one_weighted(&pred[list], log2_wd, lists[list], w, h, out, out_stride);
+                    put_one_weighted(&pred[list], log2_wd, lists[list], w, h, out);
                 }
             }
         }
     }
 }
 
-impl Source<'_> {
+impl<S: Sample> Source<'_, S> {
     /// Whether the `w` by `h` block lies at an integer position with every
     /// sample inside the plane.
     fn is_whole(&self, w: usize, h: usize) -> bool {
@@ -712,16 +787,17 @@ impl Source<'_> {
 /// The source of plane `c_idx` of a block at luma `(x0, y0)` with vector
 /// `mv`. A luma vector is in quarter samples (spec 8.5.3.3.3.1); the same
 /// numbers are eighths of a sample in 4:2:0 chroma (8.5.3.3.3.2).
-fn source(reference: &RefPicture, c_idx: usize, x0: usize, y0: usize, mv: Mv) -> Source<'_> {
+fn source<'a, S: Sample>(
+    reference: Near<'a, S>,
+    c_idx: usize,
+    x0: usize,
+    y0: usize,
+    mv: Mv,
+) -> Source<'a, S> {
     let (shift, sub) = if c_idx == 0 { (2, 1) } else { (3, 2) };
     let frac = |v: i16| (v & ((1 << shift) - 1)) as usize;
     Source {
-        plane: RefPlane {
-            data: &reference.planes[c_idx],
-            stride: reference.strides[c_idx],
-            width: reference.width / sub,
-            height: reference.height / sub,
-        },
+        plane: reference.plane(c_idx),
         x: (x0 / sub) as i64 + i64::from(mv[0] >> shift),
         y: (y0 / sub) as i64 + i64::from(mv[1] >> shift),
         frac: [frac(mv[0]), frac(mv[1])],
@@ -730,22 +806,24 @@ fn source(reference: &RefPicture, c_idx: usize, x0: usize, y0: usize, mv: Mv) ->
 
 /// Predict the samples of one inter prediction block and write them into
 /// the picture (spec 8.5.3.3).
-pub fn predict_block(
-    pic: &mut Picture,
-    inter: &InterSlice,
+pub fn predict_block<S: Sample>(
+    pic: &mut Picture<S>,
+    inter: &InterSlice<S>,
     scratch: &mut Scratch,
     pb: &PredBlock,
     stored: &StoredMotion,
 ) {
     let motion = &stored.motion;
-    let mut refs: [Option<&RefPicture>; 2] = [None, None];
+    let mut refs: [Option<Near<S>>; 2] = [None, None];
     for (list, slot) in refs.iter_mut().enumerate() {
         if motion.uses(list) {
             let index = usize::try_from(motion.ref_idx[list]).ok();
             let Some(entry) = index.and_then(|index| inter.lists[list].get(index)) else {
                 return;
             };
-            *slot = Some(&entry.pic);
+            // The first line that is read, or one of the first.
+            let y = pb.y as i32 + i32::from(motion.mv[list][1] >> 2) - 3;
+            *slot = Some(entry.pic.near(y.clamp(0, pic.height as i32 - 1) as usize));
         }
     }
     if refs[0].is_none() && refs[1].is_none()
@@ -761,16 +839,17 @@ pub fn predict_block(
     for c_idx in 0..3 {
         let sub = if c_idx == 0 { 1 } else { 2 };
         let size = (pb.w / sub, pb.h / sub);
-        let sources: [Option<Source>; 2] = std::array::from_fn(|list| {
+        let sources: [Option<Source<S>>; 2] = std::array::from_fn(|list| {
             refs[list].map(|reference| source(reference, c_idx, pb.x, pb.y, motion.mv[list]))
         });
-        let weights = inter.weights.as_ref().map(|table| table.of_block(c_idx, motion.ref_idx));
-        let stride = pic.strides[c_idx];
-        let out = &mut pic.planes[c_idx][pb.y / sub * stride + pb.x / sub..];
+        let (stride, depth) = (pic.window.strides[c_idx], pic.window.depths[c_idx]);
+        let weights = inter.weights.as_ref().map(|table| table.of_block(c_idx, motion.ref_idx, depth.bits()));
+        let at = pic.window.at(c_idx, pb.x / sub, pb.y / sub);
+        let out = Target { samples: &mut pic.window.plane(c_idx)[at..], stride, depth };
         if c_idx == 0 {
-            predict_plane::<true>(&sources, weights.as_ref(), size, scratch, out, stride);
+            predict_plane::<S, true>(&sources, weights.as_ref(), size, scratch, out);
         } else {
-            predict_plane::<false>(&sources, weights.as_ref(), size, scratch, out, stride);
+            predict_plane::<S, false>(&sources, weights.as_ref(), size, scratch, out);
         }
     }
 }
@@ -779,6 +858,7 @@ pub fn predict_block(
 mod tests {
     use super::*;
     use crate::codec::h265::decoder::noise::Noise;
+    use crate::codec::h265::decoder::reference::{tests::eight, tests::ready, BandLayout, Format, RefPicture};
     use crate::codec::h265::slice::SLICE_P;
 
     #[test]
@@ -862,25 +942,33 @@ mod tests {
         }
 
         /// `predSamplesLX` of a block (spec 8.5.3.3.3), row by row.
-        pub fn interpolate(luma: bool, source: &Source, w: usize, h: usize) -> Vec<i32> {
+        pub fn interpolate<S: Sample>(
+            luma: bool,
+            source: &Source<S>,
+            (w, h): (usize, usize),
+            bit_depth: u32,
+        ) -> Vec<i32> {
+            let (shift1, shift3) = (bit_depth - 8, 14 - bit_depth);
             let plane = &source.plane;
             let at = |x: i64, y: i64| {
                 let x = x.clamp(0, plane.width as i64 - 1) as usize;
                 let y = y.clamp(0, plane.height as i64 - 1) as usize;
-                i32::from(plane.data[y * plane.stride + x])
+                i32::from(plane.line(y)[x].to_u16())
             };
             let [fx, fy] = source.frac;
             let (along, down) = (taps(luma, fx), taps(luma, fy));
             let row_sum = |x: i64, y: i64| -> i32 {
-                (0..8).map(|k| along[k] * at(x + k as i64 - 3, y)).sum()
+                (0..8).map(|k| along[k] * at(x + k as i64 - 3, y)).sum::<i32>() >> shift1
             };
             let mut out = Vec::with_capacity(w * h);
             for y in (source.y..).take(h) {
                 for x in (source.x..).take(w) {
                     out.push(match (fx != 0, fy != 0) {
-                        (false, false) => at(x, y) << 6,
+                        (false, false) => at(x, y) << shift3,
                         (true, false) => row_sum(x, y),
-                        (false, true) => (0..8).map(|k| down[k] * at(x, y + k as i64 - 3)).sum(),
+                        (false, true) => {
+                            (0..8).map(|k| down[k] * at(x, y + k as i64 - 3)).sum::<i32>() >> shift1
+                        }
                         (true, true) => {
                             let sum: i32 =
                                 (0..8).map(|k| down[k] * row_sum(x, y + k as i64 - 3)).sum();
@@ -894,13 +982,18 @@ mod tests {
 
         /// The weighted sample prediction (spec 8.5.3.3.4.2 and 8.5.3.3.4.3)
         /// of the predictions in use.
-        pub fn combine(preds: &[Option<Vec<i32>>; 2], weights: Option<&Weights>) -> Vec<u8> {
+        pub fn combine<S: Sample>(
+            preds: &[Option<Vec<i32>>; 2],
+            weights: Option<&Weights>,
+            bit_depth: u32,
+        ) -> Vec<S> {
+            let (shift1, shift2) = (14 - bit_depth, 15 - bit_depth);
             let count = preds.iter().flatten().map(Vec::len).next().expect("a prediction");
             let one = |list: usize, i: usize| preds[list].as_ref().map(|pred| pred[i]);
             (0..count)
                 .map(|i| {
                     let value = match (one(0, i), one(1, i), weights) {
-                        (Some(a), Some(b), None) => (a + b + 64) >> 7,
+                        (Some(a), Some(b), None) => (a + b + (1 << (shift2 - 1))) >> shift2,
                         (Some(a), Some(b), Some(Weights { log2_wd, lists: [(w0, o0), (w1, o1)] })) => {
                             (a * w0 + b * w1 + ((o0 + o1 + 1) << log2_wd)) >> (log2_wd + 1)
                         }
@@ -908,7 +1001,7 @@ mod tests {
                             let first = usize::from(a.is_none());
                             let a = a.or(b).expect("a prediction");
                             match weights {
-                                None => (a + 32) >> 6,
+                                None => (a + (1 << (shift1 - 1))) >> shift1,
                                 Some(Weights { log2_wd, lists }) => {
                                     let (w, o) = lists[first];
                                     ((a * w + (1 << (log2_wd - 1))) >> log2_wd) + o
@@ -916,7 +1009,7 @@ mod tests {
                             }
                         }
                     };
-                    value.clamp(0, 255) as u8
+                    S::from_i16(value.clamp(0, (1 << bit_depth) - 1) as i16)
                 })
                 .collect()
         }
@@ -924,9 +1017,10 @@ mod tests {
 
     /// Predict a block with the fast code and with the plain code, and
     /// compare first the predictions of each list and then the samples.
-    fn compare(
+    fn compare<S: Sample>(
         luma: bool,
-        sources: [Option<Source>; 2],
+        depth: Depth<S>,
+        sources: [Option<Source<S>>; 2],
         weights: Option<&Weights>,
         (w, h): (usize, usize),
         scratch: &mut Scratch,
@@ -934,16 +1028,16 @@ mod tests {
         let about = || {
             let place = sources.map(|s| s.map(|s| (s.x, s.y, s.frac)));
             let weights = weights.map(|w| (w.log2_wd, w.lists));
-            format!("luma {luma}, {w}x{h} from {place:?}, weights {weights:?}")
+            format!("{} bits, luma {luma}, {w}x{h} from {place:?}, weights {weights:?}", depth.bits())
         };
-        let expected = sources.map(|s| s.map(|s| plain::interpolate(luma, &s, w, h)));
+        let expected = sources.map(|s| s.map(|s| plain::interpolate(luma, &s, (w, h), depth.bits())));
         for (source, expected) in sources.iter().zip(&expected) {
             let (Some(source), Some(expected)) = (source, expected) else { continue };
             let Scratch { src, first, pred } = &mut *scratch;
             if luma {
-                interpolate::<true>(source, w, h, src, first, &mut pred[0]);
+                interpolate::<S, true>(source, (w, h), depth, src, first, &mut pred[0]);
             } else {
-                interpolate::<false>(source, w, h, src, first, &mut pred[0]);
+                interpolate::<S, false>(source, (w, h), depth, src, first, &mut pred[0]);
             }
             for (row, expected) in expected.chunks(w).enumerate() {
                 let fast: Vec<i32> =
@@ -953,66 +1047,112 @@ mod tests {
         }
         // The samples around the block must stay as they are.
         const STRIDE: usize = 70;
-        let mut out = vec![77u8; STRIDE * (h + 1)];
+        let untouched = S::from_i16(77);
+        let mut out = vec![untouched; STRIDE * (h + 1)];
+        let target = Target { samples: &mut out, stride: STRIDE, depth };
         if luma {
-            predict_plane::<true>(&sources, weights, (w, h), scratch, &mut out, STRIDE);
+            predict_plane::<S, true>(&sources, weights, (w, h), scratch, target);
         } else {
-            predict_plane::<false>(&sources, weights, (w, h), scratch, &mut out, STRIDE);
+            predict_plane::<S, false>(&sources, weights, (w, h), scratch, target);
         }
-        let samples = plain::combine(&expected, weights);
+        let samples = plain::combine(&expected, weights, depth.bits());
         for (row, out) in out.chunks(STRIDE).enumerate() {
             let inside = if row < h { w } else { 0 };
             if row < h {
                 assert_eq!(out[..w], samples[row * w..][..w], "samples, row {row}, {}", about());
             }
-            assert!(out[inside..].iter().all(|&v| v == 77), "beside row {row}, {}", about());
+            assert!(out[inside..].iter().all(|&v| v == untouched), "beside row {row}, {}", about());
         }
     }
 
-    const PLANE: (usize, usize, usize) = (96, 80, 99);
+    /// The size of the planes that blocks are taken from.
+    const PLANE: (usize, usize) = (96, 80);
 
-    fn plane(data: &[u8]) -> RefPlane<'_> {
-        let (width, height, stride) = PLANE;
-        RefPlane { data, stride, width, height }
+    /// A picture whose luma plane, or both of whose chroma planes, have the
+    /// samples `data` line by line. Its bands are of any size.
+    fn picture<S: Sample>(noise: &mut Noise, luma: bool, depth: Depth<S>, data: &[S]) -> RefPicture<S> {
+        let (width, height) = PLANE;
+        let sub = if luma { 1 } else { 2 };
+        let log2_ctb = noise.between(4, 6) as u32;
+        let rows = (height * sub).div_ceil(1 << log2_ctb);
+        let first = noise.between(1, rows as i32) as usize;
+        let row_ends: Vec<usize> = match noise.between(0, 2) {
+            0 => (0..rows).map(|row| if row < first { first } else { rows }).collect(),
+            _ => (1..=rows).collect(),
+        };
+        let format = Format { width: width * sub, height: height * sub, bit_depths: [depth.bits(); 2] };
+        let layout = BandLayout::new(format, log2_ctb, &row_ends);
+        ready(0, layout, |_, x, y| data[(y * width + x) % data.len()], |_, _| StoredMotion::default())
     }
 
-    fn weights(noise: &mut Noise) -> Weights {
+    fn weights(noise: &mut Noise, bit_depth: u32) -> Weights {
         // An offset is any 8-bit value and a weight the denominator with an
         // 8-bit difference (spec 7.4.7.3).
         let denom = noise.between(0, 7) as u32;
-        let mut pick = || ((1 << denom) + noise.between(-128, 127), noise.between(-128, 127));
-        Weights { lists: [pick(), pick()], log2_wd: denom + 6 }
+        let mut pick = || {
+            ((1 << denom) + noise.between(-128, 127), noise.between(-128, 127) << (bit_depth - 8))
+        };
+        Weights { lists: [pick(), pick()], log2_wd: denom + 14 - bit_depth }
+    }
+
+    /// `log2WD`, and offsets in units of samples (8.5.3.3.4.3).
+    #[test]
+    fn weights_of_a_block_follow_the_bit_depth() {
+        let table = PredWeights {
+            luma_log2_denom: 6,
+            chroma_log2_denom: 4,
+            luma: [vec![(54, 5)], vec![(70, -3)]],
+            chroma: [vec![[(12, 1), (20, -128)]], vec![[(16, 127), (18, 9)]]],
+        };
+        let seen = |c_idx, ref_idx, bit_depth| {
+            let weights = table.of_block(c_idx, ref_idx, bit_depth);
+            (weights.log2_wd, weights.lists)
+        };
+        assert_eq!(seen(0, [0, 0], 8), (12, [(54, 5), (70, -3)]));
+        assert_eq!(seen(0, [0, 0], 10), (10, [(54, 20), (70, -12)]));
+        assert_eq!(seen(2, [0, 0], 9), (9, [(20, -256), (18, 18)]));
+        // An index without an entry.
+        assert_eq!(seen(1, [0, 1], 10), (8, [(12, 4), (16, 0)]));
     }
 
     /// Every block width with every fraction, one list, two lists, and both
     /// with explicit weights.
     #[test]
     fn every_width_and_fraction_matches_the_plain_filter() {
+        every_width_and_fraction(Depth::<u8>::new(8));
+        for bits in [8, 9, 10] {
+            every_width_and_fraction(Depth::<u16>::new(bits));
+        }
+    }
+
+    fn every_width_and_fraction<S: Sample>(depth: Depth<S>) {
         let mut noise = Noise::new(1);
         let mut scratch = Scratch::default();
-        let size = PLANE.1 * PLANE.2;
+        let size = PLANE.0 * PLANE.1;
         for extremes in [false, true] {
-            let (first, second) = (noise.samples(size, extremes), noise.samples(size, extremes));
+            let (first, second) = (noise.samples(size, extremes, depth), noise.samples(size, extremes, depth));
             for luma in [true, false] {
+                let pictures = [&first, &second].map(|data| picture(&mut noise, luma, depth, data));
+                let planes = pictures.each_ref().map(|picture| picture.near(0).plane(usize::from(!luma)));
                 let phases = if luma { 4 } else { 8 };
                 let widths: &[usize] =
                     if luma { &[4, 8, 12, 16, 24, 32, 48, 64] } else { &[2, 4, 6, 8, 12, 16, 24, 32] };
                 for &w in widths {
                     for phase in 0..phases * phases {
                         let h = [w, w / 2, 6][phase % 3].min(if extremes { 8 } else { 64 });
-                        let mut pick = |data| {
+                        let mut pick = |plane| {
                             Some(Source {
-                                plane: plane(data),
+                                plane,
                                 x: i64::from(noise.between(-3, (PLANE.0 - w) as i32 + 3)),
                                 y: i64::from(noise.between(-3, (PLANE.1 - h) as i32 + 3)),
                                 frac: [phase % phases, phase / phases],
                             })
                         };
-                        let (a, b) = (pick(&first), pick(&second));
-                        let table = weights(&mut noise);
+                        let (a, b) = (pick(planes[0]), pick(planes[1]));
+                        let table = weights(&mut noise, depth.bits());
                         for weights in [None, Some(&table)] {
                             for lists in [[a, None], [None, b], [a, b]] {
-                                compare(luma, lists, weights, (w, h), &mut scratch);
+                                compare(luma, depth, lists, weights, (w, h), &mut scratch);
                             }
                         }
                     }
@@ -1025,17 +1165,24 @@ mod tests {
     /// outside on one side to far outside on the other.
     #[test]
     fn every_picture_edge_matches_the_plain_filter() {
+        every_picture_edge(Depth::<u8>::new(8));
+        every_picture_edge(Depth::<u16>::new(10));
+    }
+
+    fn every_picture_edge<S: Sample>(depth: Depth<S>) {
         let mut noise = Noise::new(2);
         let mut scratch = Scratch::default();
-        let data = noise.samples(PLANE.1 * PLANE.2, false);
+        let data = noise.samples(PLANE.0 * PLANE.1, false, depth);
         for luma in [true, false] {
+            let picture = picture(&mut noise, luma, depth, &data);
+            let plane = picture.near(0).plane(usize::from(!luma));
             for (w, h) in [(8, 4), (12, 16), (16, 8), (4, 6)] {
                 for frac in [[0, 0], [2, 0], [0, 1], [3, 2]] {
                     let mut at = |x: i64, y: i64| {
-                        let source = Some(Source { plane: plane(&data), x, y, frac });
-                        compare(luma, [source, None], None, (w, h), &mut scratch);
+                        let source = Some(Source { plane, x, y, frac });
+                        compare(luma, depth, [source, None], None, (w, h), &mut scratch);
                         if frac == [0, 0] {
-                            compare(luma, [source, source], None, (w, h), &mut scratch);
+                            compare(luma, depth, [source, source], None, (w, h), &mut scratch);
                         }
                     };
                     let near = |size: usize, block: usize| {
@@ -1056,11 +1203,19 @@ mod tests {
     }
 
     /// The samples that drive each filter to its largest and smallest
-    /// result: 255 where the coefficients of both directions together are
+    /// result: the largest sample where the coefficients of both directions together are
     /// positive and 0 elsewhere, or the other way round.
     #[test]
     fn the_largest_and_smallest_sums_match_the_plain_filter() {
-        let (width, height, stride) = PLANE;
+        // The ranges that `BIAS` was chosen for.
+        assert_eq!(largest_and_smallest_sums(Depth::<u8>::new(8)), (-16830, 33150));
+        assert_eq!(largest_and_smallest_sums(Depth::<u16>::new(9)), (-16863, 33215));
+        assert_eq!(largest_and_smallest_sums(Depth::<u16>::new(10)), (-16880, 33247));
+    }
+
+    fn largest_and_smallest_sums<S: Sample>(depth: Depth<S>) -> (i32, i32) {
+        let (width, height) = PLANE;
+        let mut noise = Noise::new(3);
         let mut scratch = Scratch::default();
         let (mut low, mut high) = (0, 0);
         for luma in [true, false] {
@@ -1076,38 +1231,36 @@ mod tests {
                     coefficient >= 0
                 };
                 for largest in [true, false] {
-                    let mut data = vec![0u8; stride * height];
+                    let mut data = vec![S::default(); width * height];
                     for y in 0..height {
                         for x in 0..width {
                             let positive = sign(frac[0], x) == sign(frac[1], y);
-                            data[y * stride + x] = if positive == largest { 255 } else { 0 };
+                            data[y * width + x] = if positive == largest { S::from_i16(depth.max()) } else { S::default() };
                         }
                     }
-                    let source = Source { plane: plane(&data), x: 8, y: 8, frac };
-                    let sums = plain::interpolate(luma, &source, 16, 16);
+                    let picture = picture(&mut noise, luma, depth, &data);
+                    let source = Source { plane: picture.near(0).plane(usize::from(!luma)), x: 8, y: 8, frac };
+                    let sums = plain::interpolate(luma, &source, (16, 16), depth.bits());
                     low = low.min(*sums.iter().min().unwrap());
                     high = high.max(*sums.iter().max().unwrap());
-                    compare(luma, [Some(source), None], None, (16, 16), &mut scratch);
-                    compare(luma, [Some(source); 2], None, (16, 16), &mut scratch);
+                    compare(luma, depth, [Some(source), None], None, (16, 16), &mut scratch);
+                    compare(luma, depth, [Some(source); 2], None, (16, 16), &mut scratch);
                 }
             }
         }
-        // The range that `BIAS` was chosen for.
-        assert_eq!((low, high), (-16830, 33150));
+        (low, high)
     }
 
-    fn reference(width: usize, height: usize) -> RefPicture {
-        let mut pic = RefPicture::generated(0, width, height);
-        for (i, sample) in pic.planes[0].iter_mut().enumerate() {
-            *sample = ((i % width) * 7 + (i / width) * 3) as u8;
-        }
-        pic
+    fn reference(width: usize, height: usize) -> RefPicture<u8> {
+        let layout = BandLayout::new(eight(width, height), 4, &[1]);
+        ready(0, layout, |_, x, y| (x * 7 + y * 3) as u8, |_, _| StoredMotion::default())
     }
 
     /// `predSamplesL0` of a luma block at `(x0, y0)`.
-    fn luma_samples<const N: usize>(pic: &RefPicture, x0: usize, y0: usize, mv: Mv) -> [[i32; N]; N] {
+    fn luma_samples<const N: usize>(pic: &RefPicture<u8>, x0: usize, y0: usize, mv: Mv) -> [[i32; N]; N] {
         let Scratch { mut src, mut first, mut pred } = Scratch::default();
-        interpolate::<true>(&source(pic, 0, x0, y0, mv), N, N, &mut src, &mut first, &mut pred[0]);
+        let source = source(pic.near(0), 0, x0, y0, mv);
+        interpolate::<u8, true>(&source, (N, N), Depth::new(8), &mut src, &mut first, &mut pred[0]);
         std::array::from_fn(|y| std::array::from_fn(|x| i32::from(pred[0][y][x]) + BIAS))
     }
 
@@ -1115,17 +1268,17 @@ mod tests {
     fn integer_vectors_copy_and_far_vectors_clamp_to_the_coded_picture() {
         let pic = reference(16, 8);
         let out: [[i32; 4]; 4] = luma_samples(&pic, 4, 2, [4, 8]);
-        assert_eq!(out[0][0], i32::from(pic.planes[0][4 * 16 + 5]) << 6);
+        assert_eq!(out[0][0], i32::from(pic.near(0).plane(0).line(4)[5]) << 6);
         // A vector 2^15 quarter samples to the left reads column 0.
         let out: [[i32; 4]; 4] = luma_samples(&pic, 4, 2, [-32768, 0]);
         for (row, out) in out.iter().enumerate() {
             for &value in out {
-                assert_eq!(value, i32::from(pic.planes[0][(2 + row) * 16]) << 6);
+                assert_eq!(value, i32::from(pic.near(0).plane(0).line(2 + row)[0]) << 6);
             }
         }
         // One far to the bottom right reads the last sample.
         let out: [[i32; 4]; 4] = luma_samples(&pic, 4, 2, [32767, 32767]);
-        assert!(out.iter().flatten().all(|&v| v == i32::from(pic.planes[0][7 * 16 + 15]) << 6));
+        assert!(out.iter().flatten().all(|&v| v == i32::from(pic.near(0).plane(0).line(7)[15]) << 6));
     }
 
     #[test]
@@ -1134,8 +1287,8 @@ mod tests {
         // the midpoint: the 8 taps sum to 64.
         let pic = reference(32, 8);
         let [[half]] = luma_samples::<1>(&pic, 10, 3, [2, 0]);
-        let a = i32::from(pic.planes[0][3 * 32 + 10]);
-        let b = i32::from(pic.planes[0][3 * 32 + 11]);
+        let a = i32::from(pic.near(0).plane(0).line(3)[10]);
+        let b = i32::from(pic.near(0).plane(0).line(3)[11]);
         assert_eq!(half, (a + b) * 32);
         // The quarter phases are mirror images of each other.
         let [[quarter]] = luma_samples::<1>(&pic, 10, 3, [1, 0]);
@@ -1143,7 +1296,7 @@ mod tests {
         let expect_quarter: i32 = plain::LUMA_FILTER[1]
             .iter()
             .enumerate()
-            .map(|(k, &c)| c * i32::from(pic.planes[0][3 * 32 + 7 + k]))
+            .map(|(k, &c)| c * i32::from(pic.near(0).plane(0).line(3)[7 + k]))
             .sum();
         assert_eq!(quarter, expect_quarter);
         assert_ne!(quarter, three_quarter);

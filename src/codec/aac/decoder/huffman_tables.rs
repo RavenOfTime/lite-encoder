@@ -6,7 +6,7 @@
 //! codebook it is the scale factor difference plus 60.
 
 /// Table 4.A.1: the scale factor codebook.
-pub(super) const SCALE_FACTOR: [(u8, u32); 121] = [
+pub(crate) const SCALE_FACTOR: [(u8, u32); 121] = [
     (18, 0x3ffe8), (18, 0x3ffe6), (18, 0x3ffe7), (18, 0x3ffe5), (19, 0x7fff5), (19, 0x7fff1),
     (19, 0x7ffed), (19, 0x7fff6), (19, 0x7ffee), (19, 0x7ffef), (19, 0x7fff0), (19, 0x7fffc),
     (19, 0x7fffd), (19, 0x7ffff), (19, 0x7fffe), (19, 0x7fff7), (19, 0x7fff8), (19, 0x7fffb),
@@ -243,7 +243,7 @@ pub(super) const SPECTRUM_11: [(u8, u16); 289] = [
 ];
 
 /// The spectrum codebooks in order, codebook 1 first.
-pub(super) const SPECTRUM: [&[(u8, u16)]; 11] = [
+pub(crate) const SPECTRUM: [&[(u8, u16)]; 11] = [
     &SPECTRUM_1, &SPECTRUM_2, &SPECTRUM_3, &SPECTRUM_4, &SPECTRUM_5, &SPECTRUM_6,
     &SPECTRUM_7, &SPECTRUM_8, &SPECTRUM_9, &SPECTRUM_10, &SPECTRUM_11,
 ];

@@ -11,11 +11,7 @@
 //! when the code is compiled, so the compiler makes vector instructions of
 //! the loops. The tests hold the clauses as they are written, and compare.
 
-/// `BitDepthY` and `BitDepthC`: 8 is all that is decoded so far.
-const BIT_DEPTH: u32 = 8;
-
-/// The value of predictions that have nothing to go by (8.4.4.2.2).
-const MIDDLE: u8 = 1 << (BIT_DEPTH - 1);
+use super::sample::{Depth, Sample};
 
 /// `INTRA_PLANAR`, `INTRA_DC`, and the two modes along the axes.
 const PLANAR: u8 = 0;
@@ -72,12 +68,18 @@ pub struct Available {
 }
 
 /// Predicts `block` into `plane` from the samples already around it.
-pub fn predict(plane: &mut [u8], stride: usize, block: &IntraBlock, available: Available) {
+pub fn predict<S: Sample>(
+    plane: &mut [S],
+    stride: usize,
+    block: &IntraBlock,
+    available: Available,
+    depth: Depth<S>,
+) {
     match block.log2_size {
-        2 => predict_size::<4>(plane, stride, block, available),
-        3 => predict_size::<8>(plane, stride, block, available),
-        4 => predict_size::<16>(plane, stride, block, available),
-        _ => predict_size::<32>(plane, stride, block, available),
+        2 => predict_size::<S, 4>(plane, stride, block, available, depth),
+        3 => predict_size::<S, 8>(plane, stride, block, available, depth),
+        4 => predict_size::<S, 16>(plane, stride, block, available, depth),
+        _ => predict_size::<S, 32>(plane, stride, block, available, depth),
     }
 }
 
@@ -85,14 +87,15 @@ pub fn predict(plane: &mut [u8], stride: usize, block: &IntraBlock, available: A
 /// `p[-1][2 * N - 1]` is first, `p[-1][-1]` is at `2 * N`, and
 /// `p[2 * N - 1][-1]` is at `4 * N`. What follows is not used, but may be
 /// read.
-type Line = [u8; 4 * 32 + 2];
+type Line<S> = [S; 4 * 32 + 2];
 
 /// 8.4.4.2.1 for blocks of `N` by `N` samples.
-fn predict_size<const N: usize>(
-    plane: &mut [u8],
+fn predict_size<S: Sample, const N: usize>(
+    plane: &mut [S],
     stride: usize,
     block: &IntraBlock,
     available: Available,
+    depth: Depth<S>,
 ) {
     // A damaged stream may ask for a block outside the plane, however far.
     let last_row = block.y.saturating_add(N - 1).saturating_mul(stride);
@@ -102,24 +105,24 @@ fn predict_size<const N: usize>(
     }
     let at = block.y * stride + block.x;
     let luma = block.component == 0;
-    let mut line = neighbours::<N>(plane, stride, block, available);
+    let mut line = neighbours::<S, N>(plane, stride, block, available, depth);
     if luma && is_smoothed::<N>(block.mode) {
-        line = smooth::<N>(&line, block.strong_smoothing);
+        line = smooth::<S, N>(&line, block.strong_smoothing, depth);
     }
     let edges = luma && N < 32;
     let area = &mut plane[at..];
     match block.mode {
-        PLANAR => planar::<N>(area, stride, &line),
-        DC => dc::<N>(area, stride, &line, edges),
-        HORIZONTAL => horizontal::<N>(area, stride, &line, edges && !block.no_boundary_filter),
-        VERTICAL => vertical::<N>(area, stride, &line, edges && !block.no_boundary_filter),
-        _ => angular::<N>(area, stride, &line, block.mode),
+        PLANAR => planar::<S, N>(area, stride, &line),
+        DC => dc::<S, N>(area, stride, &line, edges),
+        HORIZONTAL => horizontal::<S, N>(area, stride, &line, edges && !block.no_boundary_filter, depth),
+        VERTICAL => vertical::<S, N>(area, stride, &line, edges && !block.no_boundary_filter, depth),
+        _ => angular::<S, N>(area, stride, &line, block.mode),
     }
 }
 
 /// The rows of an `N` by `N` block that starts `area`.
 #[inline(always)]
-fn block_rows<const N: usize>(area: &mut [u8], stride: usize) -> impl Iterator<Item = &mut [u8; N]> {
+fn block_rows<S: Sample, const N: usize>(area: &mut [S], stride: usize) -> impl Iterator<Item = &mut [S; N]> {
     let rows = area.chunks_mut(stride).take(N);
     rows.map(|row| row.first_chunk_mut().expect("the block is inside the plane"))
 }
@@ -127,12 +130,13 @@ fn block_rows<const N: usize>(area: &mut [u8], stride: usize) -> impl Iterator<I
 /// Gathers the neighbouring samples, and puts in those that are missing
 /// (8.4.4.2.2).
 #[inline(always)]
-fn neighbours<const N: usize>(
-    plane: &[u8],
+fn neighbours<S: Sample, const N: usize>(
+    plane: &[S],
     stride: usize,
     block: &IntraBlock,
     mut available: Available,
-) -> Line {
+    depth: Depth<S>,
+) -> Line<S> {
     // Samples each bit of `available` stands for.
     let run = if block.component == 0 { 4 } else { 2 };
     let all = u32::MAX >> (32 - 2 * N / run);
@@ -145,7 +149,7 @@ fn neighbours<const N: usize>(
     }
     let (left, above) = (available.left & all, available.above & all);
 
-    let mut line: Line = [0; 4 * 32 + 2];
+    let mut line: Line<S> = [S::default(); 4 * 32 + 2];
     let at = block.y * stride + block.x;
     if left != 0 {
         let count = (32 - left.leading_zeros()) as usize * run;
@@ -189,9 +193,9 @@ fn neighbours<const N: usize>(
     } else if above != 0 {
         line[2 * N + 1 + above.trailing_zeros() as usize * run]
     } else {
-        MIDDLE
+        depth.middle()
     };
-    let mut fill = |samples: &mut [u8], there: bool| {
+    let mut fill = |samples: &mut [S], there: bool| {
         if !there {
             samples.fill(last);
         }
@@ -222,25 +226,25 @@ fn is_smoothed<const N: usize>(mode: u8) -> bool {
 
 /// The filtering of 8.4.4.2.3. The two ends stay as they are.
 #[inline(always)]
-fn smooth<const N: usize>(line: &Line, strong: bool) -> Line {
+fn smooth<S: Sample, const N: usize>(line: &Line<S>, strong: bool, depth: Depth<S>) -> Line<S> {
     let mut out = *line;
-    let sample = |i: usize| i32::from(line[i]);
+    let sample = |i: usize| i32::from(line[i].to_u16());
     let (first, corner, last) = (sample(0), sample(2 * N), sample(4 * N));
     // Nearly straight: the middle is close to the mean of the two ends.
-    let straight = |end: i32, middle: i32| (corner + end - 2 * middle).abs() < 1 << (BIT_DEPTH - 5);
+    let straight = |end: i32, middle: i32| (corner + end - 2 * middle).abs() < 1 << (depth.bits() - 5);
     if strong && N == 32 && straight(first, sample(N)) && straight(last, sample(3 * N)) {
         // `biIntFlag`: a straight line from the corner to each end.
         let (first, corner, last) = (first as u16, corner as u16, last as u16);
         let (left, above) = out.split_at_mut(64);
         for i in 0..64 {
-            left[i] = (((64 - i as u16) * first + i as u16 * corner + 32) >> 6) as u8;
-            above[i] = (((64 - i as u16) * corner + i as u16 * last + 32) >> 6) as u8;
+            left[i] = S::from_u16(((64 - i as u16) * first + i as u16 * corner + 32) >> 6);
+            above[i] = S::from_u16(((64 - i as u16) * corner + i as u16 * last + 32) >> 6);
         }
     } else {
         let sides = line.windows(3).zip(&mut out[1..4 * N]);
         for (from, to) in sides {
-            let [a, b, c] = [0, 1, 2].map(|i| u16::from(from[i]));
-            *to = ((a + 2 * b + c + 2) >> 2) as u8;
+            let [a, b, c] = [0, 1, 2].map(|i| from[i].to_u16());
+            *to = S::from_u16((a + 2 * b + c + 2) >> 2);
         }
     }
     out
@@ -254,15 +258,15 @@ fn smooth<const N: usize>(line: &Line, strong: bool) -> Line {
 /// for the line across are one product with the place in the row. The sums are
 /// at most `2 * N * 255 + N`, or 65504 for 10 bits. What is in between may go
 /// around the end of 16 bits and comes back.
-fn planar<const N: usize>(area: &mut [u8], stride: usize, line: &Line) {
+fn planar<S: Sample, const N: usize>(area: &mut [S], stride: usize, line: &Line<S>) {
     /// Places in a row are counted from here, which the product then has too
     /// much. With small factors the compiler would take a shift or an addition
     /// here and there for the product, and no vector instruction for all.
     const FIRST: u16 = 32;
 
-    let above: &[u8; N] = line[2 * N + 1..].first_chunk().expect("N samples above");
-    let above_right = u16::from(line[3 * N + 1]);
-    let below_left = u16::from(line[N - 1]);
+    let above: &[S; N] = line[2 * N + 1..].first_chunk().expect("N samples above");
+    let above_right = line[3 * N + 1].to_u16();
+    let below_left = line[N - 1].to_u16();
     let left = line[N..2 * N].iter().rev();
     let shift = N.trailing_zeros() + 1;
     let n = N as u16;
@@ -271,74 +275,87 @@ fn planar<const N: usize>(area: &mut [u8], stride: usize, line: &Line) {
     let mut down = [0; N];
     let mut step = [0; N];
     for x in 0..N {
-        down[x] = n * u16::from(above[x]) + n;
-        step[x] = below_left.wrapping_sub(u16::from(above[x]));
+        down[x] = n * above[x].to_u16() + n;
+        step[x] = below_left.wrapping_sub(above[x].to_u16());
     }
-    for (row, &left) in block_rows::<N>(area, stride).zip(left) {
-        let left = u16::from(left);
+    for (row, &left) in block_rows::<S, N>(area, stride).zip(left) {
+        let left = left.to_u16();
         let across_step = above_right.wrapping_sub(left);
         let across = (n * left).wrapping_sub(across_step.wrapping_mul(FIRST));
         for x in 0..N {
             down[x] = down[x].wrapping_add(step[x]);
             let across = (x as u16 + 1 + FIRST).wrapping_mul(across_step).wrapping_add(across);
-            row[x] = (down[x].wrapping_add(across) >> shift) as u8;
+            row[x] = S::from_u16(down[x].wrapping_add(across) >> shift);
         }
     }
 }
 
 /// `INTRA_DC` (8.4.4.2.5). With `edges`, the first row and column lean
 /// towards the samples next to them.
-fn dc<const N: usize>(area: &mut [u8], stride: usize, line: &Line, edges: bool) {
+fn dc<S: Sample, const N: usize>(area: &mut [S], stride: usize, line: &Line<S>, edges: bool) {
     let above = &line[2 * N + 1..][..N];
     let left = &line[N..2 * N];
-    let sum = |samples: &[u8]| samples.iter().map(|&sample| u32::from(sample)).sum::<u32>();
+    let sum = |samples: &[S]| samples.iter().map(|&sample| u32::from(sample.to_u16())).sum::<u32>();
     let value = (sum(above) + sum(left) + N as u32) >> (N.trailing_zeros() + 1);
-    for row in block_rows::<N>(area, stride) {
-        *row = [value as u8; N];
+    let value = value as u16;
+    for row in block_rows::<S, N>(area, stride) {
+        *row = [S::from_u16(value); N];
     }
     if edges {
         for (to, &from) in area[..N].iter_mut().zip(above) {
-            *to = ((u32::from(from) + 3 * value + 2) >> 2) as u8;
+            *to = S::from_u16((from.to_u16() + 3 * value + 2) >> 2);
         }
         for (row, &from) in area.chunks_mut(stride).zip(left.iter().rev()) {
-            row[0] = ((u32::from(from) + 3 * value + 2) >> 2) as u8;
+            row[0] = S::from_u16((from.to_u16() + 3 * value + 2) >> 2);
         }
-        let around = u32::from(left[N - 1]) + u32::from(above[0]);
-        area[0] = ((around + 2 * value + 2) >> 2) as u8;
+        let around = left[N - 1].to_u16() + above[0].to_u16();
+        area[0] = S::from_u16((around + 2 * value + 2) >> 2);
     }
 }
 
 /// A sample at the edge of a block predicted along an axis, which follows
 /// half of what the other neighbours do (8-60, 8-68).
 #[inline(always)]
-fn follow(sample: u8, neighbour: u8, corner: u8) -> u8 {
-    let step = (i16::from(neighbour) - i16::from(corner)) >> 1;
-    (i16::from(sample) + step).clamp(0, (1 << BIT_DEPTH) - 1) as u8
+fn follow<S: Sample>(sample: S, neighbour: S, corner: S, depth: Depth<S>) -> S {
+    let step = (neighbour.to_i16() - corner.to_i16()) >> 1;
+    depth.clip(sample.to_i16() + step)
 }
 
 /// Mode 10 (8.4.4.2.6): `intraPredAngle` is 0, so each row is the sample to
 /// its left.
-fn horizontal<const N: usize>(area: &mut [u8], stride: usize, line: &Line, edge: bool) {
+fn horizontal<S: Sample, const N: usize>(
+    area: &mut [S],
+    stride: usize,
+    line: &Line<S>,
+    edge: bool,
+    depth: Depth<S>,
+) {
     let left = line[N..2 * N].iter().rev();
-    for (row, &left) in block_rows::<N>(area, stride).zip(left) {
+    for (row, &left) in block_rows::<S, N>(area, stride).zip(left) {
         *row = [left; N];
     }
     if edge {
         for (to, &above) in area[..N].iter_mut().zip(&line[2 * N + 1..]) {
-            *to = follow(line[2 * N - 1], above, line[2 * N]);
+            *to = follow(line[2 * N - 1], above, line[2 * N], depth);
         }
     }
 }
 
 /// Mode 26 (8.4.4.2.6): each column is the sample above it.
-fn vertical<const N: usize>(area: &mut [u8], stride: usize, line: &Line, edge: bool) {
-    let above: &[u8; N] = line[2 * N + 1..].first_chunk().expect("N samples above");
-    for row in block_rows::<N>(area, stride) {
+fn vertical<S: Sample, const N: usize>(
+    area: &mut [S],
+    stride: usize,
+    line: &Line<S>,
+    edge: bool,
+    depth: Depth<S>,
+) {
+    let above: &[S; N] = line[2 * N + 1..].first_chunk().expect("N samples above");
+    for row in block_rows::<S, N>(area, stride) {
         *row = *above;
     }
     if edge {
         for (row, &left) in area.chunks_mut(stride).zip(line[N..2 * N].iter().rev()) {
-            row[0] = follow(above[0], left, line[2 * N]);
+            row[0] = follow(above[0], left, line[2 * N], depth);
         }
     }
 }
@@ -348,7 +365,7 @@ fn vertical<const N: usize>(area: &mut [u8], stride: usize, line: &Line, edge: b
 /// Those below 18 are the same as those from 18 on with `x` and `y` changed
 /// over. So they are predicted from the line turned round, and the block is
 /// then turned on its side.
-fn angular<const N: usize>(area: &mut [u8], stride: usize, line: &Line, mode: u8) {
+fn angular<S: Sample, const N: usize>(area: &mut [S], stride: usize, line: &Line<S>, mode: u8) {
     let mode = mode.min(34);
     let angle = i32::from(ANGLE[usize::from(mode) - 2]);
     let from_above = mode >= FIRST_FROM_ABOVE;
@@ -356,12 +373,10 @@ fn angular<const N: usize>(area: &mut [u8], stride: usize, line: &Line, mode: u8
     let line = if from_above {
         line
     } else {
-        // Eight samples are one number, and turned round when read from the
-        // other end.
-        let mut other: Line = [0; 4 * 32 + 2];
+        let mut other: Line<S> = [S::default(); 4 * 32 + 2];
         let from = line[1..=4 * N].as_chunks::<8>().0.iter().rev();
         for (to, from) in other[..4 * N].as_chunks_mut::<8>().0.iter_mut().zip(from) {
-            *to = u64::from_be_bytes(*from).to_le_bytes();
+            *to = S::reversed(from);
         }
         other[4 * N] = line[0];
         turned = other;
@@ -388,21 +403,21 @@ fn angular<const N: usize>(area: &mut [u8], stride: usize, line: &Line, mode: u8
     };
 
     if from_above {
-        slanted_rows::<N>(reference, angle, block_rows::<N>(area, stride));
+        slanted_rows::<S, N>(reference, angle, block_rows::<S, N>(area, stride));
     } else {
-        let mut block = [[0; N]; N];
-        slanted_rows::<N>(reference, angle, block.iter_mut());
-        turn::<N>(&block, area, stride);
+        let mut block = [[S::default(); N]; N];
+        slanted_rows::<S, N>(reference, angle, block.iter_mut());
+        turn::<S, N>(&block, area, stride);
     }
 }
 
 /// (8-56) to (8-59): each row is `ref` moved by `angle` 32nds of a sample
 /// more than the row before.
 #[inline(always)]
-fn slanted_rows<'a, const N: usize>(
-    reference: &Line,
+fn slanted_rows<'a, S: Sample, const N: usize>(
+    reference: &Line<S>,
     angle: i32,
-    rows: impl Iterator<Item = &'a mut [u8; N]>,
+    rows: impl Iterator<Item = &'a mut [S; N]>,
 ) {
     for (y, row) in (1..).zip(rows) {
         let (index, factor) = ((y * angle) >> 5, ((y * angle) & 31) as i16);
@@ -423,19 +438,20 @@ fn slanted_rows<'a, const N: usize>(
 /// The function is not put into the loops around it, where the compiler would
 /// find another way to do it than by vector instructions.
 #[inline(never)]
-fn between<const N: usize>(near: &[u8; N], far: &[u8; N], factor: i16, row: &mut [u8; N]) {
+fn between<S: Sample, const N: usize>(near: &[S; N], far: &[S; N], factor: i16, row: &mut [S; N]) {
     for x in 0..N {
-        // (32 - iFact) * a + iFact * b, between 32 * a and 32 * b.
-        let (a, b) = (i16::from(near[x]), i16::from(far[x]));
-        row[x] = ((32 * a + factor * (b - a) + 16) >> 5) as u8;
+        // (32 - iFact) * a + iFact * b, between 32 * a and 32 * b. That and
+        // the 16 just fit for 10 bits.
+        let (a, b) = (near[x].to_i16(), far[x].to_i16());
+        row[x] = S::from_i16((32 * a + factor * (b - a) + 16) >> 5);
     }
 }
 
 /// Shuffles 128 samples like two halves of a pack of cards. As the number of
 /// a place has seven bits, that moves its highest bit to the lowest place.
 #[inline(always)]
-pub(super) fn riffle(from: &[u8; 128]) -> [u8; 128] {
-    let mut to = [0; 128];
+pub(super) fn riffle<S: Sample>(from: &[S; 128]) -> [S; 128] {
+    let mut to = [S::default(); 128];
     for i in 0..64 {
         to[2 * i] = from[i];
         to[2 * i + 1] = from[64 + i];
@@ -449,18 +465,18 @@ pub(super) fn riffle(from: &[u8; 128]) -> [u8; 128] {
 /// The three bits of the row start above the four bits of the column, and
 /// three riffles put them below.
 #[inline(always)]
-fn turn<const N: usize>(block: &[[u8; N]; N], area: &mut [u8], stride: usize) {
+fn turn<S: Sample, const N: usize>(block: &[[S; N]; N], area: &mut [S], stride: usize) {
     const ROWS: usize = 8;
     const COLUMNS: usize = 16;
     for (top, block) in (0..).step_by(ROWS).zip(block.chunks(ROWS)) {
         for left in (0..N).step_by(COLUMNS) {
-            let mut samples = [0; ROWS * COLUMNS];
+            let mut samples = [S::default(); ROWS * COLUMNS];
             for (to, from) in samples.as_chunks_mut::<COLUMNS>().0.iter_mut().zip(block) {
                 let count = N.min(COLUMNS);
                 to[..count].copy_from_slice(&from[left..][..count]);
             }
             let samples = riffle(&riffle(&riffle(&samples)));
-            let rows = block_rows::<N>(&mut area[left * stride..], stride);
+            let rows = block_rows::<S, N>(&mut area[left * stride..], stride);
             for (to, from) in rows.zip(samples.as_chunks::<ROWS>().0).take(COLUMNS) {
                 let count = N.min(ROWS);
                 to[top..][..count].copy_from_slice(&from[..count]);
@@ -479,15 +495,16 @@ mod tests {
     /// places with `x` or `y` equal to -1 are used.
     #[derive(Clone)]
     struct Samples {
+        bit_depth: u32,
         n_tbs: i32,
         left: Vec<Option<i32>>,
         above: Vec<Option<i32>>,
     }
 
     impl Samples {
-        fn new(n_tbs: i32) -> Samples {
+        fn new(n_tbs: i32, bit_depth: u32) -> Samples {
             let none = vec![None; 2 * n_tbs as usize + 1];
-            Samples { n_tbs, left: none.clone(), above: none }
+            Samples { bit_depth, n_tbs, left: none.clone(), above: none }
         }
 
         fn at(&mut self, x: i32, y: i32) -> &mut Option<i32> {
@@ -507,8 +524,9 @@ mod tests {
         /// 8.4.4.2.2.
         fn substitute(&mut self) {
             let places = self.places();
+            let middle = 1 << (self.bit_depth - 1);
             let Some(first) = places.iter().find_map(|&(x, y)| *self.at(x, y)) else {
-                places.iter().for_each(|&(x, y)| *self.at(x, y) = Some(1 << (8 - 1)));
+                places.iter().for_each(|&(x, y)| *self.at(x, y) = Some(middle));
                 return;
             };
             let n = self.n_tbs;
@@ -540,12 +558,13 @@ mod tests {
             if mode == 1 || (mode - 26).abs().min((mode - 10).abs()) <= threshold {
                 return;
             }
-            let p = self.clone();
-            let p = |x, y| p.p(x, y);
+            let before = self.clone();
+            let p = |x, y| before.p(x, y);
+            let limit = 1 << (self.bit_depth - 5);
             let bi_int = block.strong_smoothing
                 && n == 32
-                && (p(-1, -1) + p(n * 2 - 1, -1) - 2 * p(n - 1, -1)).abs() < 1 << (8 - 5)
-                && (p(-1, -1) + p(-1, n * 2 - 1) - 2 * p(-1, n - 1)).abs() < 1 << (8 - 5);
+                && (p(-1, -1) + p(n * 2 - 1, -1) - 2 * p(n - 1, -1)).abs() < limit
+                && (p(-1, -1) + p(-1, n * 2 - 1) - 2 * p(-1, n - 1)).abs() < limit;
             if bi_int {
                 for i in 0..=62 {
                     *self.at(-1, i) = Some(((63 - i) * p(-1, -1) + (i + 1) * p(-1, 63) + 32) >> 6);
@@ -575,8 +594,9 @@ mod tests {
     fn plain_modes(p: &Samples, block: &IntraBlock) -> Vec<Vec<i32>> {
         let n = p.n_tbs;
         let log2 = n.ilog2();
+        let max = (1 << p.bit_depth) - 1;
         let p = |x: i32, y: i32| p.p(x, y);
-        let clip1 = |x: i32| x.clamp(0, 255);
+        let clip1 = |x: i32| x.clamp(0, max);
         let luma = block.component == 0;
         let mode = i32::from(block.mode);
         let mut pred = vec![vec![0; n as usize]; n as usize];
@@ -642,10 +662,16 @@ mod tests {
     }
 
     /// 8.4.4.2.1, with each sample looked up by itself.
-    fn plain_predict(plane: &mut [u8], stride: usize, block: &IntraBlock, available: Available) {
+    fn plain_predict<S: Sample>(
+        plane: &mut [S],
+        stride: usize,
+        block: &IntraBlock,
+        available: Available,
+        bit_depth: u32,
+    ) {
         let n = 1i32 << block.log2_size;
         let run = if block.component == 0 { 4 } else { 2 };
-        let mut p = Samples::new(n);
+        let mut p = Samples::new(n, bit_depth);
         for (x, y) in p.places() {
             let there = match (x, y) {
                 (-1, -1) => available.corner,
@@ -654,7 +680,7 @@ mod tests {
             };
             if there {
                 let (x_nb, y_nb) = (block.x as i32 + x, block.y as i32 + y);
-                *p.at(x, y) = Some(i32::from(plane[y_nb as usize * stride + x_nb as usize]));
+                *p.at(x, y) = Some(i32::from(plane[y_nb as usize * stride + x_nb as usize].to_u16()));
             }
         }
         p.substitute();
@@ -663,7 +689,8 @@ mod tests {
         }
         for (y, row) in plain_modes(&p, block).into_iter().enumerate() {
             for (x, value) in row.into_iter().enumerate() {
-                plane[(block.y + y) * stride + block.x + x] = u8::try_from(value).expect("a sample");
+                assert!(value >> bit_depth == 0, "not a sample: {value}");
+                plane[(block.y + y) * stride + block.x + x] = S::from_i16(value as i16);
             }
         }
     }
@@ -687,7 +714,7 @@ mod tests {
     /// A 4x4 block with 10, 20, 30, 40, 50 ... above it, 100 at the corner
     /// and 60, 70, 80, 90, 100 ... to the left of it.
     fn small_block(mode: u8, component: usize) -> [[u8; 4]; 4] {
-        let (stride, mut plane) = (9, vec![0; 81]);
+        let (stride, mut plane) = (9, vec![0u8; 81]);
         plane[0] = 100;
         for i in 0..8 {
             plane[1 + i] = 10 * (i as u8 + 1);
@@ -702,7 +729,7 @@ mod tests {
             strong_smoothing: false,
             no_boundary_filter: false,
         };
-        predict(&mut plane, stride, &block, Available { left: 15, above: 15, corner: true });
+        predict(&mut plane, stride, &block, Available { left: 15, above: 15, corner: true }, Depth::new(8));
         std::array::from_fn(|y| std::array::from_fn(|x| plane[(y + 1) * stride + 1 + x]))
     }
 
@@ -742,7 +769,14 @@ mod tests {
         assert_eq!(small_block(25, 0)[0], [16, 19, 29, 39]);
     }
 
-    fn check(noise: &mut Noise, component: usize, log2_size: u32, mode: u8, kind: usize) {
+    fn check<S: Sample>(
+        noise: &mut Noise,
+        depth: Depth<S>,
+        component: usize,
+        log2_size: u32,
+        mode: u8,
+        kind: usize,
+    ) {
         let size = 1usize << log2_size;
         let run = if component == 0 { 4 } else { 2 };
         let (x, y) = (noise.between(0, 3) as usize * 4, noise.between(0, 3) as usize * 4);
@@ -750,10 +784,14 @@ mod tests {
         let (more_x, more_y) = (noise.between(0, 1) as usize * size, noise.between(0, 1) as usize * size);
         let (stride, height) = (x + size + more_x, y + size + more_y);
         let mut plane = match kind % 3 {
-            0 => noise.samples(stride * height, false),
-            1 => noise.samples(stride * height, true),
+            0 => noise.samples(stride * height, false, depth),
+            1 => noise.samples(stride * height, true, depth),
             // Nearly flat, for the strong filter.
-            _ => (0..stride * height).map(|_| 100 + noise.between(0, 3) as u8).collect(),
+            _ => {
+                let scale = 1 << (depth.bits() - 8);
+                let mut near = || S::from_i16((100 * scale + noise.between(0, 4 * scale - 1)) as i16);
+                (0..stride * height).map(|_| near()).collect()
+            }
         };
         let block = IntraBlock {
             component,
@@ -789,35 +827,53 @@ mod tests {
             }
         }
         let mut expected = plane.clone();
-        plain_predict(&mut expected, stride, &block, available);
-        predict(&mut plane, stride, &block, available);
-        assert!(plane == expected, "{block:?} {available:?} in {stride} by {height}");
+        plain_predict(&mut expected, stride, &block, available, depth.bits());
+        predict(&mut plane, stride, &block, available, depth);
+        assert!(plane == expected, "{depth:?} {block:?} {available:?} in {stride} by {height}");
     }
 
     #[test]
     fn predictions_match_the_plain_ones() {
+        predictions_match(Depth::<u8>::new(8));
+        for bits in [8, 9, 10] {
+            predictions_match(Depth::<u16>::new(bits));
+        }
+    }
+
+    fn predictions_match<S: Sample>(depth: Depth<S>) {
         let mut noise = Noise::new(1);
         for round in 0..24 {
             for mode in 0..=34 {
                 for log2_size in 2..=5 {
-                    check(&mut noise, 0, log2_size, mode, round);
-                    check(&mut noise, 1 + round % 2, log2_size, mode, round);
+                    check(&mut noise, depth, 0, log2_size, mode, round);
+                    check(&mut noise, depth, 1 + round % 2, log2_size, mode, round);
                 }
             }
         }
     }
 
     /// The strong filter is for sides that are off a straight line by less than
-    /// `1 << (BitDepthY - 5)`, 8, at the middle. All samples are 100 but one,
-    /// which only the strong filter pays no attention to, and the two ends.
+    /// `1 << (BitDepthY - 5)` at the middle: 8, and 32 for 10 bits. All samples
+    /// are 100 but one, which only the strong filter pays no attention to, and
+    /// the two ends.
     #[test]
-    fn strong_smoothing_starts_below_eight() {
-        for (below, right) in [(0i32, 0i32), (7, -7), (-7, 7), (8, 0), (0, 8), (-8, 0), (0, -8), (8, 8)] {
+    fn strong_smoothing_starts_below_a_limit() {
+        strong_smoothing_starts_below(8, Depth::<u8>::new(8));
+        strong_smoothing_starts_below(16, Depth::<u16>::new(9));
+        strong_smoothing_starts_below(32, Depth::<u16>::new(10));
+    }
+
+    fn strong_smoothing_starts_below<S: Sample>(limit: i32, depth: Depth<S>) {
+        let (near, off) = (limit - 1, limit);
+        for (below, right) in
+            [(0, 0), (near, -near), (-near, near), (off, 0), (0, off), (-off, 0), (0, -off), (off, off)]
+        {
             let stride = 65;
-            let mut plane = vec![100; stride * stride];
-            plane[10 * stride] = 200;
-            plane[64 * stride] = (100 + below) as u8;
-            plane[64] = (100 + right) as u8;
+            let sample = |value: i32| S::from_i16(value as i16);
+            let mut plane = vec![sample(100); stride * stride];
+            plane[10 * stride] = sample(200);
+            plane[64 * stride] = sample(100 + below);
+            plane[64] = sample(100 + right);
             let block = IntraBlock {
                 component: 0,
                 x: 1,
@@ -829,11 +885,11 @@ mod tests {
             };
             let available = Available { left: 0xffff, above: 0xffff, corner: true };
             let mut expected = plane.clone();
-            plain_predict(&mut expected, stride, &block, available);
-            predict(&mut plane, stride, &block, available);
+            plain_predict(&mut expected, stride, &block, available, depth.bits());
+            predict(&mut plane, stride, &block, available, depth);
             assert!(plane == expected, "{below} below and {right} to the right");
-            let is_strong = plane[10 * stride + 1] < 110;
-            assert_eq!(is_strong, below.abs().max(right.abs()) < 8, "{below} below and {right} to the right");
+            let is_strong = plane[10 * stride + 1] < sample(110);
+            assert_eq!(is_strong, below.abs().max(right.abs()) < limit, "{below} below and {right} to the right");
         }
     }
 
@@ -854,8 +910,9 @@ mod tests {
                             strong_smoothing: true,
                             no_boundary_filter: false,
                         };
-                        predict(&mut [7; 64 * 64], 64, &block, everything);
-                        predict(&mut [7; 64 * 64], 64, &block, Available::default());
+                        predict(&mut [7u8; 64 * 64], 64, &block, everything, Depth::new(8));
+                        predict(&mut [7u16; 64 * 64], 64, &block, everything, Depth::new(10));
+                        predict(&mut [7u8; 64 * 64], 64, &block, Available::default(), Depth::new(8));
                     }
                 }
             }

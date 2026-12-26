@@ -13,11 +13,12 @@
 //!
 //! The tests hold the clauses as they are written, and compare.
 
-/// `BitDepthY` and `BitDepthC`: 8 is all that is decoded so far.
-const BIT_DEPTH: u32 = 8;
+use super::sample::{Depth, Sample};
 
 /// `bdShift` (8-295), without `extended_precision_processing_flag`.
-const BD_SHIFT: u32 = 20 - BIT_DEPTH;
+fn bd_shift(bit_depth: u32) -> u32 {
+    20 - bit_depth
+}
 
 /// The shift after the first transform (8-314).
 const FIRST_SHIFT: u32 = 7;
@@ -73,6 +74,10 @@ const MATRIX: [[i8; 16]; 32] = [
 /// Turns the scaled coefficients `d` of one block into its residual samples
 /// `r`, in place: 8.6.2 from step 2 on, `bdShift` included.
 ///
+/// With more than 8 bits a sample, damaged coefficients can give a residual
+/// that does not fit into 16 bits. It is clipped to them: the sum with a sample
+/// is clipped to the range of samples, which is far within.
+///
 /// `block` holds `1 << (2 * log2_size)` values, row by row. All values
 /// outside its first `columns` columns and `rows` rows are 0. A block of
 /// another length than its size says is left as it is.
@@ -82,37 +87,39 @@ pub fn residual(
     block: &mut [i16],
     columns: usize,
     rows: usize,
+    bit_depth: u32,
 ) {
+    let shift = bd_shift(bit_depth);
     let log2_size = log2_size.clamp(2, 5);
     let Some(block) = block.get_mut(..1 << (2 * log2_size)) else {
         return;
     };
     match (transform, log2_size) {
-        (Transform::Skip, _) => skip(log2_size, block),
-        (Transform::Dst, _) => both_ways::<4, 2, 4, 1, true>(block, columns, rows),
-        (Transform::Dct, _) if columns <= 1 && rows <= 1 => dc_only(block),
-        (Transform::Dct, 2) => both_ways::<4, 2, 4, 1, false>(block, columns, rows),
-        (Transform::Dct, 3) => both_ways::<8, 4, 8, 1, false>(block, columns, rows),
-        (Transform::Dct, 4) => both_ways::<16, 8, 8, 2, false>(block, columns, rows),
-        (Transform::Dct, _) => both_ways::<32, 16, 8, 4, false>(block, columns, rows),
+        (Transform::Skip, _) => skip(log2_size, block, shift),
+        (Transform::Dst, _) => both_ways::<4, 2, 4, 1, true>(block, columns, rows, shift),
+        (Transform::Dct, _) if columns <= 1 && rows <= 1 => dc_only(block, shift),
+        (Transform::Dct, 2) => both_ways::<4, 2, 4, 1, false>(block, columns, rows, shift),
+        (Transform::Dct, 3) => both_ways::<8, 4, 8, 1, false>(block, columns, rows, shift),
+        (Transform::Dct, 4) => both_ways::<16, 8, 8, 2, false>(block, columns, rows, shift),
+        (Transform::Dct, _) => both_ways::<32, 16, 8, 4, false>(block, columns, rows, shift),
     }
 }
 
 /// A block with `transform_skip_flag` (8-298, 8-299).
-fn skip(log2_size: u32, block: &mut [i16]) {
+fn skip(log2_size: u32, block: &mut [i16], bd_shift: u32) {
     // `tsShift` is at most 10, so 32 bits are plenty.
     let ts_shift = 5 + log2_size;
     for value in block {
-        *value = (((i32::from(*value) << ts_shift) + (1 << (BD_SHIFT - 1))) >> BD_SHIFT) as i16;
+        *value = (((i32::from(*value) << ts_shift) + (1 << (bd_shift - 1))) >> bd_shift) as i16;
     }
 }
 
 /// The transform of a block with nothing but its first coefficient. Its line
 /// of the matrix is all 64, so every sample comes out the same.
-fn dc_only(block: &mut [i16]) {
+fn dc_only(block: &mut [i16], bd_shift: u32) {
     // Neither shift is below 6, so the result needs no clipping.
     let once = |x: i16, shift: u32| ((64 * i32::from(x) + (1 << (shift - 1))) >> shift) as i16;
-    let sample = once(once(block[0], FIRST_SHIFT), BD_SHIFT);
+    let sample = once(once(block[0], FIRST_SHIFT), bd_shift);
     block.fill(sample);
 }
 
@@ -135,6 +142,7 @@ fn both_ways<
     block: &mut [i16],
     columns: usize,
     rows: usize,
+    bd_shift: u32,
 ) {
     let block: &mut [[i16; N]; N] =
         block.as_chunks_mut().0.first_chunk_mut().expect("a whole block");
@@ -154,7 +162,7 @@ fn both_ways<
         }
     }
     for (rows, g) in block.chunks_mut(LANES).zip(&g) {
-        lanes::<N, HALF, LANES, DST>(g, columns, BD_SHIFT, &mut pairs);
+        lanes::<N, HALF, LANES, DST>(g, columns, bd_shift, &mut pairs);
         for (strip, pairs) in pairs.chunks(LANES / 2).enumerate() {
             let squares = rows.iter_mut().map(|row| {
                 row[strip * LANES..].first_chunk_mut::<LANES>().expect("a strip of the row")
@@ -213,8 +221,9 @@ fn lanes<const N: usize, const HALF: usize, const LANES: usize, const DST: bool>
     }
 }
 
-/// Rounding is part of the sum already. The clipping is that of (8-314); after
-/// the second transform it changes nothing, as the sums are below `2^27`.
+/// Rounding is part of the sum already. The clipping is that of (8-314). After
+/// the second transform it changes nothing with 8 bits, as the sums are below
+/// `2^27`, and [`residual`] says why it does no harm with more.
 ///
 /// The shift is not known when the code is compiled. If it were, the compiler
 /// would leave out clipping that changes nothing, and with it the one vector
@@ -352,31 +361,37 @@ fn two_terms<
 }
 
 /// Adds a residual block, row by row, to the samples of `plane` from `at`
-/// on, `size` wide and high, clipping to 8 bits. A block that is not inside
+/// on, `size` wide and high, clipping to `depth`. A block that is not inside
 /// the plane is left out.
-pub fn add_residual(plane: &mut [u8], at: usize, stride: usize, size: usize, residual: &[i16]) {
+pub fn add_residual<S: Sample>(
+    plane: &mut [S],
+    at: usize,
+    stride: usize,
+    size: usize,
+    residual: &[i16],
+    depth: Depth<S>,
+) {
     let end = stride.saturating_mul(size.saturating_sub(1)).saturating_add(size).saturating_add(at);
     if size > stride || end > plane.len() {
         return;
     }
     match size {
-        4 => add::<4>(plane, at, stride, residual),
-        8 => add::<8>(plane, at, stride, residual),
-        16 => add::<16>(plane, at, stride, residual),
-        32 => add::<32>(plane, at, stride, residual),
+        4 => add::<S, 4>(plane, at, stride, residual, depth),
+        8 => add::<S, 8>(plane, at, stride, residual, depth),
+        16 => add::<S, 16>(plane, at, stride, residual, depth),
+        32 => add::<S, 32>(plane, at, stride, residual, depth),
         _ => {}
     }
 }
 
 /// The picture construction process (8.6.7) for one width.
-fn add<const N: usize>(plane: &mut [u8], at: usize, stride: usize, residual: &[i16]) {
+fn add<S: Sample, const N: usize>(plane: &mut [S], at: usize, stride: usize, residual: &[i16], depth: Depth<S>) {
     let rows = plane[at..].chunks_mut(stride);
     for (row, residual) in rows.zip(residual.as_chunks::<N>().0.iter().take(N)) {
-        let row: &mut [u8; N] = row.first_chunk_mut().expect("the block is inside the plane");
+        let row: &mut [S; N] = row.first_chunk_mut().expect("the block is inside the plane");
         for (sample, residual) in row.iter_mut().zip(residual) {
             // Saturation comes long after the end of the sample range.
-            let sum = residual.saturating_add(i16::from(*sample));
-            *sample = sum.clamp(0, (1 << BIT_DEPTH) - 1) as u8;
+            *sample = depth.clip(residual.saturating_add(sample.to_i16()));
         }
     }
 }
@@ -441,10 +456,13 @@ mod tests {
     }
 
     /// 8.6.2 from step 2 on, with 8.6.4.1. Arrays are `[y][x]` here.
-    fn plain_residual(transform: Transform, log2_size: u32, d: &[i16]) -> Vec<i16> {
+    ///
+    /// With more than 8 bits the result may not fit into 16 bits. It is cut off
+    /// there, which changes no sample once it is added and clipped (8.6.7).
+    fn plain_residual(transform: Transform, log2_size: u32, d: &[i16], bit_depth: u32) -> Vec<i16> {
         let n_tbs = 1usize << log2_size;
         let d = |x: usize, y: usize| i32::from(d[y * n_tbs + x]);
-        let bd_shift = 20 - 8;
+        let bd_shift = 20 - bit_depth;
         let mut r = vec![vec![0; n_tbs]; n_tbs];
         if transform == Transform::Skip {
             let ts_shift = 5 + log2_size;
@@ -467,7 +485,8 @@ mod tests {
             }
         }
         let round = |r: i32| (r + (1 << (bd_shift - 1))) >> bd_shift;
-        r.iter().flatten().map(|&r| i16::try_from(round(r)).expect("16 bits")).collect()
+        let fits = |r: i32| if bit_depth == 8 { i16::try_from(r).expect("16 bits").into() } else { r };
+        r.iter().flatten().map(|&r| fits(round(r)).clamp(-32768, 32767) as i16).collect()
     }
 
     /// The matrix has the symmetries the fast transform is made of, and its
@@ -510,21 +529,25 @@ mod tests {
         // (227 * 29 + 2048) >> 12 = 2, and so on.
         let mut block = [0; 16];
         block[0] = 1000;
-        residual(Transform::Dst, 2, &mut block, 1, 1);
+        residual(Transform::Dst, 2, &mut block, 1, 1, 8);
         assert_eq!(block, [2, 3, 4, 5, 3, 6, 8, 9, 4, 8, 10, 12, 5, 9, 12, 13]);
 
         // `g` is 320 and 160 in every row: (64 * 320 + 83 * 160 + 2048) >> 12
         // = 8, then with 36, -36 and -83.
         let mut block = [0; 16];
         block[..2].copy_from_slice(&[640, 320]);
-        residual(Transform::Dct, 2, &mut block, 2, 1);
+        residual(Transform::Dct, 2, &mut block, 2, 1, 8);
         assert_eq!(block, [8, 6, 4, 2, 8, 6, 4, 2, 8, 6, 4, 2, 8, 6, 4, 2]);
 
         // (100 * 128 + 2048) >> 12 = 3, and -3 the other way.
         let mut block = [0; 16];
         block[..2].copy_from_slice(&[100, -100]);
-        residual(Transform::Skip, 2, &mut block, 2, 1);
+        residual(Transform::Skip, 2, &mut block, 2, 1, 8);
         assert_eq!(block[..3], [3, -3, 0]);
+        // With 10 bits (100 * 128 + 512) >> 10 = 13, and -12.
+        block[..2].copy_from_slice(&[100, -100]);
+        residual(Transform::Skip, 2, &mut block, 2, 1, 10);
+        assert_eq!(block[..3], [13, -12, 0]);
     }
 
     /// One coefficient: small, at an end of its range, or anything.
@@ -564,9 +587,10 @@ mod tests {
                         *value = coefficient(&mut noise, round % 4);
                     }
                 }
-                let expected = plain_residual(transform, log2_size, &block);
-                residual(transform, log2_size, &mut block, columns, rows);
-                assert_eq!(block, expected, "{transform:?} {size} with {columns} by {rows}");
+                let bit_depth = [8, 10, 8, 9][round / 4 % 4];
+                let expected = plain_residual(transform, log2_size, &block, bit_depth);
+                residual(transform, log2_size, &mut block, columns, rows, bit_depth);
+                assert_eq!(block, expected, "{transform:?} {size}, {columns} by {rows}, {bit_depth} bits");
             }
         }
     }
@@ -580,12 +604,15 @@ mod tests {
             for m in 0..size {
                 for flip in [false, true] {
                     let worst = |n: usize| (trans_matrix(m, n * 32 / size) < 0) != flip;
-                    let mut block: Vec<i16> = (0..size * size)
+                    let block: Vec<i16> = (0..size * size)
                         .map(|i| if worst(i / size) != worst(i % size) { i16::MIN } else { i16::MAX })
                         .collect();
-                    let expected = plain_residual(Transform::Dct, log2_size, &block);
-                    residual(Transform::Dct, log2_size, &mut block, size, size);
-                    assert_eq!(block, expected, "size {size}, column {m}");
+                    for bit_depth in [8, 9, 10] {
+                        let mut block = block.clone();
+                        let expected = plain_residual(Transform::Dct, log2_size, &block, bit_depth);
+                        residual(Transform::Dct, log2_size, &mut block, size, size, bit_depth);
+                        assert_eq!(block, expected, "size {size}, column {m}, {bit_depth} bits");
+                    }
                 }
             }
         }
@@ -594,42 +621,53 @@ mod tests {
     /// 8.6.7, and nothing outside the block may change.
     #[test]
     fn residuals_are_added_and_clipped() {
+        added_and_clipped(Depth::<u8>::new(8));
+        for bits in [8, 9, 10] {
+            added_and_clipped(Depth::<u16>::new(bits));
+        }
+    }
+
+    fn added_and_clipped<S: Sample>(depth: Depth<S>) {
         let mut noise = Noise::new(2);
         for round in 0..200 {
             let size = 4usize << (round % 4);
             let (stride, height) = (size + round % 5, size + 3);
-            let samples = noise.samples(stride * height, round % 3 == 0);
+            let samples = noise.samples(stride * height, round % 3 == 0, depth);
             let residual: Vec<i16> =
                 (0..size * size).map(|_| coefficient(&mut noise, round % 3)).collect();
             let (x, y) = (round % 5, round % 4);
             let mut plane = samples.clone();
-            add_residual(&mut plane, y * stride + x, stride, size, &residual);
+            add_residual(&mut plane, y * stride + x, stride, size, &residual, depth);
             for (i, (&got, &before)) in plane.iter().zip(&samples).enumerate() {
                 let (column, row) = (i % stride, i / stride);
                 let inside = (x..x + size).contains(&column) && (y..y + size).contains(&row);
                 let expected = if inside {
                     let residual = residual[(row - y) * size + column - x];
-                    (i32::from(before) + i32::from(residual)).clamp(0, 255)
+                    (i32::from(before.to_u16()) + i32::from(residual)).clamp(0, (1 << depth.bits()) - 1)
                 } else {
-                    i32::from(before)
+                    i32::from(before.to_u16())
                 };
-                assert_eq!(i32::from(got), expected, "size {size} at ({column}, {row})");
+                assert_eq!(i32::from(got.to_u16()), expected, "size {size} at ({column}, {row})");
             }
         }
     }
+
     /// Blocks that are not where they say, or not as large, are left out.
     #[test]
     fn impossible_blocks_do_no_harm() {
         for transform in [Transform::Dct, Transform::Dst, Transform::Skip] {
             for log2_size in [0, 1, 2, 3, 4, 5, 6, 31, 32, u32::MAX] {
                 for (columns, rows) in [(0, 0), (1, 1), (0, 4), (33, 1), (usize::MAX, usize::MAX)] {
-                    residual(transform, log2_size, &mut [i16::MIN; 32 * 32], columns, rows);
-                    residual(transform, log2_size, &mut [i16::MIN; 15], columns, rows);
-                    residual(transform, log2_size, &mut [], columns, rows);
+                    residual(transform, log2_size, &mut [i16::MIN; 32 * 32], columns, rows, 10);
+                    residual(transform, log2_size, &mut [i16::MIN; 15], columns, rows, 8);
+                    residual(transform, log2_size, &mut [], columns, rows, 8);
                 }
             }
         }
         let mut plane = vec![7; 40 * 40];
+        let add_residual = |plane: &mut [u8], at, stride, size, residual: &[i16]| {
+            add_residual(plane, at, stride, size, residual, Depth::new(8));
+        };
         for size in [0, 4, 8, 16, 32] {
             for at in [40 * 40 - 3, 40 * 40, 40 * 41, usize::MAX] {
                 add_residual(&mut plane, at, 40, size, &[1; 32 * 32]);

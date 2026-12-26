@@ -4,7 +4,6 @@
 //! Written from ITU-T H.265 (09/2023), clauses 7.4.5 (`ScalingFactor`),
 //! 8.6.1 (chroma, with table 8-10) and 8.6.3.
 
-use super::picture::BIT_DEPTH;
 use super::scan::{DIAGONAL, SCAN_4X4, SCAN_8X8};
 use crate::codec::h265::params::{Pps, Sps};
 use crate::codec::h265::scaling_list::ScalingList;
@@ -14,9 +13,6 @@ const LEVEL_SCALE: [u8; 6] = [40, 45, 51, 57, 64, 72];
 
 /// `m` where no scaling list applies (8.6.3).
 const FLAT: i64 = 16;
-
-/// `QpBdOffsetC`.
-const QP_BD_OFFSET_C: i32 = 6 * (BIT_DEPTH as i32 - 8);
 
 /// `ScalingFactor` of a picture: the scaling lists spread out to one value
 /// per coefficient, row by row.
@@ -93,17 +89,19 @@ impl<'a> Scaling<'a> {
     pub const BYPASS: Scaling<'static> =
         Scaling { factor: 1, matrix: None, round: 0, bd_shift: 0 };
 
-    /// For a block with quantization parameter `qp` (`qP`, not negative).
-    /// `matrix_id` is `cIdx`, plus 3 in an inter coding unit (table 7-4).
+    /// For a block with quantization parameter `qp` (`qP`, not negative) in
+    /// samples of `bit_depth`. `matrix_id` is `cIdx`, plus 3 in an inter coding
+    /// unit (table 7-4).
     pub fn new(
         factors: Option<&'a ScalingFactors>,
         matrix_id: usize,
         log2_size: u32,
         qp: u32,
+        bit_depth: u32,
     ) -> Scaling<'a> {
         let factor = i64::from(LEVEL_SCALE[qp as usize % 6]) << (qp / 6);
         // BitDepth + Log2(nTbS) + 10 - log2TransformRange, which is 15.
-        let bd_shift = BIT_DEPTH + log2_size + 10 - 15;
+        let bd_shift = bit_depth + log2_size + 10 - 15;
         Scaling {
             factor: if factors.is_some() { factor } else { factor * FLAT },
             matrix: factors.map(|factors| factors.matrix(log2_size, matrix_id)),
@@ -127,15 +125,17 @@ impl<'a> Scaling<'a> {
 
 /// `Qp′Cb` or `Qp′Cr` from `QpY` and the offset of the picture and slice
 /// (equations 8-285 to 8-290, and table 8-10 for 4:2:0).
-pub fn chroma_qp(qp_y: i32, offset: i32) -> u32 {
+///
+/// `qp_bd_offset` is `QpBdOffsetC`.
+pub fn chroma_qp(qp_y: i32, offset: i32, qp_bd_offset: i32) -> u32 {
     const QP_C: [u8; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37];
-    let qp_i = (qp_y + offset).clamp(-QP_BD_OFFSET_C, 57);
+    let qp_i = (qp_y + offset).clamp(-qp_bd_offset, 57);
     let qp_c = match qp_i {
         ..30 => qp_i,
         30..=43 => i32::from(QP_C[qp_i as usize - 30]),
         _ => qp_i - 6,
     };
-    (qp_c + QP_BD_OFFSET_C) as u32
+    (qp_c + qp_bd_offset) as u32
 }
 
 #[cfg(test)]
@@ -144,29 +144,39 @@ mod tests {
 
     #[test]
     fn chroma_qp_rises_slower_than_luma_from_30_on() {
-        let table: Vec<u32> = (0..=57).map(|qp| chroma_qp(qp, 0)).collect();
+        let table: Vec<u32> = (0..=57).map(|qp| chroma_qp(qp, 0, 0)).collect();
         assert!((0..30).all(|qp| table[qp] == qp as u32));
         assert_eq!(table[30..44], [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37]);
         // On from there in steps of 1, with no step at the join.
         assert_eq!(table[43..58], std::array::from_fn::<u32, 15, _>(|i| 37 + i as u32)[..]);
-        assert_eq!((chroma_qp(3, -12), chroma_qp(51, 12)), (0, 51));
-        assert_eq!(chroma_qp(26, 12), 35);
+        assert_eq!((chroma_qp(3, -12, 0), chroma_qp(51, 12, 0)), (0, 51));
+        assert_eq!(chroma_qp(26, 12, 0), 35);
+        // 10 bits have 12 more steps, all at the lower end.
+        assert_eq!((chroma_qp(-12, -12, 12), chroma_qp(-5, 0, 12)), (0, 7));
+        assert_eq!((chroma_qp(26, 12, 12), chroma_qp(51, 12, 12)), (47, 63));
     }
 
     #[test]
     fn levels_are_scaled_as_in_the_equation() {
         // 4x4, QP 26: 51 * 16 << 4 = 13056, bdShift 5.
-        let flat = Scaling::new(None, 0, 2, 26);
+        let flat = Scaling::new(None, 0, 2, 26, 8);
         assert_eq!(flat.apply(1, 0), 408);
         assert_eq!(flat.apply(-1, 5), -408);
         // 32x32, QP 4: 64 * 16 = 1024, bdShift 8.
-        let flat = Scaling::new(None, 0, 5, 4);
+        let flat = Scaling::new(None, 0, 5, 4, 8);
         assert_eq!((flat.apply(3, 0), flat.apply(-3, 0)), (12, -12));
         // 32x32, QP 0: 640 * level + 128 >> 8.
-        let flat = Scaling::new(None, 0, 5, 0);
+        let flat = Scaling::new(None, 0, 5, 0, 8);
         assert_eq!((flat.apply(1, 0), flat.apply(-1, 0), flat.apply(5, 0)), (3, -2, 13));
+        // With 10 bits `qp` is 12 higher for the same QpY, which is a factor of
+        // 4, and so is the shift: samples are finer and coefficients are not.
+        let deep = Scaling::new(None, 0, 2, 38, 10);
+        assert_eq!((deep.apply(1, 0), deep.apply(-7, 0)), (408, -7 * 408));
+        // 57 * 16 << 10, bdShift 10.
+        let deep = Scaling::new(None, 0, 5, 63, 10);
+        assert_eq!((deep.apply(1, 0), deep.apply(-29, 0)), (912, -29 * 912));
         // Results are clipped to 16 bits, whatever the level.
-        let flat = Scaling::new(None, 0, 2, 51);
+        let flat = Scaling::new(None, 0, 2, 51, 8);
         assert_eq!((flat.apply(1 << 26, 0), flat.apply(-(1 << 26), 0)), (32767, -32768));
         assert_eq!(Scaling::BYPASS.apply(-77, 3), -77);
         assert_eq!(Scaling::BYPASS.apply(1 << 20, 3), 32767);
@@ -204,7 +214,7 @@ mod tests {
         assert_eq!(factors.matrix(2, 3)[..8], [1, 3, 6, 10, 2, 5, 9, 13]);
         assert_eq!(factors.matrix(4, 1)[..2], [99, 16]);
         assert_eq!(factors.matrix(3, 1)[0], 16, "8x8 lists have no DC value of their own");
-        let scaling = Scaling::new(Some(&factors), 1, 4, 4);
+        let scaling = Scaling::new(Some(&factors), 1, 4, 4, 8);
         // 64 * 99 * 8 + 64 >> 7.
         assert_eq!(scaling.apply(8, 0), 396);
         assert_eq!(scaling.apply(8, 1), 64);

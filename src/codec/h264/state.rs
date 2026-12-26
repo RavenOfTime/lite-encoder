@@ -32,6 +32,18 @@ pub const DC_PRED_MODE: u8 = 2;
 /// is not available at all. Spec 8.4.1.3 treats the two identically.
 pub const NO_REF: i8 = -1;
 
+/// The largest pieces of an inter macroblock that surely move as one. Most
+/// macroblocks have few of them, and then there is little to compare or to
+/// predict separately.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MotionPieces {
+    Whole,
+    /// Each 8x8 quarter.
+    Quarters,
+    /// Only the 4x4 blocks themselves.
+    Blocks,
+}
+
 /// What a decoded macroblock left behind for its neighbours.
 ///
 /// Fixed-size and `Copy`: one per macroblock of the picture, allocated once.
@@ -77,9 +89,16 @@ pub struct MbInfo {
     /// intra. Two reference indices can name the same picture, so deblocking
     /// compares this rather than `ref_idx`.
     pub ref_pic: [[i8; 4]; 2],
+    /// What [`Self::motion_pieces`] found once the motion was complete.
+    /// [`MotionPieces::Blocks`], which is never wrong, before that.
+    pub pieces: MotionPieces,
     /// One bit per 8x8 block that was predicted with direct or skip. All
     /// four bits are set for `B_Skip` and `B_Direct_16x16`.
     pub direct: u8,
+    /// Whether this is a field macroblock: its lines are every other line of
+    /// the frame. All macroblocks of a field are. Always false in progressive
+    /// video.
+    pub field: bool,
     /// `coded_block_flag` per 4x4 luma block, one bit each in scan order.
     pub cbf_luma: u16,
     /// `coded_block_flag` for the `I_16x16` luma DC block.
@@ -110,7 +129,9 @@ impl MbInfo {
             mvd: [[[0; 2]; 16]; 2],
             ref_idx: [[0; 4], [NO_REF; 4]],
             ref_pic: [[0; 4], [NO_REF; 4]],
+            pieces: MotionPieces::Blocks,
             direct: 0,
+            field: false,
             cbf_luma: 0,
             cbf_luma_dc: false,
             cbf_chroma_dc: [false; 2],
@@ -174,11 +195,27 @@ impl MbInfo {
         self.ref_pic[list][blk as usize / 4]
     }
 
-    /// Whether every block of this macroblock has the same reference indices
-    /// and vectors.
-    pub fn moves_as_one(&self) -> bool {
-        self.ref_idx.iter().all(|list| *list == [list[0]; 4])
-            && self.mv.iter().all(|list| *list == [list[0]; 16])
+    /// The largest pieces that surely share vectors and reference indices, and
+    /// with those the reference pictures.
+    pub fn motion_pieces(&self) -> MotionPieces {
+        // The differences are gathered rather than looked at one by one: that
+        // takes a few vector instructions, and the answer is rarely known early.
+        let (mut within, mut between) = (0, 0);
+        for list in &self.mv {
+            for quarter in list.as_chunks::<4>().0 {
+                for k in 0..4 {
+                    within |= (quarter[k][0] ^ quarter[0][0]) | (quarter[k][1] ^ quarter[0][1]);
+                }
+                between |= (quarter[0][0] ^ list[0][0]) | (quarter[0][1] ^ list[0][1]);
+            }
+        }
+        if within != 0 {
+            MotionPieces::Blocks
+        } else if between == 0 && self.ref_idx.iter().all(|list| *list == [list[0]; 4]) {
+            MotionPieces::Whole
+        } else {
+            MotionPieces::Quarters
+        }
     }
 
     /// `coded_block_flag` for a 4x4 luma block.
@@ -273,39 +310,100 @@ impl MbInfo {
     }
 }
 
-/// Decoded state for every macroblock of the picture, alongside the
+/// Decoded state for the macroblocks of the picture, alongside the
 /// availability map that says which of it may be read.
+///
+/// Once a row and the one below it are decoded and deblocked, nobody asks for
+/// that row any more. So a picture decoded from top to bottom only keeps two
+/// rows, which fit in the processor's cache where 8100 entries do not: the row
+/// being decoded and the one above it. [`Self::slide`] moves on to the next
+/// row, and [`Self::grow`] makes room for the rest of the picture when a later
+/// slice can still write to the current one.
 ///
 /// The two are one type because they are never useful apart: a neighbour's
 /// state is meaningless without knowing whether the neighbour is available,
 /// and reading it anyway is precisely the bug the availability rules exist to
 /// prevent.
 #[derive(Debug, Clone)]
-pub struct PictureState {
-    pub neighbours: Neighbourhood,
+pub struct PictureState<const INTERLACED: bool = false> {
+    pub neighbours: Neighbourhood<INTERLACED>,
+    /// The row above the first one kept, then the rows kept; or, if `swapped`,
+    /// the first row kept and then the row above it.
     mbs: Vec<MbInfo>,
+    /// Set after every other [`Self::slide`], which saves copying the rows.
+    swapped: bool,
+    /// Address of the first macroblock of the first row kept.
+    first: MbAddr,
     /// CAVLC coefficient counts per macroblock (16 luma, 4 Cb, 4 Cr),
     /// kept between pictures and taken out for the length of a slice.
     counts: Option<Vec<[u8; 24]>>,
 }
 
 impl PictureState {
+    /// State with room for the whole picture.
     pub fn new(width_mbs: usize, height_mbs: usize) -> Self {
+        let mut state = Self::sliding(width_mbs, height_mbs);
+        state.grow();
+        state
+    }
+}
+
+impl<const INTERLACED: bool> PictureState<INTERLACED> {
+    /// State that keeps the first row, and one row above it.
+    pub fn sliding(width_mbs: usize, height_mbs: usize) -> Self {
         Self {
-            neighbours: Neighbourhood::new(width_mbs, height_mbs),
-            mbs: vec![MbInfo::skipped(); width_mbs * height_mbs],
+            neighbours: Neighbourhood::with_size(width_mbs, height_mbs),
+            mbs: vec![MbInfo::skipped(); 2 * width_mbs],
+            swapped: false,
+            first: 0,
             counts: None,
         }
     }
 
-    /// Starts a new picture, discarding all macroblock availability.
+    /// Starts a new picture at its first row, discarding all macroblock
+    /// availability.
     ///
     /// The `mbs` store is deliberately not wiped: availability gates every
     /// read, so a stale [`MbInfo`] is never consulted for an unclaimed
-    /// address, and filling ~8100 of them at 1080p was measurable. Each
-    /// decoded macroblock overwrites its slot in [`Self::put`].
+    /// address, and filling it was measurable. Each decoded macroblock
+    /// overwrites its slot in [`Self::put`].
     pub fn begin_picture(&mut self) {
         self.neighbours.begin_picture();
+        self.first = 0;
+        self.swapped = false;
+    }
+
+    /// Moves on by one row: the first row kept becomes the one above it, and
+    /// there is room for the next. Not to be used after [`Self::grow`], which
+    /// leaves no row to move on to.
+    pub fn slide(&mut self) {
+        self.swapped = !self.swapped;
+        self.first += self.neighbours.width_mbs();
+    }
+
+    /// Makes room for every row from the first one kept to the last one of
+    /// the picture.
+    pub fn grow(&mut self) {
+        if std::mem::take(&mut self.swapped) {
+            let (first, above) = self.mbs.split_at_mut(self.neighbours.width_mbs());
+            first.swap_with_slice(&mut above[..first.len()]);
+        }
+        let needed = self.slot(self.neighbours.len());
+        if self.mbs.len() < needed {
+            self.mbs.resize(needed, MbInfo::skipped());
+        }
+    }
+
+    /// Where the macroblock at `addr` is kept.
+    #[inline(always)]
+    fn slot(&self, addr: MbAddr) -> usize {
+        let width = self.neighbours.width_mbs();
+        let slot = addr + width - self.first;
+        match self.swapped {
+            false => slot,
+            true if slot < width => slot + width,
+            true => slot - width,
+        }
     }
 
     /// Marks a macroblock as belonging to `slice_id`, before decoding it.
@@ -334,7 +432,8 @@ impl PictureState {
 
     /// Records a decoded macroblock and marks it available.
     pub fn put(&mut self, addr: MbAddr, slice_id: u32, info: MbInfo) {
-        self.mbs[addr] = info;
+        let slot = self.slot(addr);
+        self.mbs[slot] = info;
         self.neighbours.begin_macroblock(addr, slice_id);
     }
 
@@ -343,23 +442,24 @@ impl PictureState {
     /// For the decode loop's own macroblock and for callers that have already
     /// established availability; prefer [`Self::available`] otherwise.
     pub fn get(&self, addr: MbAddr) -> &MbInfo {
-        &self.mbs[addr]
+        &self.mbs[self.slot(addr)]
     }
 
     pub fn get_mut(&mut self, addr: MbAddr) -> &mut MbInfo {
-        &mut self.mbs[addr]
+        let slot = self.slot(addr);
+        &mut self.mbs[slot]
     }
 
     /// The macroblock at `addr`, if it may be read when decoding `curr`.
     pub fn available(&self, addr: MbAddr, curr: MbAddr) -> Option<&MbInfo> {
         self.neighbours
             .available(addr, curr)
-            .then(|| &self.mbs[addr])
+            .then(|| self.get(addr))
     }
 
     /// The state a neighbouring block reference points at.
     pub fn at(&self, block: BlockRef) -> &MbInfo {
-        &self.mbs[block.mb]
+        self.get(block.mb)
     }
 
     /// The motion of a neighbouring 4x4 block, in the form vector prediction
@@ -445,6 +545,45 @@ mod tests {
             },
             26,
         )
+    }
+
+    /// Each row must still be there as the row above after moving on, and both
+    /// must keep their place when room is made for the rest.
+    #[test]
+    fn rows_stay_readable_after_moving_on_and_growing() {
+        const WIDTH: usize = 3;
+        const HEIGHT: usize = 7;
+        for slides in 0..HEIGHT - 1 {
+            let mut state = PictureState::sliding(WIDTH, HEIGHT);
+            let put = |state: &mut PictureState, row: usize| {
+                for addr in row * WIDTH..(row + 1) * WIDTH {
+                    let info = MbInfo::new(MbType::IntraNxN, addr as u8);
+                    state.put(addr, 0, info);
+                }
+            };
+            let check = |state: &PictureState, rows: std::ops::Range<usize>| {
+                for addr in rows.start * WIDTH..rows.end * WIDTH {
+                    assert_eq!(usize::from(state.get(addr).qp), addr, "after {slides} slides");
+                }
+            };
+            put(&mut state, 0);
+            for row in 1..=slides {
+                state.slide();
+                put(&mut state, row);
+                check(&state, row - 1..row + 1);
+            }
+            state.grow();
+            for row in slides + 1..HEIGHT {
+                put(&mut state, row);
+            }
+            check(&state, slides.saturating_sub(1)..HEIGHT);
+            // The next picture starts over with the room it has.
+            state.begin_picture();
+            put(&mut state, 0);
+            state.slide();
+            put(&mut state, 1);
+            check(&state, 0..2);
+        }
     }
 
     #[test]

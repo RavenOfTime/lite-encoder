@@ -8,8 +8,9 @@
 use super::intra::{predict, IntraBlock};
 use super::intra_mode::{chroma_mode, luma_mode, CodedMode, INTRA_DC};
 use super::inter_syntax::PartMode;
-use super::picture::{fill_8x8, BIT_DEPTH};
+use super::picture::fill_8x8;
 use super::residual::{residual_coding, CodedBlock};
+use super::sample::Sample;
 use super::scaling::{chroma_qp, Scaling};
 use super::scan::{DIAGONAL, HORIZONTAL, VERTICAL};
 use super::slice_data::{NearbyUnit, SliceDecoder};
@@ -60,7 +61,7 @@ struct TransformNode {
     cbf_chroma: [bool; 2],
 }
 
-impl SliceDecoder<'_> {
+impl<S: Sample> SliceDecoder<'_, S> {
     /// `coding_unit()` (7.3.8.5).
     pub(super) fn coding_unit(
         &mut self,
@@ -171,16 +172,19 @@ impl SliceDecoder<'_> {
             return Err(Error::Decode("H.265 slice segment data ends inside pcm_sample()".into()));
         };
         if self.reconstruct {
-            let mut samples = Samples { bytes, bit: 0 };
+            let mut samples = PcmSamples { bytes, bit: 0 };
             for component in 0..3 {
                 let (shift, bits) =
                     if component == 0 { (0, pcm.luma_bits) } else { (1, pcm.chroma_bits) };
-                let stride = self.pic.strides[component];
-                let at = (cu.y >> shift) * stride + (cu.x >> shift);
-                let plane = &mut self.pic.planes[component][at..];
+                let window = &mut self.pic.window;
+                let stride = window.strides[component];
+                let at = window.at(component, cu.x >> shift, cu.y >> shift);
+                // The parameter sets see to it that this is not below 0.
+                let shift_up = window.depths[component].bits() - bits;
+                let plane = &mut window.plane(component)[at..];
                 for row in plane.chunks_mut(stride).take(size >> shift) {
                     for sample in &mut row[..size >> shift] {
-                        *sample = (samples.next(bits) << (BIT_DEPTH - bits)) as u8;
+                        *sample = S::from_u16(samples.next(bits) << shift_up);
                     }
                 }
             }
@@ -364,7 +368,10 @@ impl SliceDecoder<'_> {
     ) {
         let set = self.set;
         let size = 1usize << log2_size;
-        let stride = self.pic.strides[component];
+        let stride = self.pic.window.strides[component];
+        let depth = self.pic.window.depths[component];
+        // The line of the window.
+        let line = self.pic.window.line(component, y);
         if cu.intra && self.reconstruct {
             let shift = usize::from(component != 0);
             let available = self.work.reconstructed.around(
@@ -375,13 +382,13 @@ impl SliceDecoder<'_> {
             let block = IntraBlock {
                 component,
                 x,
-                y,
+                y: line,
                 log2_size,
                 mode,
                 strong_smoothing: set.strong_intra_smoothing,
                 no_boundary_filter: false,
             };
-            predict(&mut self.pic.planes[component], stride, &block, available);
+            predict(self.pic.window.plane(component), stride, &block, available, depth);
         }
         if !coded {
             return;
@@ -404,7 +411,7 @@ impl SliceDecoder<'_> {
         } else {
             let qp = if luma {
                 // Qp′Y (equation 8-284).
-                (self.qp_y + 6 * (BIT_DEPTH as i32 - 8)) as u32
+                (self.qp_y + set.qp_bd_offset[0]) as u32
             } else {
                 let slice_offset = if component == 1 {
                     self.header.slice_cb_qp_offset
@@ -412,10 +419,10 @@ impl SliceDecoder<'_> {
                     self.header.slice_cr_qp_offset
                 };
                 let offset = set.chroma_qp_offset[component - 1] + i32::from(slice_offset);
-                chroma_qp(self.qp_y, offset)
+                chroma_qp(self.qp_y, offset, set.qp_bd_offset[1])
             };
             let matrix_id = if cu.intra { component } else { 3 + component };
-            Scaling::new(set.scaling_factors.as_ref(), matrix_id, log2_size, qp)
+            Scaling::new(set.scaling_factors.as_ref(), matrix_id, log2_size, qp, depth.bits())
         };
         let block = CodedBlock {
             log2_size,
@@ -439,25 +446,25 @@ impl SliceDecoder<'_> {
             } else {
                 Transform::Dct
             };
-            residual(transform, log2_size, samples, columns, rows);
+            residual(transform, log2_size, samples, columns, rows, depth.bits());
         }
-        add_residual(&mut self.pic.planes[component], y * stride + x, stride, size, samples);
+        add_residual(self.pic.window.plane(component), line * stride + x, stride, size, samples, depth);
     }
 }
 
 /// Reads the samples of `pcm_sample()`.
-struct Samples<'a> {
+struct PcmSamples<'a> {
     bytes: &'a [u8],
     bit: usize,
 }
 
-impl Samples<'_> {
-    /// The next `bits` bits, at most 8.
-    fn next(&mut self, bits: u32) -> u32 {
-        let byte = |i: usize| u32::from(self.bytes.get(i).copied().unwrap_or(0));
-        let word = byte(self.bit / 8) << 8 | byte(self.bit / 8 + 1);
-        let value = word >> (16 - (self.bit % 8) as u32 - bits);
+impl PcmSamples<'_> {
+    /// The next `bits` bits, at most 16.
+    fn next(&mut self, bits: u32) -> u16 {
+        let byte = |i: usize| u32::from(self.bytes.get(self.bit / 8 + i).copied().unwrap_or(0));
+        let word = byte(0) << 16 | byte(1) << 8 | byte(2);
+        let value = word >> (24 - (self.bit % 8) as u32 - bits);
         self.bit += bits as usize;
-        value & ((1 << bits) - 1)
+        (value & ((1 << bits) - 1)) as u16
     }
 }

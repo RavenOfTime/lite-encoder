@@ -4,14 +4,14 @@
 //! The parts an encoder would share are `allocation`, `mdct`, `pvq` (the counts)
 //! and `tables`.
 
-mod allocation;
-mod bands;
-mod energy;
+pub(crate) mod allocation;
+pub(crate) mod bands;
+pub(crate) mod energy;
 mod loss;
-mod mdct;
-mod postfilter;
-mod pvq;
-mod tables;
+pub(crate) mod mdct;
+pub(crate) mod postfilter;
+pub(crate) mod pvq;
+pub(crate) mod tables;
 
 pub(crate) use mdct::WINDOW;
 
@@ -36,16 +36,16 @@ pub(crate) const HYBRID_START: usize = 17;
 /// back at, and the longest frame.
 const HISTORY: usize = 2048;
 /// Samples are worked out at this scale: full scale is 32768.
-const FULL_SCALE: f32 = 32768.0;
+pub(crate) const FULL_SCALE: f32 = 32768.0;
 /// Section 4.3.7.2: the de-emphasis filter's coefficient.
-const DEEMPHASIS: f32 = 0.850_006_1;
+pub(crate) const DEEMPHASIS: f32 = 0.850_006_1;
 
 /// One bit, in 1/8 bits.
-const BIT: i32 = 1 << FRAC_BITS;
+pub(crate) const BIT: i32 = 1 << FRAC_BITS;
 
 /// The adaptation of the time-frequency resolution (tables 60 to 63): by `lm`,
 /// then transient, `tf_select` and the band's own flag.
-static RESOLUTION: [[[[i8; 2]; 2]; 2]; 4] = [
+pub(crate) static RESOLUTION: [[[[i8; 2]; 2]; 2]; 4] = [
     [[[0, -1], [0, -1]], [[0, -1], [0, -1]]],
     [[[0, -1], [0, -2]], [[1, 0], [1, -1]]],
     [[[0, -2], [0, -3]], [[2, 0], [1, -1]]],
@@ -53,10 +53,10 @@ static RESOLUTION: [[[[i8; 2]; 2]; 2]; 4] = [
 ];
 
 /// Table 58, for `RangeDecoder::symbol`.
-const TRIM: [u8; 11] = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0];
+pub(crate) const TRIM: [u8; 11] = [126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0];
 /// Table 56's spread, and the post-filter's tap set.
-const SPREAD: [u8; 4] = [25, 23, 2, 0];
-const TAP_SET: [u8; 3] = [2, 1, 0];
+pub(crate) const SPREAD: [u8; 4] = [25, 23, 2, 0];
+pub(crate) const TAP_SET: [u8; 3] = [2, 1, 0];
 
 /// What a frame's band loops run over.
 #[derive(Debug, Clone, Copy)]

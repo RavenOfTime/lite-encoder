@@ -4,27 +4,95 @@
 //! ([`OutputProcess`], spec C.5.2) decides when each can be shown and which
 //! are never shown, holding no more pictures than the stream asks for.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
-use crate::media::Frame;
+use crate::media::{DeepFrame, Frame};
 use crate::Error;
 
 use super::annexb;
-use super::decoder::{Outcome, PictureDecoder};
+use super::decoder::{DecodedPicture, Outcome, PictureDecoder};
 use super::poc::{OutputPicture, OutputProcess};
 
+/// A picture as it comes out of the decoder, with as many bits as it was coded
+/// with.
+#[derive(Debug, Clone)]
+pub enum AnyFrame {
+    Eight(Frame),
+    /// 9 or 10 bits, in luma or in chroma.
+    Deep(DeepFrame),
+}
+
+impl AnyFrame {
+    pub fn pts(&self) -> Duration {
+        match self {
+            AnyFrame::Eight(frame) => frame.pts,
+            AnyFrame::Deep(frame) => frame.pts,
+        }
+    }
+
+    /// Width, height and the bit depths of luma and chroma.
+    fn format(&self) -> (u32, u32, [u8; 2]) {
+        match self {
+            AnyFrame::Eight(frame) => (frame.width, frame.height, [8, 8]),
+            AnyFrame::Deep(frame) => (frame.width, frame.height, frame.bit_depths),
+        }
+    }
+
+    fn eight(self) -> Result<Frame, Error> {
+        match self {
+            AnyFrame::Eight(frame) => Ok(frame),
+            AnyFrame::Deep(frame) => Err(Error::Decode(format!(
+                "the H.265 pictures are {}-bit, and only 8-bit ones can be taken here",
+                frame.bit_depths[0].max(frame.bit_depths[1])
+            ))),
+        }
+    }
+}
+
 /// Decodes a stream one access unit at a time.
+///
+/// [`Self::decode_access_unit`] and [`Self::flush`] are for streams with 8 bits
+/// a sample and give an error for others. [`Self::decode_any_depth`] and
+/// [`Self::flush_any_depth`] are the same for all streams.
+///
+/// [`Self::new`] decodes on the caller's thread and returns pictures as soon
+/// as they are ready to be shown. [`Self::with_threads`] decodes several
+/// pictures at once and returns the same pictures, only later.
 #[derive(Default)]
 pub struct Frontend {
     decoder: PictureDecoder,
-    output: OutputProcess<Frame>,
-    /// Size of the stream's first picture, which every later one must have.
-    size: Option<(u32, u32)>,
+    /// The times of the access units the decoder has not given back yet,
+    /// oldest first.
+    times: VecDeque<Duration>,
+    output: OutputProcess<AnyFrame>,
+    /// Size and bit depths of the stream's first picture, which every later one
+    /// must have.
+    format: Option<(u32, u32, [u8; 2])>,
+    /// What came out of finished pictures and was not returned yet.
+    ready: VecDeque<Result<AnyFrame, Error>>,
 }
 
 impl Frontend {
+    /// A decoder that uses only the caller's thread. Every picture comes out
+    /// of the call that completes it or a later one it has to wait for.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A decoder that works on up to `threads` pictures at once, each on a
+    /// thread of its own. 1 is the same as [`Self::new`], and 0 means as many
+    /// as keep every available processor busy.
+    ///
+    /// The pictures and errors are the same as with one thread and in the same
+    /// order, but they may come out of a later call. Call [`Self::flush`] at
+    /// the end *until it returns no pictures*: an error in one of the last
+    /// pictures takes a call of its own.
+    pub fn with_threads(threads: usize) -> Self {
+        Self {
+            decoder: PictureDecoder::with_threads(threads),
+            ..Self::default()
+        }
     }
 
     /// One access unit, Annex B, with its presentation time. Returns the
@@ -32,27 +100,77 @@ impl Frontend {
     /// of the packet it came from.
     ///
     /// Parameter sets can arrive in this access unit or an earlier one. A
-    /// picture of another size than the first is an error: nothing that
-    /// takes these pictures can change size in the middle of a stream.
+    /// picture of another size or bit depth than the first is an error: nothing
+    /// that takes these pictures can change size in the middle of a stream.
+    ///
+    /// An error comes out after the pictures that were ready before it, and
+    /// decoding can go on after it.
     pub fn decode_access_unit(
         &mut self,
         unit: &[u8],
         pts: Duration,
     ) -> Result<Vec<Frame>, Error> {
+        eight(self.decode_any_depth(unit, pts)?)
+    }
+
+    /// [`Self::decode_access_unit`] for a stream of any bit depth.
+    pub fn decode_any_depth(&mut self, unit: &[u8], pts: Duration) -> Result<Vec<AnyFrame>, Error> {
         let nals: Vec<&[u8]> = annexb::nal_units(unit).collect();
-        let picture = match self.decoder.decode(&nals)? {
-            Outcome::Picture(picture) => picture,
+        self.times.push_back(pts);
+        self.decoder.start(&nals);
+        while let Some(outcome) = self.decoder.take_finished() {
+            self.put_out(outcome);
+        }
+        self.take_ready()
+    }
+
+    /// The pictures still waiting at the end of the stream, in display order.
+    ///
+    /// With several threads there can be errors among the last ones: this then
+    /// returns the pictures before the error, the next call the error, and so
+    /// on. An empty list is the end.
+    pub fn flush(&mut self) -> Result<Vec<Frame>, Error> {
+        eight(self.flush_any_depth()?)
+    }
+
+    /// [`Self::flush`] for a stream of any bit depth.
+    pub fn flush_any_depth(&mut self) -> Result<Vec<AnyFrame>, Error> {
+        while let Some(outcome) = self.decoder.wait() {
+            self.put_out(outcome);
+        }
+        if self.ready.iter().all(Result::is_ok) {
+            self.ready.extend(self.output.flush().into_iter().map(Ok));
+        }
+        self.take_ready()
+    }
+
+    /// Takes the next outcome in decoding order and puts what can be shown
+    /// after it into `ready`.
+    fn put_out(&mut self, outcome: Result<Outcome, Error>) {
+        let pts = self.times.pop_front().unwrap_or_default();
+        match outcome.and_then(|outcome| self.shown_after(outcome, pts)) {
+            Ok(frames) => self.ready.extend(frames.into_iter().map(Ok)),
+            Err(error) => self.ready.push_back(Err(error)),
+        }
+    }
+
+    fn shown_after(&mut self, outcome: Outcome, pts: Duration) -> Result<Vec<AnyFrame>, Error> {
+        let picture: DecodedPicture<AnyFrame> = match outcome {
+            Outcome::Picture(picture) => picture.map(|frame| AnyFrame::Eight(Frame { pts, ..frame })),
+            Outcome::DeepPicture(picture) => picture.map(|frame| AnyFrame::Deep(DeepFrame { pts, ..frame })),
             Outcome::NoPicture | Outcome::SkippedRasl => return Ok(Vec::new()),
         };
-        let mut frame = picture.frame;
-        frame.pts = pts;
-        let size = (frame.width, frame.height);
-        let first = *self.size.get_or_insert(size);
-        if size != first {
-            return Err(Error::Decode(format!(
-                "the H.265 picture size changes from {}x{} to {}x{} in the middle of the stream",
-                first.0, first.1, size.0, size.1
-            )));
+        let format = picture.frame.format();
+        let first = *self.format.get_or_insert(format);
+        if format != first {
+            let ((width, height, bits), (new_width, new_height, new_bits)) = (first, format);
+            let change = if bits == new_bits {
+                format!("size changes from {width}x{height} to {new_width}x{new_height}")
+            } else {
+                let [bits, new_bits] = [bits, new_bits].map(|[luma, chroma]| luma.max(chroma));
+                format!("bit depth changes from {bits}-bit to {new_bits}-bit")
+            };
+            return Err(Error::Decode(format!("the H.265 picture {change} in the middle of the stream")));
         }
         let step = OutputPicture {
             nal_unit_type: picture.nal_unit_type,
@@ -61,14 +179,30 @@ impl Frontend {
             no_rasl_output_flag: picture.no_rasl_output_flag,
             output: picture.pic_output_flag,
         };
-        Ok(self.output.push(step, &picture.output_info, frame).output)
+        Ok(self.output.push(step, &picture.output_info, picture.frame).output)
     }
 
-    /// The pictures still waiting at the end of the stream, in display
-    /// order.
-    pub fn flush(&mut self) -> Result<Vec<Frame>, Error> {
-        Ok(self.output.flush())
+    /// Takes the pictures that are ready up to the first error, or that error
+    /// if it is next.
+    fn take_ready(&mut self) -> Result<Vec<AnyFrame>, Error> {
+        let mut frames = Vec::new();
+        while let Some(next) = self.ready.pop_front() {
+            match next {
+                Ok(frame) => frames.push(frame),
+                Err(error) if frames.is_empty() => return Err(error),
+                Err(error) => {
+                    self.ready.push_front(Err(error));
+                    break;
+                }
+            }
+        }
+        Ok(frames)
     }
+}
+
+/// The pictures of one call, which are all of the same format.
+fn eight(frames: Vec<AnyFrame>) -> Result<Vec<Frame>, Error> {
+    frames.into_iter().map(AnyFrame::eight).collect()
 }
 
 #[cfg(test)]

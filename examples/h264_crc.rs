@@ -1,7 +1,9 @@
 //! Prints one CRC-32 per decoded picture, lowercase 8-digit hex.
 //!
 //! Each CRC is the standard zlib CRC over the picture's Y samples, then U,
-//! then V, `width` samples per row with no stride padding. `h264_crc INPUT.h264`
+//! then V, `width` samples per row with no stride padding.
+//! `h264_crc INPUT.h264 [threads]`, one thread unless told otherwise. The
+//! output is the same for any number.
 
 use std::time::Duration;
 
@@ -42,17 +44,22 @@ fn print_frames(frames: &[Frame]) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let input = std::env::args()
-        .nth(1)
-        .ok_or("usage: h264_crc INPUT.h264")?;
+    let mut args = std::env::args().skip(1);
+    let input = args.next().ok_or("usage: h264_crc INPUT.h264 [threads]")?;
+    let threads = args.next().map_or(Ok(1), |text| text.parse())?;
     let data = std::fs::read(input)?;
     let access_units = lite_encoder::codec::h264::annexb::access_units(&data);
-    let mut decoder = Frontend::new();
+    let mut decoder = Frontend::with_threads(threads);
     for (index, access_unit) in access_units.into_iter().enumerate() {
         let frames = decoder
             .decode_access_unit(access_unit, Duration::from_millis(index as u64 * 40))?;
         print_frames(&frames);
     }
-    print_frames(&decoder.flush()?);
-    Ok(())
+    loop {
+        let frames = decoder.flush()?;
+        if frames.is_empty() {
+            return Ok(());
+        }
+        print_frames(&frames);
+    }
 }

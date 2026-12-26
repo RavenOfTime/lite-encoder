@@ -1,33 +1,56 @@
-//! Decoded pictures and the reference picture buffer.
+//! Decoded pictures as others predict from them.
 //!
-//! # Why this is small
-//!
-//! The decoded picture buffer is one of the more intricate parts of H.264 in
-//! general, and almost none of that intricacy is reachable here. Picture
-//! order counts are computed in [`super::poc`], so B-slice reference lists
-//! can be ordered by display position, but long-term references and adaptive
-//! marking beyond the short-term MMCO subset are still rejected. What remains
-//! is a short queue of recent reference pictures, ordered so that reference
-//! index 0 means "the most recent one", and a rule for dropping the oldest
-//! when it fills.
-//!
-//! Refusing the rest is deliberate. A decoder that half-implements reference
-//! reordering does not fail on the stream that uses it; it silently predicts
-//! from the wrong picture, which looks like a motion compensation bug and is
-//! among the most expensive things to chase. See [`super`] for the scope.
+//! A reference picture is filled row by row while it is decoded, and other
+//! pictures may read the rows that are there. Which pictures are references,
+//! and in what order, is up to [`super::dpb`].
 
-use std::time::Duration;
+use std::sync::Arc;
 
-use super::inter::Plane;
-use super::neighbour::Neighbourhood;
+use super::inter::Lines;
 use super::state::NO_REF;
-use crate::media::Frame;
+use crate::codec::frame_threads::{BandWriter, Bands, Stash};
+
+/// What a coded picture is: a whole frame, or one of the two fields an
+/// interlaced frame consists of. The top field has lines 0, 2, 4 and so on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Structure {
+    Frame,
+    Top,
+    Bottom,
+}
+
+impl Structure {
+    /// One bit for the top field and one for the bottom field.
+    pub fn mask(self) -> u8 {
+        match self {
+            Self::Top => 1,
+            Self::Bottom => 2,
+            Self::Frame => 3,
+        }
+    }
+
+    /// 0 for a top field and 1 for a bottom field. A frame starts with line 0
+    /// too.
+    pub fn parity(self) -> usize {
+        usize::from(self == Self::Bottom)
+    }
+
+    /// The other field of the frame.
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+            Self::Frame => Self::Frame,
+        }
+    }
+}
 
 /// The motion a reference picture leaves behind for direct prediction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColocatedMb {
-    /// `Picture::id` of the picture each 8x8 block was predicted from.
-    /// Only valid where `ref_idx` is not `NO_REF`.
+    /// The picture each 8x8 block was predicted from: its `Picture::id`, or in
+    /// interlaced video its [`RefPicture::name`]. Only valid where `ref_idx`
+    /// is not `NO_REF`.
     pub ref_id: [u32; 4],
     /// The index that block used, or `NO_REF` when it was intra.
     pub ref_idx: [i8; 4],
@@ -44,163 +67,380 @@ impl ColocatedMb {
     };
 }
 
-/// A decoded picture, in 4:2:0 planar 8-bit.
+/// Lines per macroblock row in each plane, 4:2:0.
+pub const MB_LINES: [usize; 3] = [16, 8, 8];
+
+/// One macroblock row of a finished picture: deblocked samples, whole lines
+/// without padding, and the motion direct prediction reads.
+///
+/// More rows to a band would mean fewer blocks that lie in two of them, but a
+/// picture that waits for a row would also wait for the others of its band.
+#[derive(Debug, Default)]
+pub struct Band {
+    pub planes: [Vec<u8>; 3],
+    /// One entry per macroblock.
+    pub motion: Vec<ColocatedMb>,
+}
+
+impl Band {
+    /// An empty band with room for `width_mbs` macroblocks, in a used buffer if
+    /// there is one.
+    fn empty(spare: Option<Band>, width_mbs: usize) -> Self {
+        let mut band = spare.unwrap_or_default();
+        for (plane, lines) in band.planes.iter_mut().zip(MB_LINES) {
+            plane.clear();
+            plane.reserve_exact(width_mbs * lines * lines);
+        }
+        band.motion.clear();
+        band.motion.reserve_exact(width_mbs);
+        band
+    }
+
+    /// A band nothing was decoded into: mid-grey, without motion.
+    ///
+    /// Mid-grey rather than black: a picture that is somehow displayed without
+    /// being decoded is then visibly wrong rather than plausibly dark.
+    fn grey(spare: Option<Band>, width_mbs: usize) -> Self {
+        let mut band = Self::empty(spare, width_mbs);
+        for (plane, lines) in band.planes.iter_mut().zip(MB_LINES) {
+            plane.resize(width_mbs * lines * lines, 128);
+        }
+        band.motion.resize(width_mbs, ColocatedMb::EMPTY);
+        band
+    }
+}
+
+/// A picture that others can predict from: what orders it among them, and a
+/// share in its samples, which may still be on their way.
 ///
 /// Dimensions are the *coded* ones, a whole number of macroblocks. The
 /// display rectangle is usually smaller: 1080 is not a multiple of 16, so
 /// every 1080p stream codes 1088 lines and crops eight of them away. Cropping
-/// happens on the way out, in [`Self::to_frame`], because prediction and
-/// deblocking work on coded samples throughout.
+/// happens on the way out, in [`super::window::Finished`], because prediction
+/// and deblocking work on coded samples throughout.
 #[derive(Debug, Clone)]
 pub struct Picture {
-    pub width: usize,
-    pub height: usize,
-    pub planes: [Vec<u8>; 3],
-    pub strides: [usize; 3],
     /// Identifies this picture for direct prediction, independently of any
     /// buffer position it occupies.
     pub id: u32,
-    /// `frame_num` from the slice header, which is what reference lists are
-    /// ordered by.
-    pub frame_num: u16,
-    /// The picture order count used to order reference lists and output.
-    pub poc: i64,
-    /// The motion each macroblock leaves behind for direct prediction, filled
-    /// when the picture is finished. Only reference pictures fill it, because
-    /// no other picture is ever read for its motion.
-    pub motion: Vec<ColocatedMb>,
+    width_mbs: usize,
+    height_mbs: usize,
+    /// The bands of the frame, or of its top field if it was decoded as two
+    /// fields.
+    bands: Arc<Bands<Band>>,
+    /// Those of the bottom field, if it was decoded as two fields.
+    bottom: Option<Arc<Bands<Band>>>,
 }
 
 impl Picture {
-    /// Whether this picture is already the size a given stream needs.
-    ///
-    /// Recycled buffers are only interchangeable within one coded video
-    /// sequence; a new sequence can change the picture size, and a buffer of
-    /// the wrong size has to be let go rather than resized.
-    pub fn is_sized(&self, width_mbs: usize, height_mbs: usize) -> bool {
-        self.width == width_mbs * 16 && self.height == height_mbs * 16
+    /// A picture whose rows are still to come, and what publishes them.
+    pub fn new(
+        width_mbs: usize,
+        height_mbs: usize,
+        stash: &Arc<Stash<Band>>,
+    ) -> (Self, PictureWriter) {
+        let (bands, writer) = new_bands(width_mbs, height_mbs, stash);
+        let picture = Self {
+            id: 0,
+            width_mbs,
+            height_mbs,
+            bands,
+            bottom: None,
+        };
+        (picture, writer)
     }
 
-    /// Returns a recycled picture to a state ready for a new decode, keeping
-    /// its allocations.
-    ///
-    /// Does *not* wipe the planes: at 1080p that is three megabytes of stores
-    /// every frame, and a complete picture overwrites every sample anyway.
-    /// Uncovered macroblocks — from packet loss, for example — are painted
-    /// mid-grey afterwards by [`Self::grey_uncovered`], so a hole never shows
-    /// whatever reference frame last occupied this buffer.
-    pub fn reset(&mut self) {
-        self.id = 0;
-        self.frame_num = 0;
-        self.poc = 0;
+    /// A frame that is decoded as two fields, and what publishes the rows of
+    /// the top and of the bottom one. `height_mbs` is that of the frame.
+    pub fn in_fields(
+        width_mbs: usize,
+        height_mbs: usize,
+        stash: &Arc<Stash<Band>>,
+    ) -> (Self, [PictureWriter; 2]) {
+        let (top, top_writer) = new_bands(width_mbs, height_mbs / 2, stash);
+        let (bottom, bottom_writer) = new_bands(width_mbs, height_mbs / 2, stash);
+        let picture = Self {
+            id: 0,
+            width_mbs,
+            height_mbs,
+            bands: top,
+            bottom: Some(bottom),
+        };
+        (picture, [top_writer, bottom_writer])
     }
 
-    /// Paints mid-grey into every macroblock no slice claimed.
-    ///
-    /// Call after the picture's slices have been decoded and before the frame
-    /// is displayed or entered into the DPB. A fully covered picture is a
-    /// no-op beyond walking the availability map. Returns how many macroblocks
-    /// were painted.
-    pub fn grey_uncovered(&mut self, neighbourhood: &Neighbourhood) -> u32 {
-        debug_assert_eq!(neighbourhood.width_mbs() * 16, self.width);
-        debug_assert_eq!(neighbourhood.height_mbs() * 16, self.height);
-        let mut concealed = 0u32;
-        for addr in 0..neighbourhood.len() {
-            if neighbourhood.slice_of(addr).is_some() {
-                continue;
-            }
-            concealed += 1;
-            let (x, y) = neighbourhood.origin(addr);
-            for row in 0..16 {
-                let start = (y + row) * self.strides[0] + x;
-                self.planes[0][start..start + 16].fill(128);
-            }
-            let (cx, cy) = (x / 2, y / 2);
-            for plane in 1..3 {
-                for row in 0..8 {
-                    let start = (cy + row) * self.strides[plane] + cx;
-                    self.planes[plane][start..start + 8].fill(128);
+    /// A picture that is all there, with these samples `(plane, x, y)` and no
+    /// motion.
+    #[cfg(test)]
+    pub fn ready(
+        width_mbs: usize,
+        height_mbs: usize,
+        sample: impl Fn(usize, usize, usize) -> u8,
+    ) -> Self {
+        let (picture, mut writer) = Self::new(width_mbs, height_mbs, &Arc::default());
+        for row in 0..height_mbs {
+            for (plane, size) in MB_LINES.into_iter().enumerate() {
+                for y in row * size..(row + 1) * size {
+                    let line: Vec<u8> =
+                        (0..width_mbs * size).map(|x| sample(plane, x, y)).collect();
+                    writer.lines(plane, &line);
                 }
             }
+            writer.motion((0..width_mbs).map(|_| ColocatedMb::EMPTY));
+            writer.end_row();
         }
-        concealed
+        picture
     }
 
-    /// An all-grey picture of `width_mbs` by `height_mbs` macroblocks.
-    ///
-    /// Mid-grey rather than black: a picture that is somehow displayed before
-    /// being fully decoded is then visibly wrong rather than plausibly dark.
-    pub fn new(width_mbs: usize, height_mbs: usize) -> Self {
-        let (width, height) = (width_mbs * 16, height_mbs * 16);
-        let (cw, ch) = (width / 2, height / 2);
-        Self {
-            width,
-            height,
-            planes: [
-                vec![128; width * height],
-                vec![128; cw * ch],
-                vec![128; cw * ch],
-            ],
-            strides: [width, cw, cw],
-            id: 0,
-            frame_num: 0,
-            poc: 0,
-            motion: vec![ColocatedMb::EMPTY; width_mbs * height_mbs],
-        }
+    /// How many of its macroblock rows can be read by now.
+    #[cfg(test)]
+    pub fn rows_there(&self) -> usize {
+        (0..self.height_mbs)
+            .take_while(|&row| self.bands.get(row).is_some())
+            .count()
     }
 
     /// The luma plane, as inter prediction wants it.
-    pub fn luma(&self) -> Plane<'_> {
-        Plane {
-            data: &self.planes[0],
-            width: self.width,
-            height: self.height,
-            stride: self.strides[0],
+    pub fn luma(&self) -> BandedPlane<'_> {
+        BandedPlane {
+            bands: &self.bands,
+            plane: 0,
+            width: self.width_mbs * MB_LINES[0],
+            height: self.height_mbs * MB_LINES[0],
         }
     }
 
     /// One chroma plane, `comp` being 0 for U and 1 for V.
-    pub fn chroma(&self, comp: usize) -> Plane<'_> {
-        Plane {
-            data: &self.planes[comp + 1],
-            width: self.width / 2,
-            height: self.height / 2,
-            stride: self.strides[comp + 1],
+    pub fn chroma(&self, comp: usize) -> BandedPlane<'_> {
+        let plane = comp + 1;
+        BandedPlane {
+            bands: &self.bands,
+            plane,
+            width: self.width_mbs * MB_LINES[plane],
+            height: self.height_mbs * MB_LINES[plane],
         }
     }
 
-    /// Copies out the display rectangle as a [`Frame`].
-    pub fn to_frame(&self, crop: Cropping, pts: Duration, concealed_macroblocks: u32) -> Frame {
-        let (width, height) = crop.display_size(self.width, self.height);
-        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-        Frame {
-            pts,
-            width: width as u32,
-            height: height as u32,
-            planes: [
-                self.crop_plane(0, crop.left, crop.top, width, height),
-                self.crop_plane(1, crop.left / 2, crop.top / 2, cw, ch),
-                self.crop_plane(2, crop.left / 2, crop.top / 2, cw, ch),
-            ],
-            strides: [width, cw, cw],
-            concealed_macroblocks,
-        }
+    /// The motion of the macroblock at column `x` of row `y`, for direct
+    /// prediction. Waits until that row is there.
+    pub fn motion(&self, x: usize, y: usize) -> &ColocatedMb {
+        &self.bands.wait(y).motion[x]
     }
 
-    /// Copies the display rectangle of one plane out, row by row.
-    ///
-    /// Written as whole-row `extend_from_slice` rather than as an iterator
-    /// over samples: the row form compiles to one `memcpy` per row, and at
-    /// 1080p the per-sample form was costing several milliseconds a frame —
-    /// more than reconstruction of the entire picture.
-    fn crop_plane(&self, plane: usize, x: usize, y: usize, width: usize, height: usize) -> Vec<u8> {
-        let stride = self.strides[plane];
-        let mut out = Vec::with_capacity(width * height);
-        for row in 0..height {
-            let start = (y + row) * stride + x;
-            out.extend_from_slice(&self.planes[plane][start..start + width]);
+    /// Whether this frame was decoded as two fields.
+    pub fn is_in_fields(&self) -> bool {
+        self.bottom.is_some()
+    }
+
+    /// As [`Self::motion`], from one field of a frame that was decoded as two.
+    pub fn field_motion(&self, parity: usize, x: usize, y: usize) -> &ColocatedMb {
+        &self.field_bands(parity).wait(y).motion[x]
+    }
+
+    fn field_bands(&self, parity: usize) -> &Bands<Band> {
+        match &self.bottom {
+            Some(bottom) if parity == 1 => bottom,
+            _ => &self.bands,
         }
-        out
+    }
+}
+
+/// Bands for `rows` macroblock rows and what publishes them.
+fn new_bands(
+    width_mbs: usize,
+    rows: usize,
+    stash: &Arc<Stash<Band>>,
+) -> (Arc<Bands<Band>>, PictureWriter) {
+    let (bands, writer) = Bands::new(rows, Arc::clone(stash), {
+        let stash = Arc::clone(stash);
+        move |_| Band::grey(stash.take(), width_mbs)
+    });
+    let writer = PictureWriter {
+        writer,
+        open: None,
+        width_mbs,
+    };
+    (bands, writer)
+}
+
+/// What an entry of a reference list stands for: a picture, or one field of
+/// it.
+#[derive(Debug, Clone, Copy)]
+pub struct RefPicture<'a> {
+    pub picture: &'a Picture,
+    pub part: Structure,
+}
+
+impl<'a> RefPicture<'a> {
+    /// A number that no other picture or field has.
+    pub fn name(&self) -> u32 {
+        part_name(self.picture.id, self.part.mask())
+    }
+
+    /// One plane of it, as inter prediction wants it. Plane 0 is luma.
+    pub fn plane(&self, plane: usize) -> PartPlane<'a> {
+        let picture = self.picture;
+        let size = MB_LINES[plane];
+        let width = picture.width_mbs * size;
+        let lines = size.trailing_zeros();
+        let whole = PartPlane {
+            bands: &picture.bands,
+            woven_with: None,
+            plane,
+            width,
+            height: picture.height_mbs * size,
+            stride: width,
+            first: 0,
+            piece_shift: lines,
+        };
+        match (self.part, &picture.bottom) {
+            (Structure::Frame, None) => whole,
+            (Structure::Frame, Some(bottom)) => PartPlane {
+                woven_with: Some(bottom),
+                piece_shift: 0,
+                ..whole
+            },
+            // Every other line of the bands of the frame.
+            (part, None) => PartPlane {
+                height: whole.height / 2,
+                stride: 2 * width,
+                first: part.parity() * width,
+                piece_shift: lines - 1,
+                ..whole
+            },
+            (part, Some(_)) => PartPlane {
+                bands: picture.field_bands(part.parity()),
+                height: whole.height / 2,
+                ..whole
+            },
+        }
+    }
+}
+
+/// The [`RefPicture::name`] of the part `mask`, see [`Structure::mask`], of the
+/// picture with this id.
+pub fn part_name(id: u32, mask: u8) -> u32 {
+    id << 2 | u32::from(mask)
+}
+
+/// One plane of a picture of an interlaced video or of one of its fields,
+/// whichever way it was decoded. Like [`BandedPlane`] otherwise.
+#[derive(Debug, Clone, Copy)]
+pub struct PartPlane<'a> {
+    bands: &'a Bands<Band>,
+    /// The bottom field, if this is a frame that was decoded as two fields.
+    /// `bands` is the top field then, and each line is a piece of its own.
+    woven_with: Option<&'a Bands<Band>>,
+    plane: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    /// Where the first line starts in each band.
+    first: usize,
+    piece_shift: u32,
+}
+
+impl Lines for PartPlane<'_> {
+    #[inline(always)]
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline(always)]
+    fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline(always)]
+    fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline(always)]
+    fn piece_shift(&self) -> u32 {
+        self.piece_shift
+    }
+
+    #[inline(always)]
+    fn piece(&self, index: usize) -> &[u8] {
+        let Some(bottom) = self.woven_with else {
+            return &self.bands.wait(index).planes[self.plane][self.first..];
+        };
+        let field = if index.is_multiple_of(2) { self.bands } else { bottom };
+        let (line, size) = (index / 2, MB_LINES[self.plane]);
+        &field.wait(line / size).planes[self.plane][line % size * self.width..]
+    }
+}
+
+/// One plane of a reference picture. Reading a line waits until its band is
+/// published; there is no way to read one before that.
+#[derive(Debug, Clone, Copy)]
+pub struct BandedPlane<'a> {
+    bands: &'a Bands<Band>,
+    plane: usize,
+    width: usize,
+    height: usize,
+}
+
+impl Lines for BandedPlane<'_> {
+    #[inline(always)]
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline(always)]
+    fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline(always)]
+    fn stride(&self) -> usize {
+        self.width
+    }
+
+    #[inline(always)]
+    fn piece_shift(&self) -> u32 {
+        MB_LINES[self.plane].trailing_zeros()
+    }
+
+    #[inline(always)]
+    fn piece(&self, index: usize) -> &[u8] {
+        &self.bands.wait(index).planes[self.plane]
+    }
+}
+
+/// Fills a reference picture from the top down and publishes each macroblock
+/// row as soon as it is complete, its motion together with its samples.
+#[derive(Debug)]
+pub struct PictureWriter {
+    writer: BandWriter<Band>,
+    /// The row being filled. Its buffer is taken only when the first lines
+    /// come, so a picture that waits for its thread holds no memory.
+    open: Option<Band>,
+    width_mbs: usize,
+}
+
+impl PictureWriter {
+    fn open(&mut self) -> &mut Band {
+        self.open
+            .get_or_insert_with(|| Band::empty(self.writer.spare(), self.width_mbs))
+    }
+
+    /// Appends whole lines to a plane.
+    pub fn lines(&mut self, plane: usize, lines: &[u8]) {
+        self.open().planes[plane].extend_from_slice(lines);
+    }
+
+    /// Appends the motion of the next macroblocks.
+    pub fn motion(&mut self, motion: impl Iterator<Item = ColocatedMb>) {
+        self.open().motion.extend(motion);
+    }
+
+    /// Publishes the row that was handed over.
+    pub fn end_row(&mut self) {
+        if let Some(band) = self.open.take() {
+            self.writer.publish(band);
+        }
     }
 }
 
@@ -220,12 +460,31 @@ impl Cropping {
     /// samples. That factor is why a stream can only crop an even number of
     /// columns, and why 1088-to-1080 works but an odd inset could not be
     /// expressed at all.
-    pub fn from_sps_offsets(left: u32, right: u32, top: u32, bottom: u32) -> Self {
+    ///
+    /// In an `interlaced` sequence both fields lose the same lines, so the
+    /// offsets from the top and bottom count twice as much.
+    pub fn from_sps_offsets(
+        left: u32,
+        right: u32,
+        top: u32,
+        bottom: u32,
+        interlaced: bool,
+    ) -> Self {
+        let lines = if interlaced { 4 } else { 2 };
         Self {
             left: left as usize * 2,
             right: right as usize * 2,
-            top: top as usize * 2,
-            bottom: bottom as usize * 2,
+            top: top as usize * lines,
+            bottom: bottom as usize * lines,
+        }
+    }
+
+    /// The part of the rectangle in each field of the picture.
+    pub fn of_field(self) -> Self {
+        Self {
+            top: self.top / 2,
+            bottom: self.bottom / 2,
+            ..self
         }
     }
 
@@ -238,682 +497,135 @@ impl Cropping {
     }
 }
 
-/// A short-term `ref_pic_list_modification` command (spec 7.4.3.1).
-///
-/// Long-term commands are rejected at parse time; this decoder has no
-/// long-term reference support.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefListMod {
-    /// `modification_of_pic_nums_idc == 0`: predicted PicNum minus
-    /// (`abs_diff_pic_num_minus1` + 1).
-    Subtract(u32),
-    /// `modification_of_pic_nums_idc == 1`: predicted PicNum plus
-    /// (`abs_diff_pic_num_minus1` + 1).
-    Add(u32),
-}
-
-/// How a decoded picture updates the DPB (spec 8.2.5).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefMarking {
-    /// `nal_ref_idc == 0`: display only, never a reference.
-    None,
-    /// Non-IDR reference using the sliding window of 8.2.5.3.
-    SlidingWindow,
-    /// Non-IDR reference with short-term MMCO ops (8.2.5.4).
-    Adaptive(Vec<MmcoOp>),
-    /// IDR reference; the DPB was already cleared at slice start.
-    Idr,
-}
-
-/// Short-term memory-management control operations this decoder accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MmcoOp {
-    /// Mark the short-term picture with
-    /// `PicNum = CurrPicNum − (difference_of_pic_nums_minus1 + 1)` unused.
-    ShortTermUnused { difference_of_pic_nums_minus1: u32 },
-    /// Mark every reference picture unused (MMCO 5).
-    AllUnused,
-}
-
-/// The short-term reference pictures available for prediction.
-///
-/// Ordered most-recent-first, which for a P slice with no reference list
-/// modification is exactly the list the spec derives: descending `PicNum`.
-/// Reference index 0 is therefore the previous picture, which in surveillance
-/// footage is what essentially every macroblock uses. When the slice header
-/// carries modifications, [`Dpb::list0`] applies them before prediction.
-#[derive(Debug, Clone)]
-pub struct Dpb {
-    refs: Vec<Picture>,
-    capacity: usize,
-    max_frame_num: u32,
-}
-
-impl Dpb {
-    /// `capacity` is the sequence parameter set's `max_num_ref_frames`, and
-    /// `max_frame_num` its `MaxFrameNum`.
-    pub fn new(capacity: usize, max_frame_num: u32) -> Self {
-        Self {
-            // At least one, or a stream declaring zero reference frames would
-            // leave P slices with nothing to predict from.
-            refs: Vec::new(),
-            capacity: capacity.max(1),
-            max_frame_num,
-        }
-    }
-
-    /// Empties the buffer, as an IDR picture requires.
-    ///
-    /// An IDR is a hard boundary: nothing before it may be referenced, which
-    /// is the property that makes it a seek point and a recovery point after
-    /// packet loss.
-    pub fn clear(&mut self) {
-        self.refs.clear();
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.refs.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.refs.len()
-    }
-
-    /// The reference picture at index `idx` of the default list 0 order.
-    pub fn get(&self, idx: usize) -> Option<&Picture> {
-        self.refs.get(idx)
-    }
-
-    /// The buffer position of this exact picture, for callers that need to
-    /// compare pictures rather than reference indices. Spec 8.7.2.1 compares
-    /// pictures, and two indices can name the same one.
-    pub fn position(&self, picture: &Picture) -> Option<usize> {
-        self.refs.iter().position(|p| std::ptr::eq(p, picture))
-    }
-
-    /// Builds reference list 0 for the current picture (spec 8.2.4).
-    ///
-    /// Starts from the default descending-`PicNum` order already stored in
-    /// `refs`, applies any short-term modifications, then truncates to
-    /// `num_active` entries (`num_ref_idx_l0_active_minus1 + 1`).
-    pub fn list0(
-        &self,
-        curr_pic_num: u16,
-        mods: &[RefListMod],
-        num_active: usize,
-    ) -> Result<Vec<&Picture>, crate::Error> {
-        let initial = self.refs.iter().collect();
-        self.reorder_list(initial, curr_pic_num, mods, num_active)
-    }
-
-    /// Builds both reference lists for a B slice (spec 8.2.4.2.3).
-    ///
-    /// List 0 starts with pictures below `curr_poc`, highest first, then those
-    /// above it, lowest first. List 1 reverses that: above first in increasing
-    /// order, then below in decreasing order. A picture with the same POC as
-    /// the current one belongs with the later group rather than being dropped.
-    pub fn b_lists(
-        &self,
-        curr_pic_num: u16,
-        curr_poc: i64,
-        mods: [&[RefListMod]; 2],
-        num_active: [usize; 2],
-    ) -> Result<[Vec<&Picture>; 2], crate::Error> {
-        let mut list0: Vec<&Picture> = self.refs.iter().filter(|p| p.poc < curr_poc).collect();
-        list0.sort_by_key(|p| std::cmp::Reverse(p.poc));
-        let mut later: Vec<&Picture> = self.refs.iter().filter(|p| p.poc >= curr_poc).collect();
-        later.sort_by_key(|p| p.poc);
-        list0.extend(later);
-
-        let mut list1: Vec<&Picture> = self.refs.iter().filter(|p| p.poc > curr_poc).collect();
-        list1.sort_by_key(|p| p.poc);
-        let mut earlier: Vec<&Picture> = self.refs.iter().filter(|p| p.poc <= curr_poc).collect();
-        earlier.sort_by_key(|p| std::cmp::Reverse(p.poc));
-        list1.extend(earlier);
-
-        // Spec 8.2.4.2.3: swap the first two entries of list 1 on the full
-        // list when it matches list 0, before modification or truncation.
-        if list1.len() > 1
-            && list1.len() == list0.len()
-            && list0
-                .iter()
-                .zip(list1.iter())
-                .all(|(a, b)| std::ptr::eq(*a, *b))
-        {
-            list1.swap(0, 1);
-        }
-
-        let list0 = self.reorder_list(list0, curr_pic_num, mods[0], num_active[0])?;
-        let list1 = self.reorder_list(list1, curr_pic_num, mods[1], num_active[1])?;
-        Ok([list0, list1])
-    }
-
-    /// Applies short-term list modifications and cuts an initial list to
-    /// `num_active` entries, as spec 8.2.4.3.1 prescribes.
-    fn reorder_list<'a>(
-        &'a self,
-        initial: Vec<&'a Picture>,
-        curr_pic_num: u16,
-        mods: &[RefListMod],
-        num_active: usize,
-    ) -> Result<Vec<&'a Picture>, crate::Error> {
-        let num_active = num_active.max(1);
-        // Spec 7.4.3.1 bounds the command count by num_ref_idx_l0_active_minus1
-        // + 1, because 8.2.4.3.1 below writes command i at index i. The slice
-        // header rejects an overrun already; repeat the check here so no caller
-        // can turn stream-controlled syntax into an out-of-bounds write.
-        if mods.len() > num_active {
-            return Err(crate::Error::Decode(format!(
-                "ref_pic_list_modification carries {} commands for {num_active} active reference indices",
-                mods.len()
-            )));
-        }
-        let mut list: Vec<Option<&Picture>> = initial.into_iter().map(Some).collect();
-        list.resize(num_active + 1, None);
-
-        if !mods.is_empty() {
-            let max_pic_num = i64::from(self.max_frame_num);
-            let curr = i64::from(curr_pic_num);
-            let mut pred = curr;
-            for (ref_idx, command) in mods.iter().enumerate() {
-                let abs_diff = match *command {
-                    RefListMod::Subtract(v) | RefListMod::Add(v) => i64::from(v) + 1,
-                };
-                let no_wrap = match *command {
-                    RefListMod::Subtract(_) => {
-                        if pred - abs_diff < 0 {
-                            pred - abs_diff + max_pic_num
-                        } else {
-                            pred - abs_diff
-                        }
-                    }
-                    RefListMod::Add(_) => {
-                        if pred + abs_diff >= max_pic_num {
-                            pred + abs_diff - max_pic_num
-                        } else {
-                            pred + abs_diff
-                        }
-                    }
-                };
-                pred = no_wrap;
-                let pic_num = if no_wrap > curr {
-                    no_wrap - max_pic_num
-                } else {
-                    no_wrap
-                };
-                let picture = self
-                    .refs
-                    .iter()
-                    .find(|p| pic_num_of(p.frame_num, curr_pic_num, self.max_frame_num) == pic_num)
-                    .ok_or_else(|| {
-                        crate::Error::Decode(format!(
-                            "ref_pic_list_modification targets missing PicNum {pic_num}"
-                        ))
-                    })?;
-                // Spec 8.2.4.3.1: shift right from ref_idx, insert, then
-                // compact so the inserted PicNum is not duplicated.
-                for c_idx in (ref_idx + 1..=num_active).rev() {
-                    list[c_idx] = list[c_idx - 1];
-                }
-                list[ref_idx] = Some(picture);
-                let mut n_idx = ref_idx + 1;
-                for c_idx in ref_idx + 1..=num_active {
-                    let keep = list[c_idx].is_some_and(|p| {
-                        pic_num_of(p.frame_num, curr_pic_num, self.max_frame_num) != pic_num
-                    });
-                    if keep {
-                        list[n_idx] = list[c_idx];
-                        n_idx += 1;
-                    }
-                }
-                while n_idx <= num_active {
-                    list[n_idx] = None;
-                    n_idx += 1;
-                }
-            }
-        }
-
-        let mut out = Vec::with_capacity(num_active);
-        for entry in list.into_iter().take(num_active) {
-            match entry {
-                Some(picture) => out.push(picture),
-                None => break,
-            }
-        }
-        Ok(out)
-    }
-
-    /// Adds a picture as the most recent reference, dropping the oldest if
-    /// the buffer is full.
-    ///
-    /// This is the sliding window of spec 8.2.5.3. "Oldest" is by
-    /// `FrameNumWrap`, not by arrival, which matters because `frame_num`
-    /// wraps: without accounting for the wrap, the picture immediately after
-    /// one would look like the oldest in the buffer and be evicted first.
-    ///
-    /// The evicted picture is handed back rather than dropped. Its buffers are
-    /// exactly the size the next picture needs, and at 1080p re-allocating
-    /// them every frame costs more than all the deblocking in the picture.
-    #[must_use = "the evicted picture's buffers are worth reusing"]
-    pub fn push(&mut self, picture: Picture) -> Option<Picture> {
-        let current = picture.frame_num;
-        self.refs.insert(0, picture);
-        if self.refs.len() > self.capacity {
-            let max = self.max_frame_num;
-            let oldest = self
-                .refs
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, p)| frame_num_wrap(p.frame_num, current, max))
-                .map(|(i, _)| i);
-            if let Some(oldest) = oldest {
-                return Some(self.refs.remove(oldest));
-            }
-        }
-        None
-    }
-
-    /// Applies short-term MMCO ops for the picture that just finished decode
-    /// (spec 8.2.5.4), returning any pictures marked unused so their buffers
-    /// can be recycled. Call before pushing the current picture.
-    pub fn apply_mmco(
-        &mut self,
-        curr_pic_num: u16,
-        ops: &[MmcoOp],
-    ) -> Result<Vec<Picture>, crate::Error> {
-        let mut recycled = Vec::new();
-        for op in ops {
-            match *op {
-                MmcoOp::AllUnused => {
-                    recycled.append(&mut self.refs);
-                }
-                MmcoOp::ShortTermUnused {
-                    difference_of_pic_nums_minus1,
-                } => {
-                    let pic_num =
-                        i64::from(curr_pic_num) - (i64::from(difference_of_pic_nums_minus1) + 1);
-                    let idx = self
-                        .refs
-                        .iter()
-                        .position(|p| {
-                            pic_num_of(p.frame_num, curr_pic_num, self.max_frame_num) == pic_num
-                        })
-                        .ok_or_else(|| {
-                            crate::Error::Decode(format!("MMCO targets missing PicNum {pic_num}"))
-                        })?;
-                    recycled.push(self.refs.remove(idx));
-                }
-            }
-        }
-        Ok(recycled)
-    }
-
-    /// Marks `picture` as a short-term reference after applying `marking`.
-    ///
-    /// Adaptive marking runs first; the current picture is then inserted. The
-    /// sliding-window path is used for `SlidingWindow` and `Idr` (IDR already
-    /// cleared the buffer at slice start). Returns every picture freed for
-    /// buffer reuse.
-    pub fn mark_reference(
-        &mut self,
-        mut picture: Picture,
-        marking: &RefMarking,
-    ) -> Result<Vec<Picture>, crate::Error> {
-        let mut recycled = match marking {
-            RefMarking::None => {
-                return Err(crate::Error::Decode(
-                    "non-reference picture cannot enter the DPB".into(),
-                ))
-            }
-            RefMarking::Adaptive(ops) => {
-                let recycled = self.apply_mmco(picture.frame_num, ops)?;
-                // Spec 8.2.5.4.5: after AllRefPicturesUnused the current
-                // picture's FrameNum is inferred as 0 regardless of the slice
-                // header value, so the next picture restarts at 1.
-                if ops.iter().any(|op| matches!(op, MmcoOp::AllUnused)) {
-                    picture.frame_num = 0;
-                }
-                recycled
-            }
-            RefMarking::SlidingWindow | RefMarking::Idr => Vec::new(),
-        };
-        if let Some(evicted) = self.push(picture) {
-            recycled.push(evicted);
-        }
-        Ok(recycled)
-    }
-}
-
-/// Spec `FrameNumWrap`: a picture's `frame_num` expressed relative to the
-/// current one, so that ordering survives the counter wrapping.
-fn frame_num_wrap(frame_num: u16, current: u16, max_frame_num: u32) -> i64 {
-    pic_num_of(frame_num, current, max_frame_num)
-}
-
-/// Spec `PicNum` for a short-term frame reference (equals `FrameNumWrap`).
-fn pic_num_of(frame_num: u16, current: u16, max_frame_num: u32) -> i64 {
-    let (frame_num, current) = (i64::from(frame_num), i64::from(current));
-    if frame_num > current {
-        frame_num - i64::from(max_frame_num)
-    } else {
-        frame_num
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn picture_numbered(frame_num: u16) -> Picture {
-        let mut p = Picture::new(2, 2);
-        p.frame_num = frame_num;
-        p
-    }
-
-    fn picture_at(frame_num: u16, poc: i64) -> Picture {
-        let mut p = picture_numbered(frame_num);
-        p.poc = poc;
-        p
-    }
-
+    /// Nobody can tell what a missing row should look like, but whoever waits
+    /// for it must get something.
     #[test]
-    fn a_new_picture_is_sized_in_whole_macroblocks_and_is_grey() {
-        let p = Picture::new(4, 3);
-        assert_eq!((p.width, p.height), (64, 48));
-        assert_eq!(p.planes[0].len(), 64 * 48);
-        assert_eq!(p.planes[1].len(), 32 * 24);
-        assert_eq!(p.strides, [64, 32, 32]);
-        assert!(p.planes.iter().all(|plane| plane.iter().all(|&s| s == 128)));
-    }
-
-    /// A recycled buffer keeps its previous samples through [`Picture::reset`];
-    /// only the holes after an incomplete decode are painted grey.
-    #[test]
-    fn grey_uncovered_paints_only_unclaimed_macroblocks() {
-        let mut p = Picture::new(2, 2);
-        for plane in &mut p.planes {
-            plane.fill(40);
+    fn rows_that_never_come_are_grey_and_do_not_move() {
+        let (picture, mut writer) = Picture::new(2, 3, &Arc::default());
+        for (plane, lines) in MB_LINES.into_iter().enumerate() {
+            writer.lines(plane, &vec![9; 2 * lines * lines]);
         }
-        p.reset();
-        assert!(
-            p.planes.iter().all(|plane| plane.iter().all(|&s| s == 40)),
-            "reset must not wipe the planes"
-        );
+        let moving = ColocatedMb {
+            ref_id: [7; 4],
+            ref_idx: [0; 4],
+            mv: [[1, 2]; 16],
+        };
+        writer.motion([moving; 2].into_iter());
+        writer.end_row();
+        drop(writer);
+        let sample = |plane: &BandedPlane, y: usize| {
+            let lines = 1 << plane.piece_shift();
+            plane.piece(y / lines)[y % lines * plane.stride()]
+        };
+        let (luma, chroma) = (picture.luma(), picture.chroma(1));
+        assert_eq!((sample(&luma, 15), sample(&chroma, 7)), (9, 9));
+        assert_eq!((sample(&luma, 47), sample(&chroma, 23)), (128, 128));
+        assert_eq!(*picture.motion(1, 0), moving);
+        assert_eq!(*picture.motion(1, 2), ColocatedMb::EMPTY);
+    }
 
-        let mut neighbourhood = Neighbourhood::new(2, 2);
-        neighbourhood.begin_macroblock(0, 0);
-        neighbourhood.begin_macroblock(3, 0);
-        assert_eq!(p.grey_uncovered(&neighbourhood), 2);
+    #[test]
+    fn a_band_buffer_is_used_again_and_shows_nothing_of_its_past() {
+        let stash = Arc::default();
+        let (picture, mut writer) = Picture::new(1, 2, &stash);
+        for _ in 0..2 {
+            for (plane, lines) in MB_LINES.into_iter().enumerate() {
+                writer.lines(plane, &vec![200; lines * lines]);
+            }
+            writer.motion([ColocatedMb::EMPTY].into_iter());
+            writer.end_row();
+        }
+        drop(picture);
+        drop(writer);
+        assert_eq!(stash.len(), 2);
+        let (picture, writer) = Picture::new(1, 2, &stash);
+        drop(writer);
+        assert!(stash.is_empty(), "the spare buffers were not taken");
+        assert!(picture.luma().piece(0).iter().all(|&sample| sample == 128));
+    }
 
-        // Macroblock 0 at (0,0): claimed, still 40.
-        assert_eq!(p.planes[0][0], 40);
-        assert_eq!(p.planes[1][0], 40);
-        // Macroblock 1 at (16,0): hole, grey.
-        assert_eq!(p.planes[0][16], 128);
-        assert_eq!(p.planes[1][8], 128);
-        // Macroblock 2 at (0,16): hole, grey.
-        assert_eq!(p.planes[0][16 * 32], 128);
-        // Macroblock 3 at (16,16): claimed, still 40.
-        assert_eq!(p.planes[0][16 * 32 + 16], 40);
-        assert_eq!(p.planes[2][8 * 16 + 8], 40);
+    /// However a frame was decoded, it and its fields read the same.
+    #[test]
+    fn fields_and_frames_have_the_same_lines_whichever_way_they_were_decoded() {
+        let sample = |plane: usize, x: usize, y: usize| (plane * 90 + y * 5 + x) as u8;
+        let whole = Picture::ready(2, 4, sample);
+        let (halves, writers) = Picture::in_fields(2, 4, &Arc::default());
+        for (parity, mut writer) in writers.into_iter().enumerate() {
+            for row in 0..2 {
+                for (plane, size) in MB_LINES.into_iter().enumerate() {
+                    for y in row * size..(row + 1) * size {
+                        let line: Vec<u8> =
+                            (0..2 * size).map(|x| sample(plane, x, 2 * y + parity)).collect();
+                        writer.lines(plane, &line);
+                    }
+                }
+                writer.motion([ColocatedMb::EMPTY; 2].into_iter());
+                writer.end_row();
+            }
+        }
+        for (picture, in_fields) in [(&whole, false), (&halves, true)] {
+            assert_eq!(picture.is_in_fields(), in_fields);
+            for part in [Structure::Frame, Structure::Top, Structure::Bottom] {
+                let step = if part == Structure::Frame { 1 } else { 2 };
+                for (plane, size) in MB_LINES.into_iter().enumerate() {
+                    let lines = RefPicture { picture, part }.plane(plane);
+                    assert_eq!((lines.width(), lines.height()), (2 * size, 4 * size / step));
+                    let per_piece = 1 << lines.piece_shift();
+                    for y in 0..lines.height() {
+                        for x in 0..lines.width() {
+                            let at = y % per_piece * lines.stride() + x;
+                            assert_eq!(
+                                lines.piece(y / per_piece)[at],
+                                sample(plane, x, y * step + part.parity()),
+                                "{part:?} of a frame in fields: {in_fields}, plane {plane}: {x}, {y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A field can be read before the other one is decoded, and nothing waits
+    /// for ever for one that never comes.
+    #[test]
+    fn each_field_of_a_frame_is_published_on_its_own() {
+        let (picture, [mut top, bottom]) = Picture::in_fields(1, 2, &Arc::default());
+        for (plane, size) in MB_LINES.into_iter().enumerate() {
+            top.lines(plane, &vec![9; size * size]);
+        }
+        let moving = ColocatedMb { ref_id: [7; 4], ref_idx: [0; 4], mv: [[1, 2]; 16] };
+        top.motion([moving].into_iter());
+        top.end_row();
+        let field = |part| RefPicture { picture: &picture, part }.plane(0);
+        assert_eq!(field(Structure::Top).piece(0)[0], 9);
+        assert_eq!(*picture.field_motion(0, 0, 0), moving);
+        drop(bottom);
+        assert_eq!(field(Structure::Bottom).piece(0)[0], 128);
+        assert_eq!(*picture.field_motion(1, 0, 0), ColocatedMb::EMPTY);
+        let frame = field(Structure::Frame);
+        assert_eq!([0, 1, 30, 31].map(|line| frame.piece(line)[15]), [9, 128, 9, 128]);
     }
 
     #[test]
     fn the_planes_report_their_own_dimensions_for_edge_clamping() {
-        let p = Picture::new(4, 3);
+        let (p, _) = Picture::new(4, 3, &Arc::default());
         let luma = p.luma();
-        assert_eq!((luma.width, luma.height, luma.stride), (64, 48, 64));
+        assert_eq!((luma.width(), luma.height(), luma.stride()), (64, 48, 64));
         let chroma = p.chroma(1);
-        assert_eq!((chroma.width, chroma.height, chroma.stride), (32, 24, 32));
+        assert_eq!((chroma.width(), chroma.height(), chroma.stride()), (32, 24, 32));
     }
 
     /// The case every 1080p stream hits: 1080 is not a multiple of 16, so the
     /// picture is coded as 1088 lines and eight are cropped away.
     #[test]
     fn cropping_removes_the_padding_rows_of_a_1080_picture() {
-        let crop = Cropping::from_sps_offsets(0, 0, 0, 4);
+        let crop = Cropping::from_sps_offsets(0, 0, 0, 4, false);
         assert_eq!(crop.bottom, 8);
         assert_eq!(crop.display_size(1920, 1088), (1920, 1080));
-    }
-
-    #[test]
-    fn cropping_copies_the_right_rectangle() {
-        let mut p = Picture::new(2, 2);
-        // Mark the sample at (4, 6) so the crop offset can be checked rather
-        // than just the resulting size.
-        p.planes[0][6 * 32 + 4] = 200;
-        let crop = Cropping::from_sps_offsets(2, 0, 3, 0);
-        let frame = p.to_frame(crop, Duration::ZERO, 0);
-
-        assert_eq!((frame.width, frame.height), (28, 26));
-        assert_eq!(frame.planes[0].len(), 28 * 26);
-        // The marked sample moved left by 4 and up by 6.
-        assert_eq!(frame.planes[0][0], 200);
-        assert_eq!(frame.planes[1].len(), 14 * 13);
-    }
-
-    #[test]
-    fn an_uncropped_picture_comes_out_whole() {
-        let p = Picture::new(2, 2);
-        let frame = p.to_frame(Cropping::default(), Duration::from_millis(40), 0);
-        assert_eq!((frame.width, frame.height), (32, 32));
-        assert_eq!(frame.planes[0].len(), 32 * 32);
-        assert_eq!(frame.pts, Duration::from_millis(40));
-    }
-
-    // The evicted picture these tests discard is the recycled buffer; only
-    // the live decode path has anything to do with it.
-    #[test]
-    fn the_most_recently_pushed_picture_is_reference_zero() {
-        let mut dpb = Dpb::new(4, 16);
-        let _ = dpb.push(picture_numbered(1));
-        let _ = dpb.push(picture_numbered(2));
-        assert_eq!(dpb.get(0).unwrap().frame_num, 2);
-        assert_eq!(dpb.get(1).unwrap().frame_num, 1);
-        assert_eq!(dpb.len(), 2);
-    }
-
-    #[test]
-    fn list0_subtract_reorders_short_term_references() {
-        let mut dpb = Dpb::new(4, 16);
-        let _ = dpb.push(picture_numbered(1));
-        let _ = dpb.push(picture_numbered(2));
-        let _ = dpb.push(picture_numbered(3));
-        // Default L0 for curr=4 is [3, 2, 1]. Subtract(1) selects PicNum 2
-        // (curr - 2) for index 0, leaving [2, 3, 1].
-        let list = dpb.list0(4, &[RefListMod::Subtract(1)], 3).expect("list0");
-        assert_eq!(
-            list.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
-            vec![2, 3, 1]
-        );
-    }
-
-    #[test]
-    fn b_lists_order_by_picture_order_count() {
-        let mut dpb = Dpb::new(4, 16);
-        // Pushed oldest first: frame 1 has the smallest POC, frame 2 the
-        // largest and frame 3 lies between 0 and the current POC 7.
-        let _ = dpb.push(picture_at(1, 0));
-        let _ = dpb.push(picture_at(2, 10));
-        let _ = dpb.push(picture_at(3, 5));
-        let [list0, list1] = dpb
-            .b_lists(4, 7, [&[], &[]], [3, 3])
-            .expect("b lists");
-        assert_eq!(
-            list0.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
-            vec![3, 1, 2],
-            "below descending, then above ascending"
-        );
-        assert_eq!(
-            list1.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
-            vec![2, 3, 1],
-            "above ascending, then below descending"
-        );
-    }
-
-    /// The list 1 swap runs on the full lists before cutting: with one active
-    /// entry, list 1 still starts at the second picture of the full list.
-    #[test]
-    fn b_list_one_swaps_before_cutting_to_the_active_count() {
-        let mut dpb = Dpb::new(4, 16);
-        let _ = dpb.push(picture_at(1, 0));
-        let _ = dpb.push(picture_at(2, 5));
-        let _ = dpb.push(picture_at(3, 10));
-        let [_, list1] = dpb
-            .b_lists(4, 20, [&[], &[]], [1, 1])
-            .expect("b lists");
-        assert_eq!(
-            list1.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
-            vec![2],
-            "the full-list swap moves the second picture to the front"
-        );
-    }
-
-    #[test]
-    fn a_reference_with_the_current_picture_order_count_is_kept() {
-        let mut dpb = Dpb::new(4, 16);
-        let _ = dpb.push(picture_at(1, 0));
-        let _ = dpb.push(picture_at(2, 5));
-        let [list0, list1] = dpb
-            .b_lists(3, 5, [&[], &[]], [2, 2])
-            .expect("b lists");
-        assert_eq!(
-            list0.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
-            vec![1, 2],
-            "equal POC joins the later group in list 0"
-        );
-        assert_eq!(
-            list1.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
-            vec![2, 1],
-            "equal POC joins the later group in list 1"
-        );
-    }
-
-    #[test]
-    fn list0_rejects_more_modifications_than_active_reference_indices() {
-        let mut dpb = Dpb::new(3, 16);
-        let _ = dpb.push(picture_numbered(0));
-        let _ = dpb.push(picture_numbered(1));
-        let _ = dpb.push(picture_numbered(2));
-        // Every command here resolves to a real picture, so the missing-PicNum
-        // path cannot catch it; only the 7.4.3.1 count bound can.
-        let mods = [
-            RefListMod::Subtract(0),
-            RefListMod::Subtract(0),
-            RefListMod::Subtract(0),
-        ];
-        let err = dpb.list0(3, &mods, 1).expect_err("overlong command list");
-        assert!(
-            err.to_string()
-                .contains("carries 3 commands for 1 active reference indices"),
-            "{err}"
-        );
-        // A list long enough to hold the commands still reorders normally.
-        assert!(dpb.list0(3, &mods, 3).is_ok());
-    }
-
-    #[test]
-    fn mmco_all_unused_resets_the_current_pictures_frame_num() {
-        let mut dpb = Dpb::new(4, 16);
-        let _ = dpb.push(picture_numbered(5));
-        let current = picture_numbered(8);
-        let recycled = dpb
-            .mark_reference(current, &RefMarking::Adaptive(vec![MmcoOp::AllUnused]))
-            .expect("mark");
-        assert_eq!(recycled.len(), 1);
-        assert_eq!(recycled[0].frame_num, 5);
-        assert_eq!(dpb.len(), 1);
-        assert_eq!(dpb.get(0).unwrap().frame_num, 0);
-    }
-
-    #[test]
-    fn list0_reorder_works_after_mmco_all_unused_resets_frame_num() {
-        let mut dpb = Dpb::new(4, 16);
-        let _ = dpb.push(picture_numbered(5));
-        let _ = dpb
-            .mark_reference(
-                picture_numbered(8),
-                &RefMarking::Adaptive(vec![MmcoOp::AllUnused]),
-            )
-            .expect("mark");
-        let _ = dpb.push(picture_numbered(1));
-        // Default L0 for curr=2 is [1, 0]. Subtract(1) selects PicNum 0.
-        let list = dpb.list0(2, &[RefListMod::Subtract(1)], 2).expect("list0");
-        assert_eq!(
-            list.iter().map(|p| p.frame_num).collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-    }
-
-    #[test]
-    fn mmco_short_term_unused_removes_the_named_pic_num() {
-        let mut dpb = Dpb::new(4, 16);
-        let _ = dpb.push(picture_numbered(0));
-        let _ = dpb.push(picture_numbered(1));
-        let recycled = dpb
-            .apply_mmco(
-                2,
-                &[MmcoOp::ShortTermUnused {
-                    difference_of_pic_nums_minus1: 0,
-                }],
-            )
-            .expect("mmco");
-        assert_eq!(recycled.len(), 1);
-        assert_eq!(recycled[0].frame_num, 1);
-        assert_eq!(dpb.len(), 1);
-        assert_eq!(dpb.get(0).unwrap().frame_num, 0);
-    }
-
-    #[test]
-    fn the_buffer_never_grows_past_its_capacity() {
-        let mut dpb = Dpb::new(2, 16);
-        for frame_num in 0..6 {
-            let _ = dpb.push(picture_numbered(frame_num));
-        }
-        assert_eq!(dpb.len(), 2);
-        assert_eq!(dpb.get(0).unwrap().frame_num, 5);
-        assert_eq!(dpb.get(1).unwrap().frame_num, 4);
-    }
-
-    /// The wrap is the reason eviction is by `FrameNumWrap` and not by
-    /// arrival order: after the counter wraps, picture 0 is the *newest*, and
-    /// evicting the numerically smallest would throw it away immediately.
-    #[test]
-    fn eviction_survives_the_frame_number_wrapping() {
-        let mut dpb = Dpb::new(2, 16);
-        let _ = dpb.push(picture_numbered(14));
-        let _ = dpb.push(picture_numbered(15));
-        // The counter wraps back to zero, which is newer than both.
-        let _ = dpb.push(picture_numbered(0));
-
-        assert_eq!(dpb.len(), 2);
-        assert_eq!(dpb.get(0).unwrap().frame_num, 0);
-        // 14 was the oldest and is gone; 15 remains.
-        assert_eq!(dpb.get(1).unwrap().frame_num, 15);
-    }
-
-    #[test]
-    fn an_idr_empties_the_buffer() {
-        let mut dpb = Dpb::new(4, 16);
-        let _ = dpb.push(picture_numbered(1));
-        dpb.clear();
-        assert!(dpb.is_empty());
-        assert!(dpb.get(0).is_none());
-    }
-
-    /// A stream declaring no reference frames still has to hold one, or its
-    /// P slices would have nothing to predict from.
-    #[test]
-    fn a_zero_capacity_buffer_still_holds_one_reference() {
-        let mut dpb = Dpb::new(0, 16);
-        let _ = dpb.push(picture_numbered(1));
-        assert_eq!(dpb.len(), 1);
-    }
-
-    #[test]
-    fn frame_numbers_order_correctly_across_the_wrap() {
-        // Relative to picture 1, picture 15 is in the past, not the future.
-        assert!(frame_num_wrap(15, 1, 16) < frame_num_wrap(0, 1, 16));
-        assert!(frame_num_wrap(1, 1, 16) > frame_num_wrap(0, 1, 16));
     }
 }

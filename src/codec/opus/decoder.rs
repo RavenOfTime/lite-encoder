@@ -180,7 +180,7 @@ impl OpusDecoder {
 
 /// Mapping family 1 has its channels in Vorbis's order. This says which of them
 /// each channel of this crate's order is.
-fn channel_order(channels: u8) -> Option<&'static [u8]> {
+pub(super) fn channel_order(channels: u8) -> Option<&'static [u8]> {
     Some(match channels {
         // FL FC FR.
         3 => &[0, 2, 1],

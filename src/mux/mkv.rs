@@ -3,7 +3,7 @@
 //! what the `-c copy` remux path exists for.
 
 use super::matroska::MatroskaMuxer;
-use crate::media::{Codec, Packet, Track};
+use crate::media::{Codec, Packet, Track, TrackId};
 use crate::Error;
 use std::io::Write;
 use std::time::Duration;
@@ -16,12 +16,30 @@ impl<W: Write> MkvMuxer<W> {
     /// Fails on any track with no Matroska `CodecID` at all (see
     /// [`Codec::matroska_id`]); everything that has one is accepted.
     pub fn new(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        Self::with_delays(out, tracks, Vec::new())
+    }
+
+    /// The same, for sound tracks that start with samples which are not meant
+    /// to be heard: how many per channel. On those tracks a packet's time is
+    /// the one to be stored, later by the delay than when the packet starts.
+    pub fn with_delays(
+        out: W,
+        tracks: Vec<Track>,
+        delays: Vec<(TrackId, u32)>,
+    ) -> Result<Self, Error> {
         Ok(MkvMuxer(MatroskaMuxer::new(
             out,
             tracks,
+            delays,
             "matroska",
             &|c: Codec| c.matroska_id().is_some(),
         )?))
+    }
+
+    /// Append the last packet of a sound track that ends with `padding`
+    /// samples per channel which are not meant to be heard.
+    pub fn write_last_packet(&mut self, pkt: &Packet, padding: u32) -> Result<(), Error> {
+        self.0.write_last_packet(pkt, padding)
     }
 
     pub fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
@@ -57,7 +75,7 @@ impl<W: Write> MkvMuxer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{Colour, Display, Packet, PixelAspect, Rotation, TrackId, TrackKind};
+    use crate::media::{Colour, Display, Packet, PixelAspect, Rotation, TrackKind};
 
     fn h264_track() -> Track {
         Track {
@@ -240,5 +258,58 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn delay_and_padding_come_back_as_what_is_heard() {
+        use crate::demux::{Demuxer, MkvDemuxer};
+        let track = Track {
+            id: TrackId(1),
+            codec: Codec::Mp3,
+            kind: TrackKind::Audio {
+                sample_rate: 44_100,
+                channels: 2,
+            },
+            extra_data: vec![],
+        };
+        let frame = |n: u64| Packet {
+            track: TrackId(1),
+            pts: crate::audio::frames_to_time(n * 1152, 44_100),
+            keyframe: true,
+            data: bytes::Bytes::from_static(&[0xff, 0xfb, 0x90, 0x64]),
+        };
+        for end in [0, 1, 407, 5000] {
+            let mut m =
+                MkvMuxer::with_delays(Vec::new(), vec![track.clone()], vec![(TrackId(1), 1105)])
+                    .unwrap();
+            for n in 0..9 {
+                m.write_packet(&frame(n)).unwrap();
+            }
+            m.write_last_packet(&frame(9), end).unwrap();
+            let demuxer = MkvDemuxer::new(&drain(m)).unwrap();
+            let audible = demuxer.audible(TrackId(1));
+            let clock = crate::audio::SampleClock::new(44_100, Duration::ZERO);
+            assert_eq!(clock.sample_at(audible.from), 1105);
+            let heard = audible.to.map(|to| clock.sample_at(to));
+            assert_eq!(heard, (end > 0).then_some(11_520 - i64::from(end)));
+        }
+    }
+
+    #[test]
+    fn layer_1_is_refused() {
+        let track = Track {
+            id: TrackId(1),
+            codec: Codec::Mp2,
+            kind: TrackKind::Audio {
+                sample_rate: 44_100,
+                channels: 2,
+            },
+            extra_data: vec![],
+        };
+        let mut m = MkvMuxer::new(Vec::new(), vec![track]).unwrap();
+        let layer_1 = Packet {
+            data: bytes::Bytes::from_static(&[0xff, 0xff, 0x40, 0]),
+            ..pkt(0, true)
+        };
+        assert!(m.write_packet(&layer_1).is_err());
     }
 }

@@ -1,4 +1,5 @@
-//! MP4 (ISOBMFF) muxers: H.264, H.265, AV1 and VP9 video, AAC and Opus audio.
+//! MP4 (ISOBMFF) muxers: H.264, H.265, AV1 and VP9 video, AAC, Opus and FLAC
+//! audio.
 //!
 //! [`Mp4Muxer`] writes a plain file: `ftyp`, the samples in `mdat`, then
 //! `moov` at [`Mp4Muxer::finalize`] — the sample table (`stts`/`stsz`/`stco`/
@@ -7,6 +8,8 @@
 //! with [`Mp4Muxer::new_seekable`] it writes each sample as it arrives and
 //! goes back only to fill in the size of `mdat`; made with [`Mp4Muxer::new`]
 //! it keeps every sample in memory, because then `out` can't go back.
+//! [`Mp4Muxer::finalize_index_first`] puts `moov` in front of the samples, so
+//! that a player on the other side of a slow line can start at once.
 //!
 //! [`FragmentedMp4Muxer`] never goes back and never keeps more than one
 //! fragment, and what it has written so far can be played.
@@ -15,7 +18,8 @@
 //! [`crate::codec::h264::avcc`]), H.265 an `hvcC` record and AV1 an `av1C`
 //! record. VP9 needs none. AAC's `extra_data` must be an `AudioSpecificConfig`
 //! (see [`crate::codec::aac::AudioSpecificConfig`]) and is written inside
-//! `esds`; Opus's must be an `OpusHead`, written as `dOps`.
+//! `esds`; Opus's must be an `OpusHead`, written as `dOps`, and FLAC's the
+//! start of a FLAC file up to its first frame, written as `dfLa`.
 
 pub(crate) mod av1;
 mod boxes;
@@ -26,15 +30,19 @@ pub(crate) mod vp9;
 
 pub use fragment::{FragmentOptions, FragmentedMp4Muxer};
 
-use crate::media::{Packet, Track};
+use super::Trim;
+use crate::media::{Packet, Track, TrackId};
 use crate::Error;
 use boxes::{bx, Edit, SampleSummary, TrakHeader, MOVIE_TIMESCALE};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 use track::{Setup, TrackWriter};
 
 /// Most sample bytes one `mdat` can hold: its 32-bit size counts its header.
 const MAX_MDAT_PAYLOAD: u64 = u32::MAX as u64 - 8;
+
+/// How much is moved at a time to make room for `moov`.
+const MOVE_BLOCK: u64 = 1 << 20;
 
 struct Sample {
     /// Where its bytes start in the file.
@@ -52,6 +60,8 @@ struct TrackBuf {
     samples: Vec<Sample>,
     /// Earliest packet PTS on this track, in nanoseconds.
     start: Option<Duration>,
+    /// Pictures before this are only there for later ones to build on.
+    hidden_until: Option<Duration>,
 }
 
 /// Decode and composition timing for one track, in its own timescale.
@@ -84,12 +94,17 @@ impl TrackBuf {
             );
         }
         // The last sample has no next timestamp to derive a duration from.
-        // A sound packet's length is known; a picture repeats the one before.
+        // A sound packet's length is known; a picture repeats the one before,
+        // and a single one lasts as long as at 25 pictures a second, since
+        // players skip what lasts no time at all.
         if let Some(last) = self.samples.last() {
             deltas.push(if self.writer.is_audio() {
-                last.length
+                // The edit list can only say it in milliseconds, so padding
+                // shorter than the packet is taken off here as well.
+                let padding = self.writer.trim.end;
+                last.length - if padding < last.length { padding } else { 0 }
             } else {
-                deltas.last().copied().unwrap_or(0)
+                deltas.last().copied().unwrap_or(self.writer.timescale / 25)
             });
         }
         let stts_duration = deltas.iter().map(|&delta| u64::from(delta)).sum();
@@ -123,10 +138,40 @@ impl TrackBuf {
     /// When this track starts to be heard or seen: its first packet, or after
     /// the samples that only warm up its decoder.
     fn audible_start(&self) -> Option<Duration> {
-        let pre_skip = Duration::from_secs(u64::from(self.writer.pre_skip()))
-            / self.writer.timescale;
+        let pre_skip = Duration::from_secs(u64::from(self.pre_skip())) / self.writer.timescale;
         self.start.map(|start| start.saturating_add(pre_skip))
     }
+
+    /// Ticks at the start of the track that are only there for the decoder, and
+    /// which an edit list has to skip.
+    fn pre_skip(&self) -> u32 {
+        let (Some(until), Some(start)) = (self.hidden_until, self.start) else {
+            return self.writer.pre_skip();
+        };
+        let ticks = until.saturating_sub(start).as_nanos() * u128::from(self.writer.timescale);
+        u32::try_from((ticks + 500_000_000) / 1_000_000_000).unwrap_or(u32::MAX)
+    }
+}
+
+/// Move the bytes at `range` towards the end of `file` by `distance`, the last
+/// ones first, so that none is overwritten before it is read.
+fn move_back(
+    file: &mut (impl Read + Write + Seek),
+    range: std::ops::Range<u64>,
+    distance: u64,
+) -> io::Result<()> {
+    let mut block = vec![0; MOVE_BLOCK.min(range.end - range.start) as usize];
+    let mut end = range.end;
+    while end > range.start {
+        let start = end.saturating_sub(MOVE_BLOCK).max(range.start);
+        let part = &mut block[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(part)?;
+        file.seek(SeekFrom::Start(start + distance))?;
+        file.write_all(part)?;
+        end = start;
+    }
+    Ok(())
 }
 
 /// Writes a plain MP4 file. See the [module documentation](self).
@@ -178,6 +223,7 @@ impl<W: Write> Mp4Muxer<W> {
                 writer: TrackWriter::new(track)?,
                 samples: Vec::new(),
                 start: None,
+                hidden_until: None,
             });
         }
         let mut muxer = Mp4Muxer {
@@ -255,6 +301,41 @@ impl<W: Write> Mp4Muxer<W> {
         Ok(())
     }
 
+    /// Say how much at the ends of a sound track is not meant to be heard.
+    /// For an Opus track this replaces the pre-skip in its header.
+    pub fn set_trim(&mut self, track: TrackId, trim: Trim) -> Result<(), Error> {
+        let writer = self.sound_writer(track)?;
+        writer.trim = trim;
+        Ok(())
+    }
+
+    /// Say that the pictures of a track before `time`, which is on the packets'
+    /// timeline, are only there for later ones to build on. A player decodes
+    /// them, but starts with the picture at `time`.
+    pub fn hide_before(&mut self, track: TrackId, time: Duration) -> Result<(), Error> {
+        let video = self
+            .tracks
+            .iter_mut()
+            .find(|t| t.writer.track.id == track && !t.writer.is_audio())
+            .ok_or_else(|| Error::Mux(format!("no video track {track:?}")))?;
+        video.hidden_until = Some(time);
+        Ok(())
+    }
+
+    /// Replace a sound track's setup data, when its encoder only knows all of
+    /// it at the end.
+    pub fn set_extra_data(&mut self, track: TrackId, extra_data: Vec<u8>) -> Result<(), Error> {
+        self.sound_writer(track)?.set_extra_data(extra_data)
+    }
+
+    fn sound_writer(&mut self, track: TrackId) -> Result<&mut TrackWriter, Error> {
+        self.tracks
+            .iter_mut()
+            .map(|t| &mut t.writer)
+            .find(|writer| writer.track.id == track && writer.is_audio())
+            .ok_or_else(|| Error::Mux(format!("no sound track {track:?}")))
+    }
+
     fn write_mdat_header(&mut self, size: u32) -> Result<(), Error> {
         self.out.write_all(&size.to_be_bytes())?;
         self.out.write_all(b"mdat")?;
@@ -289,19 +370,70 @@ impl<W: Write> Mp4Muxer<W> {
         } else {
             let ftyp = self.ftyp();
             self.out.write_all(&ftyp)?;
-            for mdat in std::mem::take(&mut self.mdats) {
-                let payload: usize = mdat.iter().map(bytes::Bytes::len).sum();
-                // `write_packet` keeps this within 32 bits.
-                self.write_mdat_header((payload + 8) as u32)?;
-                for data in &mdat {
-                    self.out.write_all(data)?;
-                }
-            }
+            self.write_mdats()?;
         }
         self.out.write_all(&moov)?;
         self.out.flush()?;
         self.finalized = true;
         Ok(self.position + moov.len() as u64)
+    }
+
+    /// Like [`Self::finalize`], but with `moov` in front of the samples.
+    ///
+    /// After [`Self::new_seekable`] the samples are where it has to go, so all
+    /// of them are moved: `file` must be what `out` writes to, open for
+    /// reading and writing. Nothing is done to it after [`Self::new`].
+    pub fn finalize_index_first(
+        mut self,
+        file: &mut (impl Read + Write + Seek),
+    ) -> Result<u64, Error> {
+        let ftyp = self.ftyp();
+        let front = ftyp.len() as u64;
+        // `moov` holds the samples' places, which depend on its own size: a
+        // place above 4 GB takes more bytes. It only ever gets larger, so this
+        // ends.
+        let mut moved = 0;
+        let moov = loop {
+            let moov = self.moov()?;
+            let size = moov.len() as u64;
+            if size == moved {
+                break moov;
+            }
+            for sample in self.tracks.iter_mut().flat_map(|track| &mut track.samples) {
+                sample.offset = sample.offset - moved + size;
+            }
+            moved = size;
+        };
+        self.finalized = true;
+        if self.seek.is_some() {
+            self.finish_mdat()?;
+            self.out.flush()?;
+            let end = self.origin + self.position;
+            move_back(file, self.origin + front..end, moved)?;
+            file.seek(SeekFrom::Start(self.origin + front))?;
+            file.write_all(&moov)?;
+            file.seek(SeekFrom::Start(end + moved))?;
+            file.flush()?;
+        } else {
+            self.out.write_all(&ftyp)?;
+            self.out.write_all(&moov)?;
+            self.write_mdats()?;
+            self.out.flush()?;
+        }
+        Ok(self.position + moved)
+    }
+
+    /// Write the samples that were kept in memory.
+    fn write_mdats(&mut self) -> Result<(), Error> {
+        for mdat in std::mem::take(&mut self.mdats) {
+            let payload: usize = mdat.iter().map(bytes::Bytes::len).sum();
+            // `write_packet` keeps this within 32 bits.
+            self.write_mdat_header((payload + 8) as u32)?;
+            for data in &mdat {
+                self.out.write_all(data)?;
+            }
+        }
+        Ok(())
     }
 
     fn moov(&self) -> Result<Vec<u8>, Error> {
@@ -316,8 +448,11 @@ impl<W: Write> Mp4Muxer<W> {
         for (i, t) in self.tracks.iter().enumerate() {
             let timing = t.timing()?;
             let empty = empty_edit_ms(t.audible_start(), file_start)?;
-            let pre_skip = t.writer.pre_skip();
-            let played = playing_time(&timing, pre_skip, t.writer.timescale)?;
+            let pre_skip = t.pre_skip();
+            // Padding that no sample's duration could be cut short by.
+            let last = t.samples.last().map_or(0, |last| last.length);
+            let padding = if t.writer.trim.end < last { 0 } else { t.writer.trim.end };
+            let played = playing_time(&timing, pre_skip, padding, t.writer.timescale)?;
             let total = empty
                 .checked_add(played)
                 .ok_or_else(|| Error::Mux("track duration overflows".into()))?;
@@ -340,7 +475,8 @@ impl<W: Write> Mp4Muxer<W> {
                 });
             }
             let is_opus = matches!(t.writer.setup, Setup::Opus(_));
-            if empty > 0 || timing.has_composition_offsets() || media_time != 0 || is_opus {
+            let is_trimmed = is_opus || t.writer.trim != Trim::default();
+            if empty > 0 || timing.has_composition_offsets() || media_time != 0 || is_trimmed {
                 edits.push(Edit {
                     duration: played,
                     media_time,
@@ -366,11 +502,18 @@ impl<W: Write> Mp4Muxer<W> {
     }
 }
 
-/// How long the track plays after its first `pre_skip` ticks, in the movie
-/// timescale. Rounded to the nearest, or up when there is a `pre_skip`: then
-/// the edit list always applies, and must not end before the last sample.
-fn playing_time(timing: &TrackTiming, pre_skip: u32, timescale: u32) -> Result<u64, Error> {
-    let ticks = timing.stts_duration.saturating_sub(u64::from(pre_skip));
+/// How long the track plays between its first `pre_skip` and its last
+/// `padding` ticks, in the movie timescale. Rounded to the nearest, or up when
+/// there is a `pre_skip`: then the edit list always applies, and must not end
+/// before the last sample.
+fn playing_time(
+    timing: &TrackTiming,
+    pre_skip: u32,
+    padding: u32,
+    timescale: u32,
+) -> Result<u64, Error> {
+    let hidden = u64::from(pre_skip) + u64::from(padding);
+    let ticks = timing.stts_duration.saturating_sub(hidden);
     let scaled = u128::from(ticks) * u128::from(MOVIE_TIMESCALE);
     let timescale = u128::from(timescale);
     let movie = if pre_skip > 0 {
@@ -722,5 +865,188 @@ mod tests {
                 "unexpected pasp for {aspect:?} SPS"
             );
         }
+    }
+
+    /// Read a file with one sound track back: the track, its packets, and
+    /// the first and last sample that are heard.
+    fn read_sound(file: &[u8]) -> (Track, Vec<Packet>, (i64, Option<i64>)) {
+        use crate::audio::{decoded_rate, SampleClock};
+        use crate::demux::{Demuxer, Mp4Demuxer};
+        let mut demuxer = Mp4Demuxer::new(file).unwrap();
+        let track = demuxer.tracks()[0].clone();
+        let packets: Vec<Packet> =
+            std::iter::from_fn(|| demuxer.read_packet().unwrap()).collect();
+        let clock = SampleClock::new(decoded_rate(&track), packets[0].pts);
+        let audible = demuxer.audible(track.id);
+        let heard = (
+            clock.sample_at(audible.from),
+            audible.to.map(|to| clock.sample_at(to)),
+        );
+        (track, packets, heard)
+    }
+
+    #[test]
+    fn the_index_can_come_first() {
+        // More than one block of 1 MiB to move, and samples of odd sizes.
+        let packets: Vec<Packet> = (0..60u32)
+            .map(|n| {
+                let bytes: Vec<u8> = (0..50_001 + n * 7).map(|i| (i * 31 + n * 17) as u8).collect();
+                pkt(u64::from(n) * 40, n % 25 == 0, &bytes)
+            })
+            .collect();
+        let mut last = Mp4Muxer::new(Vec::new(), vec![h264_track()]).unwrap();
+        let mut memory = Vec::new();
+        let mut first = Mp4Muxer::new(&mut memory, vec![h264_track()]).unwrap();
+        let name = format!("mp4-index-first-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let mut options = std::fs::File::options();
+        let options = options.read(true).write(true).create(true).truncate(true);
+        let mut file = options.open(&path).unwrap();
+        // The file need not start where the storage does.
+        file.write_all(b"before").unwrap();
+        let out = io::BufWriter::new(file.try_clone().unwrap());
+        let mut moved = Mp4Muxer::new_seekable(out, vec![h264_track()]).unwrap();
+        for packet in &packets {
+            last.write_packet(packet).unwrap();
+            first.write_packet(packet).unwrap();
+            moved.write_packet(packet).unwrap();
+        }
+        let size = last.finalize().unwrap();
+        assert_eq!(first.finalize_index_first(&mut io::Cursor::new(Vec::new())).unwrap(), size);
+        assert_eq!(moved.finalize_index_first(&mut file).unwrap(), size);
+        let written = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(written.len() as u64, 6 + size);
+        assert!(written[..6] == *b"before" && written[6..] == memory[..]);
+
+        let place = |name: &[u8]| memory.windows(4).position(|bytes| bytes == name).unwrap();
+        assert!(place(b"moov") < place(b"mdat"));
+        use crate::demux::{Demuxer, Mp4Demuxer};
+        let mut demuxer = Mp4Demuxer::new(&memory).unwrap();
+        for packet in &packets {
+            let read = demuxer.read_packet().unwrap().unwrap();
+            assert_eq!((read.pts, read.keyframe), (packet.pts, packet.keyframe));
+            assert!(read.data == packet.data);
+        }
+    }
+
+    #[test]
+    fn an_index_in_front_can_push_samples_over_4_gb() {
+        let mut out = Vec::new();
+        let mut muxer = Mp4Muxer::new(&mut out, vec![h264_track()]).unwrap();
+        muxer.write_packet(&pkt(0, true, &[1, 2, 3])).unwrap();
+        let far = u64::from(u32::MAX) - 100;
+        muxer.tracks[0].samples[0].offset = far;
+        muxer.finalize_index_first(&mut io::Cursor::new(Vec::new())).unwrap();
+        let place = |name: &[u8]| out.windows(4).position(|bytes| bytes == name).unwrap();
+        let (moov, table) = (place(b"moov"), place(b"co64") + 12);
+        let size = u32::from_be_bytes(out[moov - 4..moov].try_into().unwrap());
+        let offset = u64::from_be_bytes(out[table..table + 8].try_into().unwrap());
+        assert_eq!(offset, far + u64::from(size));
+    }
+
+    #[test]
+    fn trims_come_back_as_what_is_heard() {
+        let track = Track {
+            id: TrackId(1),
+            codec: Codec::Aac,
+            kind: TrackKind::Audio {
+                sample_rate: 44_100,
+                channels: 2,
+            },
+            extra_data: vec![0x12, 0x10],
+        };
+        for end in [0, 1, 500, 1023, 1024, 3000] {
+            let trim = Trim { start: 1024, end };
+            let mut file = Vec::new();
+            let mut muxer = Mp4Muxer::new(&mut file, vec![track.clone()]).unwrap();
+            for n in 0..10 {
+                let pts = crate::audio::frames_to_time(n * 1024, 44_100);
+                muxer.write_packet(&Packet { pts, ..pkt(0, true, &[0x21; 9]) }).unwrap();
+            }
+            muxer.set_trim(TrackId(1), trim).unwrap();
+            muxer.finalize().unwrap();
+            let (_, packets, heard) = read_sound(&file);
+            assert_eq!(packets.len(), 10);
+            assert_eq!(heard.0, 1024, "{end}");
+            let error = heard.1.unwrap_or(10 * 1024) - (10 * 1024 - i64::from(end));
+            // Whole packets of padding are only in the edit list, which counts
+            // milliseconds.
+            let limit = if end < 1024 { 0 } else { 44 };
+            assert!((0..=limit).contains(&error), "{end}: {error} more");
+        }
+    }
+
+    #[test]
+    fn flac_goes_in_and_comes_out() {
+        use crate::codec::flac::metadata;
+        use crate::demux::{flac, Demuxer, FlacDemuxer};
+        const FLAC: &[u8] = include_bytes!("../../../tests/fixtures/flac-s16-stereo-c8.flac");
+        let mut source = FlacDemuxer::new(FLAC).unwrap();
+        let whole = source.tracks()[0].clone();
+        let info = metadata::read(&whole.extra_data).unwrap().stream_info;
+        // As an encoder starts: it doesn't know the length and the MD5 yet.
+        let mut unknown = info.clone();
+        unknown.total_samples = 0;
+        unknown.md5 = [0; 16];
+        let track = Track {
+            extra_data: flac::setup_data(&unknown, Some(0x3)),
+            ..whole
+        };
+
+        let mut file = Vec::new();
+        let mut muxer = Mp4Muxer::new(&mut file, vec![track]).unwrap();
+        let mut packets = Vec::new();
+        while let Some(packet) = source.read_packet().unwrap() {
+            muxer.write_packet(&packet).unwrap();
+            packets.push(packet);
+        }
+        let last = flac::setup_data(&info, Some(0x3));
+        muxer.set_extra_data(TrackId(1), last.clone()).unwrap();
+        muxer.finalize().unwrap();
+
+        let (track, copies, heard) = read_sound(&file);
+        assert_eq!((track.codec, track.extra_data), (Codec::Flac, last));
+        assert_eq!(copies.len(), packets.len());
+        for (copy, packet) in copies.iter().zip(&packets) {
+            assert!(copy.data == packet.data, "{:?}", packet.pts);
+            assert!(copy.pts.abs_diff(packet.pts) <= Duration::from_nanos(1));
+        }
+        assert_eq!(heard, (0, None));
+    }
+
+    #[test]
+    fn hidden_pictures_are_in_the_file_but_not_shown() {
+        use crate::demux::{Demuxer, Mp4Demuxer};
+        // Shown in another order than stored, with 40 ms between them.
+        let times = [100, 260, 180, 140, 220];
+        for (hidden_until, shown_from) in [(100, 0), (180, 80), (220, 120)] {
+            let mut file = Vec::new();
+            let mut muxer = Mp4Muxer::new(&mut file, vec![h264_track()]).unwrap();
+            for ms in times {
+                muxer.write_packet(&pkt(ms, ms == 100, &[0, 0, 0, 1, 0x65])).unwrap();
+            }
+            muxer.hide_before(TrackId(1), Duration::from_millis(hidden_until)).unwrap();
+            assert!(muxer.hide_before(TrackId(2), Duration::ZERO).is_err());
+            muxer.finalize().unwrap();
+            let mut demuxer = Mp4Demuxer::new(&file).unwrap();
+            assert_eq!(
+                demuxer.audible(TrackId(1)).from,
+                Duration::from_millis(shown_from),
+                "{hidden_until}"
+            );
+            for ms in times {
+                let packet = demuxer.read_packet().unwrap().unwrap();
+                assert_eq!(packet.pts, Duration::from_millis(ms - 100), "{hidden_until}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_sound_has_trims_and_late_setup_data() {
+        let mut muxer = Mp4Muxer::new(Vec::new(), vec![h264_track()]).unwrap();
+        assert!(muxer.set_trim(TrackId(1), Trim { start: 1, end: 0 }).is_err());
+        assert!(muxer.set_extra_data(TrackId(1), Vec::new()).is_err());
+        assert!(muxer.set_trim(TrackId(2), Trim::default()).is_err());
     }
 }

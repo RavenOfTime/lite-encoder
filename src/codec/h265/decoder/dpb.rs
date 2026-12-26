@@ -12,75 +12,24 @@ use crate::Error;
 use crate::codec::h265::params::{Sps, StRefPicSet};
 use crate::codec::h265::slice::{SliceHeader, SLICE_B, SLICE_I};
 
-use super::motion_data::StoredMotion;
+use super::reference::{Format, RefPicture};
+use super::sample::Sample;
 
 /// At most this many pictures are in the buffer, the current one included.
 pub const MAX_PICTURES: usize = 16;
 
-/// A decoded (or generated) picture kept for reference.
-pub struct RefPicture {
-    /// `PicOrderCntVal`.
-    pub poc: i32,
-    /// Coded size in luma samples.
-    pub width: usize,
-    pub height: usize,
-    /// Y, Cb and Cr samples of the coded picture, before cropping.
-    pub planes: [Vec<u8>; 3],
-    pub strides: [usize; 3],
-    /// Motion of each 16x16 block, read by temporal candidates (spec
-    /// 8.5.3.2.8): the motion of the block's top-left 4x4 block, with each
-    /// vector's reference picture order count and long-term flag resolved
-    /// when the picture was decoded. Intra blocks hold no motion.
-    pub col_motion: Vec<StoredMotion>,
-    /// Blocks per row of `col_motion`.
-    pub col_stride: usize,
-}
-
-impl RefPicture {
-    /// A picture generated for a missing reference (spec 8.3.3.2): every
-    /// sample 128 and every block intra, so it gives no temporal
-    /// candidates.
-    pub fn generated(poc: i32, width: usize, height: usize) -> RefPicture {
-        let chroma_w = width / 2;
-        let chroma_h = height / 2;
-        let col_stride = width.div_ceil(16);
-        let col_rows = height.div_ceil(16);
-        RefPicture {
-            poc,
-            width,
-            height,
-            planes: [
-                vec![128u8; width * height],
-                vec![128u8; chroma_w * chroma_h],
-                vec![128u8; chroma_w * chroma_h],
-            ],
-            strides: [width, chroma_w, chroma_w],
-            col_motion: vec![StoredMotion::default(); col_stride * col_rows],
-            col_stride,
-        }
-    }
-
-    /// The motion stored for the 16x16 block covering luma `(x, y)`.
-    pub fn col_motion_at(&self, x: usize, y: usize) -> StoredMotion {
-        self.col_motion
-            .get((y >> 4) * self.col_stride + (x >> 4))
-            .copied()
-            .unwrap_or_default()
-    }
-}
-
 /// One picture in the buffer and how it is marked.
 #[derive(Clone)]
-pub struct DpbEntry {
-    pub pic: Arc<RefPicture>,
+pub struct DpbEntry<S> {
+    pub pic: Arc<RefPicture<S>>,
     /// Marked "used for long-term reference"; otherwise short-term.
     pub long_term: bool,
 }
 
 /// One entry of a reference picture list.
 #[derive(Clone)]
-pub struct RefEntry {
-    pub pic: Arc<RefPicture>,
+pub struct RefEntry<S> {
+    pub pic: Arc<RefPicture<S>>,
     pub poc: i32,
     pub long_term: bool,
 }
@@ -252,25 +201,25 @@ pub fn short_term_set<'a>(sh: &'a SliceHeader, sps: &'a Sps) -> Result<&'a StRef
 
 /// The current picture's reference pictures after the set is applied.
 #[derive(Clone, Default)]
-pub struct CurrentRefs {
-    pub st_curr_before: Vec<RefEntry>,
-    pub st_curr_after: Vec<RefEntry>,
-    pub lt_curr: Vec<RefEntry>,
+pub struct CurrentRefs<S> {
+    pub st_curr_before: Vec<RefEntry<S>>,
+    pub st_curr_after: Vec<RefEntry<S>>,
+    pub lt_curr: Vec<RefEntry<S>>,
 }
 
 /// What applying a reference picture set gives.
-pub struct AppliedRps {
+pub struct AppliedRps<S> {
     /// The buffer after marking: every picture of the five lists, missing
     /// current references generated, everything else dropped.
-    pub entries: Vec<DpbEntry>,
-    pub refs: CurrentRefs,
+    pub entries: Vec<DpbEntry<S>>,
+    pub refs: CurrentRefs<S>,
     /// Order counts of the current references that were generated.
     pub generated: Vec<i32>,
 }
 
 /// Whether a long-term entry names `pic` (spec 8.3.2): on the full order
 /// count when its MSB is present, else on the order count's LSB.
-fn long_term_matches(entry: &LongTermPoc, pic: &RefPicture, max_lsb: i32) -> bool {
+fn long_term_matches<S: Sample>(entry: &LongTermPoc, pic: &RefPicture<S>, max_lsb: i32) -> bool {
     if entry.msb_present {
         pic.poc == entry.poc
     } else {
@@ -280,12 +229,12 @@ fn long_term_matches(entry: &LongTermPoc, pic: &RefPicture, max_lsb: i32) -> boo
 
 /// Find the picture a long-term entry names, mark it long-term and keep
 /// it.
-fn mark_long_term(
+fn mark_long_term<S: Sample>(
     entry: &LongTermPoc,
-    marked: &mut [DpbEntry],
+    marked: &mut [DpbEntry<S>],
     keep: &mut [bool],
     max_lsb: i32,
-) -> Option<Arc<RefPicture>> {
+) -> Option<Arc<RefPicture<S>>> {
     let index = marked
         .iter()
         .position(|e| long_term_matches(entry, &e.pic, max_lsb))?;
@@ -295,7 +244,7 @@ fn mark_long_term(
 }
 
 /// Find the short-term picture with order count `poc` and keep it.
-fn keep_short_term(poc: i32, marked: &[DpbEntry], keep: &mut [bool]) -> Option<Arc<RefPicture>> {
+fn keep_short_term<S: Sample>(poc: i32, marked: &[DpbEntry<S>], keep: &mut [bool]) -> Option<Arc<RefPicture<S>>> {
     let index = marked
         .iter()
         .position(|e| !e.long_term && e.pic.poc == poc)?;
@@ -308,22 +257,23 @@ fn keep_short_term(poc: i32, marked: &[DpbEntry], keep: &mut [bool]) -> Option<A
 /// Long-term entries match any picture in the buffer and mark it
 /// long-term; short-term entries then match short-term pictures on their
 /// order count. Pictures in no list are dropped. A current entry with no
-/// picture is generated at `width` x `height`; a missing `Foll` entry is
-/// ignored. A current reference of another size is an error.
-pub fn apply_rps(
-    entries: &[DpbEntry],
+/// picture is made with `generate` from its order count; a missing `Foll`
+/// entry is ignored. A current reference of another format than `format`, that
+/// of the current picture, is an error.
+pub fn apply_rps<S: Sample>(
+    entries: &[DpbEntry<S>],
     rps: &RpsPocs,
     max_lsb: i32,
-    width: usize,
-    height: usize,
-) -> Result<AppliedRps, Error> {
-    let mut marked: Vec<DpbEntry> = entries.to_vec();
+    format: Format,
+    generate: impl Fn(i32) -> RefPicture<S>,
+) -> Result<AppliedRps<S>, Error> {
+    let mut marked: Vec<DpbEntry<S>> = entries.to_vec();
     let mut keep = vec![false; marked.len()];
     let mut refs = CurrentRefs::default();
     let mut generated = Vec::new();
-    let mut added: Vec<DpbEntry> = Vec::new();
+    let mut added: Vec<DpbEntry<S>> = Vec::new();
 
-    let mut lt_curr: Vec<Option<Arc<RefPicture>>> = Vec::with_capacity(rps.lt_curr.len());
+    let mut lt_curr: Vec<Option<Arc<RefPicture<S>>>> = Vec::with_capacity(rps.lt_curr.len());
     for entry in &rps.lt_curr {
         lt_curr.push(mark_long_term(entry, &mut marked, &mut keep, max_lsb));
     }
@@ -344,13 +294,13 @@ pub fn apply_rps(
     }
 
     let mut resolve = |poc: i32,
-                       found: Option<Arc<RefPicture>>,
+                       found: Option<Arc<RefPicture<S>>>,
                        long_term: bool|
-     -> Result<RefEntry, Error> {
+     -> Result<RefEntry<S>, Error> {
         let pic = match found {
             Some(pic) => pic,
             None => {
-                let pic = Arc::new(RefPicture::generated(poc, width, height));
+                let pic = Arc::new(generate(poc));
                 generated.push(poc);
                 added.push(DpbEntry {
                     pic: pic.clone(),
@@ -359,10 +309,11 @@ pub fn apply_rps(
                 pic
             }
         };
-        if pic.width != width || pic.height != height {
+        if pic.format() != format {
             return Err(Error::Decode(format!(
-                "H.265 reference picture {}x{} does not match the current {}x{} picture",
-                pic.width, pic.height, width, height
+                "H.265 reference picture {} does not match the current {} picture",
+                pic.format(),
+                format
             )));
         }
         Ok(RefEntry {
@@ -381,7 +332,7 @@ pub fn apply_rps(
         refs.lt_curr.push(resolve(entry.poc, found, true)?);
     }
 
-    let mut out: Vec<DpbEntry> = marked
+    let mut out: Vec<DpbEntry<S>> = marked
         .into_iter()
         .zip(keep)
         .filter_map(|(entry, keep)| keep.then_some(entry))
@@ -408,7 +359,7 @@ pub fn apply_rps(
 /// `StCurrBefore`, list 1 with `StCurrAfter`. `list_entry_lX` picks from
 /// them when `ref_pic_list_modification_flag_lX` is 1. I slices get empty
 /// lists.
-pub fn ref_pic_lists(sh: &SliceHeader, refs: &CurrentRefs) -> Result<[Vec<RefEntry>; 2], Error> {
+pub fn ref_pic_lists<S: Sample>(sh: &SliceHeader, refs: &CurrentRefs<S>) -> Result<[Vec<RefEntry<S>>; 2], Error> {
     if sh.slice_type == SLICE_I {
         return Ok([Vec::new(), Vec::new()]);
     }
@@ -418,9 +369,9 @@ pub fn ref_pic_lists(sh: &SliceHeader, refs: &CurrentRefs) -> Result<[Vec<RefEnt
             "H.265 P or B slice has no current reference pictures".into(),
         ));
     }
-    let build = |active: usize, first: &[RefEntry], second: &[RefEntry], modification: bool, entries: &[u16]| -> Result<Vec<RefEntry>, Error> {
+    let build = |active: usize, first: &[RefEntry<S>], second: &[RefEntry<S>], modification: bool, entries: &[u16]| -> Result<Vec<RefEntry<S>>, Error> {
         let temp_len = active.max(total);
-        let mut temp: Vec<RefEntry> = Vec::with_capacity(temp_len);
+        let mut temp: Vec<RefEntry<S>> = Vec::with_capacity(temp_len);
         while temp.len() < temp_len {
             for entry in first.iter().chain(second).chain(&refs.lt_curr) {
                 if temp.len() == temp_len {
@@ -469,22 +420,27 @@ pub fn ref_pic_lists(sh: &SliceHeader, refs: &CurrentRefs) -> Result<[Vec<RefEnt
 
 #[cfg(test)]
 mod tests {
+    use super::super::reference::{tests::eight, BandLayout};
     use super::*;
     use crate::codec::h265::params::StRefPicSet;
     use crate::codec::h265::slice::SLICE_P;
 
-    fn picture(poc: i32) -> Arc<RefPicture> {
-        Arc::new(RefPicture::generated(poc, 16, 16))
+    fn generated(poc: i32) -> RefPicture<u8> {
+        RefPicture::generated(poc, Arc::new(BandLayout::new(eight(16, 16), 4, &[1])), &Arc::default())
     }
 
-    fn entry(poc: i32, long_term: bool) -> DpbEntry {
+    fn picture(poc: i32) -> Arc<RefPicture<u8>> {
+        Arc::new(generated(poc))
+    }
+
+    fn entry(poc: i32, long_term: bool) -> DpbEntry<u8> {
         DpbEntry {
             pic: picture(poc),
             long_term,
         }
     }
 
-    fn pocs(list: &[RefEntry]) -> Vec<i32> {
+    fn pocs(list: &[RefEntry<u8>]) -> Vec<i32> {
         list.iter().map(|e| e.poc).collect()
     }
 
@@ -501,7 +457,7 @@ mod tests {
             }],
             ..RpsPocs::default()
         };
-        let applied = apply_rps(&buffer, &rps, 16, 16, 16).unwrap();
+        let applied = apply_rps(&buffer, &rps, 16, eight(16, 16), generated).unwrap();
         assert_eq!(pocs(&applied.refs.lt_curr), [19]);
         assert!(applied.refs.lt_curr[0].long_term);
         assert_eq!(applied.entries.len(), 1);
@@ -516,7 +472,7 @@ mod tests {
             }],
             ..RpsPocs::default()
         };
-        let applied = apply_rps(&buffer, &rps, 16, 16, 16).unwrap();
+        let applied = apply_rps(&buffer, &rps, 16, eight(16, 16), generated).unwrap();
         assert_eq!(pocs(&applied.refs.lt_curr), [3]);
 
         // A long-term picture is no longer matched by a short-term entry.
@@ -525,7 +481,7 @@ mod tests {
             st_curr_before: vec![8],
             ..RpsPocs::default()
         };
-        let applied = apply_rps(&buffer, &rps, 16, 16, 16).unwrap();
+        let applied = apply_rps(&buffer, &rps, 16, eight(16, 16), generated).unwrap();
         assert_eq!(applied.generated, [8]);
     }
 
@@ -569,26 +525,32 @@ mod tests {
             st_foll: vec![1],
             ..RpsPocs::default()
         };
-        let applied = apply_rps(&buffer, &rps, 256, 16, 16).unwrap();
+        let applied = apply_rps(&buffer, &rps, 256, eight(16, 16), generated).unwrap();
         assert_eq!(applied.generated, [3]);
         assert_eq!(pocs(&applied.refs.st_curr_before), [4, 3]);
         let kept: Vec<i32> = applied.entries.iter().map(|e| e.pic.poc).collect();
         assert_eq!(kept, [4, 3]);
-        assert!(applied.refs.st_curr_before[1].pic.planes[0].iter().all(|&s| s == 128));
+        assert!(applied.refs.st_curr_before[1].pic.near(0).plane(0).line(15).iter().all(|&s| s == 128));
     }
 
     #[test]
-    fn a_reference_of_another_size_is_an_error() {
+    fn a_reference_of_another_format_is_an_error() {
         let buffer = vec![entry(4, false)];
         let rps = RpsPocs {
             st_curr_before: vec![4],
             ..RpsPocs::default()
         };
-        assert!(apply_rps(&buffer, &rps, 256, 32, 16).is_err());
+        let error = |format| apply_rps(&buffer, &rps, 256, format, generated).err().map(|error| error.to_string());
+        assert_eq!(error(eight(16, 16)), None);
+        let of_another_size = error(eight(32, 16)).expect("another size");
+        assert!(of_another_size.contains("16x16") && of_another_size.contains("32x16"), "{of_another_size}");
+        // Or of another bit depth, though it is kept in the same type.
+        let deeper = Format { bit_depths: [8, 9], ..eight(16, 16) };
+        assert!(error(deeper).is_some());
     }
 
-    fn refs(before: &[i32], after: &[i32], lt: &[i32]) -> CurrentRefs {
-        let make = |pocs: &[i32], long_term: bool| -> Vec<RefEntry> {
+    fn refs(before: &[i32], after: &[i32], lt: &[i32]) -> CurrentRefs<u8> {
+        let make = |pocs: &[i32], long_term: bool| -> Vec<RefEntry<u8>> {
             pocs.iter()
                 .map(|&poc| RefEntry {
                     pic: picture(poc),
@@ -644,11 +606,11 @@ mod tests {
             slice_type: SLICE_P,
             ..SliceHeader::default()
         };
-        assert!(ref_pic_lists(&sh, &CurrentRefs::default()).is_err());
+        assert!(ref_pic_lists(&sh, &CurrentRefs::<u8>::default()).is_err());
         let sh = SliceHeader {
             slice_type: SLICE_I,
             ..SliceHeader::default()
         };
-        assert!(ref_pic_lists(&sh, &CurrentRefs::default()).is_ok());
+        assert!(ref_pic_lists(&sh, &CurrentRefs::<u8>::default()).is_ok());
     }
 }

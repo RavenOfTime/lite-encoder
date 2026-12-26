@@ -1,5 +1,5 @@
 //! H.265 input converted to AV1 by `liteenc`: every picture, its time, the
-//! sound beside it, the size of a turned picture, and the refusals.
+//! sound beside it, the size of a turned picture, and what stops it.
 //!
 //! `tests/raw_video.rs` checks the decoded pictures themselves.
 
@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lite_encoder::demux::{Demuxer, MkvDemuxer, Mp4Demuxer};
-use lite_encoder::media::{Codec, Packet, Rotation, Track, TrackKind};
+use lite_encoder::media::{Codec, Packet, PixelAspect, Rotation, Track, TrackKind};
 
 const MP4: &[u8] = include_bytes!("fixtures/x265-hevc-aac-352x288.mp4");
 const TS: &[u8] = include_bytes!("fixtures/x265-hevc-352x288.ts");
 const PB: &[u8] = include_bytes!("fixtures/x265-hevc-pb-176x144.hevc");
 const CROP: &[u8] = include_bytes!("fixtures/x265-hevc-pb-crop-170x138.hevc");
 const MAIN10: &[u8] = include_bytes!("fixtures/x265-hevc-main10-sar16x11.mkv");
+const HLG: &[u8] = include_bytes!("fixtures/x265-hevc-main10-pb-hlg-128x96.hevc");
 
 struct TempDir(PathBuf);
 
@@ -127,6 +128,8 @@ fn transport_streams_and_bare_streams_convert() {
         (TS, "ts", 25, (352, 288)),
         (PB, "hevc", 12, (176, 144)),
         (CROP, "hevc", 10, (170, 138)),
+        // 10 bits a sample.
+        (HLG, "hevc", 9, (128, 96)),
     ] {
         let (tracks, packets) = converted(input, extension);
         assert_eq!(tracks[0].codec, Codec::Av1);
@@ -157,11 +160,21 @@ fn a_turned_input_comes_out_turned_with_no_turn_left_on_the_track() {
 }
 
 #[test]
-fn main_10_is_refused_before_the_output_exists() {
-    let run = to_av1(MAIN10, "mkv");
-    assert_eq!(run.code, 3, "{}", run.stderr);
-    assert!(run.stderr.contains("Main 10, yuv420p10le"), "{}", run.stderr);
-    assert!(run.output.is_none(), "an output file was left behind");
+fn main_10_keeps_its_shape_and_what_its_colours_mean() {
+    let (tracks, packets) = converted(MAIN10, "mkv");
+    assert_eq!((tracks[0].codec, size(&tracks[0]), packets.len()), (Codec::Av1, (352, 288), 25));
+    let TrackKind::Video { display, .. } = tracks[0].kind else {
+        panic!("expected a video track");
+    };
+    assert_eq!(Some(display.pixel_aspect), PixelAspect::new(16, 11));
+
+    // BT.2020 with the HLG curve.
+    let (tracks, _) = converted(HLG, "hevc");
+    let TrackKind::Video { display, .. } = tracks[0].kind else {
+        panic!("expected a video track");
+    };
+    let colour = display.colour;
+    assert_eq!((colour.primaries, colour.transfer, colour.matrix), (9, 18, 9));
 }
 
 #[test]

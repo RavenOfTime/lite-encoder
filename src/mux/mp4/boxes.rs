@@ -1,6 +1,7 @@
 //! The boxes that plain and fragmented MP4 files have in common, from
 //! `ftyp` down to each codec's sample entry.
 
+use crate::codec::flac::metadata;
 use crate::codec::h265::hvcc;
 use crate::demux::{avcc_pixel_aspect, hvcc_pixel_aspect};
 use crate::media::{Codec, Colour, PixelAspect, Rotation, Track, TrackKind};
@@ -343,20 +344,43 @@ pub(super) fn sample_entry(t: &TrackWriter, summary: &SampleSummary) -> Result<V
             Ok(bx(fourcc, &entry))
         }
         (TrackKind::Audio { .. }, Setup::Opus(config)) => {
-            let mut entry = audio_entry_fields(config.coded_channels(), opus::RATE);
+            let mut entry = audio_entry_fields(config.coded_channels(), 16, opus::RATE);
             entry.extend_from_slice(&bx(b"dOps", &config.to_dops()));
             Ok(bx(b"Opus", &entry))
         }
+        (TrackKind::Audio { .. }, Setup::Flac(info)) => {
+            let bits = u16::from(info.bits_per_sample);
+            let rate = flac_entry_rate(info.sample_rate);
+            let mut entry = audio_entry_fields(u16::from(info.channels), bits, rate);
+            // Version and flags, then the blocks without the file's marker.
+            let blocks = &t.track.extra_data[metadata::MARKER.len()..];
+            entry.extend_from_slice(&bx(b"dfLa", &[&[0; 4], blocks].concat()));
+            Ok(bx(b"fLaC", &entry))
+        }
         (&TrackKind::Audio { channels, .. }, _) => {
-            let mut entry = audio_entry_fields(u16::from(channels), t.timescale);
+            let mut entry = audio_entry_fields(u16::from(channels), 16, t.timescale);
             entry.extend_from_slice(&esds_box(&t.track.extra_data, summary.bitrate)?);
             Ok(bx(b"mp4a", &entry))
         }
     }
 }
 
+/// The rate a `fLaC` sample entry states. One that doesn't fit in 16 bits is
+/// halved until it does, as long as nothing is lost, and is 65535 otherwise.
+/// STREAMINFO has the real one.
+fn flac_entry_rate(rate: u32) -> u32 {
+    let mut fitting = rate;
+    while fitting > 0xFFFF {
+        if !fitting.is_multiple_of(2) {
+            return 0xFFFF;
+        }
+        fitting /= 2;
+    }
+    fitting
+}
+
 /// The fixed fields of an audio sample entry.
-fn audio_entry_fields(channels: u16, rate: u32) -> Vec<u8> {
+fn audio_entry_fields(channels: u16, bits: u16, rate: u32) -> Vec<u8> {
     // 16.16 fixed; a rate that doesn't fit is written as 0.
     let rate_fixed = if rate > 0xFFFF { 0 } else { rate << 16 };
     let mut entry = Vec::new();
@@ -364,7 +388,7 @@ fn audio_entry_fields(channels: u16, rate: u32) -> Vec<u8> {
     entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
     entry.extend_from_slice(&[0u8; 8]); // reserved
     entry.extend_from_slice(&channels.to_be_bytes());
-    entry.extend_from_slice(&16u16.to_be_bytes()); // sample size = 16
+    entry.extend_from_slice(&bits.to_be_bytes()); // sample size
     entry.extend_from_slice(&[0u8; 4]); // reserved
     entry.extend_from_slice(&rate_fixed.to_be_bytes());
     entry

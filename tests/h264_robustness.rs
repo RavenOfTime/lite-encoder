@@ -221,7 +221,7 @@ fn overlong_ref_pic_list_modification_is_rejected_without_panicking() {
     assert!(
         error
             .to_string()
-            .contains("ref_pic_list_modification carries 3 commands"),
+            .contains("ref_pic_list_modification carries more than 1 commands"),
         "{error}"
     );
 }

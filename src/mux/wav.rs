@@ -6,6 +6,8 @@
 //! The header is written first with sizes of zero and a 36-byte `JUNK`
 //! chunk; [`WavWriter::finish`] patches the sizes, and for RF64 turns the
 //! `JUNK` chunk into the `ds64` chunk that holds the 64-bit sizes.
+//!
+//! [`WavMuxer`] does the same for packets of raw samples.
 
 use std::io::{Seek, SeekFrom, Write};
 
@@ -13,7 +15,10 @@ use crate::demux::wav::{
     FloatBlock, PcmBlock, WavFormat, FORMAT_EXTENSIBLE, FORMAT_IEEE_FLOAT, FORMAT_PCM,
     SUBFORMAT_GUID_TAIL,
 };
+use crate::media::{Codec, Packet, Track, TrackKind};
 use crate::Error;
+
+use super::only_track;
 
 fn bad(message: impl Into<String>) -> Error {
     Error::Mux(message.into())
@@ -118,7 +123,13 @@ impl<W: Write + Seek> WavWriter<W> {
         })
     }
 
-    fn check_block(&self, channels: u16, sample_rate: u32, bits: u8, float: bool) -> Result<(), Error> {
+    fn check_block(
+        &self,
+        channels: u16,
+        sample_rate: u32,
+        bits: u8,
+        float: bool,
+    ) -> Result<(), Error> {
         let f = &self.format;
         if channels != f.channels
             || sample_rate != f.sample_rate
@@ -206,6 +217,62 @@ impl<W: Write + Seek> WavWriter<W> {
         self.output.seek(SeekFrom::Start(end))?;
         self.output.flush()?;
         Ok(self.output)
+    }
+}
+
+/// Writes packets of raw samples to a WAV file. The track's extra data is
+/// the speaker mask, as [`WavDemuxer`](crate::demux::WavDemuxer) gives it, or
+/// empty for the usual one.
+pub struct WavMuxer<W: Write + Seek> {
+    writer: WavWriter<W>,
+    track: Track,
+}
+
+impl<W: Write + Seek> WavMuxer<W> {
+    pub fn new(output: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        let track = only_track(tracks, "a WAV file", |codec| matches!(codec, Codec::Pcm(_)))?;
+        let (
+            Codec::Pcm(sample_format),
+            &TrackKind::Audio {
+                sample_rate,
+                channels,
+            },
+        ) = (track.codec, &track.kind)
+        else {
+            return Err(bad("a WAV file needs a sound track"));
+        };
+        let bits = sample_format.bytes() as u16 * 8;
+        let format = WavFormat {
+            channels: u16::from(channels),
+            sample_rate,
+            bits_per_sample: bits,
+            valid_bits: bits,
+            float: sample_format.is_float(),
+            channel_mask: track.extra_data.first_chunk().copied().map(u32::from_le_bytes),
+        };
+        Ok(WavMuxer {
+            writer: WavWriter::new(output, format)?,
+            track,
+        })
+    }
+
+    pub fn write_packet(&mut self, packet: &Packet) -> Result<(), Error> {
+        if packet.track != self.track.id {
+            return Err(bad(format!("unknown track {:?}", packet.track)));
+        }
+        self.writer.write_data(&packet.data)
+    }
+
+    pub fn flush(&mut self) -> Result<(), Error> {
+        self.writer.output.flush()?;
+        Ok(())
+    }
+
+    /// Fill in the sizes, close the file and report its size.
+    pub fn finalize(self) -> Result<u64, Error> {
+        let start = self.writer.start;
+        let mut output = self.writer.finish()?;
+        Ok(output.stream_position()? - start)
     }
 }
 
@@ -304,5 +371,41 @@ mod tests {
         assert!(writer.write_block(&block(vec![1], 16)).is_err());
         assert!(WavWriter::new(Cursor::new(Vec::new()), format(1, 12, false)).is_err());
         assert!(WavWriter::new(Cursor::new(Vec::new()), format(1, 16, true)).is_err());
+    }
+    #[test]
+    fn packets_come_back_with_their_format_and_speaker_mask() {
+        use crate::demux::{Demuxer, WavDemuxer};
+        for file in [
+            &include_bytes!("../../tests/fixtures/wav-s24-ext-stereo.wav")[..],
+            include_bytes!("../../tests/fixtures/wav-f32-mono.wav"),
+        ] {
+            let mut source = WavDemuxer::new(file).unwrap();
+            let mut out = Cursor::new(Vec::new());
+            let mut muxer = WavMuxer::new(&mut out, source.tracks().to_vec()).unwrap();
+            let mut samples = Vec::new();
+            while let Some(packet) = source.read_packet().unwrap() {
+                muxer.write_packet(&packet).unwrap();
+                samples.extend_from_slice(&packet.data);
+            }
+            let size = muxer.finalize().unwrap();
+            let out = out.into_inner();
+            assert_eq!(size, out.len() as u64);
+            let mut copy = WavDemuxer::new(&out).unwrap();
+            assert_eq!(copy.tracks()[0].codec, source.tracks()[0].codec);
+            let kind = |demuxer: &WavDemuxer| format!("{:?}", demuxer.tracks()[0].kind);
+            assert_eq!(kind(&copy), kind(&source));
+            let first = copy.read_packet().unwrap().unwrap();
+            assert_eq!(first.data[..], samples[..first.data.len()]);
+        }
+        // A mask that is not the usual one for its channels is kept.
+        let mut track = WavDemuxer::new(include_bytes!("../../tests/fixtures/wav-f32-mono.wav"))
+            .unwrap()
+            .tracks()[0]
+            .clone();
+        track.extra_data = vec![1, 0, 0, 0];
+        let mut out = Cursor::new(Vec::new());
+        WavMuxer::new(&mut out, vec![track]).unwrap().finalize().unwrap();
+        let copy = WavDemuxer::new(out.get_ref()).unwrap();
+        assert_eq!(copy.tracks()[0].extra_data, [1, 0, 0, 0]);
     }
 }

@@ -18,29 +18,29 @@ use crate::Error;
 /// Reads the syntax elements of one slice's macroblocks, in stream order.
 pub(super) trait Entropy {
     /// P and B slices only: whether the next macroblock is skipped.
-    fn skipped(&mut self, c: &MbContext<'_>, b_slice: bool) -> Result<bool, Error>;
-    fn mb_type(&mut self, c: &MbContext<'_>, kind: SliceKind) -> Result<MbType, Error>;
+    fn skipped<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, b_slice: bool) -> Result<bool, Error>;
+    fn mb_type<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, kind: SliceKind) -> Result<MbType, Error>;
     fn sub_mb_type(&mut self) -> Result<SubMbType, Error>;
     fn b_sub_mb_type(&mut self) -> Result<BSubMbType, Error>;
-    fn transform_size_8x8(&mut self, c: &MbContext<'_>) -> Result<bool, Error>;
+    fn transform_size_8x8<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<bool, Error>;
     fn intra_pred_mode(&mut self, predicted: u8) -> Result<u8, Error>;
-    fn intra_chroma_pred_mode(&mut self, c: &MbContext<'_>) -> Result<u8, Error>;
+    fn intra_chroma_pred_mode<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<u8, Error>;
     /// Luma bits, then chroma 0 to 2.
-    fn coded_block_pattern(&mut self, c: &MbContext<'_>) -> Result<(u8, u8), Error>;
+    fn coded_block_pattern<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<(u8, u8), Error>;
     fn mb_qp_delta(&mut self, previous_was_nonzero: bool) -> Result<i32, Error>;
     /// Called only when `active`, the length of the list, is above 1.
-    fn ref_idx(
+    fn ref_idx<const INTERLACED: bool>(
         &mut self,
-        c: &MbContext<'_>,
+        c: &MbContext<'_, INTERLACED>,
         list: usize,
         blk: u8,
         active: usize,
     ) -> Result<i8, Error>;
-    fn mvd(&mut self, c: &MbContext<'_>, list: usize, blk: u8) -> Result<[i16; 2], Error>;
+    fn mvd<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, list: usize, blk: u8) -> Result<[i16; 2], Error>;
     /// Reads every coefficient block and sets the `cbf_*` fields of `info`.
-    fn residual(
+    fn residual<const INTERLACED: bool>(
         &mut self,
-        state: &PictureState,
+        state: &PictureState<INTERLACED>,
         addr: MbAddr,
         info: &mut MbInfo,
         constrained: bool,
@@ -68,7 +68,7 @@ impl<'a> Cabac<'a> {
 
 impl Entropy for Cabac<'_> {
     #[inline]
-    fn skipped(&mut self, c: &MbContext<'_>, b_slice: bool) -> Result<bool, Error> {
+    fn skipped<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, b_slice: bool) -> Result<bool, Error> {
         Ok(if b_slice {
             syntax::decode_b_mb_skip_flag(&mut self.d, &mut self.cx, c)
         } else {
@@ -77,7 +77,7 @@ impl Entropy for Cabac<'_> {
     }
 
     #[inline]
-    fn mb_type(&mut self, c: &MbContext<'_>, kind: SliceKind) -> Result<MbType, Error> {
+    fn mb_type<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, kind: SliceKind) -> Result<MbType, Error> {
         let ty = match kind {
             SliceKind::B => syntax::decode_b_mb_type(&mut self.d, &mut self.cx, c),
             SliceKind::I => syntax::decode_mb_type(
@@ -109,7 +109,7 @@ impl Entropy for Cabac<'_> {
     }
 
     #[inline]
-    fn transform_size_8x8(&mut self, c: &MbContext<'_>) -> Result<bool, Error> {
+    fn transform_size_8x8<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<bool, Error> {
         Ok(syntax::decode_transform_size_8x8(&mut self.d, &mut self.cx, c))
     }
 
@@ -123,7 +123,7 @@ impl Entropy for Cabac<'_> {
     }
 
     #[inline]
-    fn intra_chroma_pred_mode(&mut self, c: &MbContext<'_>) -> Result<u8, Error> {
+    fn intra_chroma_pred_mode<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<u8, Error> {
         Ok(syntax::decode_intra_chroma_pred_mode(
             &mut self.d,
             &mut self.cx,
@@ -132,7 +132,7 @@ impl Entropy for Cabac<'_> {
     }
 
     #[inline]
-    fn coded_block_pattern(&mut self, c: &MbContext<'_>) -> Result<(u8, u8), Error> {
+    fn coded_block_pattern<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<(u8, u8), Error> {
         Ok(syntax::decode_coded_block_pattern(
             &mut self.d,
             &mut self.cx,
@@ -150,9 +150,9 @@ impl Entropy for Cabac<'_> {
     }
 
     #[inline]
-    fn ref_idx(
+    fn ref_idx<const INTERLACED: bool>(
         &mut self,
-        c: &MbContext<'_>,
+        c: &MbContext<'_, INTERLACED>,
         list: usize,
         blk: u8,
         _active: usize,
@@ -161,16 +161,16 @@ impl Entropy for Cabac<'_> {
     }
 
     #[inline]
-    fn mvd(&mut self, c: &MbContext<'_>, list: usize, blk: u8) -> Result<[i16; 2], Error> {
+    fn mvd<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, list: usize, blk: u8) -> Result<[i16; 2], Error> {
         Ok([
             syntax::decode_mvd(&mut self.d, &mut self.cx, c, list, blk, 0) as i16,
             syntax::decode_mvd(&mut self.d, &mut self.cx, c, list, blk, 1) as i16,
         ])
     }
 
-    fn residual(
+    fn residual<const INTERLACED: bool>(
         &mut self,
-        state: &PictureState,
+        state: &PictureState<INTERLACED>,
         addr: MbAddr,
         info: &mut MbInfo,
         constrained: bool,
@@ -202,9 +202,20 @@ impl Entropy for Cabac<'_> {
 }
 
 impl Cabac<'_> {
-    fn decode_residual(
+    /// Reads one block of coefficients of a macroblock that is a field
+    /// macroblock or not.
+    #[inline(always)]
+    fn coefficients<const INTERLACED: bool>(&mut self, field: bool, cat: BlockCat, out: &mut [i16]) {
+        if INTERLACED && field {
+            residual::decode_field_coefficients(&mut self.d, &mut self.cx, cat, out);
+        } else {
+            residual::decode_coefficients(&mut self.d, &mut self.cx, cat, out);
+        }
+    }
+
+    fn decode_residual<const INTERLACED: bool>(
         &mut self,
-        state: &PictureState,
+        state: &PictureState<INTERLACED>,
         addr: MbAddr,
         info: &mut MbInfo,
         constrained: bool,
@@ -221,12 +232,7 @@ impl Cabac<'_> {
             )
         {
             info.cbf_luma_dc = true;
-            residual::decode_coefficients(
-                &mut self.d,
-                &mut self.cx,
-                BlockCat::Intra16x16Dc,
-                &mut out.luma_dc,
-            );
+            self.coefficients::<INTERLACED>(info.field, BlockCat::Intra16x16Dc, &mut out.luma_dc);
         }
         if info.transform_8x8 {
             for blk in 0..4u8 {
@@ -240,12 +246,7 @@ impl Cabac<'_> {
                     for block in blk * 4..blk * 4 + 4 {
                         info.set_luma_cbf(block, true);
                     }
-                    residual::decode_coefficients(
-                        &mut self.d,
-                        &mut self.cx,
-                        BlockCat::Luma8x8,
-                        &mut out.luma_8x8[blk as usize],
-                    );
+                    self.coefficients::<INTERLACED>(info.field, BlockCat::Luma8x8, &mut out.luma_8x8[blk as usize]);
                 }
             }
         } else {
@@ -268,19 +269,9 @@ impl Cabac<'_> {
                     };
                     let levels = &mut out.luma[blk as usize];
                     if intra16 {
-                        residual::decode_coefficients(
-                            &mut self.d,
-                            &mut self.cx,
-                            cat,
-                            &mut levels[1..],
-                        );
+                        self.coefficients::<INTERLACED>(info.field, cat, &mut levels[1..]);
                     } else {
-                        residual::decode_coefficients(
-                            &mut self.d,
-                            &mut self.cx,
-                            cat,
-                            levels,
-                        );
+                        self.coefficients::<INTERLACED>(info.field, cat, levels);
                     }
                 }
             }
@@ -298,12 +289,7 @@ impl Cabac<'_> {
                     syntax::CbfBlock::ChromaDc(comp),
                 ) {
                     info.cbf_chroma_dc[comp] = true;
-                    residual::decode_coefficients(
-                        &mut self.d,
-                        &mut self.cx,
-                        BlockCat::ChromaDc,
-                        &mut out.chroma_dc[comp],
-                    );
+                    self.coefficients::<INTERLACED>(info.field, BlockCat::ChromaDc, &mut out.chroma_dc[comp]);
                 }
             }
         }
@@ -318,12 +304,7 @@ impl Cabac<'_> {
                         syntax::CbfBlock::ChromaAc(comp, blk),
                     ) {
                         info.set_chroma_cbf(comp, blk, true);
-                        residual::decode_coefficients(
-                            &mut self.d,
-                            &mut self.cx,
-                            BlockCat::ChromaAc,
-                            &mut out.chroma[comp][blk as usize][1..],
-                        );
+                        self.coefficients::<INTERLACED>(info.field, BlockCat::ChromaAc, &mut out.chroma[comp][blk as usize][1..]);
                     }
                 }
             }
@@ -331,9 +312,9 @@ impl Cabac<'_> {
         Ok(())
     }
 
-    fn decode_cbf(
+    fn decode_cbf<const INTERLACED: bool>(
         &mut self,
-        state: &PictureState,
+        state: &PictureState<INTERLACED>,
         addr: MbAddr,
         info: &MbInfo,
         constrained: bool,

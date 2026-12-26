@@ -2,44 +2,77 @@
 //!
 //! # Scope
 //!
-//! This is not a general H.264 decoder and does not try to become one. It
-//! targets progressive 8-bit 4:2:0 Baseline/Main/High, which is what every
-//! RTSP surveillance camera sends. Interlacing (MBAFF/PAFF), 4:2:2, 4:4:4,
-//! bit depths above 8, lossless mode, data partitioning and the SVC/MVC
-//! extensions are all rejected at the parameter-set stage rather than
-//! half-implemented. Refusing them outright removes a large share of the
-//! spec's complexity, because interlacing in particular infects reference
-//! handling, deblocking and motion-vector prediction everywhere it is allowed.
-//! I, P and B slices are decoded with either CABAC or CAVLC, including coded
-//! motion, direct prediction, implicit weights and I_PCM raw blocks. Still
-//! missing are interlaced video, explicit B weights, long-term references and
-//! lossless video.
+//! 8-bit 4:2:0 video in the Baseline, Main and High profiles. I, P and B slices
+//! are decoded with either CABAC or CAVLC, including direct prediction, implicit
+//! and explicit weights, long-term references and I_PCM raw blocks. 4:2:2,
+//! 4:4:4, bit depths above 8, lossless mode, data partitioning and the SVC/MVC
+//! extensions are refused at the parameter-set stage rather than
+//! half-implemented.
+//!
+//! # Interlaced video
+//!
+//! A frame can be coded as two pictures, one per field, or as one: [`decoder`]
+//! puts the fields together, so what comes out are always frames, and
+//! [`scan`] says which of them are interlaced. Frames that choose between field
+//! and frame coding for every pair of macroblocks (MBAFF) are refused.
+//!
+//! Everything a macroblock goes through is generic over `INTERLACED`, which is
+//! false for progressive video. That way nothing in its inner loops asks what
+//! kind of picture this is. A field is then decoded much like a frame of half
+//! the height. What differs is the coefficient scan, the numbering of its
+//! references, how far apart lines are when it is deblocked, and direct
+//! prediction from a picture that was coded the other way ([`colocated`]).
 //!
 //! # What we do not write ourselves
 //!
-//! The bitstream front end is already a dependency. `h264-reader` handles NAL
-//! splitting, RBSP unescaping, Exp-Golomb reading, and full SPS/PPS/slice
-//! header parsing including scaling lists, weighted-prediction tables and
-//! reference-picture marking. That is the tedious, spec-transcription half of
-//! the parsing work, and it is maintained. We start below the slice header,
-//! at the macroblock layer, which `h264-reader` does not touch.
+//! Part of the bitstream front end is a dependency. `h264-reader` handles RBSP
+//! unescaping, Exp-Golomb reading and SPS/PPS parsing including scaling lists.
+//! That is the tedious, spec-transcription half of the parsing work, and it is
+//! maintained. We start at the slice header: its parser for that stops in the
+//! middle of some B slices.
 //!
 //! # Module plan
 //!
-//! Each stage is separately testable, and they land roughly in this order:
+//! Each stage is separately testable. From the inside out:
 //!
-//! - `transform` — inverse integer transforms and dequantisation (this file's
-//!   first sibling; pure arithmetic, fully testable against the spec alone)
+//! - `transform` — inverse integer transforms and dequantisation (pure
+//!   arithmetic, fully testable against the spec alone)
 //! - `intra`     — intra prediction modes
 //! - `entropy`   — the seam between the macroblock loop and the two readers below
 //! - `cavlc`     — CAVLC entropy decode of the macroblock layer
 //! - `cabac`     — Main/High entropy decode; swaps in under the same mb layer
 //! - `inter`     — motion compensation, quarter-pel luma and eighth-pel chroma
-//! - `deblock`   — the in-loop deblocking filter
-//! - `dpb`       — decoded picture buffer, POC ordering, reference marking
+//! - `deblock`   — the in-loop deblocking filter, driven by `loopfilter`
+//! - `window`    — the few rows a picture is decoded in, and when they are final
+//! - `header`, `slice` — the slice header, and where the coded data starts
+//! - `picture`   — reference pictures, filled while others read them
+//! - `dpb`       — the buffer that holds them, reference lists and marking
+//! - `poc`, `output` — picture order counts and the order pictures come out in
+//! - `colocated` — motion of a frame for a field, and the other way round
+//! - `scan`      — which field of a frame comes first
+//! - `picture_decode` — everything one picture needs, as a job of its own
+//! - `decoder`   — the way in: [`decoder::Frontend`]
 //!
-//! Reaching `intra` + `transform` + `deblock` already yields a decoder that
-//! renders keyframes correctly, which is the first milestone worth having.
+//! # Decoding on several cores
+//!
+//! [`decoder::Frontend::new`] decodes on the caller's thread.
+//! [`decoder::Frontend::with_threads`] decodes several pictures at once and
+//! gives the same pictures and errors in the same order, only from later calls:
+//!
+//! 1. The caller's thread reads the headers in decoding order and works out
+//!    everything that depends on earlier pictures: order counts, reference
+//!    lists, marking, output order. None of that needs a sample.
+//! 2. Each picture then goes to a thread as a
+//!    [`PictureJob`](picture_decode::PictureJob). It decodes one macroblock row
+//!    at a time in a small [`Window`](window::Window), deblocks it there, and
+//!    publishes the rows nothing can change any more.
+//! 3. A picture that predicts from another one waits until the rows it reads
+//!    are published. [`frame_threads`](crate::codec::frame_threads) has that
+//!    part, and says why it cannot deadlock.
+//!
+//! [`parallel`] is the other way to use several cores: whole groups of pictures
+//! at once. It needs the complete file and an IDR picture every now and then,
+//! and keeps every decoded picture in memory.
 //!
 //! # Correctness strategy
 //!
@@ -57,11 +90,14 @@ pub mod cabac;
 pub mod cabac_tables;
 pub mod cavlc;
 pub mod cavlc_tables;
+pub mod colocated;
 pub mod deblock;
 pub mod deblock_tables;
 pub mod decoder;
 pub mod direct;
+pub mod dpb;
 pub mod entropy;
+pub mod header;
 #[cfg(feature = "reference-decoder")]
 pub mod differential;
 pub mod inter;
@@ -78,7 +114,9 @@ pub mod recon;
 #[cfg(feature = "reference-decoder")]
 pub mod reference;
 pub mod residual;
+pub mod scan;
 pub mod slice;
 pub mod state;
 pub mod syntax;
 pub mod transform;
+pub mod window;

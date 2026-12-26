@@ -1,5 +1,5 @@
-//! MP4 (ISOBMFF) demux: H.264, H.265, AV1 and VP9 video, AAC and Opus audio,
-//! mirroring [`super::super::mux::Mp4Muxer`].
+//! MP4 (ISOBMFF) demux: H.264, H.265, AV1 and VP9 video, AAC, Opus, FLAC and
+//! MP3 audio, mirroring [`super::super::mux::Mp4Muxer`].
 //!
 //! Samples are addressed by absolute file offset (`stco`, `co64` or a
 //! fragment's `trun`), so `mdat` never needs to be located explicitly — every
@@ -21,7 +21,9 @@
 mod fragments;
 mod in_band;
 
+use crate::audio::{decoded_rate, packet_frames};
 use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::flac::metadata;
 use crate::media::{
     Codec, Colour, Display, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
 };
@@ -29,13 +31,14 @@ use crate::mux::mp4::{av1, opus, vp9};
 use crate::Error;
 
 use super::{
-    avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, Demuxer,
-    SkippedKind, SkippedTrack,
+    avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, no_usable_track, Audible,
+    Demuxer, SkippedKind, SkippedTrack,
 };
 
 pub struct Mp4Demuxer {
     tracks: Vec<Track>,
     skipped: Vec<SkippedTrack>,
+    audible: Vec<(TrackId, Audible)>,
     packets: std::vec::IntoIter<Packet>,
 }
 
@@ -68,6 +71,11 @@ struct TrackReader {
     /// The point in the track that plays first, from the edit list, in track
     /// ticks.
     media_time: i64,
+    /// The point in the track where the edit list stops, in track ticks, and
+    /// how far off its rounding may be. `None` when it plays to the end.
+    edit_end: Option<(i64, i64)>,
+    /// How many of the samples `moov` lists, and not a fragment.
+    samples_in_moov: usize,
     samples: Vec<Sample>,
     /// Sum of the samples' sizes.
     total_size: u64,
@@ -124,6 +132,76 @@ impl TrackReader {
         }
         Ok(())
     }
+
+    /// When the first picture is shown, in track ticks, if there are others
+    /// before the point that the edit list starts at. A millisecond is for
+    /// writers that round.
+    fn first_shown_ticks(&self) -> Option<i64> {
+        let slack = i64::try_from(self.timescale / 1000).unwrap_or(i64::MAX);
+        let start = self.media_time.saturating_sub(slack);
+        let times = self.samples.iter().map(|sample| {
+            let decode = i64::try_from(sample.decode).unwrap_or(i64::MAX);
+            decode.saturating_add(sample.composition)
+        });
+        let first = times.clone().filter(|&time| time >= start).min()?;
+        times.min().filter(|&earliest| earliest < first)?;
+        Some(first)
+    }
+
+    /// The first and the last point in a sound track that is heard, in track
+    /// ticks. `None` for one that hides nothing.
+    fn heard_ticks(&self, source: &[u8]) -> Result<(Option<i64>, Option<i64>), Error> {
+        let rate = i64::from(decoded_rate(&self.track));
+        let (Some(first), Some(last)) = (self.samples.first(), self.samples.last()) else {
+            return Ok((None, None));
+        };
+        if rate == 0 {
+            return Ok((None, None));
+        }
+        let timescale = i64::try_from(self.timescale).unwrap_or(i64::MAX);
+        let ticks = |samples: u32| i64::from(samples).saturating_mul(timescale) / rate;
+
+        let from = if self.media_time > 0 {
+            Some(self.media_time)
+        } else if self.track.codec == Codec::Opus {
+            // An edit list should have said it, but not every writer knows.
+            let head = opus::OpusConfig::from_head(&self.track.extra_data)?;
+            let first = i64::try_from(first.decode).unwrap_or(i64::MAX);
+            (head.pre_skip > 0)
+                .then(|| first.saturating_add(ticks(u32::from(head.pre_skip))))
+        } else {
+            None
+        };
+
+        // An edit list is written before the fragments are, so it can't know
+        // where they end.
+        let is_whole = self.samples.len() == self.samples_in_moov;
+        let Some((edit_end, slack)) = self.edit_end.filter(|_| is_whole) else {
+            return Ok((from, None));
+        };
+        // The sample table's end is as exact as the track's ticks, so where
+        // the two agree it is the better one.
+        let table_end = i64::try_from(self.next_decode).unwrap_or(i64::MAX);
+        let end = if edit_end.abs_diff(table_end) <= slack.unsigned_abs() {
+            table_end
+        } else {
+            edit_end
+        };
+        // The table may cut the last packet short, but decoding it gives all
+        // of its samples.
+        let bytes = last.bytes(source, self.samples.len() - 1)?;
+        let length = packet_frames(&self.track, bytes).map_or(0, ticks);
+        let decoded_end = i64::try_from(last.decode).unwrap_or(i64::MAX).saturating_add(length);
+        Ok((from, Some(end).filter(|&end| end < decoded_end)))
+    }
+
+    /// A point in the track on the timeline that `add_packets` puts its
+    /// packets on.
+    fn ticks_to_timeline(&self, ticks: i64) -> Result<i128, Error> {
+        ticks_to_ns(i128::from(ticks) - i128::from(self.media_time), self.timescale)?
+            .checked_add(self.delay_ns)
+            .ok_or_else(|| Error::Demux("timestamp overflow".into()))
+    }
 }
 
 impl Sample {
@@ -170,21 +248,7 @@ impl Mp4Demuxer {
             if skipped.is_empty() {
                 return Err(Error::Demux("moov has no trak".into()));
             }
-            let found: Vec<String> = skipped
-                .iter()
-                .map(|s| {
-                    let kind = match s.kind {
-                        SkippedKind::Video => "video",
-                        SkippedKind::Audio => "audio",
-                        SkippedKind::Other => "other",
-                    };
-                    format!("{} {kind}", s.format)
-                })
-                .collect();
-            return Err(Error::Demux(format!(
-                "no usable track (found {})",
-                found.join(", ")
-            )));
+            return Err(no_usable_track(&skipped));
         }
 
         let damage = fragments::read(data, (moov_body, moov_end), &mut readers, &skipped)?;
@@ -196,9 +260,21 @@ impl Mp4Demuxer {
         }
         let mut tracks = Vec::with_capacity(readers.len());
         let mut packets = Vec::new();
+        let mut heard = Vec::new();
         for mut reader in readers {
             in_band::complete_extra_data(data, &mut reader)?;
-            tracks.push(reader.track.clone());
+            in_band::read_mpeg_audio_header(data, &mut reader)?;
+            let track = reader.track.clone();
+            if let Some(from) = reader.first_shown_ticks().filter(|_| track.codec.is_video()) {
+                heard.push((track.id, Some(reader.ticks_to_timeline(from)?), None));
+            }
+            if !track.codec.is_video() {
+                let (from, to) = reader.heard_ticks(data)?;
+                let from = from.map(|from| reader.ticks_to_timeline(from)).transpose()?;
+                let to = to.map(|to| reader.ticks_to_timeline(to)).transpose()?;
+                heard.push((track.id, from, to));
+            }
+            tracks.push(track);
             reader.add_packets(&source, &mut packets)?;
         }
 
@@ -229,9 +305,22 @@ impl Mp4Demuxer {
         ordered.sort_by_key(|(key, _)| *key);
         let packets: Vec<Packet> = ordered.into_iter().map(|(_, packet)| packet).collect();
 
+        let shifted = |ns: i128| {
+            let ns = ns.saturating_add(shift).clamp(0, i128::from(u64::MAX));
+            std::time::Duration::from_nanos(ns as u64)
+        };
+        let audible = heard
+            .into_iter()
+            .map(|(id, from, to)| {
+                let from = from.map_or(std::time::Duration::ZERO, shifted);
+                (id, Audible { from, to: to.map(shifted) })
+            })
+            .collect();
+
         Ok(Mp4Demuxer {
             tracks,
             skipped,
+            audible,
             packets: packets.into_iter(),
         })
     }
@@ -248,6 +337,13 @@ impl Demuxer for Mp4Demuxer {
 
     fn skipped(&self) -> &[SkippedTrack] {
         &self.skipped
+    }
+
+    fn audible(&self, track: TrackId) -> Audible {
+        self.audible
+            .iter()
+            .find(|(id, _)| *id == track)
+            .map_or(Audible::ALL, |(_, audible)| *audible)
     }
 }
 
@@ -375,10 +471,18 @@ fn read_trak(
         let wanted = if skipped_kind == SkippedKind::Video {
             matches!(
                 &fourcc,
-                b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09"
+                b"avc1"
+                    | b"avc3"
+                    | b"hvc1"
+                    | b"hev1"
+                    | b"av01"
+                    | b"vp09"
+                    | b"jpeg"
+                    | b"mjpa"
+                    | b"mp4v"
             )
         } else {
-            matches!(&fourcc, b"mp4a" | b"Opus")
+            matches!(&fourcc, b"mp4a" | b"Opus" | b"fLaC")
         };
         if wanted && chosen.is_none() {
             chosen = Some((fourcc, body, end));
@@ -409,9 +513,19 @@ fn read_trak(
             Some((kind, extra_data)) => (Codec::Vp9, kind, extra_data),
             None => return skipped(skipped_kind, without("vpcC")),
         },
+        b"jpeg" | b"mjpa" | b"mp4v" => match parse_mjpeg(data, &fourcc, entry_body, entry_end)? {
+            Ok(kind) => (Codec::Mjpeg, kind, Vec::new()),
+            Err(object_type) => {
+                return skipped(skipped_kind, format!("mp4v.{object_type:02x}"));
+            }
+        },
         b"Opus" => match parse_opus(data, entry_body, entry_end)? {
             Some((kind, extra_data)) => (Codec::Opus, kind, extra_data),
             None => return skipped(skipped_kind, without("dOps")),
+        },
+        b"fLaC" => match parse_flac(data, entry_body, entry_end)? {
+            Some((kind, extra_data)) => (Codec::Flac, kind, extra_data),
+            None => return skipped(skipped_kind, without("dfLa")),
         },
         _ => match parse_mp4a(data, entry_body, entry_end)? {
             Mp4a::Aac {
@@ -425,12 +539,21 @@ fn read_trak(
                 };
                 (Codec::Aac, kind, extra_data)
             }
-            Mp4a::NotAac(object_type) => {
-                let format = match object_type {
-                    0x69 | 0x6b => "mp3".into(),
-                    other => format!("mp4a.{other:02x}"),
+            // MPEG-2 and MPEG-1 audio, of any layer. The first packet says
+            // which, and more reliably than the sample entry how it sounds.
+            Mp4a::NotAac {
+                object_type: 0x69 | 0x6b,
+                sample_rate,
+                channels,
+            } => {
+                let kind = TrackKind::Audio {
+                    sample_rate,
+                    channels,
                 };
-                return skipped(skipped_kind, format);
+                (Codec::Mp3, kind, Vec::new())
+            }
+            Mp4a::NotAac { object_type, .. } => {
+                return skipped(skipped_kind, format!("mp4a.{object_type:02x}"));
             }
         },
     };
@@ -464,9 +587,8 @@ fn read_trak(
     let offsets = read_sample_offsets(data, stbl_body, stbl_end, &sizes)?;
     let sync = read_stss(data, stbl_body, stbl_end, sizes.len())?;
     let composition_offsets = read_ctts(data, stbl_body, stbl_end, sizes.len())?;
-    let (delay, media_time) =
-        read_edit_list(data, trak_body, trak_end, movie_timescale, timescale)?;
-    let delay_ns = i128::try_from(delay.as_nanos())
+    let edits = read_edit_list(data, trak_body, trak_end, movie_timescale, timescale)?;
+    let delay_ns = i128::try_from(edits.delay.as_nanos())
         .map_err(|_| Error::Demux("timestamp overflow".into()))?;
 
     // Decode time is the sum of earlier `stts` deltas.
@@ -495,7 +617,9 @@ fn read_trak(
         entry: (entry_body, entry_end),
         timescale,
         delay_ns,
-        media_time,
+        media_time: edits.media_time,
+        edit_end: edits.end,
+        samples_in_moov: samples.len(),
         samples,
         total_size,
         next_decode: decode,
@@ -652,6 +776,34 @@ fn parse_avc1(
     Ok((kind, record.to_vec()))
 }
 
+/// Parse a sample entry of Motion JPEG: `jpeg` and `mjpa` of QuickTime, or
+/// `mp4v` with the object type of ISO/IEC 10918-1. Of another `mp4v` this is
+/// the object type.
+fn parse_mjpeg(
+    data: &[u8],
+    fourcc: &[u8; 4],
+    entry_body: usize,
+    entry_end: usize,
+) -> Result<std::result::Result<TrackKind, u8>, Error> {
+    const JPEG: u8 = 0x6c;
+    let (width, height, children) = video_entry(data, entry_body, "mjpeg")?;
+    if fourcc == b"mp4v" {
+        let (_, body, end) = find_box(data, children, entry_end, b"esds")
+            .ok_or_else(|| Error::Demux("mp4v sample entry has no esds box".into()))?;
+        match parse_esds(data, body, end)? {
+            Esds::NotAac(JPEG) => {}
+            Esds::NotAac(object_type) => return Ok(Err(object_type)),
+            Esds::Aac { .. } => return Ok(Err(0x40)),
+        }
+    }
+    let display = video_display(data, children, entry_end, Colour::default(), None);
+    Ok(Ok(TrackKind::Video {
+        width,
+        height,
+        display,
+    }))
+}
+
 /// Parse an `av01` sample entry. `None` when it has no `av1C` box, whose
 /// record becomes `extra_data`.
 fn parse_av01(
@@ -720,6 +872,38 @@ fn parse_opus(
     Ok(Some((kind, config.to_head())))
 }
 
+/// Parse a `fLaC` sample entry. `None` when it has no `dfLa` box, whose
+/// metadata blocks become `extra_data`, behind the marker they have in a file.
+fn parse_flac(
+    data: &[u8],
+    entry_body: usize,
+    entry_end: usize,
+) -> Result<Option<(TrackKind, Vec<u8>)>, Error> {
+    let children = entry_body
+        .checked_add(28)
+        .ok_or_else(|| Error::Demux("fLaC box offset overflows".into()))?;
+    let Some(blocks) = entry_child(data, children, entry_end, b"dfLa") else {
+        return Ok(None);
+    };
+    let blocks = match blocks.split_at_checked(4) {
+        // Version and flags.
+        Some(([0, 0, 0, 0], blocks)) => blocks,
+        _ => return Err(Error::Demux("dfLa box is not of version 0".into())),
+    };
+    let extra_data = [metadata::MARKER, blocks].concat();
+    let info = metadata::read(&extra_data)
+        .map_err(|error| Error::Demux(format!("invalid dfLa box: {error}")))?
+        .stream_info;
+    if info.sample_rate == 0 {
+        return Err(Error::Demux("dfLa box gives a sample rate of 0".into()));
+    }
+    let kind = TrackKind::Audio {
+        sample_rate: info.sample_rate,
+        channels: info.channels,
+    };
+    Ok(Some((kind, extra_data)))
+}
+
 /// Pixel shape from one `pasp` box body. A body shorter than 8 bytes, or a
 /// 0 in either spacing, states nothing.
 fn parse_pasp(body: &[u8]) -> Option<PixelAspect> {
@@ -780,7 +964,12 @@ enum Mp4a {
         extra_data: Vec<u8>,
     },
     /// Another format, named by its `esds` object type.
-    NotAac(u8),
+    NotAac {
+        object_type: u8,
+        /// What the sample entry says about it.
+        sample_rate: u32,
+        channels: u8,
+    },
 }
 
 fn parse_mp4a(data: &[u8], body: usize, end: usize) -> Result<Mp4a, Error> {
@@ -826,7 +1015,12 @@ fn parse_mp4a(data: &[u8], body: usize, end: usize) -> Result<Mp4a, Error> {
     let (_, esds_body, esds_end) =
         esds.ok_or_else(|| Error::Demux("mp4a sample entry has no esds box".into()))?;
     match parse_esds(data, esds_body, esds_end)? {
-        Esds::NotAac(object_type) => Ok(Mp4a::NotAac(object_type)),
+        Esds::NotAac(object_type) => Ok(Mp4a::NotAac {
+            object_type,
+            // The upper half of a 16.16 fixed-point number.
+            sample_rate: u32::from(u16_at(data, body + 24)?),
+            channels: entry_channels,
+        }),
         Esds::Aac { config, extra_data } => {
             let channels = config.channels.unwrap_or(entry_channels);
             Ok(Mp4a::Aac {
@@ -1040,7 +1234,17 @@ fn read_ctts(
     Ok(offsets)
 }
 
-/// The edit list's delay and starting media time: `(delay, media_time)`.
+/// What a track's edit list says.
+struct Edits {
+    /// How long nothing plays at first.
+    delay: std::time::Duration,
+    /// The point in the track that plays first, in track ticks.
+    media_time: i64,
+    /// The point where it stops, and how far off that may be.
+    end: Option<(i64, i64)>,
+}
+
+/// Read a track's edit list.
 ///
 /// A first entry with `media_time == -1` is a delay; its duration is in the
 /// movie timescale, not the track timescale. The next entry's `media_time`
@@ -1048,23 +1252,28 @@ fn read_ctts(
 ///
 /// Later segments are accepted when each starts in the media where the one
 /// before it ends: together they play like one. The last segment's duration
-/// isn't looked at, so 0, which a fragmented file writes for "to the end",
-/// needs nothing special.
+/// says where the track stops, and 0, which a fragmented file writes, means
+/// "at the end".
 fn read_edit_list(
     data: &[u8],
     trak_body: usize,
     trak_end: usize,
     movie_timescale: Option<u64>,
     timescale: u64,
-) -> Result<(std::time::Duration, i64), Error> {
+) -> Result<Edits, Error> {
+    const NONE: Edits = Edits {
+        delay: std::time::Duration::ZERO,
+        media_time: 0,
+        end: None,
+    };
     let several_segments = || {
         Error::Demux("edit lists with more than one segment are not supported".into())
     };
     let Some((_, edts_body, edts_end)) = find_box(data, trak_body, trak_end, b"edts") else {
-        return Ok((std::time::Duration::ZERO, 0));
+        return Ok(NONE);
     };
     let Some((_, body, end)) = find_box(data, edts_body, edts_end, b"elst") else {
-        return Ok((std::time::Duration::ZERO, 0));
+        return Ok(NONE);
     };
     let version = *data
         .get(body)
@@ -1131,7 +1340,40 @@ fn read_edit_list(
             .ok_or_else(|| Error::Demux("elst delay needs an mvhd timescale".into()))?;
         duration_from_ticks(delay_ticks, scale)?
     };
-    Ok((delay, media_time))
+    let end = segments
+        .last()
+        .zip(movie_timescale)
+        .and_then(|(&(duration, media_time, ..), movie_timescale)| {
+            edit_end(duration, media_time, movie_timescale, timescale)
+        });
+    Ok(Edits {
+        delay,
+        media_time,
+        end,
+    })
+}
+
+/// Where an edit that plays `duration` movie ticks from `media_time` stops,
+/// in track ticks, and how far off that may be: a movie tick, when it is the
+/// longer of the two.
+fn edit_end(
+    duration: u64,
+    media_time: i64,
+    movie_timescale: u64,
+    timescale: u64,
+) -> Option<(i64, i64)> {
+    if duration == 0 || media_time < 0 || movie_timescale == 0 {
+        return None;
+    }
+    let scaled = u128::from(duration) * u128::from(timescale);
+    let ticks = scaled.div_ceil(u128::from(movie_timescale));
+    let end = i64::try_from(ticks).ok()?.checked_add(media_time)?;
+    let slack = if movie_timescale < timescale {
+        timescale.div_ceil(movie_timescale)
+    } else {
+        0
+    };
+    Some((end, i64::try_from(slack).ok()?))
 }
 
 /// Whether an edit that plays `duration` movie ticks from `media_time` ends
@@ -2283,5 +2525,72 @@ mod tests {
                 std::time::Duration::from_millis(2000),
             ]
         );
+    }
+
+    /// The numbers of the first and last sample that are heard, and how many
+    /// the packets hold.
+    fn heard(data: &[u8], track: u32) -> (i64, Option<i64>, u64) {
+        use crate::audio::PacketCounter;
+        let mut demuxer = Mp4Demuxer::new(data).unwrap();
+        let id = TrackId(track);
+        let track = demuxer.tracks().iter().find(|t| t.id == id).unwrap().clone();
+        let mut counter: Option<PacketCounter> = None;
+        while let Some(packet) = demuxer.read_packet().unwrap() {
+            if packet.track == id {
+                match &mut counter {
+                    Some(counter) => counter.add(&track, &packet),
+                    None => counter = Some(PacketCounter::new(&track, &packet)),
+                }
+            }
+        }
+        let counter = counter.unwrap();
+        let clock = counter.clock();
+        let audible = demuxer.audible(id);
+        (clock.sample_at(audible.from), audible.to.map(|to| clock.sample_at(to)), clock.count())
+    }
+
+    #[test]
+    fn the_edit_list_says_what_is_heard() {
+        // One second at 44.1 kHz behind 1024 samples of delay, in 45 packets.
+        assert_eq!(heard(AUDIO_FIXTURE, 2), (1024, Some(1024 + 44_100), 46_080));
+        // Pictures have no such thing.
+        let demuxer = Mp4Demuxer::new(AUDIO_FIXTURE).unwrap();
+        assert_eq!(demuxer.audible(TrackId(1)), Audible::ALL);
+
+        // Without the edit list, everything is.
+        let mut plain = AUDIO_FIXTURE.to_vec();
+        let mut from = 0;
+        while let Some(at) = plain[from..].windows(4).position(|w| w == b"elst") {
+            plain[from + at..from + at + 4].copy_from_slice(b"free");
+            from += at + 4;
+        }
+        assert_eq!(Mp4Demuxer::new(&plain).unwrap().audible(TrackId(2)), Audible::ALL);
+    }
+
+    #[test]
+    fn mp3_and_flac_tracks_are_read() {
+        const MP3: &[u8] = include_bytes!("../../../tests/fixtures/mp4-mp3-44k.mp4");
+        const BARE_MP3: &[u8] = include_bytes!("../../../tests/fixtures/mp3-stereo-44k.mp3");
+        const FLAC: &[u8] = include_bytes!("../../../tests/fixtures/mp4-flac-32k.mp4");
+        let read = |demuxer: &mut dyn Demuxer| -> (Track, Vec<Packet>) {
+            let packets = std::iter::from_fn(|| demuxer.read_packet().unwrap()).collect();
+            (demuxer.tracks()[0].clone(), packets)
+        };
+
+        let (track, packets) = read(&mut Mp4Demuxer::new(MP3).unwrap());
+        assert_eq!(track.codec, Codec::Mp3);
+        assert!(matches!(track.kind, TrackKind::Audio { sample_rate: 44_100, channels: 2 }));
+        let (_, frames) = read(&mut crate::demux::MpegAudioDemuxer::new(BARE_MP3).unwrap());
+        assert_eq!(packets.len(), 28);
+        assert!(packets.iter().zip(&frames).all(|(a, b)| a.data == b.data));
+        assert_eq!(heard(MP3, 1), (1105, None, 32_256));
+
+        let (track, packets) = read(&mut Mp4Demuxer::new(FLAC).unwrap());
+        assert_eq!(track.codec, Codec::Flac);
+        assert!(matches!(track.kind, TrackKind::Audio { sample_rate: 32_000, channels: 2 }));
+        let info = crate::codec::flac::metadata::read(&track.extra_data).unwrap().stream_info;
+        assert_eq!((info.sample_rate, info.bits_per_sample), (32_000, 16));
+        assert_eq!(packets.len(), 7);
+        assert_eq!(heard(FLAC, 1).2, 16_000);
     }
 }

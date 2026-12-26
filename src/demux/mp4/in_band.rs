@@ -1,15 +1,19 @@
-//! Parameter sets that a track keeps in its samples.
+//! What a track only says in its samples.
 //!
 //! An `avc3` or `hev1` sample entry may leave its `avcC` or `hvcC` record
 //! without any. The rest of this crate finds them only in `extra_data`, so
 //! the ones in the first key frame are copied into the record. When there are
 //! none there either, the record stays as it is, and the code that needs the
 //! sets reports the fault.
+//!
+//! MP3 and MP2 have no setup data at all: every packet starts with a header
+//! that says what it is.
 
 use h264_reader::nal::sps::{ChromaFormat, SeqParameterSet};
 use h264_reader::nal::RefNal;
 
 use crate::codec::h265::hvcc;
+use crate::codec::mp3::{FrameHeader, Layer};
 use crate::media::{Codec, TrackKind};
 use crate::Error;
 
@@ -68,6 +72,29 @@ pub(super) fn complete_extra_data(data: &[u8], reader: &mut TrackReader) -> Resu
         display.rotation = rotation;
     }
     reader.track.extra_data = complete;
+    Ok(())
+}
+
+/// Take the layer, sample rate and channels of an MP3 or MP2 track from its
+/// first packet. The sample entry says nothing about the first, and is often
+/// wrong about the others. Without a header there it has to do, and the
+/// decoder reports the fault.
+pub(super) fn read_mpeg_audio_header(data: &[u8], reader: &mut TrackReader) -> Result<(), Error> {
+    if reader.track.codec != Codec::Mp3 {
+        return Ok(());
+    }
+    let Some(first) = reader.samples.first() else {
+        return Ok(());
+    };
+    if let Some(header) = FrameHeader::parse(first.bytes(data, 0)?) {
+        if header.layer != Layer::III {
+            reader.track.codec = Codec::Mp2;
+        }
+        reader.track.kind = TrackKind::Audio {
+            sample_rate: header.sample_rate,
+            channels: header.channels,
+        };
+    }
     Ok(())
 }
 

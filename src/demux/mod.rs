@@ -2,27 +2,42 @@
 //!
 //! Implementations: [`annexb::AnnexBDemuxer`] for elementary H.264 and H.265,
 //! [`mkv::MkvDemuxer`] (also for WebM) and [`mp4::Mp4Demuxer`] for their
-//! containers, [`ts::TsDemuxer`] for H.264 and H.265 in an MPEG transport
-//! stream with one program, and [`ivf`] and [`wav`] for those two formats.
+//! containers, [`ts::TsDemuxer`] for one program of an MPEG transport stream,
+//! [`hls::HlsDemuxer`] for a playlist and its segments, [`ivf`] for VP9 test streams, and for files
+//! that are only sound [`wav::WavDemuxer`], [`flac::FlacDemuxer`],
+//! [`mpeg_audio::MpegAudioDemuxer`] (MP3 and MP2) and [`adts::AdtsDemuxer`]
+//! (AAC).
 
+pub mod adts;
 pub mod annexb;
+pub mod flac;
+pub mod hls;
+pub mod images;
 pub mod ivf;
 pub mod mkv;
 pub mod mp4;
+pub mod mpeg_audio;
 pub mod ts;
 pub mod wav;
 
+pub use adts::AdtsDemuxer;
 pub use annexb::AnnexBDemuxer;
+pub use flac::FlacDemuxer;
 pub use mkv::MkvDemuxer;
 pub use mp4::Mp4Demuxer;
+pub use mpeg_audio::MpegAudioDemuxer;
+pub use hls::HlsDemuxer;
 pub use ts::TsDemuxer;
+pub use wav::WavDemuxer;
+
+use std::time::Duration;
 
 use crate::codec::h264::{
     annexb::{sps_colour, sps_pixel_aspect},
     avcc,
 };
 use crate::codec::h265;
-use crate::media::{Colour, Packet, PixelAspect, Track};
+use crate::media::{Colour, Packet, PixelAspect, Track, TrackId};
 use crate::Error;
 
 /// What kind of track a [`SkippedTrack`] is.
@@ -38,10 +53,83 @@ pub enum SkippedKind {
 pub struct SkippedTrack {
     pub id: u32,
     pub kind: SkippedKind,
-    /// What it holds: the four-character code of its sample entry, such as
-    /// `ac-3`. For `mp4a`, which covers several formats, `mp3` or `mp4a.` and
-    /// the object type in hex.
+    /// What it holds: in MP4 the four-character code of its sample entry, such
+    /// as `ac-3`, and for `mp4a`, which covers several formats, `mp4a.` and
+    /// the object type in hex. In Matroska its CodecID.
     pub format: String,
+}
+
+/// The part of a sound track that is meant to be heard, on the packets' own
+/// timeline.
+///
+/// A video track has it too: pictures before `from` are only there for later
+/// ones to build on.
+///
+/// Packets hold whole frames, but not every sample in them is sound: an
+/// encoder puts a delay in front of it and padding behind it. To find the
+/// samples, count from the track's first packet and round to the nearest one
+/// at the track's own rate, as [`SampleClock`](crate::audio::SampleClock)
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Audible {
+    /// Sound before this is an encoder's delay.
+    pub from: Duration,
+    /// Sound from here on is padding. `None` when it is heard to the end.
+    pub to: Option<Duration>,
+}
+
+impl Audible {
+    /// Everything can be heard.
+    pub const ALL: Audible = Audible {
+        from: Duration::ZERO,
+        to: None,
+    };
+}
+
+/// What to say about a file whose tracks were all skipped.
+fn no_usable_track(skipped: &[SkippedTrack]) -> Error {
+    let found: Vec<String> = skipped
+        .iter()
+        .map(|s| {
+            let kind = match s.kind {
+                SkippedKind::Video => "video",
+                SkippedKind::Audio => "audio",
+                SkippedKind::Other => "other",
+            };
+            format!("{} {kind}", s.format)
+        })
+        .collect();
+    Error::Demux(format!("no usable track (found {})", found.join(", ")))
+}
+
+/// Bytes of the ID3v2 tags in front of a file of sound. Some programs put
+/// them in formats that have no place for them.
+pub(crate) fn id3v2_length(data: &[u8]) -> usize {
+    let mut start = 0;
+    while let Some(header) = data.get(start..).and_then(|rest| rest.first_chunk::<10>()) {
+        let size = &header[6..];
+        if !header.starts_with(b"ID3") || size.iter().any(|&byte| byte >= 0x80) {
+            break;
+        }
+        let size = size.iter().fold(0, |size, &byte| size << 7 | usize::from(byte));
+        // Bit 4 of the flags: the header is repeated as a footer.
+        let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+        if data.len() - start < 10 + size + footer {
+            break;
+        }
+        start += 10 + size + footer;
+    }
+    start
+}
+
+/// Where the sound in `data` is, between the ID3 tags around it.
+fn without_tags(data: &[u8]) -> std::ops::Range<usize> {
+    let start = id3v2_length(data);
+    let end = match data.len().checked_sub(128) {
+        Some(tag) if tag >= start && data[tag..].starts_with(b"TAG") => tag,
+        _ => data.len(),
+    };
+    start..end
 }
 
 /// Colour labels from the SPS inside an `avcC` record.
@@ -87,5 +175,34 @@ pub trait Demuxer {
     /// Tracks found in the input that this demuxer cannot carry.
     fn skipped(&self) -> &[SkippedTrack] {
         &[]
+    }
+
+    /// The part of a sound track that is meant to be heard, on the packets'
+    /// own timeline.
+    fn audible(&self, _track: TrackId) -> Audible {
+        Audible::ALL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn id3_tags_are_measured() {
+        assert_eq!(id3v2_length(b"fLaC"), 0);
+        let mut data = b"ID3\x04\x00\x00\x00\x00\x01\x02".to_vec();
+        data.resize(10 + 130, 0);
+        data.extend_from_slice(b"ID3\x04\x00\x10\x00\x00\x00\x01.3DI\x04\x00\x10\x00\x00\x00\x01");
+        data.extend_from_slice(b"sound");
+        assert_eq!(id3v2_length(&data), data.len() - 5);
+        // One that claims more than there is counts as sound.
+        assert_eq!(id3v2_length(&data[..100]), 0);
+
+        let start = data.len() - 5;
+        assert_eq!(without_tags(&data), start..data.len());
+        data.extend_from_slice(b"TAG");
+        data.resize(start + 5 + 128, b' ');
+        assert_eq!(without_tags(&data), start..start + 5);
     }
 }

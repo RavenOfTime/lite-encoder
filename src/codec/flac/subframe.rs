@@ -206,8 +206,8 @@ pub struct Encoded {
     pub bits: u64,
 }
 
-/// Writes a subframe. `samples` are the channel's samples, `bits` its sample
-/// size (side channels included).
+/// Writes a subframe. `samples` are the channel's samples without the wasted
+/// bits, `bits` its whole sample size (one more for a side channel).
 pub fn write(writer: &mut BitWriter, encoded: &Encoded, samples: &[i32], bits: u32) {
     let wasted = encoded.wasted;
     let coded_bits = bits - wasted;
@@ -225,12 +225,11 @@ pub fn write(writer: &mut BitWriter, encoded: &Encoded, samples: &[i32], bits: u
     } else {
         writer.write(0, 1);
     }
-    let coded = |s: i32| s >> wasted;
     match &encoded.coding {
-        Coding::Constant(value) => writer.write_signed(coded(*value), coded_bits),
+        Coding::Constant(value) => writer.write_signed(*value, coded_bits),
         Coding::Verbatim => {
             for &s in samples {
-                writer.write_signed(coded(s), coded_bits);
+                writer.write_signed(s, coded_bits);
             }
         }
         Coding::Fixed {
@@ -239,7 +238,7 @@ pub fn write(writer: &mut BitWriter, encoded: &Encoded, samples: &[i32], bits: u
             plan,
         } => {
             for &s in &samples[..*order] {
-                writer.write_signed(coded(s), coded_bits);
+                writer.write_signed(s, coded_bits);
             }
             residual::write(writer, plan, residual, *order);
         }
@@ -251,7 +250,7 @@ pub fn write(writer: &mut BitWriter, encoded: &Encoded, samples: &[i32], bits: u
             plan,
         } => {
             for &s in &samples[..coefs.len()] {
-                writer.write_signed(coded(s), coded_bits);
+                writer.write_signed(s, coded_bits);
             }
             writer.write(precision - 1, 4);
             writer.write(*shift, 5);

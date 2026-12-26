@@ -1,6 +1,12 @@
 //! Decode Annex B H.265 pictures and print a checksum per picture.
 //!
-//! usage: decode_hevc STREAM [--yuv FILE] [--no-loop-filters] [--parse-only]
+//! usage: decode_hevc STREAM [--yuv FILE] [--threads N] [--no-loop-filters] [--parse-only]
+//!
+//! Samples of more than 8 bits are written, and go into the checksum, as two
+//! bytes each, the low one first.
+//!
+//! `--threads` decodes that many pictures at once, 0 for as many as there are
+//! processors to keep busy. It prints the same.
 //!
 //! `--parse-only` parses every slice but reconstructs nothing; its
 //! checksums mean nothing, and it ends with `complete` when the whole
@@ -10,7 +16,7 @@ use std::io::Write;
 
 use lite_encoder::codec::h265::annexb::{self, UnitPlacement};
 use lite_encoder::codec::h265::decoder::{
-    DecodedPicture, Outcome, PictureDecoder,
+    Outcome, PictureDecoder,
 };
 use lite_encoder::codec::h265::nal::{is_vcl, NalHeader};
 
@@ -91,31 +97,10 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Pack a cropped picture as Y, Cb, Cr rows with no stride padding.
-fn picture_bytes(picture: &DecodedPicture) -> Vec<u8> {
-    let frame = &picture.frame;
-    let mut out = Vec::new();
-    for plane_index in 0..3usize {
-        let (width, height) = if plane_index == 0 {
-            (frame.width as usize, frame.height as usize)
-        } else {
-            (
-                (frame.width as usize).div_ceil(2),
-                (frame.height as usize).div_ceil(2),
-            )
-        };
-        let stride = frame.strides[plane_index];
-        let plane = &frame.planes[plane_index];
-        for y in 0..height {
-            let start = y * stride;
-            if start + width <= plane.len() {
-                out.extend_from_slice(&plane[start..start + width]);
-            } else {
-                out.extend(std::iter::repeat_n(0u8, width));
-            }
-        }
-    }
-    out
+/// The bytes of a picture, Y, Cb and Cr in turn. The decoder leaves no space
+/// between the rows.
+fn picture_bytes<S, const N: usize>(planes: &[Vec<S>; 3], bytes: impl Fn(&S) -> [u8; N]) -> Vec<u8> {
+    planes.iter().flatten().flat_map(bytes).collect()
 }
 
 fn is_picture_unit(unit: &[u8]) -> bool {
@@ -127,13 +112,14 @@ fn is_picture_unit(unit: &[u8]) -> bool {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: decode_hevc STREAM [--yuv FILE] [--no-loop-filters] [--parse-only]");
+        eprintln!("usage: decode_hevc STREAM [--yuv FILE] [--threads N] [--no-loop-filters] [--parse-only]");
         std::process::exit(1);
     }
     let stream_path = &args[0];
     let mut yuv_path: Option<String> = None;
     let mut loop_filters = true;
     let mut parse_only = false;
+    let mut threads = 1usize;
     let mut index = 1usize;
     while index < args.len() {
         match args[index].as_str() {
@@ -144,6 +130,13 @@ fn main() {
                     std::process::exit(1);
                 }
                 yuv_path = Some(args[index].clone());
+            }
+            "--threads" => {
+                index += 1;
+                threads = args.get(index).and_then(|value| value.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("error: --threads needs a number");
+                    std::process::exit(1);
+                });
             }
             "--no-loop-filters" => loop_filters = false,
             "--parse-only" => parse_only = true,
@@ -184,16 +177,32 @@ fn main() {
             .count()
     };
 
-    let mut decoder = PictureDecoder::new();
+    let mut decoder = PictureDecoder::with_threads(threads);
     decoder.set_loop_filters(loop_filters);
     decoder.set_parse_only(parse_only);
     let mut pictures = 0usize;
     let mut outputs: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut failed: Option<String> = None;
 
-    for (unit_index, unit) in units.iter().enumerate() {
-        let nals: Vec<&[u8]> = annexb::nal_units(unit).collect();
-        match decoder.decode(&nals) {
+    // Outcomes come in the order of the access units, but with several threads
+    // some calls later.
+    let mut unit_index = 0;
+    let mut waiting = units.iter();
+    loop {
+        let outcome = match decoder.take_finished() {
+            Some(outcome) => outcome,
+            None => match waiting.next() {
+                Some(unit) => {
+                    decoder.start(&annexb::nal_units(unit).collect::<Vec<_>>());
+                    continue;
+                }
+                None => match decoder.wait() {
+                    Some(outcome) => outcome,
+                    None => break,
+                },
+            },
+        };
+        match outcome {
             Ok(Outcome::NoPicture) => {}
             Ok(Outcome::SkippedRasl) => {
                 if placements[unit_index].output {
@@ -205,12 +214,21 @@ fn main() {
                 println!("picture {pictures} not output");
                 pictures += 1;
             }
-            Ok(Outcome::Picture(picture)) => {
+            Ok(outcome @ (Outcome::Picture(_) | Outcome::DeepPicture(_))) => {
+                let (pic_output_flag, bytes) = match outcome {
+                    Outcome::DeepPicture(picture) => {
+                        (picture.pic_output_flag, picture_bytes(&picture.frame.planes, |s| s.to_le_bytes()))
+                    }
+                    Outcome::Picture(picture) => {
+                        (picture.pic_output_flag, picture_bytes(&picture.frame.planes, |&s| [s]))
+                    }
+                    Outcome::NoPicture | Outcome::SkippedRasl => unreachable!("matched above"),
+                };
                 // A picture the decoder outputs may still be dropped by the
                 // output process, at an IRAP picture with
                 // NoOutputOfPriorPicsFlag 1; one it does not output must
                 // never be placed for output.
-                if !picture.pic_output_flag && placements[unit_index].output {
+                if !pic_output_flag && placements[unit_index].output {
                     failed = Some(
                         "decoder output does not match part 1's placement".into(),
                     );
@@ -218,7 +236,6 @@ fn main() {
                 }
                 if placements[unit_index].output {
                     let o = output_index(unit_index);
-                    let bytes = picture_bytes(&picture);
                     println!(
                         "picture {pictures} output {o} md5 {}",
                         hex(&md5(&bytes))
@@ -236,6 +253,7 @@ fn main() {
                 break;
             }
         }
+        unit_index += 1;
     }
 
     if let Some(message) = failed {

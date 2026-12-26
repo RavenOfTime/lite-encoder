@@ -196,7 +196,7 @@ pub(crate) fn kbd_half(length: usize, alpha: f64) -> Vec<f32> {
 
 /// The rising half of a sine window of length `length` (section
 /// 4.6.11.3.1): `sin(pi / N (n + 1/2))`.
-fn sine_half(length: usize) -> Vec<f32> {
+pub(crate) fn sine_half(length: usize) -> Vec<f32> {
     (0..length / 2)
         .map(|n| (PI / length as f64 * (n as f64 + 0.5)).sin() as f32)
         .collect()

@@ -12,12 +12,8 @@
 
 use super::super::filter_map::{CtbFilter, FilterMap};
 use super::super::intra::riffle;
-
-/// `BitDepthY` and `BitDepthC`: 8 is all that is decoded so far.
-const BIT_DEPTH: u32 = 8;
-
-/// The largest sample.
-const MAX: i16 = (1 << BIT_DEPTH) - 1;
+use super::super::sample::{Depth, Sample};
+use super::super::window::Window;
 
 /// `β′` by `Q` (table 8-12).
 const BETA: [u8; 52] = [
@@ -43,25 +39,25 @@ const LINES: usize = 16;
 
 /// Samples across an edge: `p3`, `p2`, `p1`, `p0`, `q0`, `q1`, `q2`, `q3` of
 /// every line.
-type Across = [[u8; LINES]; 8];
+type Across<S> = [[S; LINES]; 8];
 
 /// A limit for each line, in the groups of four that share it.
 type Limits = [[i16; 4]; LINES / 4];
 
 /// `β` (8-348, 8-349).
-fn beta(qp_l: i32, ctb: &CtbFilter) -> i16 {
+fn beta(qp_l: i32, ctb: &CtbFilter, bit_depth: u32) -> i16 {
     let q = (qp_l + i32::from(ctb.beta_offset)).clamp(0, 51);
-    i16::from(BETA[q as usize]) << (BIT_DEPTH - 8)
+    i16::from(BETA[q as usize]) << (bit_depth - 8)
 }
 
 /// `tC` of a luma edge (8-350, 8-351), or of a chroma edge (8-383, 8-384)
 /// with `QpC` for `qp`. 0 where there is no edge.
-fn t_c(qp: i32, bs: u8, ctb: &CtbFilter) -> i16 {
+fn t_c(qp: i32, bs: u8, ctb: &CtbFilter, bit_depth: u32) -> i16 {
     if bs == 0 {
         return 0;
     }
     let q = (qp + 2 * (i32::from(bs) - 1) + i32::from(ctb.tc_offset)).clamp(0, 53);
-    i16::from(TC[q as usize]) << (BIT_DEPTH - 8)
+    i16::from(TC[q as usize]) << (bit_depth - 8)
 }
 
 /// `QpC` in a 4:2:0 picture (table 8-10).
@@ -113,12 +109,12 @@ impl<'a> Stretch<'a> {
     /// Filters the luma samples `s`. `bs` is for each group of four lines.
     /// Returns whether anything may have changed.
     #[inline(always)]
-    fn filter_luma<const KEEP: bool>(&self, bs: [u8; 4], s: &mut Across) -> bool {
+    fn filter_luma<S: Sample, const KEEP: bool>(&self, bs: [u8; 4], s: &mut Across<S>, depth: Depth<S>) -> bool {
         let qp_l = self.qp_l();
-        let beta = |half: usize| [beta(qp_l[half], self.ctb); 4];
-        let tc = |group: usize| [t_c(qp_l[group / 2], bs[group], self.ctb); 4];
-        let before = if KEEP { *s } else { [[0; LINES]; 8] };
-        let changed = filter_luma_lines(s, &[beta(0), beta(0), beta(1), beta(1)], &[tc(0), tc(1), tc(2), tc(3)]);
+        let beta = |half: usize| [beta(qp_l[half], self.ctb, depth.bits()); 4];
+        let tc = |group: usize| [t_c(qp_l[group / 2], bs[group], self.ctb, depth.bits()); 4];
+        let before = if KEEP { *s } else { [[S::default(); LINES]; 8] };
+        let changed = filter_luma_lines(s, &[beta(0), beta(0), beta(1), beta(1)], &[tc(0), tc(1), tc(2), tc(3)], depth);
         if KEEP {
             self.put_back([0, 0, 1, 1], &before, s);
         }
@@ -128,14 +124,14 @@ impl<'a> Stretch<'a> {
     /// Filters the chroma samples `s`: eight lines of Cb and eight of Cr.
     /// `bs` is for each half of the stretch.
     #[inline(always)]
-    fn filter_chroma<const KEEP: bool>(&self, bs: [u8; 2], s: &mut Across) {
+    fn filter_chroma<S: Sample, const KEEP: bool>(&self, bs: [u8; 2], s: &mut Across<S>, depth: Depth<S>) {
         let qp_l = self.qp_l();
         let tc = |group: usize| {
             let offset = i32::from(self.map.chroma_qp_offset[group / 2]);
-            [t_c(qp_c(qp_l[group % 2] + offset), bs[group % 2], self.ctb); 4]
+            [t_c(qp_c(qp_l[group % 2] + offset), bs[group % 2], self.ctb, depth.bits()); 4]
         };
-        let before = if KEEP { *s } else { [[0; LINES]; 8] };
-        filter_chroma_lines(s, &[tc(0), tc(1), tc(2), tc(3)]);
+        let before = if KEEP { *s } else { [[S::default(); LINES]; 8] };
+        filter_chroma_lines(s, &[tc(0), tc(1), tc(2), tc(3)], depth);
         if KEEP {
             self.put_back([0, 1, 0, 1], &before, s);
         }
@@ -144,7 +140,7 @@ impl<'a> Stretch<'a> {
     /// Puts back what was there before in blocks that must stay as they are:
     /// `nDp` and `nDq` set to 0 at the end of 8.7.2.5.7, and the same for
     /// chroma in 8.7.2.5.8. `halves` is the half each group of lines is in.
-    fn put_back(&self, halves: [usize; 4], before: &Across, s: &mut Across) {
+    fn put_back<S: Sample>(&self, halves: [usize; 4], before: &Across<S>, s: &mut Across<S>) {
         for (group, half) in halves.into_iter().enumerate() {
             for (block, distances) in [(self.p[half], 0..4), (self.q[half], 4..8)] {
                 if self.map.keep[block] {
@@ -181,7 +177,7 @@ fn ends(values: &[i16; LINES]) -> [i16; LINES] {
 /// (8.7.2.5.4). `beta` and `tc` are for each group of four lines. Returns
 /// whether anything may have changed.
 #[inline(always)]
-fn filter_luma_lines(s: &mut Across, beta: &Limits, tc: &Limits) -> bool {
+fn filter_luma_lines<S: Sample>(s: &mut Across<S>, beta: &Limits, tc: &Limits, depth: Depth<S>) -> bool {
     let (beta, tc) = (beta.as_flattened(), tc.as_flattened());
     // `dp` and `dq` of each line, and whether it is smooth enough for the
     // strong filter: `dSam0` and `dSam3`. Only the first and the last line of
@@ -189,8 +185,8 @@ fn filter_luma_lines(s: &mut Across, beta: &Limits, tc: &Limits) -> bool {
     let mut bend = [[0i16; LINES]; 2];
     let mut smooth = [0i16; LINES];
     for i in 0..LINES {
-        let [p3, p2, p1, p0] = [s[0][i], s[1][i], s[2][i], s[3][i]].map(i16::from);
-        let [q0, q1, q2, q3] = [s[4][i], s[5][i], s[6][i], s[7][i]].map(i16::from);
+        let [p3, p2, p1, p0] = [s[0][i], s[1][i], s[2][i], s[3][i]].map(S::to_i16);
+        let [q0, q1, q2, q3] = [s[4][i], s[5][i], s[6][i], s[7][i]].map(S::to_i16);
         let dp = (p2 - 2 * p1 + p0).abs();
         let dq = (q2 - 2 * q1 + q0).abs();
         let flat = (p3 - p0).abs() + (q0 - q3).abs();
@@ -222,7 +218,7 @@ fn filter_luma_lines(s: &mut Across, beta: &Limits, tc: &Limits) -> bool {
         any_strong |= strong[i];
     }
     if any_weak != 0 {
-        filter_weak(s, &weak);
+        filter_weak(s, &weak, depth);
     }
     if any_strong != 0 {
         filter_strong(s, &strong);
@@ -232,33 +228,34 @@ fn filter_luma_lines(s: &mut Across, beta: &Limits, tc: &Limits) -> bool {
 
 /// The weak filter (8-395 to 8-402).
 #[inline(always)]
-fn filter_weak(s: &mut Across, [tc, tc_p, tc_q]: &[[i16; LINES]; 3]) {
+fn filter_weak<S: Sample>(s: &mut Across<S>, [tc, tc_p, tc_q]: &[[i16; LINES]; 3], depth: Depth<S>) {
     let [_, p2, p1, p0, q0, q1, q2, _] = s;
     for i in 0..LINES {
-        let [a2, a1, a0] = [p2[i], p1[i], p0[i]].map(i16::from);
-        let [b0, b1, b2] = [q0[i], q1[i], q2[i]].map(i16::from);
-        // At most 12 * MAX + 8 in size, which fits up to 11 bits.
+        let [a2, a1, a0] = [p2[i], p1[i], p0[i]].map(S::to_i16);
+        let [b0, b1, b2] = [q0[i], q1[i], q2[i]].map(S::to_i16);
+        // At most 12 times the largest sample and 8 in size, which fits up to
+        // 11 bits.
         let delta = (9 * (b0 - a0) - 3 * (b1 - a1) + 8) >> 4;
         let on = mask(delta.abs() < tc[i] * 10);
         let delta = delta.max(-tc[i]).min(tc[i]) & on;
         let delta_p = (((a2 + a0 + 1) >> 1) - a1 + delta) >> 1;
         let delta_q = (((b2 + b0 + 1) >> 1) - b1 - delta) >> 1;
-        p0[i] = (a0 + delta).clamp(0, MAX) as u8;
-        q0[i] = (b0 - delta).clamp(0, MAX) as u8;
-        p1[i] = (a1 + (delta_p.max(-tc_p[i]).min(tc_p[i]) & on)).clamp(0, MAX) as u8;
-        q1[i] = (b1 + (delta_q.max(-tc_q[i]).min(tc_q[i]) & on)).clamp(0, MAX) as u8;
+        p0[i] = depth.clip(a0 + delta);
+        q0[i] = depth.clip(b0 - delta);
+        p1[i] = depth.clip(a1 + (delta_p.max(-tc_p[i]).min(tc_p[i]) & on));
+        q1[i] = depth.clip(b1 + (delta_q.max(-tc_q[i]).min(tc_q[i]) & on));
     }
 }
 
 /// The strong filter (8-389 to 8-394). `limits` is `2 * tC`.
 #[inline(always)]
-fn filter_strong(s: &mut Across, limits: &[i16; LINES]) {
+fn filter_strong<S: Sample>(s: &mut Across<S>, limits: &[i16; LINES]) {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = s;
     for i in 0..LINES {
-        let [a3, a2, a1, a0] = [p3[i], p2[i], p1[i], p0[i]].map(i16::from);
-        let [b0, b1, b2, b3] = [q0[i], q1[i], q2[i], q3[i]].map(i16::from);
+        let [a3, a2, a1, a0] = [p3[i], p2[i], p1[i], p0[i]].map(S::to_i16);
+        let [b0, b1, b2, b3] = [q0[i], q1[i], q2[i], q3[i]].map(S::to_i16);
         // Between a mean of samples and a sample, so never out of range.
-        let near = |sample: i16, mean: i16| mean.max(sample - limits[i]).min(sample + limits[i]) as u8;
+        let near = |sample: i16, mean: i16| S::from_i16(mean.max(sample - limits[i]).min(sample + limits[i]));
         let middle = a0 + b0;
         p0[i] = near(a0, (a2 + 2 * a1 + 2 * middle + b1 + 4) >> 3);
         p1[i] = near(a1, (a2 + a1 + middle + 2) >> 2);
@@ -271,15 +268,15 @@ fn filter_strong(s: &mut Across, limits: &[i16; LINES]) {
 
 /// The filtering process for chroma samples (8.7.2.5.8).
 #[inline(always)]
-fn filter_chroma_lines(s: &mut Across, limits: &Limits) {
+fn filter_chroma_lines<S: Sample>(s: &mut Across<S>, limits: &Limits, depth: Depth<S>) {
     let tc = limits.as_flattened();
     let [_, _, p1, p0, q0, q1, _, _] = s;
     for i in 0..LINES {
-        let [a1, a0, b0, b1] = [p1[i], p0[i], q0[i], q1[i]].map(i16::from);
+        let [a1, a0, b0, b1] = [p1[i], p0[i], q0[i], q1[i]].map(S::to_i16);
         let delta = (4 * (b0 - a0) + a1 - b1 + 4) >> 3;
         let delta = delta.max(-tc[i]).min(tc[i]);
-        p0[i] = (a0 + delta).clamp(0, MAX) as u8;
-        q0[i] = (b0 - delta).clamp(0, MAX) as u8;
+        p0[i] = depth.clip(a0 + delta);
+        q0[i] = depth.clip(b0 - delta);
     }
 }
 
@@ -287,7 +284,7 @@ fn filter_chroma_lines(s: &mut Across, limits: &Limits) {
 /// The four bits of the line start above the three bits of the sample, and
 /// four riffles put them below.
 #[inline(always)]
-fn from_lines(lines: &[[u8; 8]; LINES]) -> Across {
+fn from_lines<S: Sample>(lines: &[[S; 8]; LINES]) -> Across<S> {
     let samples = lines.as_flattened().first_chunk().expect("128 samples");
     let samples = riffle(&riffle(&riffle(&riffle(samples))));
     *samples.as_chunks().0.first_chunk().expect("eight rows")
@@ -295,23 +292,22 @@ fn from_lines(lines: &[[u8; 8]; LINES]) -> Across {
 
 /// The reverse of [`from_lines`]: three riffles more make seven.
 #[inline(always)]
-fn to_lines(s: &Across) -> [[u8; 8]; LINES] {
+fn to_lines<S: Sample>(s: &Across<S>) -> [[S; 8]; LINES] {
     let samples = s.as_flattened().first_chunk().expect("128 samples");
     let samples = riffle(&riffle(&riffle(samples)));
     *samples.as_chunks().0.first_chunk().expect("sixteen lines")
 }
 
-/// `N` lines of a plane from `y` on, `width` samples long, cut into pieces of
-/// `W` samples from `skip` on. Lines beyond `height` are empty.
-fn pieces<const N: usize, const W: usize>(
-    plane: &mut [u8],
+/// The first `N` lines of `samples`, `width` samples long, cut into pieces of
+/// `W` samples from `skip` on. Lines from `count` on are empty: they lie below
+/// the picture.
+fn pieces<S, const N: usize, const W: usize>(
+    samples: &mut [S],
     stride: usize,
-    (width, height): (usize, usize),
-    y: usize,
+    (width, count): (usize, usize),
     skip: usize,
-) -> [&mut [[u8; W]]; N] {
-    let count = height.saturating_sub(y);
-    let mut lines = plane[y * stride..].chunks_mut(stride).take(count);
+) -> [&mut [[S; W]]; N] {
+    let mut lines = samples.chunks_mut(stride).take(count);
     std::array::from_fn(|_| match lines.next() {
         Some(line) => line[skip..width].as_chunks_mut().0,
         None => &mut [],
@@ -320,17 +316,17 @@ fn pieces<const N: usize, const W: usize>(
 
 /// The first two of `pieces`. If the plane ends after one, the rest is 0.
 #[inline(always)]
-fn two<const W: usize>(pieces: &[[u8; W]]) -> [[u8; W]; 2] {
+fn two<S: Sample, const W: usize>(pieces: &[[S; W]]) -> [[S; W]; 2] {
     match pieces {
         [first, second, ..] => [*first, *second],
-        [first] => [*first, [0; W]],
-        [] => [[0; W]; 2],
+        [first] => [*first, [S::default(); W]],
+        [] => [[S::default(); W]; 2],
     }
 }
 
 /// Writes `samples` to the first two of `pieces`, or as many as there are.
 #[inline(always)]
-fn put_two<const W: usize>(pieces: &mut [[u8; W]], samples: &[[u8; W]]) {
+fn put_two<S: Sample, const W: usize>(pieces: &mut [[S; W]], samples: &[[S; W]]) {
     match (pieces, samples) {
         ([first, second, ..], [a, b, ..]) => (*first, *second) = (*a, *b),
         ([first], [a, ..]) => *first = *a,
@@ -339,11 +335,9 @@ fn put_two<const W: usize>(pieces: &mut [[u8; W]], samples: &[[u8; W]]) {
 }
 
 /// Filters the vertical edges over the 16 luma rows from `y` on, in all
-/// planes (8.7.2.5.1). `KEEP` is whether any block of the picture must stay
-/// as it is.
-pub(super) fn vertical_edges<const KEEP: bool>(
-    planes: &mut [Vec<u8>; 3],
-    strides: [usize; 3],
+/// planes (8.7.2.5.1). `KEEP` is whether any block there must stay as it is.
+pub(super) fn vertical_edges<S: Sample, const KEEP: bool>(
+    window: &mut Window<S>,
     map: &FilterMap,
     y: usize,
 ) {
@@ -355,9 +349,10 @@ pub(super) fn vertical_edges<const KEEP: bool>(
     let bs = |edge: usize| bs.map(|bs| bs.get(edge).copied().unwrap_or(0));
 
     // Each piece has four samples from both sides of an edge.
-    let [luma, cb, cr] = planes;
-    let size = (map.width, map.height);
-    let mut lines: [&mut [[u8; 8]]; LINES] = pieces(luma, strides[0], size, y, 4);
+    let (strides, depths) = (window.strides, window.depths);
+    let [luma, cb, cr] = window.starting_at([y, y / 2, y / 2]);
+    let count = map.height - y;
+    let mut lines: [&mut [[S; 8]]; LINES] = pieces(luma, strides[0], (map.width, count), 4);
     for edge in 1..edges {
         let bs = bs(edge);
         if bs == [0; 4] {
@@ -366,7 +361,7 @@ pub(super) fn vertical_edges<const KEEP: bool>(
         let samples = std::array::from_fn(|i| lines[i].get(edge - 1).copied().unwrap_or_default());
         let mut s = from_lines(&samples);
         let stretch = Stretch::new(map, (edge * 8, y), true);
-        if stretch.filter_luma::<KEEP>(bs, &mut s) {
+        if stretch.filter_luma::<S, KEEP>(bs, &mut s, depths[0]) {
             for (line, samples) in lines.iter_mut().zip(to_lines(&s)) {
                 if let Some(line) = line.get_mut(edge - 1) {
                     *line = samples;
@@ -377,9 +372,9 @@ pub(super) fn vertical_edges<const KEEP: bool>(
 
     // Chroma edges lie on a grid of 8 chroma samples, so on every second luma
     // edge, and are filtered only with `bS` 2.
-    let size = (map.width / 2, map.height / 2);
-    let mut lines: [[&mut [[u8; 8]]; LINES / 2]; 2] =
-        [pieces(cb, strides[1], size, y / 2, 4), pieces(cr, strides[2], size, y / 2, 4)];
+    let size = (map.width / 2, count / 2);
+    let mut lines: [[&mut [[S; 8]]; LINES / 2]; 2] =
+        [pieces(cb, strides[1], size, 4), pieces(cr, strides[2], size, 4)];
     for edge in (2..edges).step_by(2) {
         let bs = bs(edge);
         let bs = [bs[0], bs[2]].map(|bs| if bs == 2 { 2 } else { 0 });
@@ -389,7 +384,7 @@ pub(super) fn vertical_edges<const KEEP: bool>(
         let lines = lines.as_flattened_mut();
         let samples = std::array::from_fn(|i| lines[i].get(edge / 2 - 1).copied().unwrap_or_default());
         let mut s = from_lines(&samples);
-        Stretch::new(map, (edge * 8, y), true).filter_chroma::<KEEP>(bs, &mut s);
+        Stretch::new(map, (edge * 8, y), true).filter_chroma::<S, KEEP>(bs, &mut s, depths[1]);
         for (line, samples) in lines.iter_mut().zip(to_lines(&s)) {
             if let Some(line) = line.get_mut(edge / 2 - 1) {
                 *line = samples;
@@ -400,25 +395,25 @@ pub(super) fn vertical_edges<const KEEP: bool>(
 
 /// Filters the horizontal edges at luma row `y`, a multiple of 8, in all
 /// planes (8.7.2.5.2).
-pub(super) fn horizontal_edges<const KEEP: bool>(
-    planes: &mut [Vec<u8>; 3],
-    strides: [usize; 3],
+pub(super) fn horizontal_edges<S: Sample, const KEEP: bool>(
+    window: &mut Window<S>,
     map: &FilterMap,
     y: usize,
 ) {
     let bs = &map.horizontal[y / 8 * map.horizontal_stride..][..map.width / 4];
-    let [luma, cb, cr] = planes;
-    let mut rows: [&mut [[u8; 8]]; 8] = pieces(luma, strides[0], (map.width, map.height), y - 4, 0);
+    let (strides, depths) = (window.strides, window.depths);
+    let [luma, cb, cr] = window.starting_at([y - 4, y / 2 - 2, y / 2 - 2]);
+    let mut rows: [&mut [[S; 8]]; 8] = pieces(luma, strides[0], (map.width, 8), 0);
     for (i, bs) in bs.chunks(4).enumerate() {
         let bs: [u8; 4] = std::array::from_fn(|group| bs.get(group).copied().unwrap_or(0));
         if bs == [0; 4] {
             continue;
         }
-        let mut s: Across = [[0; LINES]; 8];
+        let mut s: Across<S> = [[S::default(); LINES]; 8];
         for (s, row) in s.iter_mut().zip(&rows) {
             s.as_chunks_mut().0.copy_from_slice(&two(&row[2 * i..]));
         }
-        if Stretch::new(map, (i * 16, y), false).filter_luma::<KEEP>(bs, &mut s) {
+        if Stretch::new(map, (i * 16, y), false).filter_luma::<S, KEEP>(bs, &mut s, depths[0]) {
             for (s, row) in s.iter().zip(&mut rows).take(7).skip(1) {
                 put_two(&mut row[2 * i..], s.as_chunks().0);
             }
@@ -428,21 +423,21 @@ pub(super) fn horizontal_edges<const KEEP: bool>(
     if !y.is_multiple_of(16) {
         return;
     }
-    let size = (map.width / 2, map.height / 2);
-    let mut rows: [[&mut [[u8; 4]]; 4]; 2] =
-        [pieces(cb, strides[1], size, y / 2 - 2, 0), pieces(cr, strides[2], size, y / 2 - 2, 0)];
+    let size = (map.width / 2, 4);
+    let mut rows: [[&mut [[S; 4]]; 4]; 2] =
+        [pieces(cb, strides[1], size, 0), pieces(cr, strides[2], size, 0)];
     for (i, bs) in bs.chunks(4).enumerate() {
         let bs = [0, 2].map(|group| if bs.get(group) == Some(&2) { 2 } else { 0 });
         if bs == [0; 2] {
             continue;
         }
-        let mut s: Across = [[0; LINES]; 8];
+        let mut s: Across<S> = [[S::default(); LINES]; 8];
         for (plane, rows) in rows.iter().enumerate() {
             for (s, row) in s[2..6].iter_mut().zip(rows) {
                 s[plane * 8..][..8].as_chunks_mut().0.copy_from_slice(&two(&row[2 * i..]));
             }
         }
-        Stretch::new(map, (i * 16, y), false).filter_chroma::<KEEP>(bs, &mut s);
+        Stretch::new(map, (i * 16, y), false).filter_chroma::<S, KEEP>(bs, &mut s, depths[1]);
         for (plane, rows) in rows.iter_mut().enumerate() {
             for (s, row) in s[3..5].iter().zip(&mut rows[1..3]) {
                 put_two(&mut row[2 * i..], s[plane * 8..].as_chunks().0);
@@ -477,24 +472,36 @@ pub(super) mod plain {
 
     /// The samples on a line across an edge, by their place in the plane:
     /// `p(i)` and `q(i)`.
-    struct Line<'a> {
-        plane: &'a mut [u8],
+    struct Line<'a, S> {
+        plane: &'a mut [S],
         q0: usize,
         across: usize,
+        bit_depth: u32,
     }
 
-    impl Line<'_> {
+    impl<S: Sample> Line<'_, S> {
+        /// The line whose samples come `by` places later in the plane.
+        fn at(&mut self, by: usize) -> Line<'_, S> {
+            Line { plane: &mut *self.plane, q0: self.q0 + by, across: self.across, bit_depth: self.bit_depth }
+        }
         fn p(&self, i: usize) -> i32 {
-            i32::from(self.plane[self.q0 - (i + 1) * self.across])
+            i32::from(self.plane[self.q0 - (i + 1) * self.across].to_u16())
         }
         fn q(&self, i: usize) -> i32 {
-            i32::from(self.plane[self.q0 + i * self.across])
+            i32::from(self.plane[self.q0 + i * self.across].to_u16())
         }
         fn set_p(&mut self, i: usize, value: i32) {
-            self.plane[self.q0 - (i + 1) * self.across] = u8::try_from(value).expect("a sample");
+            self.plane[self.q0 - (i + 1) * self.across] = self.sample(value);
+        }
+        fn sample(&self, value: i32) -> S {
+            assert_eq!(value, self.clip1(value), "a sample");
+            S::from_i16(value as i16)
+        }
+        fn clip1(&self, x: i32) -> i32 {
+            clip3(0, (1 << self.bit_depth) - 1, x)
         }
         fn set_q(&mut self, i: usize, value: i32) {
-            self.plane[self.q0 + i * self.across] = u8::try_from(value).expect("a sample");
+            self.plane[self.q0 + i * self.across] = self.sample(value);
         }
     }
 
@@ -502,12 +509,8 @@ pub(super) mod plain {
         x.clamp(low, high)
     }
 
-    fn clip1(x: i32) -> i32 {
-        clip3(0, 255, x)
-    }
-
     /// 8.7.2.5.7. `keep` is whether `nDp` and `nDq` are set to 0 at the end.
-    fn luma_sample(line: &mut Line, d_e: i32, d_ep: bool, d_eq: bool, tc: i32, keep: [bool; 2]) {
+    fn luma_sample<S: Sample>(line: &mut Line<S>, d_e: i32, d_ep: bool, d_eq: bool, tc: i32, keep: [bool; 2]) {
         let [p0, p1, p2, p3] = [0, 1, 2, 3].map(|i| line.p(i));
         let [q0, q1, q2, q3] = [0, 1, 2, 3].map(|i| line.q(i));
         let (mut new_p, mut new_q) = (vec![], vec![]);
@@ -522,15 +525,15 @@ pub(super) mod plain {
             let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
             if delta.abs() < tc * 10 {
                 let delta = clip3(-tc, tc, delta);
-                new_p.push(clip1(p0 + delta));
-                new_q.push(clip1(q0 - delta));
+                new_p.push(line.clip1(p0 + delta));
+                new_q.push(line.clip1(q0 - delta));
                 if d_ep {
                     let delta_p = clip3(-(tc >> 1), tc >> 1, (((p2 + p0 + 1) >> 1) - p1 + delta) >> 1);
-                    new_p.push(clip1(p1 + delta_p));
+                    new_p.push(line.clip1(p1 + delta_p));
                 }
                 if d_eq {
                     let delta_q = clip3(-(tc >> 1), tc >> 1, (((q2 + q0 + 1) >> 1) - q1 - delta) >> 1);
-                    new_q.push(clip1(q1 + delta_q));
+                    new_q.push(line.clip1(q1 + delta_q));
                 }
             }
         }
@@ -543,46 +546,64 @@ pub(super) mod plain {
     }
 
     /// 8.7.2.5.3 and 8.7.2.5.4 for the four lines from `q0` on.
-    fn luma_block(plane: &mut [u8], q0: usize, across: usize, along: usize, beta: i32, tc: i32, keep: [bool; 2]) {
-        fn line(plane: &mut [u8], q0: usize, across: usize) -> Line<'_> {
-            Line { plane, q0, across }
-        }
+    fn luma_block<S: Sample>(
+        mut first: Line<S>,
+        along: usize,
+        beta: i32,
+        tc: i32,
+        keep: [bool; 2],
+    ) {
         let second = |a: i32, b: i32, c: i32| (a - 2 * b + c).abs();
-        let at = |line: &Line| (second(line.p(2), line.p(1), line.p(0)), second(line.q(2), line.q(1), line.q(0)));
-        let (dp0, dq0) = at(&line(plane, q0, across));
-        let (dp3, dq3) = at(&line(plane, q0 + 3 * along, across));
+        let at = |line: &Line<S>| (second(line.p(2), line.p(1), line.p(0)), second(line.q(2), line.q(1), line.q(0)));
+        let (dp0, dq0) = at(&first);
+        let (dp3, dq3) = at(&first.at(3 * along));
         let (dpq0, dpq3, dp, dq) = (dp0 + dq0, dp3 + dq3, dp0 + dp3, dq0 + dq3);
         let d = dpq0 + dpq3;
         if d >= beta {
             return;
         }
         // 8.7.2.5.6.
-        let d_sam = |line: &Line, dpq: i32| {
+        let d_sam = |line: &Line<S>, dpq: i32| {
             dpq < beta >> 2
                 && (line.p(3) - line.p(0)).abs() + (line.q(0) - line.q(3)).abs() < beta >> 3
                 && (line.p(0) - line.q(0)).abs() < (5 * tc + 1) >> 1
         };
-        let d_sam0 = d_sam(&line(plane, q0, across), 2 * dpq0);
-        let d_sam3 = d_sam(&line(plane, q0 + 3 * along, across), 2 * dpq3);
+        let d_sam0 = d_sam(&first, 2 * dpq0);
+        let d_sam3 = d_sam(&first.at(3 * along), 2 * dpq3);
         let d_e = if d_sam0 && d_sam3 { 2 } else { 1 };
         let d_ep = dp < (beta + (beta >> 1)) >> 3;
         let d_eq = dq < (beta + (beta >> 1)) >> 3;
         for k in 0..4 {
-            luma_sample(&mut line(plane, q0 + k * along, across), d_e, d_ep, d_eq, tc, keep);
+            luma_sample(&mut first.at(k * along), d_e, d_ep, d_eq, tc, keep);
         }
     }
 
     /// 8.7.2.1, 8.7.2.5.1, 8.7.2.5.2 and 8.7.2.5.5, with the picture as one
     /// block.
-    pub fn plain_deblock(planes: &mut [Vec<u8>; 3], strides: [usize; 3], map: &FilterMap) {
+    pub fn plain_deblock<S: Sample>(
+        planes: &mut [Vec<S>; 3],
+        strides: [usize; 3],
+        map: &FilterMap,
+        bit_depths: [u32; 2],
+    ) {
         for vertical in [true, false] {
             for component in 0..3 {
-                plain_edges(&mut planes[component], strides[component], map, component, vertical);
+                plain_edges(&mut planes[component], strides[component], map, component, vertical, bit_depths);
             }
         }
     }
 
-    pub fn plain_edges(plane: &mut [u8], stride: usize, map: &FilterMap, component: usize, vertical: bool) {
+    pub fn plain_edges<S: Sample>(
+        plane: &mut [S],
+        stride: usize,
+        map: &FilterMap,
+        component: usize,
+        vertical: bool,
+        bit_depths: [u32; 2],
+    ) {
+        let bit_depth = bit_depths[component.min(1)];
+        // (8-348), (8-350) and (8-384).
+        let scale = 1 << (bit_depth - 8);
         let sub = if component == 0 { 1 } else { 2 };
         let (width, height) = (map.width / sub, map.height / sub);
         // Edges are on a grid of 8 samples of the plane, their parts 4 long.
@@ -609,9 +630,9 @@ pub(super) mod plain {
                 let q0 = y * stride + x;
                 let qp_l = (qp_q + qp_p + 1) >> 1;
                 if component == 0 {
-                    let beta = beta_prime(clip3(0, 51, qp_l + i32::from(ctb.beta_offset)));
-                    let tc = tc_prime(clip3(0, 53, qp_l + 2 * (i32::from(bs) - 1) + i32::from(ctb.tc_offset)));
-                    luma_block(plane, q0, across, along, beta, tc, keep);
+                    let beta = scale * beta_prime(clip3(0, 51, qp_l + i32::from(ctb.beta_offset)));
+                    let tc = scale * tc_prime(clip3(0, 53, qp_l + 2 * (i32::from(bs) - 1) + i32::from(ctb.tc_offset)));
+                    luma_block(Line { plane, q0, across, bit_depth }, along, beta, tc, keep);
                 } else {
                     let qp_i = qp_l + i32::from(map.chroma_qp_offset[component - 1]);
                     let qp_c = match qp_i {
@@ -623,16 +644,16 @@ pub(super) mod plain {
                         41..=42 => qp_i - 5,
                         _ => qp_i - 6,
                     };
-                    let tc = tc_prime(clip3(0, 53, qp_c + 2 + i32::from(ctb.tc_offset)));
+                    let tc = scale * tc_prime(clip3(0, 53, qp_c + 2 + i32::from(ctb.tc_offset)));
                     for k in 0..4 {
-                        let mut line = Line { plane, q0: q0 + k * along, across };
+                        let mut line = Line { plane, q0: q0 + k * along, across, bit_depth };
                         let (p0, p1, q0, q1) = (line.p(0), line.p(1), line.q(0), line.q(1));
                         let delta = clip3(-tc, tc, (((q0 - p0) << 2) + p1 - q1 + 4) >> 3);
                         if !keep[0] {
-                            line.set_p(0, clip1(p0 + delta));
+                            line.set_p(0, line.clip1(p0 + delta));
                         }
                         if !keep[1] {
-                            line.set_q(0, clip1(q0 - delta));
+                            line.set_q(0, line.clip1(q0 - delta));
                         }
                     }
                 }
@@ -677,7 +698,7 @@ mod tests {
     /// `tC`.
     fn filter_line(samples: [u8; 8], beta: i16, tc: i16) -> [u8; 8] {
         let mut s = samples.map(|sample| [sample; LINES]);
-        filter_luma_lines(&mut s, &[[beta; 4]; 4], &[[tc; 4]; 4]);
+        filter_luma_lines(&mut s, &[[beta; 4]; 4], &[[tc; 4]; 4], Depth::new(8));
         for row in s {
             assert_eq!(row, [row[0]; LINES]);
         }
@@ -709,35 +730,44 @@ mod tests {
         assert_eq!(filter_line(bend, 38, 5), bend);
 
         // Chroma: (4 * 8 + 4) >> 3 = 4, clipped to tC 3.
-        let mut s = [100, 100, 100, 100, 108, 108, 108, 108].map(|sample| [sample; LINES]);
-        filter_chroma_lines(&mut s, &[[3; 4]; 4]);
+        let mut s = [100u8, 100, 100, 100, 108, 108, 108, 108].map(|sample| [sample; LINES]);
+        filter_chroma_lines(&mut s, &[[3; 4]; 4], Depth::new(8));
         assert_eq!(s.map(|row| row[5]), [100, 100, 100, 103, 105, 108, 108, 108]);
     }
 
     #[test]
     fn edges_match_the_plain_ones() {
+        edges_match::<u8>([8, 8], 400);
+        for bit_depths in [[9, 9], [10, 10], [8, 10]] {
+            edges_match::<u16>(bit_depths, 200);
+        }
+    }
+
+    fn edges_match<S: Sample>(bit_depths: [u32; 2], rounds: usize) {
         let mut noise = Noise::new(1);
-        for round in 0..400 {
+        for round in 0..rounds {
             let map = random::map(&mut noise);
-            let (mut planes, strides) = random::planes(&mut noise, &map, round);
-            let mut expected = planes.clone();
+            let (planes, strides) = random::planes::<S>(&mut noise, &map, bit_depths, round);
+            let mut window = random::whole(&planes, &map, bit_depths);
+            let mut expected = planes;
             for vertical in [true, false] {
                 for y in (0..map.height).step_by(if vertical { 16 } else { 8 }) {
                     match (vertical, map.keep.contains(&true)) {
-                        (true, true) => vertical_edges::<true>(&mut planes, strides, &map, y),
-                        (true, false) => vertical_edges::<false>(&mut planes, strides, &map, y),
+                        (true, true) => vertical_edges::<S, true>(&mut window, &map, y),
+                        (true, false) => vertical_edges::<S, false>(&mut window, &map, y),
                         (false, _) if y == 0 => {}
-                        (false, true) => horizontal_edges::<true>(&mut planes, strides, &map, y),
-                        (false, false) => horizontal_edges::<false>(&mut planes, strides, &map, y),
+                        (false, true) => horizontal_edges::<S, true>(&mut window, &map, y),
+                        (false, false) => horizontal_edges::<S, false>(&mut window, &map, y),
                     }
                 }
                 for component in 0..3 {
                     let stride = strides[component];
-                    plain_edges(&mut expected[component], stride, &map, component, vertical);
-                    let wrong = planes[component].iter().zip(&expected[component]).position(|(a, b)| a != b);
+                    plain_edges(&mut expected[component], stride, &map, component, vertical, bit_depths);
+                    let lines = window.lines(component, 0..map.height >> usize::from(component > 0));
+                    let wrong = lines.iter().zip(&expected[component]).position(|(a, b)| a != b);
                     let at = wrong.map(|i| (i % stride, i / stride));
                     let size = (map.width, map.height);
-                    assert_eq!(at, None, "round {round}, plane {component} of {size:?}, vertical: {vertical}");
+                    assert_eq!(at, None, "round {round}, plane {component} of {size:?}, vertical: {vertical}, {bit_depths:?}");
                 }
             }
         }

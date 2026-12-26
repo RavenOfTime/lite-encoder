@@ -116,6 +116,11 @@ impl Sps {
         }
     }
 
+    /// `BitDepthY` and `BitDepthC`.
+    pub fn bit_depths(&self) -> [u32; 2] {
+        [self.bit_depth_luma_minus8, self.bit_depth_chroma_minus8].map(|bits| u32::from(bits) + 8)
+    }
+
     /// Width and height of the conformance cropping window.
     pub fn cropped_size(&self) -> (u32, u32) {
         let left = |size: u16, unit: u32, before: u16, after: u16| {

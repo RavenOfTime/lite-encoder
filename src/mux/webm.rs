@@ -2,7 +2,7 @@
 //! codecs, with the `"webm"` DocType browsers require.
 
 use super::matroska::MatroskaMuxer;
-use crate::media::{Codec, Packet, Track};
+use crate::media::{Codec, Packet, Track, TrackId};
 use crate::Error;
 use std::io::Write;
 use std::time::Duration;
@@ -15,12 +15,30 @@ impl<W: Write> WebmMuxer<W> {
     /// Fails on any track WebM cannot legally carry, so an invalid file is
     /// never created in the first place.
     pub fn new(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        Self::with_delays(out, tracks, Vec::new())
+    }
+
+    /// The same, for sound tracks that start with samples which are not meant
+    /// to be heard: how many per channel. On those tracks a packet's time is
+    /// the one to be stored, later by the delay than when the packet starts.
+    pub fn with_delays(
+        out: W,
+        tracks: Vec<Track>,
+        delays: Vec<(TrackId, u32)>,
+    ) -> Result<Self, Error> {
         Ok(WebmMuxer(MatroskaMuxer::new(
             out,
             tracks,
+            delays,
             "webm",
             &Codec::webm_legal,
         )?))
+    }
+
+    /// Append the last packet of a sound track that ends with `padding`
+    /// samples per channel which are not meant to be heard.
+    pub fn write_last_packet(&mut self, pkt: &Packet, padding: u32) -> Result<(), Error> {
+        self.0.write_last_packet(pkt, padding)
     }
 
     /// Append a packet.
@@ -55,7 +73,7 @@ impl<W: Write> WebmMuxer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{Display, Packet, PixelAspect, TrackId, TrackKind};
+    use crate::media::{Display, Packet, PixelAspect, TrackKind};
 
     const CLUSTER_ID: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
 

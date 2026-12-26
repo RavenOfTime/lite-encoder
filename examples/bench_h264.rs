@@ -16,7 +16,7 @@
 use std::time::{Duration, Instant};
 
 use lite_encoder::codec::h264::{annexb, decoder::Frontend, parallel};
-use lite_encoder::media::Decoder;
+use lite_encoder::media::{Decoder, Frame};
 
 /// Minimum acceptable best-pass fps at 1080p (2.0× real time at 30 fps).
 const MIN_FPS_1080P: f64 = 60.0;
@@ -24,18 +24,20 @@ const MIN_FPS_1080P: f64 = 60.0;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = std::env::args()
         .nth(1)
-        .ok_or("usage: bench_h264 INPUT.h264 [passes] [threads]")?;
+        .ok_or("usage: bench_h264 INPUT.h264 [passes] [threads] [gop]")?;
     let passes: usize = std::env::args()
         .nth(2)
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
-    // Third argument: worker count. One (the default) runs the sequential
-    // path, which is the single-thread acceptance measurement. Zero means
-    // all available cores via `parallel::decode_parallel`.
+    // Third argument: worker count. One (the default) is the single-thread
+    // acceptance measurement. Zero means all available cores.
     let threads: usize = std::env::args()
         .nth(3)
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
+    // Fourth argument: `gop` decodes whole groups of pictures at once with
+    // `parallel::decode_parallel` instead of several pictures of one group.
+    let by_group = std::env::args().nth(4).is_some_and(|v| v == "gop");
 
     let data = std::fs::read(&input)?;
     let access_units = annexb::access_units(&data);
@@ -47,26 +49,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for pass in 0..passes {
         let start = Instant::now();
         frames = 0;
-        if threads == 1 {
-            let mut decoder = Frontend::new();
-            for (i, au) in access_units.iter().enumerate() {
-                for frame in
-                    decoder.decode_access_unit(au, Duration::from_millis(i as u64 * 40))?
-                {
-                    size = (frame.width, frame.height);
-                    frames += 1;
-                }
-            }
-            for frame in decoder.flush()? {
-                size = (frame.width, frame.height);
-                frames += 1;
-            }
-        } else {
-            let decoded = parallel::decode_parallel(&data, threads)?;
-            frames = decoded.len();
+        let mut count = |decoded: &[Frame]| {
+            frames += decoded.len();
             if let Some(frame) = decoded.last() {
                 size = (frame.width, frame.height);
             }
+            !decoded.is_empty()
+        };
+        if by_group {
+            count(&parallel::decode_parallel(&data, threads)?);
+        } else {
+            let mut decoder = Frontend::with_threads(threads);
+            for (i, au) in access_units.iter().enumerate() {
+                count(&decoder.decode_access_unit(au, Duration::from_millis(i as u64 * 40))?);
+            }
+            while count(&decoder.flush()?) {}
         }
         let elapsed = start.elapsed();
         println!(
@@ -114,7 +111,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "reference-decoder")]
     {
         use lite_encoder::codec::h264::reference::{packet, ReferenceDecoder};
-        use lite_encoder::media::Decoder;
 
         let mut best = Duration::MAX;
         for _ in 0..passes {

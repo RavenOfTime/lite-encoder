@@ -1,0 +1,95 @@
+//! Super-resolution: the upscaling process (7.16), which makes the rows of a
+//! frame that was coded narrower as long as they should be.
+
+use super::frame::Plane;
+use super::header::FrameSize;
+
+/// `SUPERRES_SCALE_BITS`, `SUPERRES_EXTRA_BITS` and `SUPERRES_FILTER_OFFSET`
+/// (3).
+const SUPERRES_SCALE_BITS: u32 = 14;
+const SUPERRES_EXTRA_BITS: u32 = 8;
+const SUPERRES_FILTER_OFFSET: usize = 3;
+
+/// `Upscale_Filter` (7.16).
+static UPSCALE_FILTER: [[i16; 8]; 64] = [
+    [0, 0, 0, 128, 0, 0, 0, 0], [0, 0, -1, 128, 2, -1, 0, 0],
+    [0, 1, -3, 127, 4, -2, 1, 0], [0, 1, -4, 127, 6, -3, 1, 0],
+    [0, 2, -6, 126, 8, -3, 1, 0], [0, 2, -7, 125, 11, -4, 1, 0],
+    [-1, 2, -8, 125, 13, -5, 2, 0], [-1, 3, -9, 124, 15, -6, 2, 0],
+    [-1, 3, -10, 123, 18, -6, 2, -1], [-1, 3, -11, 122, 20, -7, 3, -1],
+    [-1, 4, -12, 121, 22, -8, 3, -1], [-1, 4, -13, 120, 25, -9, 3, -1],
+    [-1, 4, -14, 118, 28, -9, 3, -1], [-1, 4, -15, 117, 30, -10, 4, -1],
+    [-1, 5, -16, 116, 32, -11, 4, -1], [-1, 5, -16, 114, 35, -12, 4, -1],
+    [-1, 5, -17, 112, 38, -12, 4, -1], [-1, 5, -18, 111, 40, -13, 5, -1],
+    [-1, 5, -18, 109, 43, -14, 5, -1], [-1, 6, -19, 107, 45, -14, 5, -1],
+    [-1, 6, -19, 105, 48, -15, 5, -1], [-1, 6, -19, 103, 51, -16, 5, -1],
+    [-1, 6, -20, 101, 53, -16, 6, -1], [-1, 6, -20, 99, 56, -17, 6, -1],
+    [-1, 6, -20, 97, 58, -17, 6, -1], [-1, 6, -20, 95, 61, -18, 6, -1],
+    [-2, 7, -20, 93, 64, -18, 6, -2], [-2, 7, -20, 91, 66, -19, 6, -1],
+    [-2, 7, -20, 88, 69, -19, 6, -1], [-2, 7, -20, 86, 71, -19, 6, -1],
+    [-2, 7, -20, 84, 74, -20, 7, -2], [-2, 7, -20, 81, 76, -20, 7, -1],
+    [-2, 7, -20, 79, 79, -20, 7, -2], [-1, 7, -20, 76, 81, -20, 7, -2],
+    [-2, 7, -20, 74, 84, -20, 7, -2], [-1, 6, -19, 71, 86, -20, 7, -2],
+    [-1, 6, -19, 69, 88, -20, 7, -2], [-1, 6, -19, 66, 91, -20, 7, -2],
+    [-2, 6, -18, 64, 93, -20, 7, -2], [-1, 6, -18, 61, 95, -20, 6, -1],
+    [-1, 6, -17, 58, 97, -20, 6, -1], [-1, 6, -17, 56, 99, -20, 6, -1],
+    [-1, 6, -16, 53, 101, -20, 6, -1], [-1, 5, -16, 51, 103, -19, 6, -1],
+    [-1, 5, -15, 48, 105, -19, 6, -1], [-1, 5, -14, 45, 107, -19, 6, -1],
+    [-1, 5, -14, 43, 109, -18, 5, -1], [-1, 5, -13, 40, 111, -18, 5, -1],
+    [-1, 4, -12, 38, 112, -17, 5, -1], [-1, 4, -12, 35, 114, -16, 5, -1],
+    [-1, 4, -11, 32, 116, -16, 5, -1], [-1, 4, -10, 30, 117, -15, 4, -1],
+    [-1, 3, -9, 28, 118, -14, 4, -1], [-1, 3, -9, 25, 120, -13, 4, -1],
+    [-1, 3, -8, 22, 121, -12, 4, -1], [-1, 3, -7, 20, 122, -11, 3, -1],
+    [-1, 2, -6, 18, 123, -10, 3, -1], [0, 2, -6, 15, 124, -9, 3, -1],
+    [0, 2, -5, 13, 125, -8, 2, -1], [0, 1, -4, 11, 125, -7, 2, 0],
+    [0, 1, -3, 8, 126, -6, 2, 0], [0, 1, -3, 6, 127, -4, 1, 0],
+    [0, 1, -2, 4, 127, -3, 1, 0], [0, 0, -1, 2, 128, -1, 0, 0],
+];
+
+/// The upscaling process (7.16) for the rows of one plane, into the buffer
+/// `data`. `sub_x` is 1 for a plane of half the width.
+pub fn upscale(
+    input: &Plane,
+    size: &FrameSize,
+    sub_x: usize,
+    bit_depth: u8,
+    data: Vec<u16>,
+) -> Plane {
+    let down_w = input.width as i64;
+    let up_w = i64::from(size.upscaled_width.div_ceil(1 << sub_x));
+    let step = ((down_w << SUPERRES_SCALE_BITS) + up_w / 2) / up_w;
+    let error = up_w * step - (down_w << SUPERRES_SCALE_BITS);
+    let mask = (1i64 << SUPERRES_SCALE_BITS) - 1;
+    let start = (-((up_w - down_w) << (SUPERRES_SCALE_BITS - 1)) + up_w / 2) / up_w
+        + (1 << (SUPERRES_EXTRA_BITS - 1))
+        - error / 2;
+    let start = (start & mask) - (1 << SUPERRES_SCALE_BITS);
+    // Samples past the picture count, as far as blocks reach.
+    let last = ((size.mi_cols as usize) >> sub_x) * 4 - 1;
+    let mut out = Plane::with_buffer(data, (up_w as usize, input.height), (up_w as usize, input.height));
+    // The row with its ends repeated, so that no filter tap needs a check:
+    // the first sample is number 4 of the line.
+    const BEFORE: usize = 1 + SUPERRES_FILTER_OFFSET;
+    let mut line = vec![0i32; BEFORE + last + 1 + 8];
+    let max = (1 << bit_depth) - 1;
+    for (y, row) in out.data.chunks_exact_mut(up_w as usize).enumerate() {
+        let source = &input.row(y)[..=last];
+        line[..BEFORE].fill(i32::from(source[0]));
+        for (to, &sample) in line[BEFORE..].iter_mut().zip(source) {
+            *to = i32::from(sample);
+        }
+        line[BEFORE + last + 1..].fill(i32::from(source[last]));
+        let mut at = start;
+        for sample in row {
+            // Counts from one sample before the row.
+            let whole = ((at >> SUPERRES_SCALE_BITS) + 1) as usize;
+            let part = ((at & mask) >> SUPERRES_EXTRA_BITS) as usize;
+            let taps = &UPSCALE_FILTER[part];
+            let samples = &line[whole..][..8];
+            let sum: i32 = samples.iter().zip(taps).map(|(s, &t)| s * i32::from(t)).sum();
+            *sample = ((sum + 64) >> 7).clamp(0, max) as u16;
+            at += step;
+        }
+    }
+    out
+}

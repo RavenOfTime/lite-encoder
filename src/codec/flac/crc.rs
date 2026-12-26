@@ -19,8 +19,9 @@ const fn crc8_table() -> [u8; 256] {
     table
 }
 
-const fn crc16_table() -> [u16; 256] {
-    let mut table = [0u16; 256];
+/// Entry `[k][byte]` is the CRC-16 of `byte` followed by `k` zero bytes.
+const fn crc16_tables() -> [[u16; 256]; 8] {
+    let mut tables = [[0u16; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = (i as u16) << 8;
@@ -29,14 +30,24 @@ const fn crc16_table() -> [u16; 256] {
             crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut zeros = 1;
+    while zeros < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let before = tables[zeros - 1][i];
+            tables[zeros][i] = (before << 8) ^ tables[0][(before >> 8) as usize];
+            i += 1;
+        }
+        zeros += 1;
+    }
+    tables
 }
 
 static CRC8: [u8; 256] = crc8_table();
-static CRC16: [u16; 256] = crc16_table();
+static CRC16: [[u16; 256]; 8] = crc16_tables();
 
 /// CRC-8 of a frame header.
 pub fn crc8(data: &[u8]) -> u8 {
@@ -45,8 +56,22 @@ pub fn crc8(data: &[u8]) -> u8 {
 
 /// CRC-16 of a frame.
 pub fn crc16(data: &[u8]) -> u16 {
-    data.iter().fold(0u16, |crc, &byte| {
-        (crc << 8) ^ CRC16[usize::from((crc >> 8) as u8 ^ byte)]
+    // Eight bytes at a time: the CRC of a sum is the sum of the CRCs, so
+    // each byte is looked up with the zeros that follow it in the group.
+    let (groups, rest) = data.as_chunks::<8>();
+    let crc = groups.iter().fold(0u16, |crc, group| {
+        let mut group = *group;
+        let [high, low] = crc.to_be_bytes();
+        group[0] ^= high;
+        group[1] ^= low;
+        let mut crc = 0;
+        for (byte, table) in group.iter().zip(CRC16.iter().rev()) {
+            crc ^= table[usize::from(*byte)];
+        }
+        crc
+    });
+    rest.iter().fold(crc, |crc, &byte| {
+        (crc << 8) ^ CRC16[0][usize::from((crc >> 8) as u8 ^ byte)]
     })
 }
 
@@ -62,6 +87,19 @@ mod tests {
         assert_eq!(crc16(b"123456789"), 0xFEE8);
         assert_eq!(crc8(&[]), 0);
         assert_eq!(crc16(&[]), 0);
+    }
+
+    #[test]
+    fn crc16_in_groups_equals_byte_by_byte() {
+        let data: Vec<u8> = (0..100u32).map(|i| (i * i * 31 + 7) as u8).collect();
+        for len in 0..data.len() {
+            let plain = data[..len].iter().fold(0u16, |crc, &byte| {
+                (0..8).fold(crc ^ (u16::from(byte) << 8), |crc, _| {
+                    (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 }
+                })
+            });
+            assert_eq!(crc16(&data[..len]), plain, "{len} bytes");
+        }
     }
 
     #[test]

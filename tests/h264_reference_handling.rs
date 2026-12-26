@@ -6,7 +6,7 @@
 
 use lite_encoder::codec::h264::annexb;
 use lite_encoder::codec::h264::decoder::Frontend;
-use lite_encoder::codec::h264::picture::{MmcoOp, RefListMod, RefMarking};
+use lite_encoder::codec::h264::dpb::{MmcoOp, RefListMod, RefMarking};
 
 const CAMERA_FIXTURE: &[u8] = include_bytes!("fixtures/tapo-1080p-cabac-8x8.h264");
 

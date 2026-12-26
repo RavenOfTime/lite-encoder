@@ -7,7 +7,7 @@
 use crate::{Error, Result};
 
 /// How a sample is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SampleFormat {
     /// Unsigned, with silence at 128.
     U8,
@@ -38,6 +38,11 @@ impl SampleFormat {
             SampleFormat::S32 | SampleFormat::F32 => 4,
             SampleFormat::F64 => 8,
         }
+    }
+
+    /// Whether samples are floats rather than integers.
+    pub fn is_float(self) -> bool {
+        matches!(self, SampleFormat::F32 | SampleFormat::F64)
     }
 }
 

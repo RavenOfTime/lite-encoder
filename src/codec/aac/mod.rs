@@ -1,15 +1,16 @@
-//! AAC setup data (`AudioSpecificConfig`) parsing.
+//! AAC-LC: [`decoder`], [`encoder`], the headers of bare files ([`adts`]), and
+//! here the setup data, `AudioSpecificConfig`.
 //!
 //! MP4 stores AAC's setup inside an `esds` box and Matroska in
 //! `CodecPrivate`; both carry the same ISO/IEC 14496-3 `AudioSpecificConfig`
-//! bytes. This crate only copies AAC, so the only thing needed from the
-//! configuration is the core sample rate, channel count and packet duration
-//! that MP4's sample table and timescale need.
+//! bytes. What this module reads from them is the core sample rate, channel
+//! count and packet duration, which MP4's sample table and timescale need.
 
 use crate::Error;
 
 pub mod adts;
 pub mod decoder;
+pub mod encoder;
 
 pub use decoder::{AacDecoder, AudioBlock};
 
