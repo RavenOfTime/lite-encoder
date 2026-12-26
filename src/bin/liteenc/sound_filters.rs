@@ -1,14 +1,16 @@
 //! `-af`: what is done to sound between its decoder and the encoder.
 //!
-//! All of it is a sum of samples times numbers, so the order of the filters
-//! does not matter, and they become one [`Mixer`] and one sample rate.
+//! Volume, mixing and one new sample rate are a sum of samples times numbers, so
+//! their order does not matter, and they become one [`Mixer`] and one rate. If
+//! there is another filter among them, all go through a graph in their order.
 
 use lite_encoder::audio::{ChannelLayout, Mixer, Speaker};
 
 use crate::expression::Expression;
+use crate::filters::sounds::SoundFilter;
 use crate::filters::{split, Options};
 
-/// Each filter with its option.
+/// Each of the simple filters with its option.
 const FILTERS: [(&str, &str); 3] =
     [("volume", "volume"), ("aresample", "sample_rate"), ("pan", "args")];
 
@@ -19,6 +21,9 @@ pub struct SoundFilters {
     gain: f64,
     pub sample_rate: Option<u32>,
     pan: Option<Pan>,
+    /// All filters in their order if one of them is not simple. The others are
+    /// not set then.
+    pub ordered: Vec<SoundFilter>,
 }
 
 /// Which channels go where.
@@ -43,7 +48,7 @@ enum Channel {
 }
 
 /// ffmpeg's names.
-const SPEAKERS: [(&str, Speaker); 9] = [
+pub const SPEAKERS: [(&str, Speaker); 9] = [
     ("FL", Speaker::FrontLeft),
     ("FR", Speaker::FrontRight),
     ("FC", Speaker::FrontCentre),
@@ -58,15 +63,31 @@ const SPEAKERS: [(&str, Speaker); 9] = [
 impl SoundFilters {
     /// The filters of an `-af`, which are separated by commas.
     pub fn new(text: &str) -> Result<Self, String> {
-        let mut all = SoundFilters { gain: 1.0, sample_rate: None, pan: None };
-        for filter in split(text, ',')? {
+        let plain =
+            SoundFilters { gain: 1.0, sample_rate: None, pan: None, ordered: Vec::new() };
+        let filters = split(text, ',')?;
+        let name = |filter: &str| filter.split('=').next().unwrap_or("").trim().to_string();
+        let is_simple = |filter: &String| FILTERS.iter().any(|(known, _)| *known == name(filter));
+        if filters.len() > 1 && !filters.iter().all(is_simple) {
+            let mut ordered = Vec::new();
+            for filter in &filters {
+                // Each simple one is a step of its own.
+                ordered.push(match is_simple(filter) {
+                    true => SoundFilter::Simple(Box::new(SoundFilters::new(filter)?)),
+                    false => SoundFilter::new(filter)?,
+                });
+            }
+            return Ok(SoundFilters { ordered, ..plain });
+        }
+        let mut all = plain;
+        for filter in filters {
             let (name, options) = match filter.split_once('=') {
                 Some((name, options)) => (name.trim(), Some(options)),
                 None => (filter.trim(), None),
             };
             let Some(&(name, option)) = FILTERS.iter().find(|(known, _)| *known == name) else {
-                let names = FILTERS.map(|(name, _)| name).join(", ");
-                return Err(format!("there is no sound filter `{name}`; there are {names}"));
+                all.ordered.push(SoundFilter::new(&filter)?);
+                continue;
             };
             let wrong = |reason: String| format!("`{name}`: {reason}");
             let value = match name {
@@ -116,7 +137,7 @@ impl SoundFilters {
 }
 
 /// `0.5`, `2*0.7` or `-6dB`.
-fn gain(text: &str) -> Result<f64, String> {
+pub fn gain(text: &str) -> Result<f64, String> {
     let decibels = text.strip_suffix("dB");
     let value = Expression::new(decibels.unwrap_or(text), &[])?.value(&[]);
     let gain = if decibels.is_some() { 10_f64.powf(value / 20.0) } else { value };
@@ -271,7 +292,9 @@ mod tests {
     #[test]
     fn what_is_wrong_is_named() {
         for (text, reason) in [
-            ("loudnorm", "no sound filter `loudnorm`; there are volume, aresample, pan"),
+            ("echo", "no sound filter `echo`; there are volume, aresample, pan, anull, atempo"),
+            ("volume=2,echo", "no sound filter `echo`"),
+            ("volume=x,anull", "`x` is not known"),
             ("volume", "`volume`: volume is missing"),
             ("volume=-1", "`-1` is not a volume"),
             ("volume=1/0", "is not a volume"),
@@ -295,6 +318,8 @@ mod tests {
                 Ok(_) => assert!(reason.is_empty(), "{text}"),
             }
         }
+        assert!(SoundFilters::new("volume=2,volume=3").unwrap().ordered.is_empty());
+        assert_eq!(SoundFilters::new("volume=2,anull,volume=3").unwrap().ordered.len(), 3);
         // Only the input shows whether it has a channel.
         let filters = SoundFilters::new("pan=mono|c0=LFE").unwrap();
         let error = filters.mixer(ChannelLayout::Stereo).err().unwrap();

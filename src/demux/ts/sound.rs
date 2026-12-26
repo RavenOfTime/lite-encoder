@@ -5,6 +5,7 @@ use bytes::{Bytes, BytesMut};
 
 use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::ac3::{FrameHeader as Ac3Header, PacketInfo};
 use crate::codec::mp3::{FrameHeader, Layer};
 use crate::media::Codec;
 use crate::mux::mp4::opus::packet_duration;
@@ -15,9 +16,9 @@ use super::pes::Pes;
 
 /// A time in ticks, and samples from there on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Time {
-    pub(super) ticks: i64,
-    pub(super) samples: i64,
+pub(in crate::demux) struct Time {
+    pub(in crate::demux) ticks: i64,
+    pub(in crate::demux) samples: i64,
 }
 
 impl Time {
@@ -31,31 +32,64 @@ impl Time {
 
 /// A frame, without what only the transport stream puts around it.
 #[derive(Debug, Clone)]
-pub(super) struct Frame {
-    pub(super) time: Time,
-    pub(super) data: Bytes,
+pub(in crate::demux) struct Frame {
+    pub(in crate::demux) time: Time,
+    pub(in crate::demux) data: Bytes,
 }
 
-/// The header of a frame, of either kind.
+/// What the frames are that a stream is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::demux) enum Kind {
+    Adts,
+    /// MPEG audio of any layer.
+    Mpeg,
+    /// AC-3 or E-AC-3, of which several frames can be one packet.
+    Ac3,
+}
+
+impl Kind {
+    /// Bytes enough to read a header from.
+    fn header_size(self) -> usize {
+        match self {
+            Kind::Adts | Kind::Mpeg => 7,
+            Kind::Ac3 => 8,
+        }
+    }
+}
+
+/// The header of a frame, of any kind.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Header {
+pub(in crate::demux) enum Header {
     Adts(AdtsHeader),
     Mpeg(FrameHeader),
+    Ac3(Ac3Header),
 }
 
 impl Header {
-    /// The most bytes a header has.
-    const SIZE: usize = 7;
-
     /// The header at the start of `data`, and how long the frame is.
-    fn parse(is_adts: bool, data: &[u8]) -> Option<(Header, usize)> {
-        if is_adts {
-            // The two bits for the layer are 0 in AAC, and never in MP3.
-            let header = AdtsHeader::parse(data).ok().filter(|_| data[1] & 6 == 0)?;
-            Some((Header::Adts(header), header.frame_length))
-        } else {
-            let header = FrameHeader::parse(data)?;
-            Some((Header::Mpeg(header), header.frame_length()?))
+    fn parse(kind: Kind, data: &[u8]) -> Option<(Header, usize)> {
+        match kind {
+            Kind::Adts => {
+                // The two bits for the layer are 0 in AAC, and never in MP3.
+                let header = AdtsHeader::parse(data).ok().filter(|_| data[1] & 6 == 0)?;
+                Some((Header::Adts(header), header.frame_length))
+            }
+            Kind::Mpeg => {
+                let header = FrameHeader::parse(data)?;
+                Some((Header::Mpeg(header), header.frame_length()?))
+            }
+            Kind::Ac3 => {
+                let header = Ac3Header::parse(data)?;
+                Some((Header::Ac3(header), header.length))
+            }
+        }
+    }
+
+    /// Whether a packet can start with this frame.
+    fn starts_packet(&self) -> bool {
+        match self {
+            Header::Adts(_) | Header::Mpeg(_) => true,
+            Header::Ac3(header) => header.starts_packet(),
         }
     }
 
@@ -71,6 +105,11 @@ impl Header {
             (Header::Mpeg(a), Header::Mpeg(b)) => {
                 a.same_stream(b) && (a.channels == 1) == (b.channels == 1)
             }
+            // Broadcasts change the number of channels between programmes, and
+            // the decoder goes along with that.
+            (Header::Ac3(a), Header::Ac3(b)) => {
+                a.sample_rate == b.sample_rate && (!b.starts_packet() || a.enhanced == b.enhanced)
+            }
             _ => false,
         }
     }
@@ -79,6 +118,8 @@ impl Header {
         match self {
             Header::Adts(header) => 1024 * u32::from(header.raw_data_blocks),
             Header::Mpeg(header) => header.samples,
+            // The others are played at the same time as the one before.
+            Header::Ac3(header) => if header.starts_packet() { header.samples() } else { 0 },
         }
     }
 
@@ -114,16 +155,22 @@ impl Header {
                 channels: header.channels,
                 extra_data: Vec::new(),
             }),
+            Header::Ac3(header) => Ok(Description {
+                codec: Codec::ac3(header.enhanced),
+                sample_rate: header.sample_rate,
+                channels: header.channels(),
+                extra_data: Vec::new(),
+            }),
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Description {
-    pub(super) codec: Codec,
-    pub(super) sample_rate: u32,
-    pub(super) channels: u8,
-    pub(super) extra_data: Vec<u8>,
+pub(in crate::demux) struct Description {
+    pub(in crate::demux) codec: Codec,
+    pub(in crate::demux) sample_rate: u32,
+    pub(in crate::demux) channels: u8,
+    pub(in crate::demux) extra_data: Vec<u8>,
 }
 
 /// The time of the frames that follow, and what was lost.
@@ -196,12 +243,16 @@ impl Line {
     }
 }
 
-/// AAC in ADTS, or MPEG audio: frames that start with a header.
+/// AAC in ADTS, MPEG audio or AC-3: frames that start with a header.
 #[derive(Debug, Clone)]
-pub(super) struct Frames {
-    pub(super) is_adts: bool,
-    /// The kind of frame that the track is made of.
+pub(in crate::demux) struct Frames {
+    pub(super) kind: Kind,
+    /// The first frame, which all others are like.
     pub(super) first: Option<Header>,
+    /// The packet of AC-3 that the next frame may still belong to.
+    open: Option<Frame>,
+    /// The first whole packet of AC-3.
+    packet: Option<PacketInfo>,
     /// The start of a frame that goes on in the next PES packet.
     rest: BytesMut,
     /// Times, each for the first frame that starts at this place in `rest` or
@@ -217,10 +268,12 @@ impl Frames {
     /// The most bytes a frame has.
     const LARGEST: usize = 8191;
 
-    pub(super) fn new(is_adts: bool, first: Option<Header>) -> Self {
+    pub(in crate::demux) fn new(kind: Kind, first: Option<Header>) -> Self {
         Frames {
-            is_adts,
+            kind,
             first,
+            open: None,
+            packet: None,
             rest: BytesMut::new(),
             stamps: Vec::new(),
             in_step: false,
@@ -238,6 +291,19 @@ impl Frames {
         self.line.end
     }
 
+    /// What a track of these frames is like, or why there can't be one.
+    pub(in crate::demux) fn describe(&self) -> Option<Result<Description, String>> {
+        let description = self.first?.describe();
+        Some(match &self.packet {
+            Some(packet) => description.map(|description| Description {
+                codec: Codec::ac3(packet.enhanced),
+                channels: packet.channels(),
+                ..description
+            }),
+            None => description,
+        })
+    }
+
     /// Something is missing here.
     fn gap(&mut self) {
         self.rest.clear();
@@ -248,7 +314,37 @@ impl Frames {
 
     /// Take a PES packet, and add the frames that are complete now to `out`.
     /// `stamp` is the time of the first frame that starts in it.
-    pub(super) fn push(&mut self, mut pes: Pes, stamp: Option<i64>, out: &mut Vec<Frame>) {
+    pub(in crate::demux) fn push(&mut self, pes: Pes, stamp: Option<i64>, out: &mut Vec<Frame>) {
+        if self.kind != Kind::Ac3 {
+            self.push_frames(pes, stamp, out);
+            return;
+        }
+        let mut frames = Vec::new();
+        self.push_frames(pes, stamp, &mut frames);
+        for frame in frames {
+            match &mut self.open {
+                Some(open) if !Ac3Header::parse(&frame.data).is_some_and(|h| h.starts_packet()) => {
+                    open.data = [&open.data[..], &frame.data].concat().into();
+                }
+                _ => {
+                    self.finish(out);
+                    self.open = Some(frame);
+                }
+            }
+        }
+    }
+
+    /// Hand out the last packet: nothing follows that belongs to it.
+    pub(in crate::demux) fn finish(&mut self, out: &mut Vec<Frame>) {
+        if let Some(packet) = self.open.take() {
+            if self.packet.is_none() {
+                self.packet = PacketInfo::read(&packet.data);
+            }
+            out.push(packet);
+        }
+    }
+
+    fn push_frames(&mut self, mut pes: Pes, stamp: Option<i64>, out: &mut Vec<Frame>) {
         if pes.is_after_gap {
             self.gap();
         }
@@ -267,15 +363,16 @@ impl Frames {
     /// or the end of the data. The sync word turns up in any data by chance.
     fn synchronise(&self, data: &[u8]) -> Option<usize> {
         (0..data.len()).find(|&at| {
-            let Some((header, length)) = Header::parse(self.is_adts, &data[at..]) else {
+            let Some((header, length)) = Header::parse(self.kind, &data[at..]) else {
                 return false;
             };
-            if self.first.is_some_and(|first| !first.is_like(&header)) {
+            let is_like = self.first.is_none_or(|first| first.is_like(&header));
+            if !is_like || !header.starts_packet() {
                 return false;
             }
             match data.get(at + length..) {
                 Some([]) => true,
-                Some(next) => Header::parse(self.is_adts, next)
+                Some(next) => Header::parse(self.kind, next)
                     .is_some_and(|(next, _)| header.is_like(&next)),
                 None => false,
             }
@@ -305,10 +402,10 @@ impl Frames {
                 at += skipped;
                 self.in_step = true;
             }
-            if data.len() - at < Header::SIZE {
+            if data.len() - at < self.kind.header_size() {
                 break;
             }
-            let Some((header, length)) = Header::parse(self.is_adts, &data[at..]) else {
+            let Some((header, length)) = Header::parse(self.kind, &data[at..]) else {
                 self.in_step = false;
                 continue;
             };
@@ -340,21 +437,21 @@ impl Frames {
         }
         let data = match header {
             Header::Adts(header) => data.slice(header.header_length()..),
-            Header::Mpeg(_) => data,
+            Header::Mpeg(_) | Header::Ac3(_) => data,
         };
         self.line.push(data, header.samples(), rate, out);
     }
 }
 
 /// Whether `data` from some PES packets holds frames of sound, for streams
-/// whose tables don't say: `true` for ADTS, `false` for MPEG audio.
-pub(super) fn recognise(data: &[u8]) -> Option<bool> {
+/// whose tables don't say.
+pub(super) fn recognise(data: &[u8]) -> Option<Kind> {
     // This many in a row are no accident.
     const COUNT: usize = 3;
-    [true, false].into_iter().find(|&is_adts| {
-        let mut at = Frames::new(is_adts, None).synchronise(data);
+    [Kind::Adts, Kind::Mpeg, Kind::Ac3].into_iter().find(|&kind| {
+        let mut at = Frames::new(kind, None).synchronise(data);
         let mut count = 0;
-        while let Some((_, length)) = at.and_then(|at| Header::parse(is_adts, &data[at..])) {
+        while let Some((_, length)) = at.and_then(|at| Header::parse(kind, &data[at..])) {
             count += 1;
             at = at.map(|at| at + length).filter(|&at| at < data.len());
         }

@@ -9,7 +9,7 @@ use super::intra::DC_PRED;
 use super::mvpred::{use_mv_hp, MvSearch};
 use super::probs::{Counts, MvComponentCounts, ProbContext};
 use super::tables::*;
-use super::tile::TileDecoder;
+use super::parse::TileParser;
 use crate::Error;
 
 /// A motion vector in 1/8 luma samples.
@@ -47,11 +47,24 @@ pub struct BlockInfo {
     /// 0 is INTRA_FRAME in the first entry and NONE in the second.
     pub ref_frame: [u8; 2],
     pub interp_filter: u8,
+    /// The intra mode of both chroma planes.
+    pub uv_mode: u8,
 }
 
 impl BlockInfo {
     pub fn is_inter(&self) -> bool {
         self.ref_frame[0] > INTRA_FRAME
+    }
+
+    /// The intra mode of the luma of transform block `index`, which for a
+    /// block smaller than 8x8 is one of its four 4x4 blocks.
+    #[inline(always)]
+    pub fn luma_mode(&self, index: usize) -> u8 {
+        if self.mi_size >= BLOCK_8X8 {
+            self.y_mode
+        } else {
+            self.sub_modes[index]
+        }
     }
 
     fn is_compound(&self) -> bool {
@@ -60,59 +73,6 @@ impl BlockInfo {
 
     fn uses(&self, ref_frame: u8) -> bool {
         self.ref_frame.contains(&ref_frame)
-    }
-}
-
-/// The blocks of one frame, and which block covers each 8x8 position.
-#[derive(Clone, Debug, Default)]
-pub struct ModeMap {
-    pub rows: usize,
-    pub cols: usize,
-    /// Index into `blocks` and `mvs` for each position, row by row.
-    grid: Vec<u32>,
-    pub blocks: Vec<BlockInfo>,
-    pub mvs: Vec<BlockMvs>,
-}
-
-impl ModeMap {
-    /// A map with every position covered by an intra block that is never
-    /// read in a well-formed frame.
-    pub fn new(rows: usize, cols: usize) -> Self {
-        ModeMap {
-            rows,
-            cols,
-            grid: vec![0; rows * cols],
-            blocks: vec![BlockInfo::default()],
-            mvs: vec![BlockMvs::default()],
-        }
-    }
-
-    /// The index in `blocks` and `mvs` of the block at a position.
-    #[inline]
-    pub fn index(&self, row: usize, col: usize) -> usize {
-        self.grid[row * self.cols + col] as usize
-    }
-
-    #[inline]
-    pub fn block(&self, row: usize, col: usize) -> &BlockInfo {
-        &self.blocks[self.index(row, col)]
-    }
-
-    /// Stores a block over the part of its area that is inside the frame.
-    pub fn store(&mut self, row: usize, col: usize, info: BlockInfo, mvs: BlockMvs) {
-        let index = self.blocks.len() as u32;
-        self.blocks.push(info);
-        self.mvs.push(mvs);
-        let high = usize::from(NUM_8X8_BLOCKS_HIGH_LOOKUP[usize::from(info.mi_size)]).min(self.rows - row);
-        let wide = usize::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[usize::from(info.mi_size)]).min(self.cols - col);
-        for line in self.grid.chunks_exact_mut(self.cols).skip(row).take(high) {
-            line[col..col + wide].fill(index);
-        }
-    }
-
-    /// SegmentIds, row by row.
-    pub fn segment_ids(&self) -> Vec<u8> {
-        self.grid.iter().map(|&at| self.blocks[at as usize].segment_id).collect()
     }
 }
 
@@ -348,7 +308,6 @@ pub struct Block {
     pub mi_col: usize,
     pub neighbours: Neighbours,
     pub info: BlockInfo,
-    pub uv_mode: u8,
     pub mvs: BlockMvs,
 }
 
@@ -452,7 +411,7 @@ fn read_mv(
     })
 }
 
-impl TileDecoder<'_> {
+impl TileParser<'_> {
     /// read_skip( ) (6.4.8).
     fn read_skip(&mut self, bd: &mut BoolDecoder, block: &Block) -> bool {
         if self.header.segmentation.feature_active(block.info.segment_id, SEG_LVL_SKIP) {
@@ -511,7 +470,7 @@ impl TileDecoder<'_> {
         // y_mode is the last mode read.
         block.info.y_mode = sub_modes[3];
         let probs = &KF_UV_MODE_PROBS[usize::from(block.info.y_mode)];
-        block.uv_mode = bd.read_tree(&INTRA_MODE_TREE, |node| probs[node]);
+        block.info.uv_mode = bd.read_tree(&INTRA_MODE_TREE, |node| probs[node]);
     }
 
     /// inter_frame_mode_info( ) (6.4.11).
@@ -550,11 +509,12 @@ impl TileDecoder<'_> {
             return predicted;
         }
         let (row, col) = (block.mi_row, block.mi_col);
-        let ctx = self.left_seg_pred[row & 7] + self.above_seg_pred[col];
+        let above = col - self.mi_col_start;
+        let ctx = self.left_seg_pred[row & 7] + self.above.seg_pred[above];
         let seg_id_predicted = bd.read_bool(segmentation.pred_probs[usize::from(ctx)]);
         let wide = usize::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[usize::from(block.info.mi_size)]);
         let high = usize::from(NUM_8X8_BLOCKS_HIGH_LOOKUP[usize::from(block.info.mi_size)]);
-        self.above_seg_pred[col..col + wide].fill(u8::from(seg_id_predicted));
+        self.above.seg_pred[above..above + wide].fill(u8::from(seg_id_predicted));
         self.left_seg_pred[row & 7..(row & 7) + high].fill(u8::from(seg_id_predicted));
         if seg_id_predicted {
             predicted
@@ -566,18 +526,10 @@ impl TileDecoder<'_> {
     /// get_segment_id( ) (6.4.14): the smallest id the previous map has in
     /// the block's area.
     fn predicted_segment_id(&self, block: &Block) -> u8 {
-        if self.prev_segment_ids.is_empty() {
-            return 0;
-        }
         let wide = usize::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[usize::from(block.info.mi_size)]);
         let high = usize::from(NUM_8X8_BLOCKS_HIGH_LOOKUP[usize::from(block.info.mi_size)]);
-        let end = (block.mi_col + wide).min(self.mi_cols);
-        self.prev_segment_ids
-            .chunks_exact(self.mi_cols)
-            .skip(block.mi_row)
-            .take(high)
-            .flat_map(|row| &row[block.mi_col..end])
-            .fold(7, |least, &id| least.min(id))
+        // Without a map all of its ids are 0.
+        self.prev_segments.map_or(0, |map| map.least_segment_id(block.mi_row, block.mi_col, wide, high))
     }
 
     /// intra_block_mode_info( ) (6.4.15): an intra block in an inter frame.
@@ -607,7 +559,7 @@ impl TileDecoder<'_> {
         }
         block.info.y_mode = sub_modes[3];
         let y_mode = usize::from(block.info.y_mode);
-        block.uv_mode = read_tree_counted(
+        block.info.uv_mode = read_tree_counted(
             bd,
             &INTRA_MODE_TREE,
             &self.probs.uv_mode[y_mode],
@@ -666,14 +618,15 @@ impl TileDecoder<'_> {
         let lists = 1 + usize::from(refs[1] > INTRA_FRAME);
         for &ref_frame in &refs[..lists] {
             // Checked before any use, and once for each block that uses it.
-            if self.references[usize::from(ref_frame) - 1].scale.is_none() {
+            if !self.usable_references[usize::from(ref_frame) - 1] {
                 return Err(Error::Decode(
                     "VP9 block uses a reference frame whose size is out of range".into(),
                 ));
             }
         }
         let search = MvSearch {
-            map: &self.modes,
+            here: &self.modes,
+            above: self.modes_above,
             prev: self.prev_modes,
             sign_bias: self.header.ref_frame_sign_bias,
             mi_row: block.mi_row,
@@ -681,6 +634,8 @@ impl TileDecoder<'_> {
             mi_size,
             mi_col_start: self.mi_col_start,
             mi_col_end: self.mi_col_end,
+            mi_rows: self.mi_rows,
+            mi_cols: self.mi_cols,
         };
         let allow_hp = self.header.allow_high_precision_mv;
         let mode_ctx = search.mode_context();

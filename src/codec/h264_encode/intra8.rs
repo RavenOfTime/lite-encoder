@@ -1,6 +1,8 @@
 //! Intra_8x8 prediction, spec 8.3.2: the nine directions of Intra_4x4 over
 //! larger blocks, from neighbours that are smoothed first.
 
+use super::cost::WideRows;
+use super::intra::MODES_4X4;
 use super::planes::Plane;
 
 /// An 8x8 block of samples in raster order.
@@ -98,6 +100,20 @@ impl Predictions8x8 {
             (false, false) => 0b0_0000_0100,
         };
         Predictions8x8 { line, between, around, mean, allowed }
+    }
+
+    /// The predictions of all allowed modes side by side.
+    pub(super) fn all(&self) -> WideRows {
+        let mut all = [[[[0; 4]; 16]; 2]; 8];
+        for mode in (0..MODES_4X4).filter(|&mode| self.allowed >> mode & 1 == 1) {
+            let mut samples = [0; 64];
+            self.predict(mode as u8, &mut samples);
+            for (all, row) in all.iter_mut().zip(samples.as_chunks::<8>().0) {
+                let halves = row.as_chunks::<4>().0;
+                (all[0][mode], all[1][mode]) = (halves[0], halves[1]);
+            }
+        }
+        all
     }
 
     /// Fills `out` with the prediction of an allowed mode, spec 8.3.2.2.2 to

@@ -5,7 +5,7 @@
 
 use std::cell::Cell;
 use std::io::BufWriter;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -25,10 +25,14 @@ use lite_encoder::mux::images::{ImageOptions, ImageWriter};
 use lite_encoder::probe::Container;
 use lite_encoder::Error;
 
-use crate::args::{TranscodeArgs, DEFAULT_FRAME_RATE};
+use crate::args::{InputArgs, TranscodeArgs, DEFAULT_FRAME_RATE};
 use crate::cut::Window;
 use crate::filters;
-use crate::run::{create_output, format_size, warn_unsupported_rotation, Failure};
+use crate::glob;
+use crate::run::{
+    cannot_read, create_output, format_size, warn_unsupported_rotation, Failure, EXIT_ERROR,
+};
+use crate::say::{caution, note};
 use crate::video::{Pictures, VideoDecoder};
 
 /// Whether a path stands for numbered files.
@@ -37,21 +41,50 @@ pub fn is_numbered(path: &Path) -> bool {
     !path.exists() && matches!(pattern, Some(Ok(pattern)) if pattern.is_numbered())
 }
 
-/// How to read numbered files, or one of them over and over.
-pub fn reader_options(args: &TranscodeArgs) -> ImageReaderOptions {
-    ImageReaderOptions {
-        start_number: args.pictures.input_start.unwrap_or(0),
-        frame_rate: (args.input_frame_rate.unwrap_or(DEFAULT_FRAME_RATE), 1),
-        is_looped: args.pictures.is_looped,
+/// What reads the picture files of an input, at most `count` of them.
+pub fn open(input: &InputArgs, count: Option<u64>) -> Result<PictureDemuxer, Failure> {
+    let options = ImageReaderOptions {
+        start_number: input.start_number.unwrap_or(0),
+        frame_rate: input.frame_rate.unwrap_or((DEFAULT_FRAME_RATE, 1)),
+        is_looped: input.is_looped,
+    };
+    let reader = if input.is_glob {
+        ImageReader::of_files(glob_files(input)?, &options)
+    } else {
+        let name = input.path.to_str();
+        let name = name.ok_or_else(|| Error::Demux("the name is not UTF-8".into()))?;
+        ImageReader::open(name, &options)?
+    };
+    Ok(PictureDemuxer::new(reader, count)?)
+}
+
+/// The files that the pattern goes with, at least one.
+pub fn glob_files(input: &InputArgs) -> Result<Vec<PathBuf>, Failure> {
+    let pattern = input.path.to_string_lossy();
+    let files = glob::files(&pattern).map_err(|error| cannot_read(&input.path, &error))?;
+    if files.is_empty() {
+        return Err(Failure::new(EXIT_ERROR, format!("no file goes with '{pattern}'")));
     }
+    Ok(files)
+}
+
+/// Pictures per second.
+fn rate_of(input: &InputArgs) -> f64 {
+    let (pictures, seconds) = input.frame_rate.unwrap_or((DEFAULT_FRAME_RATE, 1));
+    f64::from(pictures) / f64::from(seconds)
+}
+
+/// How many picture files are read to have one at `time` as well.
+pub fn until(time: Duration, input: &InputArgs) -> u64 {
+    let rate = rate_of(input);
+    ((time.as_secs_f64() * rate).ceil() as u64).saturating_add(1)
 }
 
 /// How many picture files are read at most.
-pub fn count(args: &TranscodeArgs) -> Option<u64> {
-    let rate = f64::from(args.input_frame_rate.unwrap_or(DEFAULT_FRAME_RATE));
-    let until = |time: Duration| (time.as_secs_f64() * rate).ceil() as u64;
-    let cut = args.cut().unwrap_or(Duration::ZERO..Duration::MAX);
-    let end = (cut.end < Duration::MAX).then(|| until(cut.end).saturating_add(1));
+pub fn count(args: &TranscodeArgs, input: &InputArgs) -> Option<u64> {
+    let rate = rate_of(input);
+    let cut = args.part_of(input);
+    let end = (cut.end < Duration::MAX).then(|| until(cut.end, input));
     let wanted = args.pictures.count.map(|count| match filters::rate_of(&args.filters) {
         None => count,
         // A filter makes more or fewer of them.
@@ -60,7 +93,7 @@ pub fn count(args: &TranscodeArgs) -> Option<u64> {
             ((time * rate).ceil() as u64).saturating_add(1)
         }
     });
-    let count = wanted.map(|count| until(cut.start).saturating_add(count));
+    let count = wanted.map(|count| until(cut.start, input).saturating_add(count));
     end.into_iter().chain(count).min()
 }
 
@@ -75,9 +108,7 @@ pub struct PictureDemuxer {
 
 impl PictureDemuxer {
     /// The size and the shape of all pictures is that of the first.
-    pub fn open(path: &Path, options: &ImageReaderOptions, count: Option<u64>) -> Result<Self, Error> {
-        let name = path.to_str().ok_or_else(|| Error::Demux("the name is not UTF-8".into()))?;
-        let mut reader = ImageReader::open(name, options)?;
+    fn new(mut reader: ImageReader, count: Option<u64>) -> Result<Self, Error> {
         let first = reader.next_file()?;
         let data = first.as_ref().map_or(&[][..], |file| &file.data);
         let image = StillImage::decode(data)?;
@@ -229,10 +260,10 @@ pub fn transcode_to_pictures(
 fn report(args: &TranscodeArgs, container: Container, made: Made, bytes: u64) -> Result<(), Failure> {
     let Made { count, warning } = made;
     if let Some(warning) = warning {
-        eprintln!("{warning}");
+        caution!("{warning}");
     }
     let (path, size) = (args.output.display(), format_size(bytes));
-    eprintln!("Output #0, {container}, to '{path}': {count} frames, {size}");
+    note!("Output #0, {container}, to '{path}': {count} frames, {size}");
     Ok(())
 }
 

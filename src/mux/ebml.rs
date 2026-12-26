@@ -28,7 +28,7 @@ pub mod id {
     pub const CODEC_ID: u32 = 0x86;
     pub const CODEC_PRIVATE: u32 = 0x63A2;
     pub const CODEC_DELAY: u32 = 0x56AA;
-    pub const DEFAULT_DURATION: u32 = 0x0233_83E3;
+    pub const DEFAULT_DURATION: u32 = 0x0023_E383;
 
     pub const VIDEO: u32 = 0xE0;
     pub const PIXEL_WIDTH: u32 = 0xB0;
@@ -52,6 +52,8 @@ pub mod id {
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
     pub const CHANNELS: u32 = 0x9F;
+    /// Bits in an uncompressed sample. A child of `Audio`.
+    pub const BIT_DEPTH: u32 = 0x6264;
 
     pub const CLUSTER: u32 = 0x1F43_B675;
     pub const TIMESTAMP: u32 = 0xE7;

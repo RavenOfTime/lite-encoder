@@ -4,27 +4,30 @@
 //! that waits in a [`Lane`] until it is certain that no earlier packet is
 //! still to come.
 
-use std::collections::VecDeque;
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use lite_encoder::audio::{packet_frames, PacketCounter};
-use lite_encoder::codec::h264::avcc;
+use lite_encoder::codec::h264::{annexb, avcc};
 use lite_encoder::codec::h265::hvcc as hevc_hvcc;
-use lite_encoder::demux::{Audible, Demuxer};
-use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
+use lite_encoder::demux::{Audible, Demuxer, PacketInfo};
+use lite_encoder::media::{Codec, Metadata, Packet, PixelAspect, Track, TrackId, TrackKind};
 use lite_encoder::mux::Trim;
 use lite_encoder::probe::Container;
 use lite_encoder::Error;
 
+use crate::about::cut;
 use crate::args::{CodecSpec, TranscodeArgs};
 use crate::audio::{target_codec, Damage, Sample, SoundStage};
 use crate::cut::Window;
 use crate::encode::VideoStage;
 use crate::frame_rate::Times;
+use crate::graph;
 use crate::output::Output;
 use crate::run::{
     check_writable, report, warn_lost_rotation, warn_unsupported_rotation, Failure,
 };
+use crate::say::caution;
 use crate::video::Stated;
 
 /// Gaps are filled with silence. When that comes to more than this, and to
@@ -34,27 +37,77 @@ const MAX_SILENCE: Duration = Duration::from_secs(3600);
 const MAX_SILENCE_SHARE: u64 = 10;
 
 /// How a track's packets have to be reframed to reach the output container.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Reframe {
     /// The bytes already suit the destination.
     None,
     /// H.264 Annex B start codes to AVCC length prefixes, which is what both
     /// MP4 and Matroska's `V_MPEG4/ISO/AVC` require.
-    ToAvcc,
+    ToAvcc(ParameterSets),
     /// H.265 Annex B start codes to length prefixes; whether the record is
     /// complete decides if in-band parameter sets are dropped.
     ToHvcc(bool),
 }
 
-fn apply(reframe: Reframe, pkt: Packet) -> Packet {
+/// The parameter sets of an H.264 stream. A file has the first of each kind in
+/// front of the pictures, and those must not come again between them. Streams
+/// from cameras and broadcasts can have others as well, or change them on the
+/// way, and then those have to stay where they are.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ParameterSets {
+    /// Those in front.
+    known: Vec<Vec<u8>>,
+    /// Those that count at the moment, by [`Self::key`].
+    current: HashMap<(u8, u32), Vec<u8>>,
+}
+
+impl ParameterSets {
+    /// Of a track with this `avcC` record.
+    fn new(record: &[u8]) -> Result<Self, Error> {
+        let sets = avcc::annexb_parameter_sets(record)?;
+        let known: Vec<_> = annexb::nal_units(&sets).map(<[u8]>::to_vec).collect();
+        let current = known.iter().map(|set| (Self::key(set), set.clone())).collect();
+        Ok(ParameterSets { known, current })
+    }
+
+    /// What it is and its number, which is the first Exp-Golomb code in it. In
+    /// an SPS three bytes with the profile and level stand before that.
+    fn key(set: &[u8]) -> (u8, u32) {
+        let kind = set.first().map_or(0, |byte| byte & 0x1F);
+        let start = if kind == 7 { 4 } else { 1 };
+        let bits = set.iter().skip(start).take(8).fold(0u64, |all, &byte| all << 8 | u64::from(byte));
+        let have = 8 * set.len().saturating_sub(start).min(8) as u32;
+        let bits = bits.checked_shl(64 - have).unwrap_or(0);
+        let zeros = bits.leading_zeros().min(16);
+        (kind, ((bits >> (63 - 2 * zeros)) as u32).wrapping_sub(1))
+    }
+
+    fn reframe(&mut self, unit: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(unit.len() + 16);
+        for nal in annexb::nal_units(unit) {
+            let is_needed = match nal.first().map(|byte| byte & 0x1F) {
+                Some(1..=6) => true,
+                Some(7 | 8) => {
+                    let before = self.current.insert(Self::key(nal), nal.to_vec());
+                    before.as_deref() != Some(nal) || !self.known.iter().any(|set| set == nal)
+                }
+                _ => false,
+            };
+            if is_needed {
+                out.extend((nal.len() as u32).to_be_bytes());
+                out.extend(nal);
+            }
+        }
+        out
+    }
+}
+
+fn apply(reframe: &mut Reframe, pkt: Packet) -> Packet {
     match reframe {
         Reframe::None => pkt,
-        Reframe::ToAvcc => Packet {
-            data: avcc::access_unit_to_avcc(&pkt.data).into(),
-            ..pkt
-        },
+        Reframe::ToAvcc(sets) => Packet { data: sets.reframe(&pkt.data).into(), ..pkt },
         Reframe::ToHvcc(complete) => Packet {
-            data: hevc_hvcc::reframe_access_unit(&pkt.data, complete).into(),
+            data: hevc_hvcc::reframe_access_unit(&pkt.data, *complete).into(),
             ..pkt
         },
     }
@@ -63,15 +116,14 @@ fn apply(reframe: Reframe, pkt: Packet) -> Packet {
 /// Adapt a source track to what `out_container` needs, reporting the packet
 /// reframing that goes with it.
 pub fn retarget(mut track: Track, out_container: Container) -> Result<(Track, Reframe), Failure> {
-    // Both MP4 and Matroska want length-prefixed samples and a record with the
+    // MP4, Matroska and FLV want length-prefixed samples and a record with the
     // parameter sets. Input that already has them (MP4, or Matroska written by
     // anything conformant) passes through untouched; Annex B input is
-    // reframed. The writers of transport streams and HLS segments take either,
-    // and `check_writable` has already rejected all other containers by the
-    // time we get here.
+    // reframed. The writers of transport streams, HLS segments and Annex B take
+    // either, and other containers hold neither.
     if !matches!(
         out_container,
-        Container::Mp4 | Container::Matroska | Container::WebM
+        Container::Mp4 | Container::Matroska | Container::WebM | Container::Flv
     ) {
         return Ok((track, Reframe::None));
     }
@@ -82,7 +134,7 @@ pub fn retarget(mut track: Track, out_container: Container) -> Result<(Track, Re
         }
         Codec::H264 if !avcc::is_avcc_record(&track.extra_data) => {
             track.extra_data = avcc::parameter_set_record(&track.extra_data)?;
-            Reframe::ToAvcc
+            Reframe::ToAvcc(ParameterSets::new(&track.extra_data)?)
         }
         _ => Reframe::None,
     };
@@ -111,22 +163,34 @@ impl Plan {
     }
 }
 
-/// Read the input's packets and write every track of `tracks`, copied or
+/// The file to be written.
+pub struct Target {
+    /// As they are in the input.
+    pub tracks: Vec<Track>,
+    pub container: Container,
+    /// What it says about itself.
+    pub about: Metadata,
+}
+
+/// Read the input's packets and write every track of `target`, copied or
 /// converted as `args` says.
 ///
-/// `open` opens the input again. The start of the output depends on the frame
+/// `open` opens the input for the last time, unless the demuxer it gets, which
+/// nobody has read from, will do. The start of the output depends on the frame
 /// rate of encoded pictures, on what converted sound decodes to and on where
-/// the sound ends, so then the input is read once in advance.
+/// the sound ends, so then the input is read once in advance. `has_seen_all`
+/// is `false` if `demuxer` only gives the start of a pipe.
 ///
 /// Both give no more than the packets of `window`.
 pub fn convert(
     mut demuxer: Box<dyn Demuxer>,
-    open: impl Fn() -> Result<Box<dyn Demuxer>, Failure>,
-    tracks: Vec<Track>,
-    container: Container,
+    open: impl Fn(Option<Box<dyn Demuxer>>) -> Result<Box<dyn Demuxer>, Failure>,
+    has_seen_all: bool,
+    target: Target,
     args: &TranscodeArgs,
     window: &Window,
 ) -> Result<(), Failure> {
+    let Target { tracks, container, mut about } = target;
     let plans = plan(tracks, container, args)?;
     let converts_sound = plans.iter().any(|plan| matches!(plan, Plan::Sound(..)));
     let has_pictures = plans.iter().any(|plan| match plan {
@@ -135,24 +199,28 @@ pub fn convert(
         Plan::Sound(..) => false,
     });
     // Next to pictures, copied sound keeps an encoder's delay as part of the
-    // sound. On its own it is worth being exact, and where it was cut it has to
-    // be: the first packet starts before the pictures.
-    let trims_copies = !has_pictures || window.is_cut();
+    // sound, but for MP4, where every player knows how to leave it out. On its
+    // own it is worth being exact, and where it was cut it has to be: the first
+    // packet starts before the pictures.
+    let can_trim = container == Container::Mp4 && !args.fragmented;
+    let trims_copies = !has_pictures || window.is_cut() || can_trim;
     let encodes = plans.iter().any(|plan| matches!(plan, Plan::Video(..)));
     let surveys = if converts_sound || encodes || trims_copies {
         let surveys = survey(&mut *demuxer, &plans)?;
         // The old demuxer goes before the new one comes: either can hold its
         // own copy of every packet.
         drop(demuxer);
-        demuxer = open()?;
+        demuxer = open(None)?;
         Some(surveys)
     } else {
+        demuxer = open(Some(demuxer))?;
         None
     };
 
     let mut out_tracks = Vec::with_capacity(plans.len());
     let mut routes = Vec::with_capacity(plans.len());
     let mut trims = Vec::new();
+    let mut frame_rate = None;
     // How far the first packet is from the first sample that is heard, where
     // the file starts with that packet.
     let mut lead_in = Duration::ZERO;
@@ -160,7 +228,8 @@ pub fn convert(
     for plan in plans {
         let id = plan.source();
         let seen = survey.as_mut().and_then(Iterator::next);
-        let packets = seen.as_ref().map(|seen| seen.packets);
+        let is_counted = has_seen_all && graph::maker(id).is_none();
+        let packets = seen.as_ref().map(|seen| seen.packets).filter(|_| is_counted);
         let audible = demuxer.audible(id);
         if let (Some(seen), false) = (&seen, has_pictures) {
             lead_in = lead_in.max(seen.lead_in(audible));
@@ -175,10 +244,11 @@ pub fn convert(
             Plan::Video(track, codec) => {
                 let times = seen.map(|seen| seen.times).unwrap_or_default();
                 let times = window.times(id).unwrap_or(&times);
-                let frame_rate = args
+                let rate = args
                     .frame_rate()
                     .unwrap_or_else(|| times.frame_rate(Stated::of(&track).frame_rate));
-                let stage = VideoStage::new(&track, codec, args, frame_rate, window)?;
+                let stage = VideoStage::new(&track, codec, args, rate, window)?;
+                frame_rate = Some(stage.frame_rate());
                 (stage.output_track(), Route::Video(Box::new(stage)))
             }
             Plan::Sound(track, codec) => {
@@ -213,12 +283,16 @@ pub fn convert(
     }
 
     let origin = if window.is_cut() { window.from } else { lead_in };
+    let part = if window.is_cut() { window.from..window.to } else { Duration::ZERO..Duration::MAX };
+    about.chapters = cut(about.chapters, part, room);
     let mut output = Output::new(
         container,
         args,
         out_tracks,
         trims.clone(),
         room + origin,
+        about,
+        frame_rate,
     )?;
     for input in &routes {
         if let Some(time) = window.hidden_until(input.id) {
@@ -236,7 +310,14 @@ pub fn convert(
             job.finish(number, input)?;
         }
     }
+    let mut pace = args.inputs.iter().any(|input| input.is_paced).then(Pace::default);
     while let Some(mut packet) = demuxer.read_packet()? {
+        if job.output.is_full() {
+            break;
+        }
+        if let Some(pace) = &mut pace {
+            pace.wait_for(packet.pts);
+        }
         let Some(number) = routes.iter().position(|input| input.id == packet.track) else {
             continue;
         };
@@ -250,11 +331,25 @@ pub fn convert(
     }
 
     if let Some(warning) = job.damage.warning() {
-        eprintln!("{warning}");
+        caution!("{warning}");
     }
     let (packets, bytes) = job.output.finalize()?;
     report(container, args, packets, bytes);
     Ok(())
+}
+
+/// For `-re`: lets packets through no faster than they are played.
+#[derive(Default)]
+struct Pace {
+    /// When the first one came, and its time.
+    start: Option<(Instant, Duration)>,
+}
+
+impl Pace {
+    fn wait_for(&mut self, time: Duration) {
+        let (start, first) = *self.start.get_or_insert_with(|| (Instant::now(), time));
+        std::thread::sleep(time.saturating_sub(first).saturating_sub(start.elapsed()));
+    }
 }
 
 /// Decide what to do with each track, and refuse what can't be done. The
@@ -299,10 +394,22 @@ fn plan(
         }
         let holder = args.packet_container(container);
         check_writable(holder, track.codec)?;
-        if holder == Container::MpegTs {
-            warn_lost_rotation(&track);
+        if matches!(
+            holder,
+            Container::MpegTs | Container::Flv | Container::AnnexB | Container::Ivf
+        ) {
+            warn_lost_rotation(&track, holder);
         }
-        let (track, reframe) = retarget(track, container)?;
+        let (mut track, reframe) = retarget(track, container)?;
+        if let (Some(shape), TrackKind::Video { width, height, display }) =
+            (args.picture_shape, &mut track.kind)
+        {
+            let pixels = PixelAspect::new(
+                u64::from(shape.width()) * u64::from(*height),
+                u64::from(shape.height()) * u64::from(*width),
+            );
+            display.pixel_aspect = pixels.unwrap_or(display.pixel_aspect);
+        }
         plans.push(Plan::Copy(track, reframe));
     }
     Ok(plans)
@@ -345,7 +452,11 @@ fn survey(demuxer: &mut dyn Demuxer, plans: &[Plan]) -> Result<Vec<Survey>, Fail
             },
         });
     }
-    while let Some(packet) = demuxer.read_packet()? {
+    // Pictures only have to be counted.
+    let mut is_sound = |info: &PacketInfo| {
+        sources.iter().any(|track| track.id == info.track && !track.codec.is_video())
+    };
+    while let Some(packet) = demuxer.read_packet_if(&mut is_sound)? {
         let Some(number) = sources.iter().position(|track| track.id == packet.track) else {
             continue;
         };
@@ -517,7 +628,7 @@ impl Job {
             Route::Copy(reframe) => {
                 let padding = self.paddings.iter().find(|(id, _)| *id == input.id);
                 let padding = padding.filter(|_| is_last).map(|&(_, end)| end);
-                send(lanes, lane, output, apply(*reframe, packet), padding)?;
+                send(lanes, lane, output, apply(reframe, packet), padding)?;
             }
             Route::Video(stage) => {
                 for packet in stage.push(&packet)? {
@@ -590,13 +701,47 @@ mod tests {
 
         for container in [Container::Mp4, Container::Matroska, Container::WebM] {
             let (out, reframe) = retarget(track.clone(), container).unwrap();
-            assert!(reframe == Reframe::ToAvcc, "{container} wants AVCC");
+            assert!(matches!(reframe, Reframe::ToAvcc(_)), "{container} wants AVCC");
             assert!(avcc::is_avcc_record(&out.extra_data));
 
             // Already-AVCC input must not be reframed a second time.
             let (again, reframe) = retarget(out, container).unwrap();
             assert!(reframe == Reframe::None, "{container} double-reframed");
             assert!(avcc::is_avcc_record(&again.extra_data));
+        }
+    }
+
+    #[test]
+    fn parameter_sets_stay_where_they_change_something() {
+        // An SPS and a PPS with number 0, a PPS with number 1, and another 0.
+        let sps: &[u8] = &[0x67, 0x42, 0, 0x0A, 0x80];
+        let (first, second, other): (&[u8], &[u8], &[u8]) =
+            (&[0x68, 0xCE], &[0x68, 0x4E], &[0x68, 0xCF]);
+        assert_eq!(ParameterSets::key(sps), (7, 0));
+        assert_eq!(ParameterSets::key(second), (8, 1));
+        assert_eq!(ParameterSets::key(&[0x68]), (8, u32::MAX));
+        let picture: &[u8] = &[0x65, 1, 2];
+        let unit = |nals: &[&[u8]]| -> Vec<u8> {
+            nals.iter().flat_map(|nal| [&[0, 0, 0, 1], *nal].concat()).collect()
+        };
+        let record = avcc::parameter_set_record(&unit(&[sps, first])).unwrap();
+        let mut sets = ParameterSets::new(&record).unwrap();
+        for (nals, kept) in [
+            // An access unit delimiter goes as well.
+            (&[&[9, 0xF0], sps, first, picture][..], &[picture][..]),
+            (&[second, picture], &[second, picture]),
+            // It isn't in front, so whoever starts here needs it.
+            (&[sps, first, second, picture], &[second, picture]),
+            (&[other, picture], &[other, picture]),
+            (&[picture], &[picture]),
+            (&[first, picture], &[first, picture]),
+            (&[first, picture], &[picture]),
+        ] {
+            let expected: Vec<u8> = kept
+                .iter()
+                .flat_map(|nal| [&(nal.len() as u32).to_be_bytes(), *nal].concat())
+                .collect();
+            assert_eq!(sets.reframe(&unit(nals)), expected);
         }
     }
 

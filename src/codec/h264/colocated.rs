@@ -59,7 +59,7 @@ pub fn find(reference: RefPicture<'_>, at: Position, nearest: Structure) -> Colo
             picture.motion(at.x, 2 * at.pair_row + which)
         }
     };
-    match (at.part, in_fields) {
+    match (at.part, in_fields || picture.is_field_pair(at.x, at.pair_row)) {
         (Structure::Frame, false) => Colocated {
             motion: *macroblock(at.half),
             lines: Lines::Same,
@@ -76,8 +76,10 @@ pub fn find(reference: RefPicture<'_>, at: Position, nearest: Structure) -> Colo
             motion: gather(|q| (macroblock(q / 2), 2 * (q / 2))),
             lines: Lines::FrameToField(part),
         },
-        (_, true) => Colocated {
-            motion: *macroblock(reference.part.parity()),
+        // Of a frame that was decoded as one picture it is always the
+        // macroblock of the same field, `mbAddrCol3` and `CurrMbAddr`.
+        (part, true) => Colocated {
+            motion: *macroblock(if in_fields { reference.part } else { part }.parity()),
             lines: Lines::Same,
         },
     }
@@ -226,6 +228,47 @@ mod tests {
                     assert_eq!(converted.mv[4 * q + 1], [x, 2 * y]);
                     assert_eq!(converted.ref_idx[q], source.ref_idx[block / 4]);
                     assert_eq!(converted.ref_id[q], source.ref_id[block / 4] | 3);
+                }
+            }
+        }
+    }
+
+    /// In a frame of macroblock pairs, each pair says whether it is two field
+    /// macroblocks. Then the upper one is the top field's, and whichever field
+    /// a macroblock belongs to, it reads the one of the same field.
+    #[test]
+    fn pairs_are_read_as_what_they_are() {
+        let (picture, mut writer) = Picture::new(1, 4, &Arc::default());
+        for row in 0..4 {
+            writer.motion([motion(row)].into_iter());
+            // The first pair is two field macroblocks, the second is not.
+            writer.field_pairs([row == 0].into_iter().filter(|_| row % 2 == 0));
+            writer.end_row();
+        }
+        let fields = self::picture(true);
+        let frame = self::picture(false);
+        let same_place = |part, pair_row, half, nearest| {
+            let part_of_list = if part == Structure::Frame { part } else { Structure::Top };
+            let at = at(part, pair_row, half);
+            let found = find(RefPicture { picture: &picture, part: part_of_list }, at, nearest);
+            // What a frame that is one kind all over gives. In the pair of
+            // fields, macroblock 2 is the bottom field's upper one.
+            let other = if pair_row == 0 { &fields } else { &frame };
+            let part = if pair_row == 0 && part != Structure::Frame { part } else { part_of_list };
+            (found, find(RefPicture { picture: other, part }, at, nearest))
+        };
+        for nearest in [Structure::Top, Structure::Bottom] {
+            for part in [Structure::Frame, Structure::Top, Structure::Bottom] {
+                for half in 0..2 {
+                    let (found, want) = same_place(part, 1, half, nearest);
+                    assert_eq!(found, want, "frame macroblocks, {part:?} {half}");
+                    let (found, want) = same_place(part, 0, half, nearest);
+                    assert_eq!(found.lines, want.lines, "field macroblocks, {part:?} {half}");
+                    let mb = match (part, nearest) {
+                        (Structure::Frame, field) | (field, _) => field.parity(),
+                    };
+                    let source = motion(mb);
+                    assert!(found.motion.mv.iter().all(|mv| source.mv.contains(mv)), "{part:?}");
                 }
             }
         }

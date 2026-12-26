@@ -85,6 +85,7 @@ fn options(millis: u64, format: SegmentFormat, kind: PlaylistKind) -> HlsOptions
         format,
         kind,
         key: None,
+        names: Default::default(),
     }
 }
 

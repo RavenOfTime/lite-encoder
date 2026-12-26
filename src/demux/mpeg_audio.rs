@@ -3,7 +3,8 @@
 
 use crate::audio::{frames_to_time, SampleClock};
 use crate::codec::mp3::{FrameHeader, FrameReader, Layer, StreamInfo};
-use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
+use crate::media::tags::id3;
+use crate::media::{Codec, Metadata, Packet, Track, TrackId, TrackKind};
 use crate::Error;
 
 use super::{Audible, Demuxer};
@@ -125,6 +126,10 @@ impl Demuxer for MpegAudioDemuxer {
 
     fn audible(&self, _track: TrackId) -> Audible {
         self.audible
+    }
+
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        Ok(id3::read_file(&self.data).later(self.audible.from))
     }
 }
 

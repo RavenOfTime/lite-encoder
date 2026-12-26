@@ -556,7 +556,7 @@ fn skips_tracks_of_each_kind_and_reports_them() {
         TrackSpec {
             id: 2,
             handler: *b"soun",
-            entry: *b"ac-3",
+            entry: *b"samr",
             entry_body: vec![0; 28],
             timescale: 48000,
             samples: vec![],
@@ -593,7 +593,7 @@ fn skips_tracks_of_each_kind_and_reports_them() {
             SkippedTrack {
                 id: 2,
                 kind: SkippedKind::Audio,
-                format: "ac-3".into(),
+                format: "samr".into(),
             },
             SkippedTrack {
                 id: 3,
@@ -611,7 +611,7 @@ fn skips_tracks_of_each_kind_and_reports_them() {
     let only_skipped = build_mp4(&[TrackSpec {
         id: 5,
         handler: *b"soun",
-        entry: *b"ac-3",
+        entry: *b"samr",
         entry_body: vec![0; 28],
         timescale: 48000,
         samples: vec![],
@@ -621,7 +621,7 @@ fn skips_tracks_of_each_kind_and_reports_them() {
     let error = Mp4Demuxer::new(&only_skipped)
         .err()
         .expect("a file with no usable track must fail");
-    assert!(error.to_string().contains("ac-3"), "{error}");
+    assert!(error.to_string().contains("samr"), "{error}");
 }
 
 #[test]
@@ -750,8 +750,28 @@ fn rejects_samples_that_add_up_to_more_than_the_file() {
     let stsz = bytes.windows(4).position(|w| w == b"stsz").unwrap();
     let each = (bytes.len() / 4 + 1) as u32;
     bytes[stsz + 8..stsz + 12].copy_from_slice(&each.to_be_bytes());
+    // All of them at the start of the file.
+    let stco = bytes.windows(4).position(|w| w == b"stco").unwrap();
+    bytes[stco + 12..stco + 12 + 4 * 4].fill(0);
     let error = Mp4Demuxer::new(&bytes).err().expect("must be rejected");
     assert!(error.to_string().contains("more than the file"), "{error}");
+}
+
+/// A download that broke off has its index in front and an end that is missing.
+#[test]
+fn a_file_that_was_cut_short_is_read_as_far_as_it_goes() {
+    let samples = (0..4).map(|n| SampleSpec::new(&[n; 100], 1024)).collect();
+    let whole = build_mp4(&[aac_track(1, samples, None)]);
+    let last = whole.windows(100).position(|bytes| bytes == [3; 100]).unwrap();
+    assert!(Mp4Demuxer::new(&whole).unwrap().damage().is_none());
+
+    let mut demuxer = Mp4Demuxer::new(&whole[..last + 40]).unwrap();
+    assert!(demuxer.damage().unwrap().contains("last 1 packets are missing"));
+    let mut read = Vec::new();
+    while let Some(packet) = demuxer.read_packet().unwrap() {
+        read.push(packet.data[0]);
+    }
+    assert_eq!(read, [0, 1, 2]);
 }
 
 // --------------------------------------------------------- command line --
@@ -793,12 +813,12 @@ fn dash_an_copies_only_the_picture() {
 /// file exists.
 #[test]
 fn sound_is_never_dropped_silently() {
-    let with_ac3 = build_mp4(&[
+    let with_amr = build_mp4(&[
         video_track(1, vec![SampleSpec::new(&[1], 40)]),
         TrackSpec {
             id: 2,
             handler: *b"soun",
-            entry: *b"ac-3",
+            entry: *b"samr",
             entry_body: vec![0; 28],
             timescale: 48000,
             samples: vec![],
@@ -809,7 +829,7 @@ fn sound_is_never_dropped_silently() {
     let copy = ["-c", "copy"];
     for (test, input, output, message) in [
         ("webm", FIXTURE, "out.webm", "WebM cannot hold aac audio"),
-        ("ac3", &with_ac3[..], "out.mkv", "cannot copy the ac-3 audio track; add -an"),
+        ("amr", &with_amr[..], "out.mkv", "cannot copy the samr audio track; add -an"),
     ] {
         let (code, stderr, written) = liteenc(test, input, &copy, output);
         assert_eq!(code, 3, "{test}: {stderr}");

@@ -153,120 +153,115 @@ impl Edges<8> {
 /// How many Intra_4x4 modes there are.
 pub(super) const MODES_4X4: usize = 9;
 
-/// All nine Intra_4x4 predictions of one block, spec 8.3.1.2, as
-/// `[raster position][mode]`.
+/// All nine Intra_4x4 predictions of one block, spec 8.3.1.2.
 ///
 /// The samples from the bottom of the left column over the corner to the end
 /// of the top row form one line, and every directional mode reads that line
-/// smoothed: with weights 1 1 between two samples, or 1 2 1 around one. So
-/// all values the modes can take are computed first, and a table says which
-/// of them each position gets.
+/// smoothed: with weights 1 1 between two samples, or 1 2 1 around one. Most
+/// rows of a prediction are four such values in a row.
 pub(super) struct Predictions4x4 {
-    pub(super) samples: [[u8; 16]; 16],
+    /// `[row][mode]`. There is room for sixteen modes, which fills whole
+    /// registers.
+    pub(super) rows: [[[u8; 4]; 16]; 4],
     /// Bit `m` is set when mode `m` has the neighbours it needs.
     pub(super) allowed: u16,
 }
 
 /// Places in the line: the left column from the bottom up at 1 to 4, the
 /// corner, and the top row at 6 to 13. Both ends repeat once.
+const LEFT: usize = 4;
 const CORNER: usize = 5;
-/// Where the two smoothed copies of the line start among the values.
-const BETWEEN: usize = 16;
-const AROUND: usize = 32;
-const MEAN: usize = 48;
+const TOP: usize = 6;
 
-/// Which value each position takes in each mode, worked out from the formulas
-/// in spec 8.3.1.2.1 to 8.3.1.2.9.
-const SOURCE_4X4: [[u8; MODES_4X4]; 16] = {
-    /// First places of the top row and, running backwards, the left column.
-    const TOP: usize = CORNER + 1;
-    const LEFT: usize = CORNER - 1;
-    let mut table = [[0; MODES_4X4]; 16];
-    let mut position = 0;
-    while position < 16 {
-        let (x, y) = (position % 4, position / 4);
-        let down_left = AROUND + TOP + 1 + x + y;
-        let down_right = AROUND + CORNER + x - y;
-        let vertical_right = if y > 2 * x {
-            AROUND + CORNER + 1 + 2 * x - y
-        } else if y % 2 == 0 {
-            BETWEEN + CORNER + x - y / 2
-        } else {
-            AROUND + CORNER + x - y / 2
-        };
-        let horizontal_down = if x > 2 * y {
-            AROUND + CORNER + x - 2 * y - 1
-        } else if x % 2 == 0 {
-            BETWEEN + LEFT + x / 2 - y
-        } else {
-            AROUND + CORNER + x / 2 - y
-        };
-        let vertical_left =
-            if y % 2 == 0 { BETWEEN + TOP + x + y / 2 } else { AROUND + TOP + 1 + x + y / 2 };
-        let horizontal_up = if x + 2 * y > 5 {
-            LEFT - 3
-        } else if x % 2 == 0 {
-            BETWEEN + LEFT - 1 - y - x / 2
-        } else {
-            AROUND + LEFT - 1 - y - x / 2
-        };
-        let sources = [
-            TOP + x,
-            LEFT - y,
-            MEAN,
-            down_left,
-            down_right,
-            vertical_right,
-            horizontal_down,
-            vertical_left,
-            horizontal_up,
-        ];
-        let mut mode = 0;
-        while mode < MODES_4X4 {
-            table[position][mode] = sources[mode] as u8;
-            mode += 1;
-        }
-        position += 1;
-    }
-    table
-};
+/// Four samples as one number, the first one in the lowest bits.
+#[inline(always)]
+fn four(line: &[u8; 16], at: usize) -> u32 {
+    u32::from_le_bytes([line[at], line[at + 1], line[at + 2], line[at + 3]])
+}
+
+/// Puts the samples of `b` between those of `a`.
+#[inline(always)]
+fn in_turn(a: u32, b: u32) -> u64 {
+    let spread = |four: u32| {
+        let two = (u64::from(four) | u64::from(four) << 16) & 0x0000_ffff_0000_ffff;
+        (two | two << 8) & 0x00ff_00ff_00ff_00ff
+    };
+    spread(a) | spread(b) << 8
+}
 
 impl Predictions4x4 {
     /// `top` holds eight samples when it exists; where the four to the right
     /// are not available, the caller repeats the last of the first four, as
     /// spec 8.3.1.2 says.
     pub(super) fn new(top: Option<[u8; 8]>, left: Option<[u8; 4]>, corner: u8) -> Self {
-        let mut values = [0u8; 64];
         // Neighbours that do not exist leave zeros, which only modes that are
         // not allowed read.
         let above = top.unwrap_or_default();
         let beside = left.unwrap_or_default();
-        for i in 0..4 {
-            values[4 - i] = beside[i];
-        }
-        values[0] = beside[3];
-        values[CORNER] = corner;
-        values[CORNER + 1..CORNER + 9].copy_from_slice(&above);
-        values[CORNER + 9] = above[7];
-        let line: [u8; 16] = *values.first_chunk().expect("the line comes first");
-        for i in 0..14 {
-            let (a, b) = (u16::from(line[i]), u16::from(line[i + 1]));
-            values[BETWEEN + i] = ((a + b + 1) >> 1) as u8;
-            let before = u16::from(line[i.saturating_sub(1)]);
-            values[AROUND + i] = ((before + 2 * a + b + 2) >> 2) as u8;
+        // The line, put together as a number: written in parts and read back
+        // whole it would make the processor wait.
+        let upwards = u32::from_le_bytes(beside).swap_bytes();
+        let line = u128::from(beside[3])
+            | u128::from(upwards) << 8
+            | u128::from(corner) << (8 * CORNER)
+            | u128::from(u64::from_le_bytes(above)) << (8 * TOP)
+            | u128::from(above[7]) << (8 * (TOP + 8));
+        let before = (line << 8 | u128::from(beside[3])).to_le_bytes();
+        let after = (line >> 8).to_le_bytes();
+        let line = line.to_le_bytes();
+        // Between each sample and the next one, and around each sample.
+        let (mut between, mut around) = ([0; 16], [0; 16]);
+        for i in 0..16 {
+            let (a, b, c) = (u16::from(before[i]), u16::from(line[i]), u16::from(after[i]));
+            between[i] = ((b + c + 1) >> 1) as u8;
+            around[i] = ((a + 2 * b + c + 2) >> 2) as u8;
         }
         let sum = |samples: &[u8]| samples.iter().map(|&s| u32::from(s)).sum::<u32>();
-        values[MEAN] = match (top, left) {
+        let mean = match (top, left) {
             (Some(_), Some(_)) => (sum(&above[..4]) + sum(&beside) + 4) >> 3,
             (Some(_), None) => (sum(&above[..4]) + 2) >> 2,
             (None, Some(_)) => (sum(&beside) + 2) >> 2,
             (None, None) => 128,
-        } as u8;
+        };
 
-        let mut samples = [[0u8; 16]; 16];
-        for (row, sources) in samples.iter_mut().zip(&SOURCE_4X4) {
-            for (sample, &source) in row.iter_mut().zip(&sources[..MODES_4X4]) {
-                *sample = values[usize::from(source & 63)];
+        // The formulas in spec 8.3.1.2.1 to 8.3.1.2.9, by rows.
+        const EACH: u32 = 0x0101_0101;
+        let vertical = four(&line, TOP);
+        // Modes 6 and 8 take their values from the left column, one between
+        // two samples and one around a sample in turn, down and up.
+        let down = in_turn(four(&between, LEFT - 3), four(&around, CORNER - 3));
+        let up = in_turn(four(&between, LEFT - 4).swap_bytes(), four(&around, LEFT - 4).swap_bytes());
+        let lowest = u32::from(beside[3]) * EACH;
+        let by_mode: [[u32; 4]; MODES_4X4] = [
+            [vertical; 4],
+            beside.map(|sample| u32::from(sample) * EACH),
+            [mean * EACH; 4],
+            [0, 1, 2, 3].map(|y| four(&around, TOP + 1 + y)),
+            [0, 1, 2, 3].map(|y| four(&around, CORNER - y)),
+            [
+                four(&between, CORNER),
+                four(&around, CORNER),
+                four(&between, CORNER) << 8 | u32::from(around[CORNER - 1]),
+                four(&around, CORNER) << 8 | u32::from(around[CORNER - 2]),
+            ],
+            [
+                four(&around, CORNER) << 8 | u32::from(between[LEFT]),
+                (down >> 32) as u32,
+                (down >> 16) as u32,
+                down as u32,
+            ],
+            [four(&between, TOP), four(&around, TOP + 1), four(&between, TOP + 1), four(&around, TOP + 2)],
+            [
+                up as u32,
+                (up >> 16) as u32,
+                (up >> 32) as u32 & 0xffff | lowest << 16,
+                lowest,
+            ],
+        ];
+        let mut rows = [[[0; 4]; 16]; 4];
+        for (mode, words) in by_mode.iter().enumerate() {
+            for (row, word) in rows.iter_mut().zip(words) {
+                row[mode] = word.to_le_bytes();
             }
         }
         let allowed = match (top, left) {
@@ -275,7 +270,13 @@ impl Predictions4x4 {
             (None, Some(_)) => 0b1_0000_0110,
             (None, None) => 0b0_0000_0100,
         };
-        Predictions4x4 { samples, allowed }
+        Predictions4x4 { rows, allowed }
+    }
+
+    /// Row `y` of the prediction in one mode, as one number.
+    #[inline(always)]
+    pub(super) fn row(&self, mode: usize, y: usize) -> u32 {
+        u32::from_le_bytes(self.rows[y][mode])
     }
 }
 
@@ -320,7 +321,7 @@ mod tests {
                 let possible = predict_4x4(IntraNxNMode::from_id(mode).unwrap(), &neighbours, &mut theirs);
                 assert_eq!(ours.allowed >> mode & 1 == 1, possible, "mode {mode} round {round}");
                 if possible {
-                    let ours: [u8; 16] = std::array::from_fn(|p| ours.samples[p][usize::from(mode)]);
+                    let ours: [u8; 16] = std::array::from_fn(|p| ours.rows[p / 4][usize::from(mode)][p % 4]);
                     assert_eq!(ours, theirs, "mode {mode} round {round}");
                 }
             }

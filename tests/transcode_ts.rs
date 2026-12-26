@@ -267,6 +267,16 @@ fn the_hls_options_reach_the_writer() {
     assert!(!live.contains("PLAYLIST-TYPE") && live.contains("#EXTINF"));
 }
 
+/// Nobody has to know what a format can hold.
+#[test]
+fn pictures_become_h264_only_where_they_have_to() {
+    let codec = |input: &[u8], output: &str| {
+        Run::good(input, &[], output).streams().tracks[0].codec
+    };
+    assert_eq!(codec(AV1_OPUS, "out.ts"), Codec::H264);
+    assert_eq!(codec(AV1_OPUS, "out.m3u8"), Codec::H264);
+}
+
 /// What the segments are decides, not that it is a playlist.
 #[test]
 fn sound_becomes_aac_only_where_it_has_to() {
@@ -285,8 +295,8 @@ fn sound_becomes_aac_only_where_it_has_to() {
 #[test]
 fn what_cannot_be_done_is_refused_by_name() {
     for (input, args, output, code, reason) in [
-        (AV1_OPUS, &[][..], "out.ts", 3, "cannot write av1 into mpegts"),
-        (AV1_OPUS, &[], "out.m3u8", 3, "cannot write av1 into mpegts"),
+        (AV1_OPUS, &["-c:v", "copy"][..], "out.ts", 3, "cannot write av1 into mpegts"),
+        (AV1_OPUS, &["-c:v", "copy"], "out.m3u8", 3, "cannot write av1 into mpegts"),
         (MP3, &["-c:a", "flac"], "out.ts", 3, "cannot write flac into mpegts"),
         (AVC_AAC, &["-hls_time", "2"], "out.ts", 3, "`-hls_` options are for .m3u8 output"),
         (AVC_AAC, &["-movflags", "frag_keyframe"], "out.ts", 3, "`-movflags` is for MP4"),

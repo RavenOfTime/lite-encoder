@@ -60,6 +60,10 @@ impl<'a> BitReader<'a> {
 /// line between the two: `BoolValue` is `bits >> ahead`, and nothing is
 /// shifted. Past the end of its `sz` bytes the decoder reads zero bits, as
 /// 9.2.2 says.
+///
+/// Small enough to copy: a loop that reads much works on a copy of its own,
+/// which the compiler then keeps in registers.
+#[derive(Clone, Copy)]
 pub struct BoolDecoder<'a> {
     data: &'a [u8],
     /// Bytes taken into `bits` so far. It runs on past the end of `data`,
@@ -90,21 +94,20 @@ impl<'a> BoolDecoder<'a> {
         Ok(decoder)
     }
 
-    /// Reads four more bytes behind the bits already there.
+    /// The four bytes at `next`. Not a method, so that a call does not force a
+    /// decoder out of its registers.
     #[inline(never)]
-    fn read_ahead(&mut self) {
+    fn four_bytes(data: &[u8], next: usize) -> u32 {
         let mut word = [0; 4];
-        match self.data.get(self.next..self.next + 4) {
+        match data.get(next..next + 4) {
             Some(bytes) => word.copy_from_slice(bytes),
             None => {
                 // Near or past the end: the missing bytes are zero.
-                let left = self.data.get(self.next..).unwrap_or(&[]);
+                let left = data.get(next..).unwrap_or(&[]);
                 word[..left.len()].copy_from_slice(left);
             }
         }
-        self.bits = self.bits << 32 | u64::from(u32::from_be_bytes(word));
-        self.ahead += 32;
-        self.next += 4;
+        u32::from_be_bytes(word)
     }
 
     /// read_bool( p ), spec 9.2.2.
@@ -113,7 +116,9 @@ impl<'a> BoolDecoder<'a> {
         // One call doubles the range seven times at most. `BoolValue` is
         // below 256, so `bits` never needs more than 8 + 6 + 32 bits.
         if self.ahead < 7 {
-            self.read_ahead();
+            self.bits = self.bits << 32 | u64::from(Self::four_bytes(self.data, self.next));
+            self.ahead += 32;
+            self.next += 4;
         }
         let split = 1 + (((self.range - 1) * u32::from(probability)) >> 8);
         let split_bits = u64::from(split) << self.ahead;

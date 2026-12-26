@@ -1681,7 +1681,7 @@ fn command_line_probe_prints_the_fixture_lines() {
         ),
         (
             "tests/fixtures/x265-hevc-aac-352x288.mp4",
-            "Input #0, mp4, from 'tests/fixtures/x265-hevc-aac-352x288.mp4':\n  Duration: 00:00:01.021, streams: 2, packets: 70, size: 28.4 KiB\n    Stream #0:0(track 1): Video: hevc (Main, yuv420p), 352x288, 25 packets, 19.7 KiB, avg 24.41 fps\n    Stream #0:1(track 2): Audio: aac, 44100 Hz, 1 ch, 45 packets, 4.0 KiB, avg 43.07 fps\n",
+            "Input #0, mp4, from 'tests/fixtures/x265-hevc-aac-352x288.mp4':\n  Duration: 00:00:01.021, streams: 2, packets: 70, size: 28.4 KiB\n    Stream #0:0(track 1): Video: hevc (Main, yuv420p), 352x288, 25 packets, 19.7 KiB, avg 24.41 fps, default\n    Stream #0:1(track 2): Audio: aac, 44100 Hz, 1 ch, 45 packets, 4.0 KiB, avg 43.07 fps, default\n",
         ),
         (
             "tests/fixtures/x265-hevc-main10-sar16x11.mkv",

@@ -87,6 +87,57 @@ impl Canvas {
         Ok(Canvas(canvas))
     }
 
+    /// A canvas with this value in each plane.
+    pub fn plain(format: PixelFormat, (width, height): (u32, u32), values: [u8; 3]) -> Result<Self> {
+        let mut canvas = Picture::new(format, width, height)?;
+        for (plane, value) in canvas.planes.iter_mut().zip(values) {
+            plane.fill(value);
+        }
+        Ok(Canvas(canvas))
+    }
+
+    /// Put a picture on it for good. What is not inside is left out, and where
+    /// chroma is halved it is placed by the sample that holds the corner.
+    pub fn put(&mut self, picture: &Picture, x: i64, y: i64) -> Result<()> {
+        picture.check()?;
+        let Canvas(canvas) = self;
+        if picture.format != canvas.format {
+            return Err(Error::Spec(format!(
+                "a {} picture cannot go on a {} one",
+                picture.format.name(),
+                canvas.format.name()
+            )));
+        }
+        for plane in 0..canvas.planes.len() {
+            let (step, across, down) = grid(picture.format, plane);
+            let (length, rows) = picture.format.plane_size(plane, picture.width, picture.height);
+            let (room, high) = canvas.format.plane_size(plane, canvas.width, canvas.height);
+            let left = x.div_euclid(across as i64).saturating_mul(step as i64);
+            let top = y.div_euclid(down as i64);
+            let start = left.clamp(0, room as i64);
+            let end = left.saturating_add(length as i64).clamp(start, room as i64);
+            if start == end {
+                continue;
+            }
+            let stride = canvas.strides[plane];
+            for row in 0..rows {
+                let Some(at) = top.checked_add(row as i64).filter(|at| (0..high as i64).contains(at))
+                else {
+                    continue;
+                };
+                let from = &picture.row(plane, row)[(start - left) as usize..(end - left) as usize];
+                let at = at as usize * stride;
+                canvas.planes[plane][at + start as usize..at + end as usize].copy_from_slice(from);
+            }
+        }
+        Ok(())
+    }
+
+    /// The plain colour itself, or what has been put on it.
+    pub fn into_picture(self) -> Picture {
+        self.0
+    }
+
     /// `picture` on this colour, with its first sample at `x` and `y`. Both
     /// have to be even where chroma is halved.
     pub fn with(&self, picture: &Picture, x: u32, y: u32) -> Result<Picture> {
@@ -144,6 +195,30 @@ mod tests {
         let start = x * place.step + place.offset;
         let length = if picture.format.bits() > 8 { 2 } else { 1 };
         &picture.row(place.plane, y)[start..start + length]
+    }
+
+    #[test]
+    fn what_is_put_on_a_canvas_is_cut_at_its_edges() {
+        let picture = sample(PixelFormat::Yuv420p, 9, 7);
+        for (x, y) in [(0, 0), (-3, 2), (12, 12), (-9, 0), (16, -40), (i64::MIN, i64::MAX)] {
+            let size = (16, 14);
+            let mut canvas =
+                Canvas::new(PixelFormat::Yuv420p, size, [0; 3], Matrix::Bt601, Range::Limited)
+                    .unwrap();
+            canvas.put(&picture, x, y).unwrap();
+            let made = canvas.into_picture();
+            for (row, column) in (0..14).flat_map(|row| (0..16).map(move |column| (row, column))) {
+                let from = (i64::from(column) - i128::from(x).max(-99) as i64, i64::from(row));
+                let from = (from.0, from.1 - i128::from(y).min(99) as i64);
+                let is_inside = (0..9).contains(&from.0) && (0..7).contains(&from.1);
+                let wanted = if is_inside && x > -99 {
+                    picture.row(0, from.1 as usize)[from.0 as usize]
+                } else {
+                    16
+                };
+                assert_eq!(made.row(0, row as usize)[column as usize], wanted, "{x}:{y}");
+            }
+        }
     }
 
     #[test]

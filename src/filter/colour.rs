@@ -38,7 +38,7 @@ impl Matrix {
 
     /// Rows R, G, B from columns Y, U, V. Y, R, G and B run from 0 to 1, and
     /// U and V from -0.5 to 0.5.
-    fn yuv_to_rgb(self) -> [[f64; 3]; 3] {
+    pub(super) fn yuv_to_rgb(self) -> [[f64; 3]; 3] {
         let (red, blue) = self.red_and_blue();
         let green = 1.0 - red - blue;
         // U is (B - Y) scaled so that it ends at 0.5, and V is the same for R.
@@ -51,7 +51,7 @@ impl Matrix {
     }
 
     /// Rows Y, U, V from columns R, G, B.
-    fn rgb_to_yuv(self) -> [[f64; 3]; 3] {
+    pub(super) fn rgb_to_yuv(self) -> [[f64; 3]; 3] {
         let (red, blue) = self.red_and_blue();
         let green = 1.0 - red - blue;
         let (u_to_blue, v_to_red) = (2.0 * (1.0 - blue), 2.0 * (1.0 - red));

@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use crate::media::{Codec, Colour, Encoder, Frame, Packet, TrackId};
+use crate::media::{Codec, Encoder, Frame, Packet, TrackId};
 use crate::Error;
 
 use super::{keyframe_interval, Av1Encoder, Av1Settings};
@@ -57,7 +57,7 @@ struct Stream {
     height: u32,
     fps: u32,
     bitrate: i32,
-    colour: Colour,
+    settings: Av1Settings,
 }
 
 impl Stream {
@@ -68,10 +68,7 @@ impl Stream {
             self.height,
             self.fps,
             self.bitrate,
-            Av1Settings {
-                colour: self.colour,
-                ..Default::default()
-            },
+            self.settings,
         )
     }
 }
@@ -86,7 +83,7 @@ impl SegmentEncoder {
         height: u32,
         fps: u32,
         bitrate: i32,
-        colour: Colour,
+        settings: Av1Settings,
         jobs: usize,
     ) -> Result<Self, Error> {
         let stream = Stream {
@@ -95,7 +92,7 @@ impl SegmentEncoder {
             height,
             fps,
             bitrate,
-            colour,
+            settings,
         };
         Ok(Self {
             stream,
@@ -243,7 +240,7 @@ pub fn file_encoder(
     height: u32,
     fps: u32,
     bitrate: i32,
-    colour: Colour,
+    settings: Av1Settings,
     jobs: Option<NonZeroUsize>,
 ) -> Result<Box<dyn Encoder>, Error> {
     let jobs = jobs.map(NonZeroUsize::get).unwrap_or_else(|| {
@@ -259,12 +256,12 @@ pub fn file_encoder(
             height,
             fps,
             bitrate,
-            colour,
+            settings,
         };
         Ok(Box::new(stream.encoder()?))
     } else {
         Ok(Box::new(SegmentEncoder::new(
-            track, width, height, fps, bitrate, colour, jobs,
+            track, width, height, fps, bitrate, settings, jobs,
         )?))
     }
 }
@@ -272,6 +269,7 @@ pub fn file_encoder(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::Colour;
     use std::time::Duration;
 
     /// Builds a 64x64 frame whose content varies with pixel position and
@@ -331,7 +329,8 @@ mod tests {
 
     /// An encoder for [`frames`], with four of them in a segment.
     fn segment_encoder(colour: Colour, jobs: usize) -> SegmentEncoder {
-        SegmentEncoder::new(TrackId(0), 64, 64, 2, BITRATE, colour, jobs).unwrap()
+        let settings = Av1Settings { colour, ..Default::default() };
+        SegmentEncoder::new(TrackId(0), 64, 64, 2, BITRATE, settings, jobs).unwrap()
     }
 
     fn assert_same_packets(actual: &[Packet], expected: &[Packet]) {
@@ -456,7 +455,7 @@ mod tests {
                 height: 64,
                 fps: 2,
                 bitrate: BITRATE,
-                colour: Colour::default(),
+                settings: Av1Settings::default(),
             },
             frames(4),
             cancelled,
@@ -481,8 +480,8 @@ mod tests {
         };
         let chosen = |jobs| {
             let jobs = NonZeroUsize::new(jobs);
-            let colour = Colour::default();
-            run(&mut *file_encoder(TrackId(0), 64, 64, 2, BITRATE, colour, jobs).unwrap())
+            let settings = Av1Settings::default();
+            run(&mut *file_encoder(TrackId(0), 64, 64, 2, BITRATE, settings, jobs).unwrap())
         };
         let whole = run(&mut Av1Encoder::new(TrackId(0), 64, 64, 2, BITRATE).unwrap());
         let segmented = run(&mut segment_encoder(Colour::default(), 2));

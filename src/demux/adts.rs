@@ -3,7 +3,8 @@
 use crate::audio::frames_to_time;
 use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::aac::AudioSpecificConfig;
-use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
+use crate::media::tags::id3;
+use crate::media::{Codec, Metadata, Packet, Track, TrackId, TrackKind};
 use crate::Error;
 
 use super::{no_usable_track, without_tags, Demuxer, SkippedKind, SkippedTrack};
@@ -16,6 +17,8 @@ use super::{no_usable_track, without_tags, Demuxer, SkippedKind, SkippedTrack};
 /// frame are stepped over, and count as one frame that is missing.
 pub struct AdtsDemuxer {
     data: bytes::Bytes,
+    /// The same with the tags around it.
+    file: bytes::Bytes,
     tracks: Vec<Track>,
     first: AdtsHeader,
     sample_rate: u32,
@@ -32,8 +35,8 @@ impl AdtsDemuxer {
 
     /// Read from `data`, with each packet's bytes a slice of the same buffer.
     pub fn from_bytes(data: bytes::Bytes) -> Result<Self, Error> {
-        let sound = without_tags(&data);
-        let data = data.slice(sound);
+        let file = data;
+        let data = file.slice(without_tags(&file));
         let start = (0..data.len())
             .find(|&at| starts_stream(&data, at))
             .ok_or_else(|| Error::Demux("no ADTS frame found".into()))?;
@@ -68,6 +71,7 @@ impl AdtsDemuxer {
                 extra_data,
             }],
             data,
+            file,
             first,
             sample_rate: config.sample_rate,
             samples_per_packet: config.samples_per_packet,
@@ -144,6 +148,10 @@ impl Demuxer for AdtsDemuxer {
         self.position = end;
         self.frames += 1;
         Ok(Some(packet))
+    }
+
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        Ok(id3::read_file(&self.file))
     }
 }
 

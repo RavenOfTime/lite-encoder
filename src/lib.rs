@@ -8,6 +8,7 @@
 //! containers, scaling, resampling, and the program `liteenc`.
 
 pub mod audio;
+pub mod avx2;
 pub mod codec;
 pub mod demux;
 pub mod filter;

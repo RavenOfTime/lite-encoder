@@ -3,8 +3,9 @@
 //!
 //! Samples are addressed by absolute file offset (`stco`, `co64` or a
 //! fragment's `trun`), so `mdat` never needs to be located explicitly — every
-//! sample slices straight out of the file regardless of which box notionally
-//! contains it. `co64` (64-bit chunk offsets, for files over 4 GiB), 64-bit
+//! sample is read straight out of the file regardless of which box notionally
+//! contains it. Only the boxes that describe the samples are kept in memory;
+//! a packet's bytes are read when it is its turn. `co64` (64-bit chunk offsets, for files over 4 GiB), 64-bit
 //! box sizes and size-0 boxes that run to the end of their parent are
 //! understood. `ctts` and `edts/elst` are understood: samples travel in decode
 //! order with their presentation time derived from composition offsets and any
@@ -18,6 +19,7 @@
 //! the edit lists give. Packets of one track keep the order the file lists
 //! them in, and at equal times the track whose `trak` comes first goes first.
 
+mod about;
 mod fragments;
 mod in_band;
 
@@ -25,27 +27,39 @@ use crate::audio::{decoded_rate, packet_frames};
 use crate::codec::aac::AudioSpecificConfig;
 use crate::codec::flac::metadata;
 use crate::media::{
-    Codec, Colour, Display, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
+    Carried, Codec, Colour, Display, Metadata, Packet, PixelAspect, Rotation, Track, TrackId,
+    TrackKind,
 };
 use crate::mux::mp4::{av1, opus, vp9};
 use crate::Error;
 
+use super::source::{Headers, Listed};
 use super::{
     avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, no_usable_track, Audible,
-    Demuxer, SkippedKind, SkippedTrack,
+    Demuxer, PacketInfo, SkippedKind, SkippedTrack, Source,
 };
 
+/// The longest header of a box: size, name and a 64-bit size.
+const BOX_HEADER: usize = 16;
+
 pub struct Mp4Demuxer {
+    source: Source,
+    /// Where `moov` is.
+    moov: std::ops::Range<u64>,
+    /// How much later packets are here than in the file, where the first may be
+    /// before 0.
+    shift: std::time::Duration,
     tracks: Vec<Track>,
     skipped: Vec<SkippedTrack>,
     audible: Vec<(TrackId, Audible)>,
-    packets: std::vec::IntoIter<Packet>,
+    packets: std::vec::IntoIter<Listed>,
+    damage: Option<String>,
 }
 
 struct RawPacket {
     sort_key: i128,
     pts_ns: i128,
-    packet: Packet,
+    packet: Listed,
 }
 
 /// One sample, as `moov`'s tables or a fragment's `trun` describe it.
@@ -81,6 +95,8 @@ struct TrackReader {
     total_size: u64,
     /// Where decode time has got to: the end of the last sample.
     next_decode: u64,
+    /// How many samples `moov` lists that aren't in the file.
+    missing: usize,
 }
 
 enum ReadTrak {
@@ -89,14 +105,33 @@ enum ReadTrak {
 }
 
 impl TrackReader {
-    /// Turn the samples into packets, each a slice of `source`.
+    /// End the track before the first sample that isn't all in the file, which
+    /// was cut short then: a download that broke off, a disk that was full.
+    fn leave_out_what_is_missing(&mut self, file_length: u64) {
+        let is_missing = |sample: &Sample| {
+            (sample.offset as u64)
+                .checked_add(u64::from(sample.size))
+                .is_none_or(|end| end > file_length)
+        };
+        let Some(first) = self.samples.iter().position(is_missing) else {
+            return;
+        };
+        self.next_decode = self.samples[first].decode;
+        self.missing = self.samples.len() - first;
+        self.samples.truncate(first);
+        self.samples_in_moov = first;
+        self.edit_end = None;
+    }
+
+    /// Turn the samples into packets. `length` is that of the file, and all
+    /// of them have to be in it.
     ///
     /// Subtract the edit list's `media_time` (the point in the track that
     /// plays first) and add the edit list's delay, all in signed nanoseconds.
     /// The file-wide zero point is chosen once every track has been read.
     fn add_packets(
         self,
-        source: &bytes::Bytes,
+        length: u64,
         packets: &mut Vec<RawPacket>,
     ) -> Result<(), Error> {
         let overflow = || Error::Demux("timestamp overflow".into());
@@ -122,11 +157,11 @@ impl TrackReader {
             packets.push(RawPacket {
                 sort_key,
                 pts_ns,
-                packet: Packet {
+                packet: Listed {
                     track: self.track.id,
                     pts: std::time::Duration::ZERO,
                     keyframe: sample.keyframe,
-                    data: source.slice_ref(sample.bytes(source, i)?),
+                    bytes: sample.range(length, i)?,
                 },
             });
         }
@@ -150,7 +185,7 @@ impl TrackReader {
 
     /// The first and the last point in a sound track that is heard, in track
     /// ticks. `None` for one that hides nothing.
-    fn heard_ticks(&self, source: &[u8]) -> Result<(Option<i64>, Option<i64>), Error> {
+    fn heard_ticks(&self, source: &Source) -> Result<(Option<i64>, Option<i64>), Error> {
         let rate = i64::from(decoded_rate(&self.track));
         let (Some(first), Some(last)) = (self.samples.first(), self.samples.last()) else {
             return Ok((None, None));
@@ -190,7 +225,7 @@ impl TrackReader {
         // The table may cut the last packet short, but decoding it gives all
         // of its samples.
         let bytes = last.bytes(source, self.samples.len() - 1)?;
-        let length = packet_frames(&self.track, bytes).map_or(0, ticks);
+        let length = packet_frames(&self.track, &bytes).map_or(0, ticks);
         let decoded_end = i64::try_from(last.decode).unwrap_or(i64::MAX).saturating_add(length);
         Ok((from, Some(end).filter(|&end| end < decoded_end)))
     }
@@ -205,18 +240,23 @@ impl TrackReader {
 }
 
 impl Sample {
-    /// This sample's bytes. `index` only names it in the error.
-    fn bytes<'a>(&self, data: &'a [u8], index: usize) -> Result<&'a [u8], Error> {
-        let end = self
-            .offset
-            .checked_add(self.size as usize)
+    /// Where its bytes are in a file of `length` bytes. `index` only names it
+    /// in the error.
+    fn range(&self, length: u64, index: usize) -> Result<std::ops::Range<u64>, Error> {
+        let start = self.offset as u64;
+        let end = start
+            .checked_add(u64::from(self.size))
             .ok_or_else(|| Error::Demux("sample offset+size overflows".into()))?;
-        data.get(self.offset..end).ok_or_else(|| {
-            Error::Demux(format!(
-                "sample {index} at 0x{:x} overruns the file",
-                self.offset
-            ))
-        })
+        if end > length {
+            return Err(Error::Demux(format!(
+                "sample {index} at 0x{start:x} overruns the file"
+            )));
+        }
+        Ok(start..end)
+    }
+
+    fn bytes(&self, source: &Source, index: usize) -> Result<bytes::Bytes, Error> {
+        source.read(self.range(source.len(), index)?)
     }
 }
 
@@ -226,10 +266,19 @@ impl Mp4Demuxer {
     }
 
     /// Read from `data`, with each packet's bytes a slice of the same buffer.
-    pub fn from_bytes(source: bytes::Bytes) -> Result<Self, Error> {
-        let data: &[u8] = &source;
-        let (_, moov_body, moov_end) = find_box(data, 0, data.len(), b"moov")
-            .ok_or_else(|| Error::Demux("no moov box".into()))?;
+    pub fn from_bytes(data: bytes::Bytes) -> Result<Self, Error> {
+        Self::from_source(data.into())
+    }
+
+    /// Read from `source`, each packet's bytes when it is its turn.
+    pub fn from_source(source: Source) -> Result<Self, Error> {
+        let moov = find_moov(&source)?.ok_or_else(|| Error::Demux("no moov box".into()))?;
+        // Offsets into `moov` from here on, not into the file.
+        let after_moov = moov.end;
+        let moov_place = moov.clone();
+        let moov = source.read(moov)?;
+        let data: &[u8] = &moov;
+        let (_, moov_body, moov_end) = read_box(data, 0, data.len())?;
 
         let movie_timescale = match find_box(data, moov_body, moov_end, b"mvhd") {
             Some((_, body, _)) => Some(u32_after_times(data, body)? as u64),
@@ -239,9 +288,15 @@ impl Mp4Demuxer {
         let mut readers = Vec::new();
         let mut skipped = Vec::new();
         for (_, trak_body, trak_end) in all_boxes(data, moov_body, moov_end, b"trak") {
-            match read_trak(data, trak_body, trak_end, movie_timescale)? {
+            match read_trak(data, trak_body, trak_end, movie_timescale, source.len())? {
                 ReadTrak::Supported(reader) => readers.push(reader),
                 ReadTrak::Skipped(track) => skipped.push(track),
+            }
+        }
+        if !skipped.is_empty() {
+            let chapters = about::chapter_tracks(data, (moov_body, moov_end));
+            for track in skipped.iter_mut().filter(|track| chapters.contains(&track.id)) {
+                track.kind = SkippedKind::Chapters;
             }
         }
         if readers.is_empty() {
@@ -251,7 +306,13 @@ impl Mp4Demuxer {
             return Err(no_usable_track(&skipped));
         }
 
-        let damage = fragments::read(data, (moov_body, moov_end), &mut readers, &skipped)?;
+        let trex = fragments::read_mvex(data, (moov_body, moov_end))?;
+        let damage = fragments::read(&source, after_moov, trex, &mut readers, &skipped)?;
+        let missing: usize = readers.iter().map(|reader| reader.missing).sum();
+        let damage = match (missing, damage) {
+            (0, damage) => damage.map(|reason| format!("a fragment is damaged: {reason}")),
+            _ => Some(format!("the file has been cut short; its last {missing} packets are missing")),
+        };
         if readers.iter().all(|reader| reader.samples.is_empty()) {
             let reason = damage.map_or(String::new(), |reason| format!(" ({reason})"));
             return Err(Error::Demux(format!(
@@ -262,20 +323,21 @@ impl Mp4Demuxer {
         let mut packets = Vec::new();
         let mut heard = Vec::new();
         for mut reader in readers {
-            in_band::complete_extra_data(data, &mut reader)?;
-            in_band::read_mpeg_audio_header(data, &mut reader)?;
+            in_band::complete_extra_data(data, &source, &mut reader)?;
+            in_band::read_mpeg_audio_header(&source, &mut reader)?;
+            in_band::read_ac3_header(&source, &mut reader)?;
             let track = reader.track.clone();
             if let Some(from) = reader.first_shown_ticks().filter(|_| track.codec.is_video()) {
                 heard.push((track.id, Some(reader.ticks_to_timeline(from)?), None));
             }
             if !track.codec.is_video() {
-                let (from, to) = reader.heard_ticks(data)?;
+                let (from, to) = reader.heard_ticks(&source)?;
                 let from = from.map(|from| reader.ticks_to_timeline(from)).transpose()?;
                 let to = to.map(|to| reader.ticks_to_timeline(to)).transpose()?;
                 heard.push((track.id, from, to));
             }
             tracks.push(track);
-            reader.add_packets(&source, &mut packets)?;
+            reader.add_packets(source.len(), &mut packets)?;
         }
 
         // Every track's samples share one zero point: the earliest packet in
@@ -303,7 +365,7 @@ impl Mp4Demuxer {
         // Stable sort keeps packets of one track in table order and breaks
         // ties between tracks by the order their `trak` boxes appear.
         ordered.sort_by_key(|(key, _)| *key);
-        let packets: Vec<Packet> = ordered.into_iter().map(|(_, packet)| packet).collect();
+        let packets: Vec<Listed> = ordered.into_iter().map(|(_, packet)| packet).collect();
 
         let shifted = |ns: i128| {
             let ns = ns.saturating_add(shift).clamp(0, i128::from(u64::MAX));
@@ -318,10 +380,14 @@ impl Mp4Demuxer {
             .collect();
 
         Ok(Mp4Demuxer {
+            source,
+            moov: moov_place,
+            shift: std::time::Duration::from_nanos(u64::try_from(shift).unwrap_or(0)),
             tracks,
             skipped,
             audible,
             packets: packets.into_iter(),
+            damage,
         })
     }
 }
@@ -332,11 +398,22 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
-        Ok(self.packets.next())
+        self.packets.next().map(|packet| packet.read(&self.source)).transpose()
+    }
+
+    fn read_packet_if(
+        &mut self,
+        wants: &mut dyn FnMut(&PacketInfo) -> bool,
+    ) -> Result<Option<Packet>, Error> {
+        self.packets.next().map(|packet| packet.read_if(&self.source, wants)).transpose()
     }
 
     fn skipped(&self) -> &[SkippedTrack] {
         &self.skipped
+    }
+
+    fn damage(&self) -> Option<&str> {
+        self.damage.as_deref()
     }
 
     fn audible(&self, track: TrackId) -> Audible {
@@ -344,6 +421,13 @@ impl Demuxer for Mp4Demuxer {
             .iter()
             .find(|(id, _)| *id == track)
             .map_or(Audible::ALL, |(_, audible)| *audible)
+    }
+
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        let tracks = self.tracks.iter().map(|track| track.id.0);
+        let ids = tracks.chain(self.skipped.iter().map(|track| track.id));
+        let moov = self.source.read(self.moov.clone())?;
+        Ok(about::read(&self.source, &moov, ids)?.later(self.shift))
     }
 }
 
@@ -413,6 +497,7 @@ fn read_trak(
     trak_body: usize,
     trak_end: usize,
     movie_timescale: Option<u64>,
+    file_length: u64,
 ) -> Result<ReadTrak, Error> {
     let (_, tkhd_body, tkhd_end) = find_box(data, trak_body, trak_end, b"tkhd")
         .ok_or_else(|| Error::Demux("trak missing tkhd".into()))?;
@@ -482,7 +567,12 @@ fn read_trak(
                     | b"mp4v"
             )
         } else {
-            matches!(&fourcc, b"mp4a" | b"Opus" | b"fLaC")
+            matches!(
+                &fourcc,
+                b"mp4a" | b"Opus" | b"fLaC" | b"ac-3" | b"ec-3" | b"alac" | b"dtsc" | b"dtsh"
+                    | b"dtsl"
+                    | b"dtse"
+            )
         };
         if wanted && chosen.is_none() {
             chosen = Some((fourcc, body, end));
@@ -514,7 +604,7 @@ fn read_trak(
             None => return skipped(skipped_kind, without("vpcC")),
         },
         b"jpeg" | b"mjpa" | b"mp4v" => match parse_mjpeg(data, &fourcc, entry_body, entry_end)? {
-            Ok(kind) => (Codec::Mjpeg, kind, Vec::new()),
+            Ok((codec, kind, extra_data)) => (codec, kind, extra_data),
             Err(object_type) => {
                 return skipped(skipped_kind, format!("mp4v.{object_type:02x}"));
             }
@@ -527,6 +617,18 @@ fn read_trak(
             Some((kind, extra_data)) => (Codec::Flac, kind, extra_data),
             None => return skipped(skipped_kind, without("dfLa")),
         },
+        b"alac" => match parse_alac(data, entry_body, entry_end)? {
+            Some((kind, extra_data)) => (Codec::Carried(Carried::Alac), kind, extra_data),
+            None => return skipped(skipped_kind, without("alac")),
+        },
+        b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => {
+            (Codec::Carried(Carried::Dts), parse_plain_audio(data, entry_body)?, Vec::new())
+        }
+        // The first packet says more than `dac3` and `dec3` do.
+        b"ac-3" | b"ec-3" => {
+            let kind = parse_plain_audio(data, entry_body)?;
+            (Codec::ac3(&fourcc == b"ec-3"), kind, Vec::new())
+        }
         _ => match parse_mp4a(data, entry_body, entry_end)? {
             Mp4a::Aac {
                 config,
@@ -552,6 +654,10 @@ fn read_trak(
                 };
                 (Codec::Mp3, kind, Vec::new())
             }
+            Mp4a::NotAac { object_type: 0xa9, sample_rate, channels } => {
+                let kind = TrackKind::Audio { sample_rate, channels };
+                (Codec::Carried(Carried::Dts), kind, Vec::new())
+            }
             Mp4a::NotAac { object_type, .. } => {
                 return skipped(skipped_kind, format!("mp4a.{object_type:02x}"));
             }
@@ -568,14 +674,7 @@ fn read_trak(
         return Err(Error::Demux("mdhd timescale is zero".into()));
     }
 
-    let sizes = read_stsz(data, stbl_body, stbl_end)?;
-    // Samples may share bytes, but a copy or a decode handles each one
-    // separately, so without this a small file whose samples all point at
-    // the same bytes could ask for any amount of work and output.
-    let total_size = sizes.iter().map(|&size| u64::from(size)).sum::<u64>();
-    if total_size > data.len() as u64 {
-        return Err(Error::Demux("stsz sizes add up to more than the file".into()));
-    }
+    let sizes = read_stsz(data, stbl_body, stbl_end, file_length)?;
     let deltas = read_stts(data, stbl_body, stbl_end, sizes.len())?;
     if deltas.len() != sizes.len() {
         return Err(Error::Demux(format!(
@@ -607,7 +706,7 @@ fn read_trak(
             .ok_or_else(|| Error::Demux("stts decode time overflows".into()))?;
     }
 
-    Ok(ReadTrak::Supported(TrackReader {
+    let mut reader = TrackReader {
         track: Track {
             id: TrackId(track_id),
             codec,
@@ -621,9 +720,19 @@ fn read_trak(
         edit_end: edits.end,
         samples_in_moov: samples.len(),
         samples,
-        total_size,
+        total_size: 0,
         next_decode: decode,
-    }))
+        missing: 0,
+    };
+    reader.leave_out_what_is_missing(file_length);
+    // Samples may share bytes, but a copy or a decode handles each one
+    // separately, so without this a small file whose samples all point at
+    // the same bytes could ask for any amount of work and output.
+    reader.total_size = reader.samples.iter().map(|sample| u64::from(sample.size)).sum();
+    if reader.total_size > file_length {
+        return Err(Error::Demux("stsz sizes add up to more than the file".into()));
+    }
+    Ok(ReadTrak::Supported(reader))
 }
 
 /// Whether a sample entry's track is encrypted: its name says so, or it
@@ -776,32 +885,65 @@ fn parse_avc1(
     Ok((kind, record.to_vec()))
 }
 
+/// A codec, and what its track is like, with its setup data.
+type Described = (Codec, TrackKind, Vec<u8>);
+
 /// Parse a sample entry of Motion JPEG: `jpeg` and `mjpa` of QuickTime, or
-/// `mp4v` with the object type of ISO/IEC 10918-1. Of another `mp4v` this is
-/// the object type.
+/// `mp4v`, which holds that or MPEG-1, 2 or 4 video. Of any other `mp4v` this
+/// is the object type.
 fn parse_mjpeg(
     data: &[u8],
     fourcc: &[u8; 4],
     entry_body: usize,
     entry_end: usize,
-) -> Result<std::result::Result<TrackKind, u8>, Error> {
-    const JPEG: u8 = 0x6c;
+) -> Result<std::result::Result<Described, u8>, Error> {
+    let (mut codec, mut extra_data) = (Codec::Mjpeg, Vec::new());
     let (width, height, children) = video_entry(data, entry_body, "mjpeg")?;
     if fourcc == b"mp4v" {
         let (_, body, end) = find_box(data, children, entry_end, b"esds")
             .ok_or_else(|| Error::Demux("mp4v sample entry has no esds box".into()))?;
         match parse_esds(data, body, end)? {
-            Esds::NotAac(JPEG) => {}
-            Esds::NotAac(object_type) => return Ok(Err(object_type)),
+            Esds::NotAac(object_type, setup) => {
+                codec = match object_type {
+                    0x20 => Codec::Carried(Carried::Mpeg4Video),
+                    0x60..=0x65 => Codec::Carried(Carried::Mpeg2Video),
+                    0x6a => Codec::Carried(Carried::Mpeg1Video),
+                    0x6c => Codec::Mjpeg,
+                    _ => return Ok(Err(object_type)),
+                };
+                extra_data = setup;
+            }
             Esds::Aac { .. } => return Ok(Err(0x40)),
         }
     }
     let display = video_display(data, children, entry_end, Colour::default(), None);
-    Ok(Ok(TrackKind::Video {
-        width,
-        height,
-        display,
-    }))
+    Ok(Ok((codec, TrackKind::Video { width, height, display }, extra_data)))
+}
+
+/// Parse an `alac` sample entry. `None` without the box of the same name,
+/// whose content, but for version and flags, is what a decoder needs.
+fn parse_alac(
+    data: &[u8],
+    entry_body: usize,
+    entry_end: usize,
+) -> Result<Option<(TrackKind, Vec<u8>)>, Error> {
+    // Version 1 and 2 of QuickTime's entry have more fields.
+    let children = entry_body + match u16_at(data, entry_body + 8)? {
+        0 => 28,
+        1 => 44,
+        _ => 64,
+    };
+    let find = |start, end, name| find_box(data, start, end, name);
+    let inside = find(children, entry_end, b"wave").map(|(_, start, end)| (start, end));
+    let (start, end) = inside.unwrap_or((children, entry_end));
+    let Some((_, start, end)) = find(start, end, b"alac") else {
+        return Ok(None);
+    };
+    let Some(setup) = data.get(start + 4..end).filter(|setup| setup.len() >= 24) else {
+        return Ok(None);
+    };
+    let sample_rate = u32::from_be_bytes([setup[20], setup[21], setup[22], setup[23]]);
+    Ok(Some((TrackKind::Audio { sample_rate, channels: setup[9] }, setup.to_vec())))
 }
 
 /// Parse an `av01` sample entry. `None` when it has no `av1C` box, whose
@@ -849,6 +991,19 @@ fn parse_vp09(
         display,
     };
     Ok(Some((kind, features)))
+}
+
+/// What the fixed fields of a sound sample entry say.
+fn parse_plain_audio(data: &[u8], body: usize) -> Result<TrackKind, Error> {
+    let field = |offset: usize| {
+        let position = body.checked_add(offset);
+        u16_at(data, position.ok_or_else(|| Error::Demux("box offset overflows".into()))?)
+    };
+    Ok(TrackKind::Audio {
+        channels: u8::try_from(field(16)?).unwrap_or(0),
+        // The upper half of a 16.16 fixed-point number.
+        sample_rate: field(24)?.into(),
+    })
 }
 
 /// Parse an `Opus` sample entry. `None` when it has no `dOps` box, which
@@ -1015,7 +1170,7 @@ fn parse_mp4a(data: &[u8], body: usize, end: usize) -> Result<Mp4a, Error> {
     let (_, esds_body, esds_end) =
         esds.ok_or_else(|| Error::Demux("mp4a sample entry has no esds box".into()))?;
     match parse_esds(data, esds_body, esds_end)? {
-        Esds::NotAac(object_type) => Ok(Mp4a::NotAac {
+        Esds::NotAac(object_type, _) => Ok(Mp4a::NotAac {
             object_type,
             // The upper half of a 16.16 fixed-point number.
             sample_rate: u32::from(u16_at(data, body + 24)?),
@@ -1037,7 +1192,8 @@ enum Esds {
         config: AudioSpecificConfig,
         extra_data: Vec<u8>,
     },
-    NotAac(u8),
+    /// The object type, and what the decoder needs, if there is anything.
+    NotAac(u8, Vec<u8>),
 }
 
 fn parse_esds(data: &[u8], esds_body: usize, esds_end: usize) -> Result<Esds, Error> {
@@ -1093,7 +1249,12 @@ fn parse_esds(data: &[u8], esds_body: usize, esds_end: usize) -> Result<Esds, Er
         .get(tag4_start)
         .ok_or_else(|| Error::Demux("truncated DecoderConfigDescriptor".into()))?;
     if !matches!(object_type, 0x40 | 0x66 | 0x67 | 0x68) {
-        return Ok(Esds::NotAac(object_type));
+        let setup = (tag5_pos < tag4_end)
+            .then(|| read_descriptor(data, tag5_pos, tag4_end, "esds").ok())
+            .flatten()
+            .filter(|(tag, ..)| *tag == 0x05)
+            .and_then(|(_, start, end)| data.get(start..end));
+        return Ok(Esds::NotAac(object_type, setup.unwrap_or(&[]).to_vec()));
     }
     if tag5_pos >= tag4_end {
         return Err(Error::Demux(
@@ -1444,7 +1605,12 @@ fn read_stts(
     Ok(out)
 }
 
-fn read_stsz(data: &[u8], stbl_body: usize, stbl_end: usize) -> Result<Vec<u32>, Error> {
+fn read_stsz(
+    data: &[u8],
+    stbl_body: usize,
+    stbl_end: usize,
+    file_length: u64,
+) -> Result<Vec<u32>, Error> {
     let (_, body, end) = find_box(data, stbl_body, stbl_end, b"stsz")
         .ok_or_else(|| Error::Demux("stbl missing stsz".into()))?;
     let header_end = body
@@ -1456,7 +1622,7 @@ fn read_stsz(data: &[u8], stbl_body: usize, stbl_end: usize) -> Result<Vec<u32>,
     let uniform_size = u32_at(data, body + 4)?;
     let sample_count = u32_at(data, body + 8)? as usize;
     if uniform_size != 0 {
-        if sample_count > data.len() {
+        if sample_count as u64 > file_length {
             return Err(Error::Demux(
                 "stsz sample_count is larger than the file".into(),
             ));
@@ -1681,52 +1847,63 @@ fn u16_at(data: &[u8], pos: usize) -> Result<u16, Error> {
 /// 64-bit number; a size of 0 means the box runs to `end`, the end of the
 /// box that holds it.
 fn read_box(data: &[u8], pos: usize, end: usize) -> Result<([u8; 4], usize, usize), Error> {
-    if pos.checked_add(8).is_none_or(|header_end| header_end > end) {
-        return Err(Error::Demux(format!(
-            "truncated box header at offset {pos}"
-        )));
+    let head = data.get(pos..end).unwrap_or_default();
+    let (fourcc, body, box_end) = box_header(head, pos as u64, end as u64)?;
+    // Neither is past `end`.
+    Ok((fourcc, body as usize, box_end as usize))
+}
+
+/// The same from the first [`BOX_HEADER`] bytes at `pos`, or fewer at `end`,
+/// for a box that may not be in memory.
+fn box_header(head: &[u8], pos: u64, end: u64) -> Result<([u8; 4], u64, u64), Error> {
+    if head.len() < 8 {
+        return Err(Error::Demux(format!("truncated box header at offset {pos}")));
     }
-    let declared = u32_at(data, pos)? as u64;
-    let fourcc: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
-    let (body, size) = match declared {
-        0 => (pos + 8, None),
+    let declared = u32_at(head, 0)?;
+    let fourcc: [u8; 4] = head[4..8].try_into().unwrap();
+    let (header, size) = match declared {
+        0 => (8, None),
         1 => {
-            if pos.checked_add(16).is_none_or(|header_end| header_end > end) {
+            if head.len() < BOX_HEADER {
                 return Err(Error::Demux(format!(
                     "truncated 64-bit box header at offset {pos}"
                 )));
             }
-            let size = u64_at(data, pos + 8)?;
-            if size < 16 {
-                return Err(Error::Demux(format!(
-                    "box {fourcc:?} has impossible size {size}"
-                )));
-            }
-            (pos + 16, Some(size))
+            (16, Some(u64_at(head, 8)?))
         }
-        _ => {
-            if declared < 8 {
-                return Err(Error::Demux(format!(
-                    "box {fourcc:?} has impossible size {declared}"
-                )));
-            }
-            (pos + 8, Some(declared))
-        }
+        _ => (8, Some(u64::from(declared))),
     };
+    if let Some(size) = size.filter(|&size| size < header) {
+        return Err(Error::Demux(format!("box {fourcc:?} has impossible size {size}")));
+    }
     let box_end = match size {
-        Some(size) => {
-            let box_end = usize::try_from(size)
-                .ok()
-                .and_then(|size| pos.checked_add(size))
-                .ok_or_else(|| Error::Demux(format!("box {fourcc:?} size overflows")))?;
-            box_end
-        }
+        Some(size) => pos
+            .checked_add(size)
+            .ok_or_else(|| Error::Demux(format!("box {fourcc:?} size overflows")))?,
         None => end,
     };
     if box_end > end {
         return Err(Error::Demux(format!("box {fourcc:?} overruns the buffer")));
     }
-    Ok((fourcc, body, box_end))
+    Ok((fourcc, pos + header, box_end))
+}
+
+/// Where the first `moov` is in the file, its header included. `None` if there
+/// is none before the first thing that isn't a box.
+fn find_moov(source: &Source) -> Result<Option<std::ops::Range<u64>>, Error> {
+    let mut headers = Headers::new(source);
+    let mut pos = 0;
+    while pos < source.len() {
+        let head = headers.at(pos, BOX_HEADER)?;
+        let Ok((fourcc, _, end)) = box_header(head, pos, source.len()) else {
+            break;
+        };
+        if &fourcc == b"moov" {
+            return Ok(Some(pos..end));
+        }
+        pos = end;
+    }
+    Ok(None)
 }
 
 /// The first child box named `want` inside `[start, end)`: `(fourcc,

@@ -14,10 +14,10 @@ pub(crate) type Spectrum = [f32; LINES];
 
 /// Table B.6, `pretab`, for long bands 11 to 20; it is 0 below them (taken
 /// from `minimp3.h`, public domain, CC0).
-const PRETAB_HIGH: [i32; 10] = [1, 1, 1, 1, 2, 2, 3, 3, 3, 2];
+pub(super) const PRETAB_HIGH: [i32; 10] = [1, 1, 1, 1, 2, 2, 3, 3, 3, 2];
 
 /// The largest magnitude a code can hold: 15 plus 13 bits of `linbits`.
-const MAX_VALUE: usize = 15 + (1 << 13) - 1;
+pub(super) const MAX_VALUE: usize = 15 + (1 << 13) - 1;
 
 /// The range of gain exponents in quarter powers of two: `global_gain` 0,
 /// three-bit `subblock_gain`, and a 5-bit scale factor plus `pretab` counted

@@ -2,6 +2,9 @@
 //! (5.11.5), and what an intra frame codes about it (5.11.7 to 5.11.13,
 //! 5.11.42 to 5.11.45), with the contexts of 8.3.2, plus the parameters of
 //! CDEF and loop restoration (5.11.55 to 5.11.58).
+//!
+//! This only parses: what it finds goes into a [`Frame`] and [`Records`], and
+//! [`super::reconstruct`] makes samples of it.
 
 use std::ops::Range;
 
@@ -9,15 +12,16 @@ use super::cdf::Cdfs;
 use super::deblock;
 use super::frame::{BlockInfo, Frame, RestorationUnit};
 use super::header::{inverse_recenter, FrameHeader, RestorationType, SEG_LVL_SKIP};
-use super::inter::{References, Scratch};
+use super::inter::References;
 use super::inter_info::{Compound, InterIntra, MotionMode};
 use super::mvpred::Mv;
+use super::records::{Coefficient, Records};
 use super::restoration::SGR_PARAMS;
 use super::sequence::SequenceHeader;
 use super::symbol::SymbolDecoder;
 use super::tables::*;
-use super::transform::Residual;
-use super::warp::WarpSamples;
+use super::warp::{self, WarpSamples};
+use crate::codec::frame_threads::Stop;
 use crate::Error;
 
 /// 4x4 blocks on a side of the largest superblock.
@@ -64,26 +68,23 @@ pub struct Work {
     pub left_palette: [[[u16; 8]; SB]; 2],
     /// `palette_colors_y`, `_u` and `_v`.
     pub palette: [[u16; 8]; 3],
-    /// `ColorMapY` and `ColorMapUV`, 64 to a row.
-    pub color_map: [Box<[u8; 4096]>; 2],
+    /// `ColorMapY` or `ColorMapUV`, 64 to a row.
+    pub color_map: Box<[u8; 4096]>,
     /// `BlockDecoded`: a word for each row from -1 on, a bit for each column
     /// from -1 on.
     pub decoded: [[u64; SB + 2]; 3],
     /// `TxTypes` of the current superblock.
     pub tx_types: [[u8; SB]; SB],
-    /// The absolute values of `Quant` that contexts look at, up to 15.
-    /// Between transform blocks they are all 0.
-    pub levels: Box<[u8; LEVEL_STRIDE * LEVEL_STRIDE]>,
-    /// `Dequant`, rows of at most 32. All 0 between transform blocks.
-    pub coeffs: Box<[i32; 1024]>,
-    /// `Residual` of a transform block, in rows as wide as the block.
-    pub residual: Residual,
-    /// `MaxLumaW` and `MaxLumaH`.
-    pub max_luma: (usize, usize),
+    /// The absolute values of `Quant` as contexts look at them, see
+    /// `residual::around`. Between transform blocks they are all 0.
+    pub levels: Box<[u16; LEVEL_STRIDE * LEVEL_STRIDE]>,
+    /// The coefficients of a transform block that aren't 0.
+    pub found: Box<[Coefficient; 1024]>,
     /// `AboveSegPredContext` and `LeftSegPredContext`.
     pub above_seg_pred: Vec<u8>,
     pub left_seg_pred: [u8; SB],
-    pub inter: Scratch,
+    /// Those of the current block.
+    pub warp_samples: WarpSamples,
 }
 
 impl Default for Work {
@@ -99,16 +100,14 @@ impl Default for Work {
             above_palette: Default::default(),
             left_palette: [[[0; 8]; SB]; 2],
             palette: [[0; 8]; 3],
-            color_map: std::array::from_fn(|_| Box::new([0; 4096])),
+            color_map: Box::new([0; 4096]),
             decoded: [[0; SB + 2]; 3],
             tx_types: [[0; SB]; SB],
             levels: Box::new([0; LEVEL_STRIDE * LEVEL_STRIDE]),
-            coeffs: Box::new([0; 1024]),
-            residual: Residual::default(),
-            max_luma: (0, 0),
+            found: Box::new([Coefficient::default(); 1024]),
             above_seg_pred: Vec::new(),
             left_seg_pred: [0; SB],
-            inter: Scratch::default(),
+            warp_samples: WarpSamples::default(),
         }
     }
 }
@@ -131,7 +130,6 @@ impl Work {
         }
         // A frame before this one may have ended in the middle of a block.
         self.levels.fill(0);
-        self.coeffs.fill(0);
     }
 }
 
@@ -165,6 +163,8 @@ pub struct Block {
     /// `filter_intra_mode` when `use_filter_intra` is 1.
     pub filter_intra: Option<u8>,
     pub palette_sizes: [usize; 2],
+    /// The place of the palettes in [`Records::palettes`].
+    pub palette: u32,
     pub tx_size: usize,
     /// `RefFrame`: 0 is `INTRA_FRAME` and -1 `NONE`.
     pub ref_frame: [i8; 2],
@@ -173,7 +173,8 @@ pub struct Block {
     /// `interp_filter`: down the columns, then along the rows.
     pub interp_filter: [u8; 2],
     pub motion_mode: MotionMode,
-    pub warp_samples: WarpSamples,
+    /// The place of the local warp in [`Records::warps`], if it has one.
+    pub local_warp: Option<u32>,
     /// `interintra` with what belongs to it.
     pub inter_intra: Option<InterIntra>,
     pub comp_group_idx: bool,
@@ -181,13 +182,16 @@ pub struct Block {
     pub compound: Compound,
     /// `get_qidx(0, segment_id)`.
     pub q_index: u8,
+    /// How many [`Records::transforms`] are its own.
+    pub transforms: u32,
 }
 
-/// Decodes one tile.
+/// Parses one tile.
 pub struct TileDecoder<'a> {
     pub seq: &'a SequenceHeader,
     pub header: &'a FrameHeader,
     pub frame: &'a mut Frame,
+    pub records: &'a mut Records,
     pub work: &'a mut Work,
     pub symbols: SymbolDecoder<'a>,
     pub cdfs: &'a mut Cdfs,
@@ -215,6 +219,7 @@ impl<'a> TileDecoder<'a> {
         seq: &'a SequenceHeader,
         header: &'a FrameHeader,
         frame: &'a mut Frame,
+        records: &'a mut Records,
         work: &'a mut Work,
         cdfs: &'a mut Cdfs,
         refs: &'a References,
@@ -228,6 +233,7 @@ impl<'a> TileDecoder<'a> {
             seq,
             header,
             frame,
+            records,
             work,
             symbols: SymbolDecoder::new(data, !header.disable_cdf_update),
             cdfs,
@@ -244,13 +250,17 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// `decode_tile()` (5.11.2) and the check of the tile's last bits.
-    pub fn decode(mut self) -> Result<(), Error> {
+    /// `stop` is asked before each row of superblocks.
+    pub fn decode(mut self, stop: &Stop) -> Result<(), Error> {
+        self.records.clear();
         for plane in 0..self.frame.plane_count {
             self.work.above_level[plane].fill(0);
             self.work.above_dc[plane].fill(0);
         }
         self.work.above_seg_pred.fill(0);
         for row in self.rows.clone().step_by(self.sb_size4) {
+            stop.check()?;
+            self.records.start_row();
             self.work.left_level = [[0; SB]; 3];
             self.work.left_dc = [[0; SB]; 3];
             self.work.left_seg_pred = [0; SB];
@@ -465,7 +475,7 @@ impl<'a> TileDecoder<'a> {
         } else {
             self.inter_frame_mode_info(&mut b)?;
         }
-        self.palette_tokens(&b);
+        self.palette_tokens(&mut b);
         self.read_block_tx_size(&mut b);
         if b.skip {
             self.reset_block_context(&b);
@@ -488,12 +498,17 @@ impl<'a> TileDecoder<'a> {
         };
         self.frame.add_block(row, col, (w4, h4), info);
         self.store_palettes(&b);
-        if b.ref_frame[0] > 0 {
-            self.predict_inter(&b);
-        } else if b.is_inter {
-            self.predict_intrabc(&b);
+        if b.motion_mode == MotionMode::LocalWarp {
+            if let Some(warp) = warp::local_warp(&b, &self.work.warp_samples) {
+                b.local_warp = Some(self.records.warps.len() as u32);
+                self.records.warps.push(warp);
+            }
         }
-        self.residual(&b)
+        let first = self.records.transforms.len();
+        self.residual(&b)?;
+        b.transforms = (self.records.transforms.len() - first) as u32;
+        self.records.blocks.push(b);
+        Ok(())
     }
 
     /// `reset_block_context()` (5.11.5).

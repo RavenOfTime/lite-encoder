@@ -11,18 +11,18 @@ use crate::Error;
 
 /// Bits per scale factor in the lower and the upper bands of an MPEG-1
 /// granule, by `scalefac_compress`.
-const MPEG1_LENGTHS: [[u8; 2]; 16] = [
+pub(super) const MPEG1_LENGTHS: [[u8; 2]; 16] = [
     [0, 0], [0, 1], [0, 2], [0, 3], [3, 0], [1, 1], [1, 2], [1, 3],
     [2, 1], [2, 2], [2, 3], [3, 1], [3, 2], [3, 3], [4, 2], [4, 3],
 ];
 
 /// Where the four groups that `scfsi` covers start among the long bands.
-const SCFSI_GROUPS: [usize; 5] = [0, 6, 11, 16, 21];
+pub(super) const SCFSI_GROUPS: [usize; 5] = [0, 6, 11, 16, 21];
 
 /// How many bands each of the four lengths of an MPEG-2 granule covers: by
 /// the row `scalefac_compress` picks, then long, short and mixed granules
 /// (13818-3, `nr_of_sfb`; taken from `minimp3.h`, public domain, CC0).
-const LSF_COUNTS: [[[u8; 4]; 3]; 6] = [
+pub(super) const LSF_COUNTS: [[[u8; 4]; 3]; 6] = [
     [[6, 5, 5, 5], [9, 9, 9, 9], [6, 9, 9, 9]],
     [[6, 5, 7, 3], [9, 9, 12, 6], [6, 9, 12, 6]],
     [[11, 10, 0, 0], [18, 18, 0, 0], [15, 18, 0, 0]],

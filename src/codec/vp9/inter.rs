@@ -6,20 +6,21 @@
 //! The spec clamps the coordinates of every sample it reads to the reference
 //! frame. Here an area that lies inside the frame is read in place, and one
 //! that does not is first copied into a small block with its missing edge
-//! samples filled in, so the filters themselves never look at the edges.
+//! samples filled in, so the filters themselves never look at the edges. The
+//! same is done for an area that lies in two bands of the picture (see
+//! `picture`). Reading a line waits until it is there, so a block waits for
+//! exactly the rows it needs, with a reference of another size too.
 
 use std::sync::Arc;
 
+use super::filters::{average, copy, horizontal, vertical, Pairs, Source, Taps, TAPS_AFTER, TAPS_BEFORE};
 use super::header::valid_scale;
 use super::mode_info::{BlockMvs, Mv};
+use super::picture::{Picture, Plane};
 use super::tables::{NUM_8X8_BLOCKS_HIGH_LOOKUP, NUM_8X8_BLOCKS_WIDE_LOOKUP, SUBPEL_FILTERS};
-use super::tile::FrameBuffer;
 
 /// REF_SCALE_SHIFT (section 3).
 const REF_SCALE_SHIFT: u32 = 14;
-/// Samples the 8-tap filters read before and after a position.
-const TAPS_BEFORE: usize = 3;
-const TAPS_AFTER: usize = 4;
 
 /// A reference frame's size compared with the current frame's (8.5.2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,15 +69,15 @@ impl Scale {
 /// One of the three reference frames of an inter frame.
 #[derive(Clone, Debug)]
 pub struct Reference {
-    pub frame: Arc<FrameBuffer>,
+    pub picture: Arc<Picture>,
     /// `None` when its size cannot be scaled to this frame's.
     pub scale: Option<Scale>,
 }
 
 impl Reference {
-    pub fn new(frame: Arc<FrameBuffer>, size: (u32, u32)) -> Self {
-        let scale = Scale::new(size, (frame.width, frame.height));
-        Reference { frame, scale }
+    pub fn new(picture: Arc<Picture>, size: (u32, u32)) -> Self {
+        let scale = Scale::new(size, picture.size());
+        Reference { picture, scale }
     }
 }
 
@@ -136,9 +137,10 @@ const SCRATCH_STRIDE: usize = 144;
 /// Working space for the prediction of one block.
 pub struct Scratch {
     /// Source samples with the frame's edges filled in.
-    edge: Box<[u8; SCRATCH_STRIDE * MAX_SOURCE]>,
+    edge: Box<Edge>,
     /// The `intermediate` array of 8.5.2.4.
     rows: Box<[u8; 64 * MAX_SOURCE]>,
+    pairs: Pairs,
 }
 
 impl Default for Scratch {
@@ -146,162 +148,95 @@ impl Default for Scratch {
         Scratch {
             edge: Box::new([0; SCRATCH_STRIDE * MAX_SOURCE]),
             rows: Box::new([0; 64 * MAX_SOURCE]),
+            pairs: Pairs::default(),
         }
     }
 }
 
-/// A plane to read from. `width` and `height` are the frame's real size in
-/// this plane, not the buffer's.
+/// An area to read from `plane`: `high` lines of `wide` samples at (`x`, `y`).
+/// Any of it may lie outside the picture.
 #[derive(Clone, Copy)]
-pub struct Plane<'a> {
-    pub samples: &'a [u8],
-    pub stride: usize,
-    pub width: usize,
-    pub height: usize,
+struct Area<'a> {
+    plane: Plane<'a>,
+    x: i32,
+    y: i32,
+    wide: usize,
+    high: usize,
 }
 
-impl<'a> Plane<'a> {
-    pub fn of(frame: &'a FrameBuffer, plane: usize) -> Self {
-        let sub = usize::from(plane > 0);
-        Plane {
-            samples: &frame.planes[plane],
-            stride: frame.strides[plane],
-            width: (frame.width as usize + sub) >> sub,
-            height: (frame.height as usize + sub) >> sub,
+type Edge = [u8; SCRATCH_STRIDE * MAX_SOURCE];
+
+impl Area<'_> {
+    /// Whether every sample exists, so that nothing needs filling in.
+    #[inline(always)]
+    fn is_inside(&self) -> bool {
+        let Area { plane, x, y, wide, high } = *self;
+        x >= 0 && y >= 0 && x as usize + wide <= plane.width && y as usize + high <= plane.height
+    }
+
+    /// Calls `f` for each part of the lines that is in one piece, from top to
+    /// bottom: with the samples and the number of the first line. An area that
+    /// is not inside the picture is one piece, a copy in `edge` with every
+    /// coordinate clamped to the picture.
+    ///
+    /// A third of all blocks lie in two bands, so copying those would cost a
+    /// twentieth of the time.
+    #[inline(always)]
+    fn pieces(&self, edge: &mut Edge, mut f: impl FnMut(Source, usize)) {
+        if !self.is_inside() {
+            self.copy_to(edge);
+            f(Source { samples: &edge[..], stride: SCRATCH_STRIDE, high: self.high }, 0);
+            return;
+        }
+        let mut done = 0;
+        while done < self.high {
+            let (samples, lines) = self.plane.lines_from(self.y as usize + done);
+            let high = lines.min(self.high - done);
+            f(Source { samples: &samples[self.x as usize..], stride: self.plane.stride, high }, done);
+            done += high;
         }
     }
 
-    /// The `wide` by `high` samples at (`x`, `y`), as a slice and its
-    /// stride: in place where they all exist, and otherwise a copy in
-    /// `edge` with every coordinate clamped to the frame.
-    fn area<'b>(
-        &self,
-        x: i32,
-        y: i32,
-        wide: usize,
-        high: usize,
-        edge: &'b mut [u8; SCRATCH_STRIDE * MAX_SOURCE],
-    ) -> (&'b [u8], usize)
-    where
-        'a: 'b,
-    {
-        if x >= 0 && y >= 0 && x as usize + wide <= self.width && y as usize + high <= self.height {
-            return (&self.samples[y as usize * self.stride + x as usize..], self.stride);
+    /// The samples, if all are there in one piece.
+    #[inline(always)]
+    fn in_place(&self) -> Option<&[u8]> {
+        if !self.is_inside() {
+            return None;
         }
-        let last_x = self.width as i32 - 1;
-        let last_y = self.height as i32 - 1;
-        // Of each row, `before` samples lie left of the frame and `inside`
+        let (samples, lines) = self.plane.lines_from(self.y as usize);
+        (self.high <= lines).then(|| &samples[self.x as usize..])
+    }
+
+    /// Copies the samples to `edge`, with every coordinate clamped to the
+    /// picture.
+    #[inline(never)]
+    fn copy_to(&self, edge: &mut Edge) {
+        let Area { plane, x, y, wide, high } = *self;
+        let last_x = plane.width as i32 - 1;
+        let last_y = plane.height as i32 - 1;
+        // Of each line, `before` samples lie left of the picture and `inside`
         // in it. The rest lies to the right.
         let before = (-x).clamp(0, wide as i32) as usize;
         let inside = (last_x + 1 - x.max(0)).clamp(0, (wide - before) as i32) as usize;
+        let from = x.clamp(0, last_x) as usize;
+        let line_at = |i: usize| (y + i as i32).clamp(0, last_y) as usize;
+        let (mut samples, mut lines) = plane.lines_from(line_at(0));
         for (i, out) in edge.as_chunks_mut::<SCRATCH_STRIDE>().0.iter_mut().take(high).enumerate() {
-            let row_start = (y + i as i32).clamp(0, last_y) as usize * self.stride;
-            let row = &self.samples[row_start..row_start + self.width];
-            out[..before].fill(row[0]);
-            if inside > 0 {
-                let from = x.max(0) as usize;
-                out[before..before + inside].copy_from_slice(&row[from..from + inside]);
+            let line = &samples[..plane.width];
+            out[..before].fill(line[0]);
+            out[before..before + inside].copy_from_slice(&line[from..from + inside]);
+            out[before + inside..wide].fill(line[last_x as usize]);
+            // On to the next line, unless it is the last one of the picture or
+            // still above the first.
+            if i + 1 < high && line_at(i + 1) > line_at(i) {
+                lines -= 1;
+                if lines > 0 {
+                    samples = &samples[plane.stride..];
+                } else {
+                    (samples, lines) = plane.lines_from(line_at(i + 1));
+                }
             }
-            out[before + inside..wide].fill(row[last_x as usize]);
         }
-        (&edge[..], SCRATCH_STRIDE)
-    }
-}
-
-/// One filtered row: each output sample is the sum of eight samples, one
-/// from each of `src`, weighted by `taps`, then Round2( sum, 7 ) clipped to
-/// 8 bits. With `AVERAGE` it is then averaged with the sample already there,
-/// which is the first prediction of a compound block.
-///
-/// The two middle taps are never negative, and the six others can never add
-/// up to more than 16 bits. So those six are summed first, and the two
-/// middle products are added with saturation: a sum that saturates is past
-/// 255 after the shift either way.
-#[inline(always)]
-fn filter_row<const W: usize, const AVERAGE: bool>(dst: &mut [u8; W], src: [&[u8; W]; 8], taps: &[i16; 8]) {
-    for i in 0..W {
-        let product = |t: usize| (i16::from(src[t][i])).wrapping_mul(taps[t]);
-        let outer = product(0)
-            .wrapping_add(product(1))
-            .wrapping_add(product(2))
-            .wrapping_add(product(5))
-            .wrapping_add(product(6))
-            .wrapping_add(product(7));
-        let sum = outer.saturating_add(product(3)).saturating_add(product(4));
-        let value = (sum.saturating_add(64) >> 7).clamp(0, 255) as u8;
-        dst[i] = if AVERAGE { average(dst[i], value) } else { value };
-    }
-}
-
-/// Round2( a + b, 1 ).
-#[inline(always)]
-fn average(a: u8, b: u8) -> u8 {
-    ((u16::from(a) + u16::from(b) + 1) >> 1) as u8
-}
-
-/// `W` samples of `row` from `at` on.
-#[inline(always)]
-fn window<const W: usize>(row: &[u8], at: usize) -> &[u8; W] {
-    row[at..at + W].try_into().expect("W samples")
-}
-
-#[inline(always)]
-fn window_mut<const W: usize>(row: &mut [u8]) -> &mut [u8; W] {
-    (&mut row[..W]).try_into().expect("W samples")
-}
-
-/// Whole-sample positions: the block is copied, or averaged in.
-fn copy<const W: usize, const AVERAGE: bool>(
-    dst: &mut [u8],
-    dst_stride: usize,
-    src: &[u8],
-    src_stride: usize,
-    high: usize,
-) {
-    for (out, row) in dst.chunks_mut(dst_stride).zip(src.chunks(src_stride)).take(high) {
-        let out = window_mut::<W>(out);
-        let row = window::<W>(row, 0);
-        if AVERAGE {
-            for (a, &b) in out.iter_mut().zip(row) {
-                *a = average(*a, b);
-            }
-        } else {
-            *out = *row;
-        }
-    }
-}
-
-/// A fraction in the horizontal direction only. `src` starts TAPS_BEFORE
-/// samples to the left of the block.
-fn horizontal<const W: usize, const AVERAGE: bool>(
-    dst: &mut [u8],
-    dst_stride: usize,
-    src: &[u8],
-    src_stride: usize,
-    high: usize,
-    taps: &[i16; 8],
-) {
-    for (out, row) in dst.chunks_mut(dst_stride).zip(src.chunks(src_stride)).take(high) {
-        let row = &row[..W + 7];
-        let src = std::array::from_fn(|t| window::<W>(row, t));
-        filter_row::<W, AVERAGE>(window_mut(out), src, taps);
-    }
-}
-
-/// A fraction in the vertical direction only. `src` starts TAPS_BEFORE rows
-/// above the block.
-fn vertical<const W: usize, const AVERAGE: bool>(
-    dst: &mut [u8],
-    dst_stride: usize,
-    src: &[u8],
-    src_stride: usize,
-    high: usize,
-    taps: &[i16; 8],
-) {
-    for (y, out) in dst.chunks_mut(dst_stride).take(high).enumerate() {
-        let rows = &src[y * src_stride..];
-        let src = std::array::from_fn(|t| window::<W>(rows, t * src_stride));
-        filter_row::<W, AVERAGE>(window_mut(out), src, taps);
     }
 }
 
@@ -317,6 +252,14 @@ pub struct Motion {
     /// Average with the prediction already in place: the second reference
     /// of a compound block.
     pub average: bool,
+}
+
+/// Whether [`predict`] would not have to wait for any sample of `reference`.
+/// For one of another size it says no without looking.
+pub fn is_ready(reference: Plane, motion: Motion, high: usize) -> bool {
+    let after = if motion.start.1 & 15 == 0 { 0 } else { TAPS_AFTER };
+    let last = (motion.start.1 >> 4) + (high + after) as i32 - 1;
+    motion.step == (16, 16) && reference.has_line(last.clamp(0, reference.height as i32 - 1) as usize)
 }
 
 /// The block inter prediction process (8.5.2.4) for a `wide` by `high` area,
@@ -359,30 +302,37 @@ fn predict_unscaled<const W: usize, const AVERAGE: bool>(
     scratch: &mut Scratch,
 ) {
     let (x, y) = (motion.start.0 >> 4, motion.start.1 >> 4);
-    let filters = &SUBPEL_FILTERS[usize::from(motion.filter)];
-    let x_taps = &filters[(motion.start.0 & 15) as usize];
-    let y_taps = &filters[(motion.start.1 & 15) as usize];
+    let fraction = |start: i32| (start & 15) as usize;
+    let (x_fraction, y_fraction) = (fraction(motion.start.0), fraction(motion.start.1));
+    let taps = |fraction| Taps::new(motion.filter, fraction);
     let before = TAPS_BEFORE as i32;
     let around = TAPS_BEFORE + TAPS_AFTER;
-    let edge = &mut scratch.edge;
-    match (motion.start.0 & 15 != 0, motion.start.1 & 15 != 0) {
-        (false, false) => {
-            let (src, stride) = reference.area(x, y, W, high, edge);
-            copy::<W, AVERAGE>(dst, dst_stride, src, stride, high);
-        }
-        (true, false) => {
-            let (src, stride) = reference.area(x - before, y, W + around, high, edge);
-            horizontal::<W, AVERAGE>(dst, dst_stride, src, stride, high, x_taps);
-        }
+    let Scratch { edge, rows, pairs } = scratch;
+    let area = |x, y, wide, high| Area { plane: reference, x, y, wide, high };
+    match (x_fraction != 0, y_fraction != 0) {
+        (false, false) => area(x, y, W, high).pieces(edge, |src, first| {
+            copy::<W, AVERAGE>(&mut dst[first * dst_stride..], dst_stride, src);
+        }),
+        (true, false) => area(x - before, y, W + around, high).pieces(edge, |src, first| {
+            horizontal::<W, AVERAGE>(&mut dst[first * dst_stride..], dst_stride, src, taps(x_fraction), pairs);
+        }),
         (false, true) => {
-            let (src, stride) = reference.area(x, y - before, W, high + around, edge);
-            vertical::<W, AVERAGE>(dst, dst_stride, src, stride, high, y_taps);
+            let area = area(x, y - before, W, high + around);
+            if let Some(samples) = area.in_place() {
+                let src = Source { samples, stride: reference.stride, high };
+                vertical::<W, AVERAGE>(dst, dst_stride, src, taps(y_fraction), pairs);
+            } else {
+                area.pieces(edge, |src, first| copy::<W, false>(&mut rows[first * W..], W, src));
+                let src = Source { samples: &rows[..], stride: W, high };
+                vertical::<W, AVERAGE>(dst, dst_stride, src, taps(y_fraction), pairs);
+            }
         }
         (true, true) => {
-            let (src, stride) = reference.area(x - before, y - before, W + around, high + around, edge);
-            let rows = &mut scratch.rows[..];
-            horizontal::<W, false>(rows, W, src, stride, high + around, x_taps);
-            vertical::<W, AVERAGE>(dst, dst_stride, rows, W, high, y_taps);
+            area(x - before, y - before, W + around, high + around).pieces(edge, |src, first| {
+                horizontal::<W, false>(&mut rows[first * W..], W, src, taps(x_fraction), pairs);
+            });
+            let src = Source { samples: &rows[..], stride: W, high };
+            vertical::<W, AVERAGE>(dst, dst_stride, src, taps(y_fraction), pairs);
         }
     }
 }
@@ -407,13 +357,20 @@ fn predict_scaled(
     let around = TAPS_BEFORE + TAPS_AFTER;
     let source_wide = position(x_frac, motion.step.0, wide - 1).0 + 1 + around;
     let source_high = position(y_frac, motion.step.1, high - 1).0 + 1 + around;
-    let (src, stride) = reference.area(
-        (motion.start.0 >> 4) - TAPS_BEFORE as i32,
-        (motion.start.1 >> 4) - TAPS_BEFORE as i32,
-        source_wide,
-        source_high,
-        &mut scratch.edge,
-    );
+    let area = Area {
+        plane: reference,
+        x: (motion.start.0 >> 4) - TAPS_BEFORE as i32,
+        y: (motion.start.1 >> 4) - TAPS_BEFORE as i32,
+        wide: source_wide,
+        high: source_high,
+    };
+    let (src, stride) = match area.in_place() {
+        Some(src) => (src, reference.stride),
+        None => {
+            area.copy_to(&mut scratch.edge);
+            (&scratch.edge[..], SCRATCH_STRIDE)
+        }
+    };
     let filter = |samples: [u8; 8], taps: &[i16; 8]| {
         let sum: i32 = samples.iter().zip(taps).map(|(&s, &t)| i32::from(s) * i32::from(t)).sum();
         ((sum + 64) >> 7).clamp(0, 255) as u8
@@ -422,7 +379,7 @@ fn predict_scaled(
     for (row, out) in src.chunks(stride).zip(rows.as_chunks_mut::<64>().0).take(source_high) {
         for (c, value) in out[..wide].iter_mut().enumerate() {
             let (at, taps) = position(x_frac, motion.step.0, c);
-            *value = filter(*window::<8>(row, at), taps);
+            *value = filter(row[at..at + 8].try_into().expect("8 samples"), taps);
         }
     }
     for (r, out) in dst.chunks_mut(dst_stride).take(high).enumerate() {
@@ -437,6 +394,7 @@ fn predict_scaled(
 
 #[cfg(test)]
 mod tests {
+    use super::super::picture::tests::picture;
     use super::*;
 
     /// A small generator of repeatable values (xorshift).
@@ -543,8 +501,7 @@ mod tests {
                     .map(|t| {
                         let row = ((y >> 4) + r - 3).clamp(0, last_y) as usize;
                         let col = ((p >> 4) + t - 3).clamp(0, last_x) as usize;
-                        i32::from(filters[(p & 15) as usize][t as usize])
-                            * i32::from(reference.samples[row * reference.stride + col])
+                        i32::from(filters[(p & 15) as usize][t as usize]) * i32::from(reference.lines_from(row).0[col])
                     })
                     .sum();
                 intermediate[r as usize * wide + c] = clip(sum);
@@ -569,12 +526,13 @@ mod tests {
     #[test]
     fn prediction_matches_the_spec_formula_everywhere() {
         let mut random = Random(0x1234_5678);
-        // A 150x90 frame in a wider buffer. The samples past the frame's
-        // edges are not to be read, so they are far from their neighbours.
-        let (width, height, stride) = (150usize, 90usize, 192usize);
-        let mut samples = vec![0u8; stride * 128];
+        // A 150x150 picture in a wider buffer and in three bands. The samples
+        // past its edges are not to be read, so they are far from their
+        // neighbours.
+        let (width, height) = (150usize, 150usize);
+        let mut samples = vec![0u8; 192 * 192];
         for (i, value) in samples.iter_mut().enumerate() {
-            let inside = i % stride < width && i / stride < height;
+            let inside = i % 192 < width && i / 192 < height;
             // Mostly extreme values, which reach the filters' limits.
             *value = match (inside, random.below(4)) {
                 (false, _) => 77,
@@ -583,16 +541,18 @@ mod tests {
                 (true, _) => random.below(256) as u8,
             };
         }
-        let reference = Plane {
-            samples: &samples,
-            stride,
-            width,
-            height,
-        };
+        let picture = picture(width as u32, height as u32, |plane, x, y| {
+            // Chroma has the same samples, half as many each way.
+            let inside = plane == 0 || (x < width / 2 && y < height / 2);
+            if inside { samples[y * 192 + x] } else { 77 }
+        });
         let mut scratch = Scratch::default();
         let shapes = [(4, 4), (4, 8), (8, 4), (8, 8), (16, 8), (16, 32), (32, 16), (32, 32), (64, 32), (64, 64)];
         let steps = [(16, 16), (16, 16), (16, 16), (32, 32), (8, 8), (16, 32), (1, 1), (20, 27)];
-        for round in 0..800 {
+        for round in 0..1600 {
+            let plane = random.below(2) as usize;
+            let reference = picture.plane(plane);
+            let (width, height) = (reference.width, reference.height);
             let (wide, high) = shapes[random.below(10) as usize];
             let motion = Motion {
                 start: (
@@ -631,13 +591,8 @@ mod tests {
     #[test]
     fn filter_types_are_not_interchangeable() {
         // The four filters at a half sample position on one step edge.
-        let samples: Vec<u8> = (0..16 * 16).map(|i| if i % 16 < 8 { 40 } else { 200 }).collect();
-        let reference = Plane {
-            samples: &samples,
-            stride: 16,
-            width: 16,
-            height: 16,
-        };
+        let picture = picture(16, 16, |_, x, _| if x < 8 { 40 } else { 200 });
+        let reference = picture.plane(0);
         let first_row = |filter| {
             let motion = Motion {
                 start: (6 * 16 + 8, 4 * 16),

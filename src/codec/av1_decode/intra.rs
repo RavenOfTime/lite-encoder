@@ -4,8 +4,9 @@
 //! after that works on those and on the rows of the block.
 
 use super::frame::Plane;
+use super::reconstruct::Reconstructor;
 use super::tables::*;
-use super::tile::{Block, TileDecoder};
+use super::tile::Block;
 
 /// `Sm_Weights_Tx_4x4` (7.11.2.6).
 static SMOOTH_4: [u8; 4] = [
@@ -171,9 +172,11 @@ pub struct Position {
 
 impl Edges {
     /// Collects the edges of a block of `w` by `h` samples (7.11.2.1).
-    /// `max_x` and `max_y` are the last samples of the plane.
+    /// `row` is the one above the block, if there is one. `max_x` and `max_y`
+    /// are the last samples of the plane.
     fn load(
         plane: &Plane,
+        row: &[u16],
         at: &Position,
         (w, h): (usize, usize),
         (max_x, max_y): (usize, usize),
@@ -181,6 +184,7 @@ impl Edges {
     ) -> Edges {
         let half = 1 << (bit_depth - 1);
         let (x, y, stride) = (at.x, at.y, plane.stride);
+        let to_left = |y: usize| plane.data[plane.at(x - 1, y)];
         let (have_above, have_left) = (at.have_above, at.have_left);
         let mut edges = Edges {
             above: [0; ORIGIN + 144],
@@ -190,13 +194,12 @@ impl Edges {
         };
         let above = &mut edges.above[ORIGIN..ORIGIN + w + h];
         if have_above {
-            let row = &plane.data[(y - 1) * stride..][..stride];
             let last = max_x.min(x + if at.have_above_right { 2 * w } else { w } - 1);
             let count = (last + 1 - x).min(w + h);
             above[..count].copy_from_slice(&row[x..x + count]);
             above[count..].fill(row[last]);
         } else if have_left {
-            above.fill(plane.data[y * stride + x - 1]);
+            above.fill(to_left(y));
         } else {
             above.fill(half - 1);
         }
@@ -204,20 +207,20 @@ impl Edges {
         if have_left {
             let last = max_y.min(y + if at.have_below_left { 2 * h } else { h } - 1);
             let count = (last + 1 - y).min(w + h);
-            let column = plane.data[y * stride + x - 1..].iter().step_by(stride);
+            let column = plane.data[plane.at(x - 1, y)..].iter().step_by(stride);
             for (to, &from) in left[..count].iter_mut().zip(column) {
                 *to = from;
             }
-            left[count..].fill(plane.data[last * stride + x - 1]);
+            left[count..].fill(to_left(last));
         } else if have_above {
-            left.fill(plane.data[(y - 1) * stride + x]);
+            left.fill(row[x]);
         } else {
             left.fill(half + 1);
         }
         let corner = match (have_above, have_left) {
-            (true, true) => plane.data[(y - 1) * stride + x - 1],
-            (true, false) => plane.data[(y - 1) * stride + x],
-            (false, true) => plane.data[y * stride + x - 1],
+            (true, true) => row[x - 1],
+            (true, false) => row[x],
+            (false, true) => to_left(y),
             (false, false) => half,
         };
         edges.above[ORIGIN - 1] = corner;
@@ -562,7 +565,7 @@ fn upsample_edge(edge: &mut [u16; ORIGIN + 144], count: usize, max: i32) {
     }
 }
 
-impl TileDecoder<'_> {
+impl Reconstructor<'_> {
     /// The intra prediction process (7.11.2) for a transform block of the
     /// block `b`.
     pub fn predict_intra(&mut self, b: &Block, at: Position, mode: u8, tx: usize) {
@@ -572,8 +575,9 @@ impl TileDecoder<'_> {
         let max_x = ((self.frame.mi_cols * 4) >> sx) - 1;
         let max_y = ((self.frame.mi_rows * 4) >> sy) - 1;
         let bit_depth = self.seq.bit_depth;
-        let samples = &self.frame.planes[plane];
-        let mut edges = Edges::load(samples, &at, (w, h), (max_x, max_y), bit_depth);
+        let samples = &self.window.planes[plane];
+        let row = self.window.row_above(plane, y);
+        let mut edges = Edges::load(samples, row, &at, (w, h), (max_x, max_y), bit_depth);
         let filter_intra = b.filter_intra.filter(|_| plane == 0);
         let direction = is_directional_mode(mode).then(|| {
             let delta = b.angle_delta[plane.min(1)];
@@ -586,10 +590,11 @@ impl TileDecoder<'_> {
                 inside: (w.min(max_x + 1 - x), h.min(max_y + 1 - y)),
             }
         });
-        let stride = self.frame.planes[plane].stride;
+        let samples = &mut self.window.planes[plane];
+        let from = samples.at(x, y);
         let mut target = Target {
-            samples: &mut self.frame.planes[plane].data[y * stride + x..],
-            stride,
+            stride: samples.stride,
+            samples: &mut samples.data[from..],
             w,
             h,
             max: (1 << bit_depth) - 1,
@@ -641,13 +646,13 @@ impl TileDecoder<'_> {
         let (max_luma_w, max_luma_h) = self.work.max_luma;
         // Chroma never uses this with more than 32x32 samples.
         let mut luma = [0u16; 32 * 32];
-        let source = &self.frame.planes[0];
+        let source = &self.window.planes[0];
         // The columns that lie inside the luma samples that are decoded.
         let inside = ((max_luma_w >> sub.0) - x).min(w);
         for (i, line) in luma.chunks_exact_mut(w).take(h).enumerate() {
             let luma_y = ((y + i) << sub.1).min(max_luma_h - (1 << sub.1));
-            let row = &source.data[luma_y * source.stride + (x << sub.0)..];
-            let below = &source.data[(luma_y + sub.1) * source.stride + (x << sub.0)..];
+            let row = &source.data[source.at(x << sub.0, luma_y)..];
+            let below = &source.data[source.at(x << sub.0, luma_y + sub.1)..];
             luma_row(&mut line[..inside], row, below, sub);
             let last = line[inside - 1];
             line[inside..].fill(last);
@@ -658,9 +663,9 @@ impl TileDecoder<'_> {
         let average = (sum + (1 << (bits - 1))) >> bits;
         let alpha = b.cfl_alpha[plane - 1];
         let max = (1 << self.seq.bit_depth) - 1;
-        let target = &mut self.frame.planes[plane];
+        let target = &mut self.window.planes[plane];
         for (i, line) in luma.chunks_exact(w).enumerate() {
-            let row = &mut target.data[(y + i) * target.stride + x..][..w];
+            let row = &mut target.row_mut(y + i)[x..][..w];
             for (sample, &luma) in row.iter_mut().zip(line) {
                 let scaled = round2_signed(alpha * (i32::from(luma) - average as i32), 6);
                 *sample = (i32::from(*sample) + scaled).clamp(0, max) as u16;
@@ -690,6 +695,7 @@ fn luma_row(line: &mut [u16], row: &[u16], below: &[u16], sub: (usize, usize)) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::inter::References;
     use super::super::testing;
     use super::*;
 
@@ -844,20 +850,21 @@ mod tests {
     #[test]
     fn chroma_from_luma_adds_the_distance_from_the_average() {
         let parts = testing::first_frame(testing::DEFAULT);
-        testing::with_decoder(&parts.seq, &parts.header, &[0; 16], |decoder| {
+        let refs = References::default();
+        testing::with_reconstructor(&parts, &parts.header, &refs, 0, |_| (), |decoder| {
             for row in 0..8 {
-                let row = decoder.frame.planes[0].row_mut(row);
+                let row = decoder.window.planes[0].row_mut(row);
                 row[..4].fill(100);
                 row[4..8].fill(140);
             }
             let mut predict = |plane: usize, alpha: i32, max_luma: (usize, usize)| {
                 let mut b = Block::default();
                 b.cfl_alpha[plane - 1] = alpha;
-                (0..4).for_each(|y| decoder.frame.planes[plane].row_mut(y)[..4].fill(60));
+                (0..4).for_each(|y| decoder.window.planes[plane].row_mut(y)[..4].fill(60));
                 decoder.work.max_luma = max_luma;
                 decoder.predict_chroma_from_luma(&b, plane, (0, 0), TX_4X4);
                 let rows = [0, 1, 2, 3].map(|y| {
-                    let row = &decoder.frame.planes[plane].row(y)[..4];
+                    let row = &decoder.window.planes[plane].row(y)[..4];
                     [row[0], row[1], row[2], row[3]]
                 });
                 assert!(rows.iter().all(|row| *row == rows[0]));
@@ -889,7 +896,8 @@ mod tests {
                 have_above_right,
                 have_below_left,
             };
-            let edges = Edges::load(&plane, &at, (4, 4), (15, 15), 8);
+            let row = if y > 0 { plane.row(y - 1) } else { &[] };
+            let edges = Edges::load(&plane, row, &at, (4, 4), (15, 15), 8);
             let eight = |edge: &[u16]| <[u16; 8]>::try_from(&edge[..8]).unwrap();
             (eight(edges.above()), eight(edges.left()), edges.corner())
         };

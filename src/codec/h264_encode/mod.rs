@@ -77,7 +77,7 @@ use self::headers::{
     choose_level, to_name, Demands, SliceHeader, StreamHeader, FRAME_NUM_BITS, NAL_FREE_SLICE, NAL_IDR,
     NAL_MIDDLE_SLICE, NAL_SLICE,
 };
-use self::look::Look;
+use self::look::{Compare, Look, Promised};
 use self::macroblock::{Kind, PictureType, Shape, MOST_BITS, MOST_REFERENCES};
 use self::planes::{Canvas, Picture, Plane, Reference};
 use self::rate::{Controller, Foresight, Verdict};
@@ -157,6 +157,9 @@ pub struct H264Settings {
     /// Most pictures from one IDR picture to the next; 1 makes every picture
     /// one. Scene cuts bring them earlier.
     pub keyframe_interval: u32,
+    /// A scene cut brings no IDR picture when the last one is not as far away
+    /// as this; 0 is for always, and `u32::MAX` for never.
+    pub scene_distance: u32,
     pub effort: Effort,
     pub profile: Profile,
     /// How many earlier pictures one may be predicted from, 1 to 4. Fewer are
@@ -186,6 +189,7 @@ impl Default for H264Settings {
         H264Settings {
             rate: RateControl::Quality { number: 23.0, limit: None },
             keyframe_interval: 250,
+            scene_distance: 0,
             effort: Effort::Normal,
             profile: Profile::High,
             references: None,
@@ -333,6 +337,7 @@ impl Statistics {
 pub struct H264Encoder {
     header: StreamHeader,
     keyframe_interval: u32,
+    scene_distance: u32,
     common: Arc<Common>,
     crew: Crew,
     rate: Foresight,
@@ -343,8 +348,14 @@ pub struct H264Encoder {
     track: TrackId,
     /// Most B pictures in a row.
     b_pictures: usize,
+    /// Pictures that are being looked at, as they are shown, and how many more
+    /// of them there may be than are needed.
+    given: VecDeque<Given>,
+    ahead: usize,
     /// Pictures whose turn has not come yet, as they are shown.
     coming: VecDeque<Looked>,
+    /// Pictures whose kind is decided, in the order of coding.
+    arranged: VecDeque<Arranged>,
     /// Pictures that are being coded, in order, and at most how many.
     pending: VecDeque<Pending>,
     depth: usize,
@@ -358,10 +369,12 @@ pub struct H264Encoder {
     shown: Canvas,
     spare: Spare,
     scratch: Scratch,
-    /// The last picture given, in small.
-    small: Option<Arc<Small>>,
-    /// Pictures given so far, and begun so far.
-    given: u64,
+    /// The last picture given, in small, and the last one that is arranged and
+    /// not a B picture, with its place.
+    small: Option<Promised>,
+    outer: Option<(u64, Promised)>,
+    /// Pictures looked at so far, and begun so far.
+    looked: u64,
     count: u64,
     /// Pictures since the last IDR picture; `None` before the first.
     since_idr: Option<u32>,
@@ -507,6 +520,7 @@ impl H264Encoder {
         Ok(H264Encoder {
             header,
             keyframe_interval: settings.keyframe_interval,
+            scene_distance: settings.scene_distance,
             common: Arc::new(Common {
                 tools,
                 rules: Rules {
@@ -525,12 +539,15 @@ impl H264Encoder {
                 strips: Stash::default(),
             }),
             crew: Crew::new(threads - 1),
-            rate: Foresight::new(rate, if free { MOST_DEPTH - 1 } else { 0 }),
+            rate: Foresight::new(rate, if free { unknown_pictures(settings.rate) } else { 0 }),
             adaptive: !matches!(settings.rate, RateControl::Quantizer(_)),
             size: (width_mbs, height_mbs),
             track: TrackId(0),
             b_pictures: b_pictures.into(),
+            given: VecDeque::new(),
+            ahead: if depth > 1 { LOOKED_AHEAD } else { 0 },
             coming: VecDeque::new(),
+            arranged: VecDeque::new(),
             pending: VecDeque::new(),
             depth,
             waiting: VecDeque::new(),
@@ -540,7 +557,8 @@ impl H264Encoder {
             spare: Spare::default(),
             scratch: Scratch::default(),
             small: None,
-            given: 0,
+            outer: None,
+            looked: 0,
             count: 0,
             since_idr: None,
             idr_place: 0,
@@ -575,11 +593,19 @@ impl H264Encoder {
     /// The next packet of the pictures given to [`Encoder::encode`], as if
     /// there were no more of them. `None` if all have come back.
     pub fn next_packet(&mut self) -> Option<Packet> {
-        if self.waiting.is_empty() && self.pending.is_empty() {
-            self.arrange(true);
-        }
-        if self.waiting.is_empty() {
+        self.next(false).or_else(|| self.next(true))
+    }
+
+    /// The next packet, once it is done. `last` says that no more pictures are
+    /// to come after those given so far.
+    fn next(&mut self, last: bool) -> Option<Packet> {
+        while self.waiting.is_empty() {
+            self.advance(self.pending.is_empty(), last);
+            if self.pending.is_empty() {
+                return None;
+            }
             self.complete();
+            self.advance(false, last);
         }
         let (packet, canvas) = self.waiting.pop_front()?;
         self.spare.canvases.push(std::mem::replace(&mut self.shown, canvas));
@@ -591,7 +617,7 @@ impl H264Encoder {
     /// as many as there may be B pictures in a row, and some more with several
     /// threads unless there is a [`Limit`] to keep to.
     pub fn delay(&self) -> usize {
-        self.depth - 1 + self.b_pictures
+        self.depth - 1 + self.b_pictures + self.ahead
     }
 
     /// The picture a decoder shows for the last packet, with its time. All
@@ -625,54 +651,100 @@ impl H264Encoder {
         if self.outstanding() > 0 {
             return Err(Error::Encode("H.264 encoder: earlier packets have to be flushed first".into()));
         }
-        self.look_at(frame, force_idr)?;
-        self.arrange(true);
-        Ok(self.next_packet().expect("one was begun"))
+        self.take_in(frame, force_idr)?;
+        Ok(self.next(true).expect("one was given"))
     }
 
     fn encode_later(&mut self, frame: &Frame, force_idr: bool) -> Result<Vec<Packet>, Error> {
-        self.look_at(frame, force_idr)?;
-        self.arrange(false);
+        self.take_in(frame, force_idr)?;
+        self.advance(false, false);
         let due = self.outstanding() > self.delay();
-        Ok(if due { self.next_packet().into_iter().collect() } else { Vec::new() })
+        Ok(if due { self.next(false).into_iter().collect() } else { Vec::new() })
     }
 
     /// Pictures given whose packets have not been.
     fn outstanding(&self) -> usize {
-        self.coming.len() + self.pending.len() + self.waiting.len()
+        self.given.len() + self.coming.len() + self.arranged.len() + self.pending.len() + self.waiting.len()
     }
 
-    /// Takes a picture in, and decides whether it becomes an IDR picture.
-    fn look_at(&mut self, frame: &Frame, force_idr: bool) -> Result<(), Error> {
+    /// Takes a picture in, and lets the threads look at it.
+    fn take_in(&mut self, frame: &Frame, force_idr: bool) -> Result<(), Error> {
         self.check(frame)?;
         let source = self.load(frame);
-        let small_before = self.small.take();
-        let look = Arc::new(Look::new(Arc::clone(&source), small_before.clone(), self.adaptive));
+        let look = Arc::new(Look::new(Arc::clone(&source), self.adaptive, Arc::clone(self.crew.desk())));
+        let compare = self.compare(look.small(), self.small.as_ref());
         self.crew.start(&look, true);
-        look.rows();
-        let (small, sums, texture) = look.result();
-        self.crew.drop_job(&look);
-        let before = small_before.filter(|_| self.header.weighted());
-        let (fade, sums) = before.map_or((None, sums), |before| Fade::find(&before, &small, sums));
-        let change = Change::new(sums, small.samples(), self.since_idr.is_some());
-        let small = Arc::new(small);
-        self.small = Some(Arc::clone(&small));
-        let due = self.since_idr.is_none_or(|count| count >= self.keyframe_interval);
-        let idr = force_idr || due || change.is_cut;
-        let new_scene = change.is_cut || self.since_idr.is_none();
-        self.since_idr = if idr { Some(1) } else { self.since_idr.map(|count| count.saturating_add(1)) };
-        self.given += 1;
-        let place = self.given;
-        self.coming.push_back(Looked { source, place, pts: frame.pts, small, texture, change, fade, idr, new_scene });
+        self.small = Some(Arc::clone(look.small()));
+        self.given.push_back(Given { source, pts: frame.pts, force_idr, look, compare });
         Ok(())
     }
 
-    /// Begins with the pictures that can be decided about, or with all if no
-    /// more are to come.
+    /// Lets the threads compare a picture with one shown before it.
+    fn compare(&self, now: &Promised, before: Option<&Promised>) -> Arc<Compare> {
+        let desk = Arc::clone(self.crew.desk());
+        let compare = Arc::new(Compare::new(now, before, self.size.1, self.header.weighted(), desk));
+        self.crew.start(&compare, true);
+        compare
+    }
+
+    /// What a comparison comes to. Helps until it is done.
+    fn compared(&mut self, compare: &Arc<Compare>) -> (Option<Fade>, Sums) {
+        self.crew.help_until(&mut self.scratch, || compare.is_done());
+        self.crew.drop_job(compare);
+        compare.result()
+    }
+
+    /// Goes on with everything that comes before coding, as far as that is
+    /// possible without waiting for a thread. Waits for as long as there is
+    /// nothing to code if `wait` says so. For `last` see [`Self::next`].
+    fn advance(&mut self, mut wait: bool, last: bool) {
+        loop {
+            while let Some(next) = self.arranged.front() {
+                // More at once would only take memory.
+                let room = self.rate.may_miss(next.looked.new_scene).min(self.depth - 1);
+                let ready = wait || next.compare.as_ref().is_none_or(|compare| compare.is_done());
+                if self.pending.len() > room || !ready {
+                    return;
+                }
+                let next = self.arranged.pop_front().expect("looked at just now");
+                self.begin(next);
+                wait = false;
+            }
+            if self.given.front().is_some_and(|given| wait || given.look.is_done() && given.compare.is_done()) {
+                self.decide();
+                self.arrange(false);
+            } else if last && self.given.is_empty() && !self.coming.is_empty() {
+                self.arrange(true);
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Decides whether the next picture becomes an IDR picture.
+    fn decide(&mut self) {
+        let Given { source, pts, force_idr, look, compare } = self.given.pop_front().expect("one was given");
+        let (fade, sums) = self.compared(&compare);
+        self.crew.drop_job(&look);
+        let (small, texture) = look.result();
+        let change = Change::new(sums, small.samples(), self.since_idr.is_some());
+        let due = self.since_idr.is_none_or(|count| count >= self.keyframe_interval);
+        let is_far = self.since_idr.is_none_or(|count| count >= self.scene_distance);
+        let idr = force_idr || due || change.is_cut && is_far;
+        let new_scene = change.is_cut || self.since_idr.is_none();
+        self.since_idr = if idr { Some(1) } else { self.since_idr.map(|count| count.saturating_add(1)) };
+        self.looked += 1;
+        let (place, promised) = (self.looked, Arc::clone(look.small()));
+        let looked = Looked { source, place, pts, small, promised, texture, change, fade, idr, new_scene };
+        self.coming.push_back(looked);
+    }
+
+    /// Decides what becomes of the coming pictures, as far as that is known
+    /// already, or of all if no more are to come.
     fn arrange(&mut self, all: bool) {
         while let Some(next) = self.coming.front() {
             if next.idr {
-                self.begin(0, Role::Key);
+                self.arrange_one(0, Role::Key);
                 continue;
             }
             // Nothing is predicted across an IDR picture.
@@ -683,23 +755,35 @@ impl H264Encoder {
             }
             // A P picture first, then those between it and the one before.
             let between = self.b_pictures.min(run - 1);
-            self.begin(between, Role::Outer);
+            self.arrange_one(between, Role::Outer);
             // The middle one of three then stands between the other two and
             // what they are predicted from.
             let middle = between == 3 && self.header.reorders > 1;
             if middle {
-                self.begin(1, Role::Middle);
+                self.arrange_one(1, Role::Middle);
             }
             for _ in usize::from(middle)..between {
-                self.begin(0, Role::Free);
+                self.arrange_one(0, Role::Free);
             }
         }
     }
 
-    /// Lets the threads begin with one of the coming pictures.
-    fn begin(&mut self, index: usize, role: Role) {
+    fn arrange_one(&mut self, index: usize, role: Role) {
         let looked = self.coming.remove(index).expect("decided about just now");
-        let Looked { source, place, pts, small, texture, mut change, fade, new_scene, .. } = looked;
+        let mut compare = None;
+        if !role.is_between() {
+            // A P picture is predicted from the last one before it. If that is
+            // not the last picture shown, nobody has compared them yet.
+            let before = self.outer.take().filter(|(place, _)| role == Role::Outer && looked.place - place > 1);
+            compare = before.map(|(_, before)| self.compare(&looked.promised, Some(&before)));
+            self.outer = Some((looked.place, Arc::clone(&looked.promised)));
+        }
+        self.arranged.push_back(Arranged { looked, role, compare });
+    }
+
+    /// Lets the threads begin with a picture.
+    fn begin(&mut self, Arranged { looked, role, compare }: Arranged) {
+        let Looked { source, place, pts, small, promised, texture, mut change, fade, new_scene, .. } = looked;
         let kind = role.picture();
         let mut references = match kind {
             PictureType::I => [Vec::new(), Vec::new()],
@@ -727,21 +811,17 @@ impl H264Encoder {
                 frame_num = (self.frame_num + 1) % (1 << FRAME_NUM_BITS);
                 self.statistics.p_pictures += 1;
                 let mut fading = fade.is_some();
-                let before = self.kept(references[0][0]);
-                if place - before.place > 1 {
-                    let mut sums = Sums::between(&small, &before.small);
-                    if self.header.weighted() {
-                        let fade;
-                        (fade, sums) = Fade::find(&before.small, &small, sums);
-                        fading = fade.is_some();
-                    }
+                if let Some(compare) = compare {
+                    let (fade, sums) = self.compared(&compare);
+                    fading = fade.is_some();
                     change = Change::new(sums, small.samples(), true);
                 }
                 if fading {
                     // It has been going on for longer from the others.
-                    for (&number, fade) in references[0].iter().zip(&mut fades) {
-                        let before = &self.kept(number).small;
-                        (*fade, _) = Fade::find(before, &small, Sums::between(&small, before));
+                    let promised_by = |&number| self.compare(&promised, Some(&self.kept(number).promised));
+                    let compares: Vec<_> = references[0].iter().map(promised_by).collect();
+                    for (compare, fade) in compares.iter().zip(&mut fades) {
+                        (*fade, _) = self.compared(compare);
                     }
                 }
             }
@@ -763,9 +843,6 @@ impl H264Encoder {
             Some(Arc::new(Guide::new(Arc::clone(&small), before)))
         });
 
-        while self.pending.len() > self.rate.may_miss(new_scene) {
-            self.complete();
-        }
         let qp = self.rate.plan(change, role, new_scene);
         self.count += 1;
         let number = self.count;
@@ -794,7 +871,7 @@ impl H264Encoder {
             attempt: None,
         };
         if self.is_kept(role) {
-            self.shelf.push(Kept { number, place, frame_num, small, made: None });
+            self.shelf.push(Kept { number, place, frame_num, small, promised, made: None });
             self.window.insert(0, number);
             self.window.truncate(self.header.kept.into());
         }
@@ -1056,6 +1133,25 @@ impl H264Encoder {
     }
 }
 
+/// A picture that was given, and those who look at it.
+struct Given {
+    source: Arc<Picture>,
+    pts: std::time::Duration,
+    force_idr: bool,
+    look: Arc<Look>,
+    /// With the picture shown before it.
+    compare: Arc<Compare>,
+}
+
+/// A picture that will be coded next, or soon.
+struct Arranged {
+    looked: Looked,
+    role: Role,
+    /// With the last picture before it that it is predicted from, if that was
+    /// not the one shown before it.
+    compare: Option<Arc<Compare>>,
+}
+
 /// A picture as it was given, and what looking at it told.
 struct Looked {
     source: Arc<Picture>,
@@ -1063,6 +1159,8 @@ struct Looked {
     place: u64,
     pts: std::time::Duration,
     small: Arc<Small>,
+    /// The same, for [`Compare`].
+    promised: Promised,
     texture: Option<Texture>,
     /// How it follows from the one shown before it.
     change: Change,
@@ -1088,6 +1186,7 @@ struct Kept {
     /// See [`SliceHeader`].
     frame_num: u32,
     small: Arc<Small>,
+    promised: Promised,
     /// What became of it, or is becoming.
     made: Option<Made>,
 }
@@ -1172,7 +1271,22 @@ const MOST_B_PICTURES: u8 = 3;
 const B_PRICE: f64 = 1.8;
 
 /// How many pictures may be under way at once.
-const MOST_DEPTH: usize = 4;
+const MOST_DEPTH: usize = 8;
+
+/// How many pictures more than are needed may be looked at before their turn
+/// comes, with several threads. The one that calls the encoder then hardly ever
+/// waits for it.
+const LOOKED_AHEAD: usize = 3;
+
+/// How many of the pictures right before one may be unfinished when it is
+/// planned.
+fn unknown_pictures(rate: RateControl) -> usize {
+    match rate {
+        // Each of them says a lot about the bits to come.
+        RateControl::Bitrate { .. } => 3,
+        _ => MOST_DEPTH - 1,
+    }
+}
 
 /// How many threads to use for pictures of this many macroblocks when
 /// `wanted` are asked for, see [`H264Settings::threads`].
@@ -1237,6 +1351,6 @@ impl Encoder for H264Encoder {
     }
 
     fn flush(&mut self) -> Result<Vec<Packet>, Error> {
-        Ok(std::iter::from_fn(|| self.next_packet()).collect())
+        Ok(std::iter::from_fn(|| self.next(true)).collect())
     }
 }

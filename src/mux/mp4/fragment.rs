@@ -11,9 +11,11 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::codec::h265::hvcc;
-use crate::media::{Packet, Track};
+use crate::media::tags::ilst;
+use crate::media::{Metadata, Packet, Track};
 use crate::Error;
 
+use super::about::{creation_time, Naming};
 use super::boxes::{self, bx, Edit, SampleSummary, TrakHeader, MOVIE_TIMESCALE};
 use super::track::{Setup, TrackWriter};
 use super::{opus, vp9};
@@ -118,6 +120,7 @@ pub struct FragmentedMp4Muxer<W: Write> {
     out: W,
     options: FragmentOptions,
     tracks: Vec<FragmentTrack>,
+    about: Metadata,
     /// The video track whose key frames start fragments.
     leader: Option<usize>,
     /// The earliest packet time in the open fragment.
@@ -164,9 +167,16 @@ impl<W: Write> FragmentedMp4Muxer<W> {
             fragment_start: None,
             pending_bytes: 0,
             has_header: false,
+            about: Metadata::default(),
             position: 0,
             fragments: 0,
         })
+    }
+
+    /// What the file is to say about itself. Nothing happens once a fragment is
+    /// written.
+    pub fn set_metadata(&mut self, metadata: Metadata) {
+        self.about = metadata;
     }
 
     /// Add a packet, after writing the fragment before it if it starts a new
@@ -177,6 +187,18 @@ impl<W: Write> FragmentedMp4Muxer<W> {
             .iter()
             .position(|t| t.writer.track.id == pkt.track)
             .ok_or_else(|| Error::Mux(format!("unknown track {:?}", pkt.track)))?;
+        match self.tracks[index].writer.gather(pkt) {
+            Some(whole) => self.write_sample(index, &whole),
+            None => Ok(()),
+        }
+    }
+
+    fn write_sample(&mut self, index: usize, pkt: &Packet) -> Result<(), Error> {
+        if self.has_header && self.tracks[index].writer.is_unknown_ac3() {
+            return Err(Error::Mux(
+                "the first AC-3 packet came too late to describe its track".into(),
+            ));
+        }
         let had_vp9_key = self.tracks[index].writer.vp9_key.is_some();
         let prepared = self.tracks[index].writer.prepare(pkt)?;
         if self.has_header {
@@ -242,14 +264,27 @@ impl<W: Write> FragmentedMp4Muxer<W> {
     /// End the open fragment and write it, so that everything so far can be
     /// played.
     pub fn flush(&mut self) -> Result<(), Error> {
+        self.write_open_samples()?;
         self.write_fragment(None)?;
         self.out.flush()?;
+        Ok(())
+    }
+
+    /// Take the packets that wait for others to make a sample with as they
+    /// are.
+    fn write_open_samples(&mut self) -> Result<(), Error> {
+        for index in 0..self.tracks.len() {
+            if let Some(rest) = self.tracks[index].writer.take_open() {
+                self.write_sample(index, &rest)?;
+            }
+        }
         Ok(())
     }
 
     /// Write the last fragment and the `mfra` box, which lists where the key
     /// frames are, and report the total byte count.
     pub fn finalize(mut self) -> Result<u64, Error> {
+        self.write_open_samples()?;
         self.write_fragment(None)?;
         // Only when there never was a packet.
         if !self.has_header {
@@ -299,6 +334,8 @@ impl<W: Write> FragmentedMp4Muxer<W> {
             }
         }
 
+        let are_sound = self.tracks.iter().map(|t| t.writer.is_audio());
+        let namings = Naming::of_all(&self.about, are_sound, None);
         let mut traks = Vec::new();
         let mut mvex = Vec::new();
         for (i, t) in self.tracks.iter().enumerate() {
@@ -322,6 +359,7 @@ impl<W: Write> FragmentedMp4Muxer<W> {
             traks.extend_from_slice(&boxes::trak_box(
                 &t.writer,
                 &header,
+                &namings[i],
                 &entry,
                 &t.empty_tables(),
             ));
@@ -333,9 +371,10 @@ impl<W: Write> FragmentedMp4Muxer<W> {
             trex.extend_from_slice(&[0u8; 12]);
             mvex.extend_from_slice(&bx(b"trex", &trex));
         }
-        let mut moov = boxes::mvhd_box(0, self.tracks.len() as u32 + 1);
+        let mut moov = boxes::mvhd_box(0, creation_time(&self.about), self.tracks.len() as u32 + 1);
         moov.extend_from_slice(&traks);
         moov.extend_from_slice(&bx(b"mvex", &mvex));
+        moov.extend_from_slice(&ilst::write(&self.about.clone().counted_from(start)));
 
         let ftyp = boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), true);
         self.write(&ftyp)?;

@@ -8,10 +8,14 @@ use crate::demux::Demuxer;
 use crate::mux::Muxer;
 use crate::Error;
 
-/// Copy every remaining packet from `demuxer` into `muxer`, then flush.
+/// Copy every remaining packet from `demuxer` into `muxer`, then flush. What the
+/// file says about itself, such as its title and its chapters, goes along as far as
+/// the other one has a place for it.
 ///
 /// Returns the number of packets copied.
 pub fn copy_remux(demuxer: &mut dyn Demuxer, muxer: &mut dyn Muxer) -> Result<u64, Error> {
+    // The packets are worth having without it.
+    muxer.set_metadata(demuxer.metadata().unwrap_or_default());
     let mut count = 0u64;
     while let Some(pkt) = demuxer.read_packet()? {
         muxer.write_packet(&pkt)?;

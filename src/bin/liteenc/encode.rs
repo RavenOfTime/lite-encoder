@@ -6,17 +6,22 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "av1")]
+use lite_encoder::codec::av1::Av1Settings;
 use lite_encoder::codec::h264_encode::{H264Encoder, H264Settings, Limit, RateControl};
+use lite_encoder::filter::{Picture, PixelFormat};
 use lite_encoder::media::{
-    Codec, Display, Encoder, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
+    Codec, Display, Encoder, Frame, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
 };
 use lite_encoder::probe::Container;
 use lite_encoder::Error;
 
-use crate::args::TranscodeArgs;
+use crate::args::{H264Options, KeyTimes, TranscodeArgs};
+use crate::colours;
 use crate::cut::Window;
 use crate::filters::{Resizer, BICUBIC};
-use crate::run::{check_writable, Failure};
+use crate::run::{check_writable, output_container, Failure};
+use crate::say::caution;
 use crate::video::{Pictures, VideoDecoder};
 
 /// The first video track on its way from packets to packets.
@@ -27,6 +32,34 @@ pub struct VideoStage {
     /// size on the way, as recorded video calls do.
     size: Resizer,
     encoder: Box<dyn Encoder>,
+    keys: Keys,
+    frame_rate: (u32, u32),
+}
+
+/// Which pictures have to be key pictures.
+struct Keys {
+    times: Option<KeyTimes>,
+    /// How many of them were reached.
+    reached: u32,
+    /// How much later everything is than in the output.
+    room: Duration,
+}
+
+impl Keys {
+    /// Whether the picture with this time is the first at or after one of them.
+    fn is_next(&mut self, time: Duration) -> bool {
+        let time = time.saturating_sub(self.room);
+        let is_due = |reached: u32| match &self.times {
+            None => false,
+            Some(KeyTimes::At(times)) => times.get(reached as usize).is_some_and(|key| *key <= time),
+            Some(KeyTimes::Every(every)) => every.checked_mul(reached).is_some_and(|key| key <= time),
+        };
+        let is_next = is_due(self.reached);
+        while is_due(self.reached) {
+            self.reached += 1;
+        }
+        is_next
+    }
 }
 
 impl VideoStage {
@@ -49,8 +82,12 @@ impl VideoStage {
                 "this build has no AV1 encoder; rebuild with `cargo build --release --features av1`",
             ));
         }
-        if let (Some(flag), true) = (args.h264.first(), codec != Codec::H264) {
-            return Err(Failure::usage(format!("`{flag}` is for H.264, not {}", codec.name())));
+        if codec == Codec::Av1 {
+            let others = H264Options { quality: None, ..args.h264 };
+            let flag = others.first().or(args.key_times.as_ref().map(|_| "-force_key_frames"));
+            if let Some(flag) = flag {
+                caution!("`{flag}` is for H.264 and changes nothing in {}", codec.name());
+            }
         }
         VideoDecoder::check(video)?;
         check_writable(container, codec)
@@ -69,16 +106,18 @@ impl VideoStage {
         pictures.limit(args.pictures.count);
         let shape = pictures.shape();
         let (width, height) = shape.size;
+        let colour = colours::settle(VideoDecoder::colour(video), args.colour);
         let display = Display {
             // The pictures themselves are turned, so players must not.
             rotation: Rotation::None,
-            colour: VideoDecoder::colour(video),
+            colour: colour.map_err(Failure::unsupported)?,
             pixel_aspect: shape.pixels.unwrap_or(PixelAspect::SQUARE),
         };
+        let frame_rate = pictures.rate().unwrap_or(frame_rate);
         let target = Target {
             track: video.id,
             size: shape.size,
-            frame_rate: pictures.rate().unwrap_or(frame_rate),
+            frame_rate,
             display,
             shape: shape.pixels,
         };
@@ -100,7 +139,14 @@ impl VideoStage {
             pictures,
             size: Resizer::new(shape.size, BICUBIC),
             encoder,
+            frame_rate,
+            keys: Keys { times: args.key_times.clone(), reached: 0, room: window.from },
         })
+    }
+
+    /// Pictures, and the seconds they take.
+    pub fn frame_rate(&self) -> (u32, u32) {
+        self.frame_rate
     }
 
     /// The track as it goes into the output.
@@ -111,13 +157,19 @@ impl VideoStage {
     /// Say that the packets will come with times later by `room` than they have
     /// in the input. Call it before the first one.
     pub fn move_back(&mut self, room: Duration) -> Result<(), Failure> {
+        self.keys.room += room;
         self.pictures.move_back(room)
     }
 
     pub fn push(&mut self, packet: &Packet) -> Result<Vec<Packet>, Failure> {
         let mut packets = Vec::new();
         self.pictures.push(packet, &mut |frame| {
-            packets.extend(self.encoder.encode(&self.size.fit_frame(frame)?)?);
+            let is_key = self.keys.is_next(frame.pts) && self.track.codec != Codec::Av1;
+            let frame = self.size.fit_frame(frame)?;
+            packets.extend(match is_key {
+                true => self.encoder.encode_keyframe(&frame)?,
+                false => self.encoder.encode(&frame)?,
+            });
             Ok(())
         })?;
         Ok(packets)
@@ -127,11 +179,16 @@ impl VideoStage {
     pub fn finish(&mut self) -> Result<Vec<Packet>, Failure> {
         let mut packets = Vec::new();
         self.pictures.finish(&mut |frame| {
-            packets.extend(self.encoder.encode(&self.size.fit_frame(frame)?)?);
+            let is_key = self.keys.is_next(frame.pts) && self.track.codec != Codec::Av1;
+            let frame = self.size.fit_frame(frame)?;
+            packets.extend(match is_key {
+                true => self.encoder.encode_keyframe(&frame)?,
+                false => self.encoder.encode(&frame)?,
+            });
             Ok(())
         })?;
         if let Some(warning) = self.pictures.warning() {
-            eprintln!("{warning}");
+            caution!("{warning}");
         }
         packets.extend(self.encoder.flush()?);
         Ok(packets)
@@ -156,6 +213,13 @@ fn encoder(
     if codec == Codec::Av1 {
         return av1(target, args);
     }
+    if matches!(codec, Codec::RawVideo(_)) {
+        let track = target.track;
+        return Ok(match output_container(args).map_err(|error| Error::Encode(error.message))? {
+            Container::Checksum(_) => Box::new(Samples { track }),
+            _ => Box::new(Nothing { track }),
+        });
+    }
     let settings = H264Settings {
         colour: target.display.colour,
         pixel_aspect: target.shape,
@@ -164,19 +228,95 @@ fn encoder(
     let (width, height) = target.size;
     let mut encoder = H264Encoder::new(width, height, target.frame_rate, settings)?;
     encoder.set_track(target.track);
+    // The lowest level that the pictures and the options go with.
+    let written = encoder.extra_data().get(3).copied().unwrap_or(0);
+    if let Some(level) = args.h264.level.filter(|&level| level < written) {
+        let name = |level: u8| format!("{}.{}", level / 10, level % 10);
+        caution!("these pictures need level {}, so -level {} is not kept", name(written), name(level));
+    }
     Ok(Box::new(encoder))
+}
+
+/// For checksums: every picture becomes a packet with its samples.
+struct Samples {
+    track: TrackId,
+}
+
+impl Encoder for Samples {
+    fn codec(&self) -> Codec {
+        Codec::RawVideo(PixelFormat::Yuv420p)
+    }
+
+    fn encode(&mut self, frame: &Frame) -> Result<Vec<Packet>, Error> {
+        let data = Picture::from(frame.clone()).to_raw()?.into();
+        Ok(vec![Packet { track: self.track, pts: frame.pts, keyframe: true, data }])
+    }
+
+    fn encode_keyframe(&mut self, frame: &Frame) -> Result<Vec<Packet>, Error> {
+        self.encode(frame)
+    }
+
+    fn flush(&mut self) -> Result<Vec<Packet>, Error> {
+        Ok(Vec::new())
+    }
+
+    fn extra_data(&self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+/// For `-f null`: every picture becomes a packet without bytes.
+struct Nothing {
+    track: TrackId,
+}
+
+impl Encoder for Nothing {
+    fn codec(&self) -> Codec {
+        Codec::RawVideo(PixelFormat::Yuv420p)
+    }
+
+    fn encode(&mut self, frame: &Frame) -> Result<Vec<Packet>, Error> {
+        let data = Default::default();
+        Ok(vec![Packet { track: self.track, pts: frame.pts, keyframe: true, data }])
+    }
+
+    fn encode_keyframe(&mut self, frame: &Frame) -> Result<Vec<Packet>, Error> {
+        self.encode(frame)
+    }
+
+    fn flush(&mut self) -> Result<Vec<Packet>, Error> {
+        Ok(Vec::new())
+    }
+
+    fn extra_data(&self) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 #[cfg(feature = "av1")]
 fn av1(target: Target, args: &TranscodeArgs) -> Result<Box<dyn Encoder>, Error> {
     let (frames, units) = target.frame_rate;
+    // The scale of libaom and SVT-AV1 goes from 0 to 63, the quantizer index to
+    // 255.
+    let quantizer = args.h264.quality.map(|quality| (quality * 4.0).round().min(255.0) as u8);
+    let bitrate = match (args.video_bitrate, quantizer) {
+        (Some(bitrate), _) => bitrate,
+        (None, Some(_)) => 0,
+        (None, None) => crate::args::DEFAULT_VIDEO_BITRATE,
+    };
+    let usual = Av1Settings::default();
+    let settings = Av1Settings {
+        colour: target.display.colour,
+        quantizer: quantizer.unwrap_or(usual.quantizer),
+        ..usual
+    };
     lite_encoder::codec::av1::segment::file_encoder(
         target.track,
         target.size.0,
         target.size.1,
         ((f64::from(frames) / f64::from(units)).round() as u32).max(1),
-        args.video_bitrate.unwrap_or(crate::args::DEFAULT_VIDEO_BITRATE),
-        target.display.colour,
+        bitrate,
+        settings,
         args.jobs,
     )
 }
@@ -212,7 +352,11 @@ fn h264_settings(args: &TranscodeArgs) -> H264Settings {
         effort: options.effort.unwrap_or(usual.effort),
         profile: options.profile.unwrap_or(usual.profile),
         keyframe_interval: options.keyframe_interval.unwrap_or(usual.keyframe_interval),
+        scene_distance: options.scene_distance.unwrap_or(usual.scene_distance),
         threads: args.threads,
+        b_pictures: options.b_pictures,
+        references: options.references,
+        cabac: !options.no_cabac,
         ..usual
     }
 }

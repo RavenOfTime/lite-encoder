@@ -23,6 +23,7 @@ const ALTREF_128: &[u8] = include_bytes!("fixtures/vp9-altref-128x96.ivf");
 const LOWDELAY_130: &[u8] = include_bytes!("fixtures/vp9-lowdelay-130x98.ivf");
 const ERRRES_96: &[u8] = include_bytes!("fixtures/vp9-errres-96x80.ivf");
 const AQ_SWITCH_176: &[u8] = include_bytes!("fixtures/vp9-aq-switch-176x144.ivf");
+const TILES_1032: &[u8] = include_bytes!("fixtures/vp9-tiles-1032x144.ivf");
 
 const INTER_176_CRCS: [u32; 6] = [0xb9ea8886, 0x510562d9, 0x607ab10f, 0xdc0e864d, 0xee69a054, 0xc7685ccf];
 const ALTREF_128_CRCS: [u32; 26] = [
@@ -162,6 +163,14 @@ fn segmentation_and_vector_precision_changes_match_ffmpeg() {
         0xe1b05e04, 0xea0a8a44, 0x0259a483, 0x79eb1684, 0x2c04776c, 0xe20d135d, 0x70eda278, 0xb6f775de,
     ];
     check_crcs(AQ_SWITCH_176, 176, 144, &crcs);
+}
+
+#[test]
+fn four_tile_columns_and_two_tile_rows_match_ffmpeg() {
+    let crcs = [
+        0x986f4130, 0xc359e417, 0x380fe749, 0x894d9e0a, 0xea935e94, 0x4ec8ca62, 0x7145cd0b, 0x9f9a2932,
+    ];
+    check_crcs(TILES_1032, 1032, 144, &crcs);
 }
 
 /// The frames of a file one by one, taken out of their superframes.
@@ -469,6 +478,76 @@ fn inter_frame_with_size(file: &[u8], index: usize, width: u32, height: u32) -> 
     }
     edited.splice(found_ref..=found_ref, size);
     with_header_bits(packet, header, edited)
+}
+
+/// Where segmentation_params( ) starts in the header of an inter frame that
+/// takes its size from the first reference and changes no deltas.
+fn segmentation_at(header: &FrameHeader) -> usize {
+    assert!(header.show_frame && !header.frame_is_intra() && !header.error_resilient_mode);
+    assert!(header.loop_filter.delta_enabled && !header.loop_filter.delta_update);
+    // As in `inter_frame_with_size` up to found_ref, then
+    // render_and_frame_size_different and allow_high_precision_mv.
+    let filter = 33;
+    // is_filter_switchable, or that and the filter.
+    let context = filter + if header.interpolation_filter == 4 { 1 } else { 3 };
+    // refresh_frame_context, frame_parallel_decoding_mode, the index of the
+    // context; level, sharpness and two flags of the loop filter; base_q_idx
+    // and three flags.
+    context + 4 + 11 + 11
+}
+
+/// An inter frame that leaves the segment map as it is: with
+/// segmentation_update_map 0. Its tiles were written with 1, so they decode to
+/// something else, but every decoder has to make the same of them.
+fn without_segment_map(header: &FrameHeader, edited: &mut Vec<bool>) {
+    let update_map = segmentation_at(header) + 1;
+    assert!(edited[update_map - 1] && edited[update_map]);
+    // Seven probabilities, segmentation_temporal_update, and three more if
+    // that is 1: a flag for each, and eight bits if it is set.
+    let mut end = update_map + 1;
+    let skip = |count: usize, end: &mut usize| (0..count).for_each(|_| *end += if edited[*end] { 9 } else { 1 });
+    skip(7, &mut end);
+    end += 1;
+    if edited[end - 1] {
+        skip(3, &mut end);
+    }
+    edited.splice(update_map..end, [false]);
+}
+
+/// An inter frame with error_resilient_mode 1, which resets the segment map.
+/// The same goes for its tiles.
+fn as_error_resilient(header: &FrameHeader, edited: &mut Vec<bool>) {
+    let context = segmentation_at(header) - 26;
+    // refresh_frame_context and frame_parallel_decoding_mode are not coded
+    // then, nor is reset_frame_context.
+    edited.drain(context..context + 2);
+    edited.drain(8..10);
+    edited[7] = true;
+}
+
+#[test]
+fn segment_ids_last_until_they_are_updated_or_reset() {
+    let headers = headers(AQ_SWITCH_176);
+    let mut packets = packets(AQ_SWITCH_176);
+    // Frame 3 takes its segment ids from the map, frame 4 predicts them from it,
+    // and frame 5 takes them from it right after a reset: they are 0 there.
+    assert!(headers[4].segmentation.temporal_update);
+    let mut edited = header_bits(&packets[3], &headers[3]);
+    without_segment_map(&headers[3], &mut edited);
+    packets[3] = with_header_bits(&packets[3], &headers[3], edited);
+    let mut edited = header_bits(&packets[5], &headers[5]);
+    without_segment_map(&headers[5], &mut edited);
+    as_error_resilient(&headers[5], &mut edited);
+    packets[5] = with_header_bits(&packets[5], &headers[5], edited);
+    // Read in another way, they and those after them may need more data than
+    // there is, or leave some that libvpx would take for another frame.
+    packets[5].truncate(150);
+    packets[3..].iter_mut().for_each(|packet| packet.extend([0; 4000]));
+    // What libvpx and ffmpeg's own decoder make of these packets.
+    let crcs = [
+        0xe1b05e04, 0xea0a8a44, 0x0259a483, 0xfcbeaec5, 0x878ac5a6, 0xf4850206, 0x989b2f96, 0x08a29b86,
+    ];
+    assert_eq!(decode_all(&mut Vp9Decoder::new(), &packets), crcs);
 }
 
 /// Decodes packets that each give one frame, and returns the CRCs of the

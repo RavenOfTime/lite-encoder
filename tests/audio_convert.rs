@@ -11,6 +11,7 @@ use lite_encoder::audio::format::{self, ByteOrder, SampleFormat};
 use lite_encoder::audio::{decoded_rate, ChannelLayout, Mixer, Resampler, SampleClock};
 use lite_encoder::codec::aac::AacDecoder;
 use lite_encoder::codec::flac::{metadata, FlacReader};
+use lite_encoder::codec::mp3::FrameHeader;
 use lite_encoder::demux::{
     flac, AdtsDemuxer, Demuxer, FlacDemuxer, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, WavDemuxer,
 };
@@ -56,7 +57,8 @@ fn run(input: &[u8], args: &[&str], output: &str) -> Run {
     let (input_path, output_path) = (dir.join("input"), dir.join(output));
     std::fs::write(&input_path, input).unwrap();
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_liteenc"))
-        .arg("-i")
+        // A test can take long enough for it to say how far it is.
+        .args(["-nostats", "-i"])
         .arg(&input_path)
         .args(args)
         .arg(&output_path)
@@ -552,8 +554,9 @@ fn copies_keep_every_packet_and_what_is_heard() {
     fn open(file: &[u8], name: &str) -> Box<dyn Demuxer> {
         match name.rsplit('.').next().unwrap() {
             "aac" => Box::new(AdtsDemuxer::new(file).unwrap()),
-            "mp3" => Box::new(MpegAudioDemuxer::new(file).unwrap()),
+            "mp3" | "mp2" => Box::new(MpegAudioDemuxer::new(file).unwrap()),
             "flac" => Box::new(FlacDemuxer::new(file).unwrap()),
+            "wav" => Box::new(WavDemuxer::new(file).unwrap()),
             "m4a" | "mp4" => Box::new(Mp4Demuxer::new(file).unwrap()),
             _ => Box::new(MkvDemuxer::new(file).unwrap()),
         }
@@ -572,13 +575,18 @@ fn copies_keep_every_packet_and_what_is_heard() {
             audible.to.map(|to| clock.sample_at(to)),
         )
     }
-    let cases: [(&[u8], &str, &[&str]); 9] = [
+    let cases: [(&[u8], &str, &[&str]); 13] = [
         (AV_MP4, "in.mp4", &["out.mka", "out.m4a", "out.mkv"]),
         (AV_MKV, "in.mkv", &["out.mka", "out.m4a"]),
         (ADTS, "in.aac", &["out.aac", "out.mka", "out.m4a"]),
-        (MP3, "in.mp3", &["out.mp3", "out.mka"]),
-        (MP3_IN_MKV, "in.mka", &["out.mp3", "out.mka"]),
-        (MP3_IN_MP4, "in.mp4", &["out.mp3", "out.mka"]),
+        (MP3, "in.mp3", &["out.mp3", "out.mka", "out.m4a"]),
+        (MP3_IN_MKV, "in.mka", &["out.mp3", "out.mka", "out.m4a"]),
+        (MP3_IN_MP4, "in.mp4", &["out.mp3", "out.mka", "out.m4a"]),
+        // MPEG-2, and Layer II.
+        (MP3_MONO, "in.mp3", &["out.mka", "out.m4a"]),
+        (MP2, "in.mp2", &["out.mka", "out.m4a"]),
+        (WAV_S24, "in.wav", &["out.wav", "out.mka"]),
+        (WAV_F32, "in.wav", &["out.wav", "out.mka"]),
         (FLAC_IN_MP4, "in.mp4", &["out.flac", "out.mka", "out.m4a"]),
         (FLAC, "in.flac", &["out.flac", "out.mka", "out.m4a"]),
         (OPUS, "in.mka", &["out.mka", "out.webm", "out.m4a"]),
@@ -604,6 +612,16 @@ fn copies_keep_every_packet_and_what_is_heard() {
     // The length in the first header includes the header.
     let header = u32::from_be_bytes([file[2], file[3], file[4], file[5]]);
     assert_eq!((header >> 5) as usize & 0x1fff, sizes[0]);
+}
+
+#[test]
+fn mp3_in_an_mp4_is_only_there_if_asked_for() {
+    let codec = |args: &[&str]| {
+        let file = convert(MP3, args, "out.m4a");
+        Mp4Demuxer::new(&file).unwrap().tracks()[0].codec
+    };
+    assert_eq!(codec(&[]), Codec::Aac);
+    assert_eq!(codec(&["-c", "copy"]), Codec::Mp3);
 }
 
 #[test]
@@ -666,6 +684,60 @@ fn aac_keeps_the_length_and_place_of_the_sound() {
         let likeness = likeness(&samples, &expected);
         assert!(likeness > 25.0, "{ending}: {likeness:.1} dB");
     }
+}
+
+#[test]
+fn mp3_keeps_the_length_and_place_of_the_sound() {
+    // Sources that start with a delay of their own, late, and right away, and
+    // one below 32 kHz, where a frame is half as long.
+    for (input, endings) in [
+        (AV_MP4, &["mp4", "mkv"][..]),
+        (AV_MKV, &["mp4"]),
+        (LATE, &["mp4", "mkv"]),
+        (MP3, &["mp3", "mka", "m4a"]),
+        (MP3_MONO, &["mp3", "mka"]),
+        (ADTS, &["mp3", "mka"]),
+    ] {
+        for ending in endings {
+            let args = ["-c:a", "libmp3lame", "-q:a", "0"];
+            let file = convert(input, &args, &format!("out.{ending}"));
+            let (format, samples) = wav(&convert(&file, &TO_F32, "out.wav"));
+            let (source_format, expected) = wav(&convert(input, &TO_F32, "out.wav"));
+            assert_eq!(sample_rate(&format), sample_rate(&source_format));
+            assert_eq!(samples.len(), expected.len(), "{ending}");
+            let likeness = likeness(&samples, &expected);
+            assert!(likeness > 20.0, "{ending}: {likeness:.1} dB");
+        }
+    }
+}
+
+#[test]
+fn an_mp3_file_gets_mp3_of_the_size_that_is_asked_for() {
+    let headers = |file: &[u8]| {
+        let (tracks, packets) = read(&mut MpegAudioDemuxer::new(file).unwrap());
+        assert_eq!(tracks[0].codec, Codec::Mp3);
+        let rates = packets.iter().map(|packet| {
+            FrameHeader::parse(&packet.data).and_then(|header| header.bitrate).unwrap() / 1000
+        });
+        (sample_rate(&tracks[0]), rates.collect::<Vec<u32>>())
+    };
+    // The usual rate, which is that of every frame.
+    let (format, rates) = headers(&convert(FLAC, &[], "out.mp3"));
+    assert_eq!((format, rates[0]), ((22_050, 2), 64));
+    assert!(rates.iter().all(|&rate| rate == 64));
+    let (format, rates) = headers(&convert(AV_MP4, &["-b:a", "48k"], "out.mp3"));
+    assert_eq!((format, rates[0]), ((44_100, 1), 48));
+
+    // What is copied until something changes it.
+    let (format, rates) = headers(&convert(MP3, &["-ac", "1"], "out.mp3"));
+    assert_eq!((format, rates[0]), ((44_100, 1), 64));
+    // More channels than MP3 has.
+    let (format, _) = headers(&convert(FLAC_51, &[], "out.mp3"));
+    assert_eq!(format, (8_000, 2));
+
+    // As ffmpeg has it, a low number is a good quality.
+    let sizes = ["0", "4", "9"].map(|q| convert(FLAC, &["-q:a", q], "out.mp3").len());
+    assert!(sizes[0] > sizes[1] && sizes[1] > sizes[2], "{sizes:?}");
 }
 
 #[test]
@@ -775,26 +847,25 @@ type Refusal = (&'static [u8], &'static [&'static str], &'static str, i32, &'sta
 #[test]
 fn what_cannot_be_done_is_refused_by_name() {
     let video_only = include_bytes!("fixtures/x264-352x288-bframes.mp4");
-    let cases: [Refusal; 27] = [
+    let cases: [Refusal; 30] = [
         // Copied sound can't be changed.
         (AV_MP4, &["-c:a", "copy", "-ar", "8000"], "out.mkv", 2, "-ar"),
         (AV_MP4, &["-c", "copy", "-ac", "1"], "out.mkv", 2, "-ac"),
-        (AV_MP4, &["-ar", "8000"], "out.mkv", 2, "-c:a flac"),
         (MP3, &["-c:a", "copy", "-ac", "1"], "out.webm", 2, "-ac"),
         (AV_MP4, &["-vn", "-an"], "out.mkv", 2, "-an"),
         (AV_MP4, &["-vn", "-c:v", "copy"], "out.mkv", 2, "-c:v"),
         // Pictures and sound where they have no place.
-        (AV_MP4, &[], "out.wav", 3, "add -vn"),
+        (AV_MP4, &["-map", "0"], "out.wav", 3, "only holds sound, and `-map` chooses track 1"),
         (AV_MP4, &["-an"], "out.flac", 3, "-an"),
-        (AV_MP4, &["-c:v", "rawvideo", "-c:a", "flac"], "out.y4m", 3, "-an"),
+        (AV_MP4, &["-map", "0"], "out.y4m", 3, "only holds video, and `-map` chooses track 2"),
         (video_only, &["-vn"], "out.wav", 3, "no sound"),
         (video_only, &["-vn", "-c", "copy"], "out.mkv", 3, "no sound"),
         (video_only, &[], "out.flac", 3, "no sound"),
         // No encoder, or no place in the container.
-        (AV_MP4, &["-vn", "-c:a", "mp3"], "out.mp3", 3, "no mp3 encoder"),
+        (MP3, &["-c:a", "mp3"], "out.webm", 3, "cannot write mp3 into webm"),
         (MP3, &["-c:a", "vorbis"], "out.webm", 3, "no vorbis encoder"),
-        (MP3, &["-c:a", "copy"], "out.m4a", 3, "cannot write mp3 into mp4"),
-        (MP3, &["-c:a", "pcm_s16le"], "out.mkv", 3, "cannot write pcm_s16le into matroska"),
+        (MP3, &["-c:a", "copy"], "out.webm", 3, "cannot write mp3 into webm"),
+        (MP3, &["-c:a", "pcm_s16le"], "out.mp4", 3, "cannot write pcm_s16le into mp4"),
         (MP3, &["-c:a", "flac"], "out.wav", 3, "cannot write flac into wav"),
         (AV_MP4, &["-vn", "-c:a", "copy"], "out.webm", 3, "WebM cannot hold aac"),
         // Outside what the converters can do.
@@ -804,6 +875,10 @@ fn what_cannot_be_done_is_refused_by_name() {
         (MP3, &["-c:a", "aac", "-ar", "37800"], "out.mka", 3, "44100"),
         (MP3, &["-c:a", "aac", "-ac", "7"], "out.mka", 3, "7 channels"),
         (MP3, &["-b:a", "2k"], "out.m4a", 3, "2000"),
+        (MP3, &["-q:a", "2"], "out.m4a", 2, "0 (smallest) to 1 (best) for AAC"),
+        (MP3, &["-c:a", "mp3", "-ar", "96000"], "out.mka", 3, "nearest is 48000"),
+        (MP3, &["-c:a", "mp3", "-ac", "6"], "out.mka", 3, "1 or 2 channels"),
+        (MP3, &["-b:a", "200k"], "out.mp3", 3, "192000"),
         (MP3, &["-b:a", "128k"], "out.flac", 2, "-b:a"),
         (MP3, &["-q:a", "0.5"], "out.webm", 2, "-q:a"),
         (MP3, &["-c:a", "opus", "-ar", "44100"], "out.mka", 3, "48000"),
@@ -843,8 +918,8 @@ fn sound_that_cannot_be_decoded_is_refused_by_name() {
         let message = refused(&mkv(Codec::Aac, config, 2), &[], "out.wav", 3);
         assert!(message.contains(name), "{message}");
     }
-    let message = refused(&mkv(Codec::Vorbis, &[], 2), &[], "out.wav", 3);
-    assert!(message.contains("vorbis"), "{message}");
+    let message = refused(&mkv(Codec::Vorbis, &[], 2), &[], "out.wav", 1);
+    assert!(message.contains("Vorbis setup data"), "{message}");
 
     // A WAV file with mu-law samples, and one with nine channels.
     let format = 20 + WAV_F32.windows(4).position(|w| w == b"fmt ").unwrap() - 12;
@@ -929,6 +1004,6 @@ fn probe_and_formats_know_the_sound_formats() {
     let line = |start: &str| formats.lines().find(|l| l.starts_with(start)).unwrap_or_default();
     assert!(line("wav        write").ends_with("pcm_f64le"), "{formats}");
     assert!(line("mp3        read").ends_with("mp3 mp2"), "{formats}");
-    assert!(line("decode:").contains("aac mp3 mp2 opus flac pcm_u8"), "{formats}");
-    assert!(line("encode:").contains("rawvideo aac opus flac pcm_u8"), "{formats}");
+    assert!(line("decode:").contains("aac mp3 mp2 ac3 eac3 opus vorbis flac pcm_u8"), "{formats}");
+    assert!(line("encode:").contains("rawvideo aac mp3 opus flac pcm_u8"), "{formats}");
 }

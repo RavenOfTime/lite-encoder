@@ -546,7 +546,7 @@ impl TileDecoder<'_> {
         }
         self.find_warp_samples(b);
         b.motion_mode = if header.force_integer_mv
-            || b.warp_samples.count == 0
+            || self.work.warp_samples.count == 0
             || !header.allow_warped_motion
             || self.refs.is_scaled(reference)
         {

@@ -1,24 +1,26 @@
 //! IVF as a [`Demuxer`]: a 32-byte file header (`DKIF`, version 0, header
 //! size 32, fourcc, width, height, time base, frame count) and frames each
-//! with a 12-byte header (size, 64-bit timestamp). Only the `VP90` fourcc
-//! is accepted. The key frame flag comes from the VP9 uncompressed header
-//! (VP9 spec 6.2) of the packet's first frame (Annex B).
+//! with a 12-byte header (size, 64-bit timestamp). The fourcc is `VP80`, `VP90` or
+//! `AV01`. Whether a frame is a key frame is in the frame itself: in the first
+//! bit (VP8), in the VP9 uncompressed header (VP9 spec 6.2) of the packet's
+//! first frame (Annex B), or in the first OBUs.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use bytes::Bytes;
 
-use super::Demuxer;
-use crate::codec::vp9::{header::is_key_frame, split_superframe};
+use super::{av1, Demuxer, Source};
+use crate::codec::{vp8, vp9};
 use crate::media::{Codec, Display, Packet, Track, TrackId, TrackKind};
 use crate::Error;
 
 const TRACK_ID: TrackId = TrackId(1);
-const FILE_HEADER_SIZE: usize = 32;
-const FRAME_HEADER_SIZE: usize = 12;
+const FILE_HEADER_SIZE: u64 = 32;
+const FRAME_HEADER_SIZE: u64 = 12;
 
 pub struct IvfReader {
-    data: Bytes,
+    data: Source,
     track: Track,
     /// Time base numerator and denominator: a timestamp of 1 is
     /// `numerator / denominator` seconds.
@@ -26,7 +28,7 @@ pub struct IvfReader {
     denominator: u32,
     /// Frame count from the file header. Not trusted for anything.
     header_frame_count: u32,
-    position: usize,
+    position: u64,
 }
 
 fn u16_at(data: &[u8], offset: usize) -> u16 {
@@ -43,49 +45,70 @@ impl IvfReader {
     }
 
     pub fn from_bytes(data: Bytes) -> Result<Self, Error> {
+        Self::from_source(data.into())
+    }
+
+    /// Reads a file as it goes, each frame when it is wanted.
+    pub fn from_source(data: Source) -> Result<Self, Error> {
         if data.len() < FILE_HEADER_SIZE {
             return Err(Error::Demux(format!(
                 "IVF file of {} bytes is shorter than its 32-byte header",
                 data.len()
             )));
         }
-        if &data[0..4] != b"DKIF" {
+        let header = data.read(0..FILE_HEADER_SIZE)?;
+        if &header[0..4] != b"DKIF" {
             return Err(Error::Demux("not an IVF file: no DKIF signature".into()));
         }
-        let version = u16_at(&data, 4);
+        let version = u16_at(&header, 4);
         if version != 0 {
             return Err(Error::Demux(format!("IVF version {version} is not supported")));
         }
-        let header_size = u16_at(&data, 6);
-        if usize::from(header_size) != FILE_HEADER_SIZE {
+        let header_size = u16_at(&header, 6);
+        if u64::from(header_size) != FILE_HEADER_SIZE {
             return Err(Error::Demux(format!("IVF header size {header_size} is not 32")));
         }
-        let fourcc = &data[8..12];
-        if fourcc != b"VP90" {
-            return Err(Error::Demux(format!(
-                "IVF fourcc {} is not VP90",
-                String::from_utf8_lossy(fourcc).escape_debug()
-            )));
-        }
-        let width = u32::from(u16_at(&data, 12));
-        let height = u32::from(u16_at(&data, 14));
-        let denominator = u32_at(&data, 16);
-        let numerator = u32_at(&data, 20);
+        let codec = match &header[8..12] {
+            b"VP80" => Codec::Vp8,
+            b"VP90" => Codec::Vp9,
+            b"AV01" => Codec::Av1,
+            fourcc => {
+                return Err(Error::Demux(format!(
+                    "IVF fourcc {} is none of VP80, VP90 and AV01",
+                    String::from_utf8_lossy(fourcc).escape_debug()
+                )))
+            }
+        };
+        let mut width = u32::from(u16_at(&header, 12));
+        let mut height = u32::from(u16_at(&header, 14));
+        let denominator = u32_at(&header, 16);
+        let numerator = u32_at(&header, 20);
         if denominator == 0 || numerator == 0 {
             return Err(Error::Demux(format!(
                 "IVF time base {numerator}/{denominator} has a zero term"
             )));
         }
-        let header_frame_count = u32_at(&data, 24);
+        let header_frame_count = u32_at(&header, 24);
+        let mut display = Display::default();
+        let mut extra_data = Vec::new();
+        if codec == Codec::Av1 {
+            // An AV1 track says what it holds, which here only the stream does.
+            let first = match frame_at(&data, FILE_HEADER_SIZE)? {
+                Some((range, _)) => data.read(range)?,
+                None => Bytes::new(),
+            };
+            let (sequence, record) = av1::setup(&first).ok_or_else(|| {
+                Error::Demux("the first AV1 frame has no sequence header".into())
+            })?;
+            (width, height) = (sequence.max_frame_width, sequence.max_frame_height);
+            display.colour = sequence.colour;
+            extra_data = record;
+        }
         let track = Track {
             id: TRACK_ID,
-            codec: Codec::Vp9,
-            kind: TrackKind::Video {
-                width,
-                height,
-                display: Display::default(),
-            },
-            extra_data: Vec::new(),
+            codec,
+            kind: TrackKind::Video { width, height, display },
+            extra_data,
         };
         Ok(IvfReader {
             data,
@@ -110,42 +133,48 @@ impl IvfReader {
     }
 }
 
+/// Where the data of the frame with its header at `position` is, and its
+/// timestamp. `None` at the end of the file.
+fn frame_at(data: &Source, position: u64) -> Result<Option<(Range<u64>, u64)>, Error> {
+    let left = data.len() - position;
+    if left == 0 {
+        return Ok(None);
+    }
+    if left < FRAME_HEADER_SIZE {
+        return Err(Error::Demux(format!("IVF frame header at byte {position} is cut short")));
+    }
+    let start = position + FRAME_HEADER_SIZE;
+    let header = data.read(position..start)?;
+    let size = u64::from(u32_at(&header, 0));
+    if size > data.len() - start {
+        return Err(Error::Demux(format!(
+            "IVF frame at byte {position} claims {size} bytes, {} are left",
+            data.len() - start
+        )));
+    }
+    let timestamp = u64::from(u32_at(&header, 4)) | u64::from(u32_at(&header, 8)) << 32;
+    Ok(Some((start..start + size, timestamp)))
+}
+
 impl Demuxer for IvfReader {
     fn tracks(&self) -> &[Track] {
         std::slice::from_ref(&self.track)
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
-        let left = self.data.len() - self.position;
-        if left == 0 {
+        let Some((range, timestamp)) = frame_at(&self.data, self.position)? else {
             return Ok(None);
-        }
-        if left < FRAME_HEADER_SIZE {
-            return Err(Error::Demux(format!(
-                "IVF frame header at byte {} is cut short",
-                self.position
-            )));
-        }
-        let size = u32_at(&self.data, self.position) as usize;
-        let timestamp = u64::from_le_bytes(
-            self.data[self.position + 4..self.position + 12]
-                .try_into()
-                .expect("8 bytes"),
-        );
-        let start = self.position + FRAME_HEADER_SIZE;
-        if size > self.data.len() - start {
-            return Err(Error::Demux(format!(
-                "IVF frame at byte {} claims {size} bytes, {} are left",
-                self.position,
-                self.data.len() - start
-            )));
-        }
-        let data = self.data.slice(start..start + size);
-        self.position = start + size;
-        let keyframe = split_superframe(&data)
-            .ok()
-            .and_then(|frames| frames.first().map(|frame| is_key_frame(frame)))
-            .unwrap_or(false);
+        };
+        let data = self.data.read(range.clone())?;
+        self.position = range.end;
+        let keyframe = match self.track.codec {
+            Codec::Av1 => av1::is_key(&data),
+            Codec::Vp8 => vp8::header::is_key_frame(&data),
+            _ => vp9::split_superframe(&data)
+                .ok()
+                .and_then(|frames| frames.first().map(|frame| vp9::header::is_key_frame(frame)))
+                .unwrap_or(false),
+        };
         Ok(Some(Packet {
             track: TRACK_ID,
             pts: self.duration(timestamp),
@@ -201,9 +230,9 @@ mod tests {
 
     #[test]
     fn other_fourcc_is_named() {
-        let data = file(b"VP80", &[]);
+        let data = file(b"H264", &[]);
         let error = IvfReader::new(&data).err().unwrap().to_string();
-        assert!(error.contains("VP80"), "{error}");
+        assert!(error.contains("H264"), "{error}");
     }
 
     #[test]

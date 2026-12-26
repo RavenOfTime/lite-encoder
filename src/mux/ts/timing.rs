@@ -93,7 +93,7 @@ impl Pictures {
         if self.waiting.len() <= MAX_REORDER && !is_over {
             return Ok(None);
         }
-        let delay = self.delay.unwrap_or_else(|| self.first_delay());
+        let delay = self.delay.unwrap_or_else(|| self.first_delay(is_over));
         let (Some(picture), Some(Reverse(sorted))) = (self.waiting.pop_front(), self.times.pop())
         else {
             return Ok(None);
@@ -131,11 +131,17 @@ impl Pictures {
         }))
     }
 
-    /// The delay that all waiting pictures can do with.
-    fn first_delay(&self) -> i64 {
-        let mut sorted: Vec<i64> = self.waiting.iter().map(|picture| picture.pts).collect();
+    /// The delay that all waiting pictures can do with. If more are to come,
+    /// some of those may be shown before the last ones here, whose places in
+    /// the order are not known then.
+    fn first_delay(&self, is_over: bool) -> i64 {
+        let times: Vec<i64> = self.waiting.iter().map(|picture| picture.pts).collect();
+        let overtaken = |(i, &pts): (usize, &i64)| times[..i].iter().filter(|&&t| t > pts).count();
+        let reorder = times.iter().enumerate().map(overtaken).max().unwrap_or(0);
+        let certain = if is_over { times.len() } else { times.len() - reorder };
+        let mut sorted = times.clone();
         sorted.sort_unstable();
-        let late = self.waiting.iter().zip(sorted).map(|(picture, dts)| dts - picture.pts);
+        let late = times.iter().zip(sorted).take(certain).map(|(pts, dts)| dts - pts);
         late.max().unwrap_or(0)
     }
 }
@@ -397,6 +403,18 @@ mod tests {
         // Uneven times.
         let units = pictures(&[0, 100, 33, 200, 133]).unwrap();
         assert_eq!(decode_times(&units), [-67, -34, 33, 66, 133]);
+    }
+
+    #[test]
+    fn the_delay_is_no_longer_than_it_has_to_be() {
+        // Groups of a P picture 5 ahead, a B picture in the middle that others
+        // are predicted from, and those. 17 pictures end within a group.
+        let mut times = vec![0];
+        for group in 0..8 {
+            times.extend([5, 3, 1, 2, 4].map(|n| (group * 5 + n) * 40));
+        }
+        let units = pictures(&times).unwrap();
+        assert_eq!(decode_times(&units)[..4], [-80, -40, 0, 40]);
     }
 
     #[test]

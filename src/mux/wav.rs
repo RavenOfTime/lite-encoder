@@ -3,19 +3,24 @@
 //! anything else, and RF64 once the file passes the 4 GB that RIFF's 32-bit
 //! sizes can hold.
 //!
-//! The header is written first with sizes of zero and a 36-byte `JUNK`
+//! The header comes with the first samples, with sizes of zero and a 36-byte `JUNK`
 //! chunk; [`WavWriter::finish`] patches the sizes, and for RF64 turns the
 //! `JUNK` chunk into the `ds64` chunk that holds the 64-bit sizes.
+//!
+//! An output that can't go back, such as a pipe, gets sizes of 0xFFFFFFFF
+//! instead. Readers take that as "until the end".
 //!
 //! [`WavMuxer`] does the same for packets of raw samples.
 
 use std::io::{Seek, SeekFrom, Write};
+use std::time::Duration;
 
 use crate::demux::wav::{
     FloatBlock, PcmBlock, WavFormat, FORMAT_EXTENSIBLE, FORMAT_IEEE_FLOAT, FORMAT_PCM,
     SUBFORMAT_GUID_TAIL,
 };
-use crate::media::{Codec, Packet, Track, TrackKind};
+use crate::media::tags::{id3, info};
+use crate::media::{Codec, Metadata, Packet, Track, TrackKind};
 use crate::Error;
 
 use super::only_track;
@@ -32,7 +37,7 @@ const DEFAULT_MASKS: [u32; 8] = [0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x70F, 0x63F];
 /// size and sample count (8 bytes each), then an empty table (4 bytes).
 const DS64_LEN: u32 = 28;
 
-/// Writes a WAV file to a seekable output.
+/// Writes a WAV file.
 pub struct WavWriter<W: Write + Seek> {
     output: W,
     format: WavFormat,
@@ -40,15 +45,37 @@ pub struct WavWriter<W: Write + Seek> {
     start: u64,
     /// Offset of the `data` chunk's size field.
     data_size_at: u64,
+    /// Bytes in front of the samples.
+    header_bytes: u64,
+    /// These, as long as they are not written.
+    header: Vec<u8>,
     data_bytes: u64,
     /// Largest RIFF size before switching to RF64.
     rf64_threshold: u64,
+    /// Whether the sizes stay unknown.
+    is_stream: bool,
 }
 
 impl<W: Write + Seek> WavWriter<W> {
-    /// Writes the header for `format`: integer samples of 8, 16, 24 or 32
+    /// Makes the header for `format`: integer samples of 8, 16, 24 or 32
     /// bits, or float samples of 32 or 64 bits.
     pub fn new(mut output: W, format: WavFormat) -> Result<Self, Error> {
+        let start = output.stream_position()?;
+        Self::with_start(output, format, start, false)
+    }
+
+    /// The same for an output that can't go back, such as a pipe. The sizes
+    /// say that the sound lasts until the end.
+    pub fn new_stream(output: W, format: WavFormat) -> Result<Self, Error> {
+        Self::with_start(output, format, 0, true)
+    }
+
+    fn with_start(
+        output: W,
+        format: WavFormat,
+        start: u64,
+        is_stream: bool,
+    ) -> Result<Self, Error> {
         let bits = format.bits_per_sample;
         let supported = if format.float {
             matches!(bits, 32 | 64)
@@ -68,9 +95,11 @@ impl<W: Write + Seek> WavWriter<W> {
             .map_err(|_| bad("too many channels for a WAV block align"))?;
         let extensible = format.channels > 2 || bits > 16 || format.float;
 
-        let start = output.stream_position()?;
+        let unknown_size = if is_stream { u32::MAX } else { 0 }.to_le_bytes();
         let mut header = Vec::with_capacity(80);
-        header.extend_from_slice(b"RIFF\0\0\0\0WAVE");
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&unknown_size);
+        header.extend_from_slice(b"WAVE");
         header.extend_from_slice(b"JUNK");
         header.extend_from_slice(&DS64_LEN.to_le_bytes());
         header.extend_from_slice(&[0; DS64_LEN as usize]);
@@ -111,16 +140,39 @@ impl<W: Write + Seek> WavWriter<W> {
             header.extend_from_slice(&subformat.to_le_bytes());
             header.extend_from_slice(&SUBFORMAT_GUID_TAIL);
         }
-        header.extend_from_slice(b"data\0\0\0\0");
-        output.write_all(&header)?;
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&unknown_size);
         Ok(WavWriter {
             output,
             format,
             start,
             data_size_at: start + header.len() as u64 - 4,
+            header_bytes: header.len() as u64,
+            header,
             data_bytes: 0,
             rf64_threshold: u64::from(u32::MAX),
+            is_stream,
         })
+    }
+
+    /// Puts a chunk in front of the samples, unless some are written.
+    fn add_chunk(&mut self, id: &[u8; 4], body: &[u8]) {
+        let Some(at) = self.header.len().checked_sub(8) else {
+            return;
+        };
+        let Ok(size) = u32::try_from(body.len()) else {
+            return;
+        };
+        let padding = &[0][..body.len() % 2];
+        let chunk = [id, &size.to_le_bytes()[..], body, padding].concat();
+        self.data_size_at += chunk.len() as u64;
+        self.header_bytes += chunk.len() as u64;
+        self.header.splice(at..at, chunk);
+    }
+
+    fn write_header(&mut self) -> Result<(), Error> {
+        self.output.write_all(&std::mem::take(&mut self.header))?;
+        Ok(())
     }
 
     fn check_block(
@@ -179,6 +231,7 @@ impl<W: Write + Seek> WavWriter<W> {
         if !bytes.len().is_multiple_of(self.format.block_align()) {
             return Err(bad("block does not hold a whole number of sample frames"));
         }
+        self.write_header()?;
         self.output.write_all(bytes)?;
         self.data_bytes += bytes.len() as u64;
         Ok(())
@@ -187,6 +240,12 @@ impl<W: Write + Seek> WavWriter<W> {
     /// Pads the data to an even length, fills in the sizes and returns the
     /// output, positioned at the end of the file.
     pub fn finish(mut self) -> Result<W, Error> {
+        self.write_header()?;
+        if self.is_stream {
+            // A padding byte would be taken for sound.
+            self.output.flush()?;
+            return Ok(self.output);
+        }
         if self.data_bytes % 2 == 1 {
             self.output.write_all(&[0])?;
         }
@@ -226,10 +285,23 @@ impl<W: Write + Seek> WavWriter<W> {
 pub struct WavMuxer<W: Write + Seek> {
     writer: WavWriter<W>,
     track: Track,
+    /// As long as it isn't written.
+    about: Option<Metadata>,
 }
 
 impl<W: Write + Seek> WavMuxer<W> {
     pub fn new(output: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        let (track, format) = Self::format(tracks)?;
+        Ok(WavMuxer { writer: WavWriter::new(output, format)?, track, about: None })
+    }
+
+    /// For an output that can't go back; see [`WavWriter::new_stream`].
+    pub fn new_stream(output: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        let (track, format) = Self::format(tracks)?;
+        Ok(WavMuxer { writer: WavWriter::new_stream(output, format)?, track, about: None })
+    }
+
+    fn format(tracks: Vec<Track>) -> Result<(Track, WavFormat), Error> {
         let track = only_track(tracks, "a WAV file", |codec| matches!(codec, Codec::Pcm(_)))?;
         let (
             Codec::Pcm(sample_format),
@@ -250,29 +322,54 @@ impl<W: Write + Seek> WavMuxer<W> {
             float: sample_format.is_float(),
             channel_mask: track.extra_data.first_chunk().copied().map(u32::from_le_bytes),
         };
-        Ok(WavMuxer {
-            writer: WavWriter::new(output, format)?,
-            track,
-        })
+        Ok((track, format))
+    }
+
+    /// What the file is to say about itself: an `INFO` list, and an ID3 tag if
+    /// that has no place for all of it. Nothing happens once there is a packet.
+    pub fn set_metadata(&mut self, metadata: Metadata) {
+        self.about = Some(metadata);
+    }
+
+    /// Adds that to a file whose first packet is at `time`.
+    fn write_about(&mut self, time: Duration) {
+        let Some(metadata) = self.about.take() else {
+            return;
+        };
+        let metadata = metadata.counted_from(time);
+        let list = info::write(&metadata.tags);
+        if !list.is_empty() {
+            self.writer.add_chunk(b"LIST", &list);
+        }
+        let fits = metadata.tags.groups().iter().all(|(name, values)| info::holds(name) && values.len() == 1);
+        if !fits || !metadata.covers.is_empty() || !metadata.chapters.is_empty() {
+            self.writer.add_chunk(b"id3 ", &id3::write(&metadata));
+        }
     }
 
     pub fn write_packet(&mut self, packet: &Packet) -> Result<(), Error> {
         if packet.track != self.track.id {
             return Err(bad(format!("unknown track {:?}", packet.track)));
         }
+        self.write_about(packet.pts);
         self.writer.write_data(&packet.data)
     }
 
     pub fn flush(&mut self) -> Result<(), Error> {
+        self.write_about(Duration::ZERO);
+        self.writer.write_header()?;
         self.writer.output.flush()?;
         Ok(())
     }
 
     /// Fill in the sizes, close the file and report its size.
-    pub fn finalize(self) -> Result<u64, Error> {
-        let start = self.writer.start;
-        let mut output = self.writer.finish()?;
-        Ok(output.stream_position()? - start)
+    pub fn finalize(mut self) -> Result<u64, Error> {
+        self.write_about(Duration::ZERO);
+        let writer = &self.writer;
+        let padding = if writer.is_stream { 0 } else { writer.data_bytes % 2 };
+        let size = writer.header_bytes + writer.data_bytes + padding;
+        self.writer.finish()?;
+        Ok(size)
     }
 }
 

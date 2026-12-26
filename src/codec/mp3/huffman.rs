@@ -79,11 +79,11 @@ impl Lookup {
 }
 
 /// `linbits` of tables 16 to 31.
-const LINBITS: [u32; 16] = [1, 2, 3, 4, 6, 8, 10, 13, 4, 5, 6, 7, 8, 9, 11, 13];
+pub(super) const LINBITS: [u32; 16] = [1, 2, 3, 4, 6, 8, 10, 13, 4, 5, 6, 7, 8, 9, 11, 13];
 
 /// The code of each table 1 to 31 with its size (values per axis). Tables 0,
 /// 4 and 14 have none.
-fn pair_code(table: u8) -> Option<(&'static [(u8, u16)], usize)> {
+pub(super) fn pair_code(table: u8) -> Option<(&'static [(u8, u16)], usize)> {
     Some(match table {
         1 => (&PAIR_1, 2),
         2 => (&PAIR_2, 3),

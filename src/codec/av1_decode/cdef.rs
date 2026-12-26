@@ -6,17 +6,14 @@
 //! half the width are in one copy together, a sample of U and one of V in
 //! turn, so that the filter always works on eight samples in a row.
 
+use std::hint::black_box;
 use std::ops::Range;
 
 use super::frame::{Frame, Plane};
 use super::header::FrameHeader;
+use super::lanes::transpose;
+use crate::avx2::{self, Kernel};
 
-/// `Div_Table` (7.15.2) for the lines of the diagonal directions, from the
-/// outermost pair of lines to the middle one.
-const DIAGONAL_WEIGHTS: [i32; 8] = [840, 420, 280, 210, 168, 140, 120, 105];
-/// The same for the directions between a diagonal and an axis, whose five
-/// middle lines are all complete.
-const STEEP_WEIGHTS: [i32; 8] = [420, 210, 140, 105, 105, 105, 105, 105];
 /// `Cdef_Uv_Dir` (7.15.1) for 4:2:2. The other formats keep the direction.
 const CDEF_UV_DIR_422: [usize; 8] = [7, 0, 2, 4, 5, 6, 6, 6];
 /// `Cdef_Pri_Taps` and `Cdef_Sec_Taps` (7.15.3).
@@ -37,15 +34,16 @@ const CDEF_DIRECTIONS: [[(isize, isize); 2]; 8] = [
 /// How far the filter reaches.
 const REACH: usize = 2;
 /// Stands for a sample outside the picture (`CdefAvailable` 0). It is so far
-/// from every sample that it has no weight, it is lower than all of them
-/// when the highest is looked for, and higher as a `u16` for the lowest.
-const OUTSIDE: i16 = i16::MIN;
+/// from every sample that it has no weight. As an `i16` it is lower than all of
+/// them, for when the highest is looked for, and as a `u16` higher, for the
+/// lowest.
+const OUTSIDE: u16 = 0x8000;
 
 /// The samples a band is made from: `REACH` rows and columns more than the
 /// band on each side.
 #[derive(Debug)]
 pub struct Band {
-    samples: Vec<i16>,
+    samples: Vec<u16>,
     stride: usize,
     /// From one sample to the next of the same plane: how many planes are in
     /// here.
@@ -53,24 +51,44 @@ pub struct Band {
     /// The first row of the band that was loaded last.
     loaded: Option<usize>,
     /// A block with two more samples on each side, in rows of
-    /// `WINDOW_STRIDE`. The array is so long that eight samples from any
-    /// place that fits in a `u8` are inside it.
-    window: [i16; WINDOW],
+    /// `WINDOW_STRIDE`.
+    window: Window,
+    /// For the search for a direction.
+    room: Room,
 }
 
 const WINDOW_STRIDE: usize = 16;
-const WINDOW: usize = 256 + 8;
+
+/// So long that eight samples from any place that fits in a `u8` and those in
+/// the next row are inside it.
+type Window = [i16; 256 + WINDOW_STRIDE + 8];
 
 impl Default for Band {
     fn default() -> Self {
-        Band { samples: Vec::new(), stride: 0, step: 1, loaded: None, window: [0; WINDOW] }
+        Band {
+            samples: Vec::new(),
+            stride: 0,
+            step: 1,
+            loaded: None,
+            window: [0; 280],
+            room: Room::default(),
+        }
     }
 }
 
 impl Band {
     /// Takes the rows from `y` on, `h` and those around them, from one plane
-    /// or from two, of which `width` columns and `height` rows count.
-    fn load(&mut self, planes: &[Plane], y: usize, h: usize, (width, height): (usize, usize)) {
+    /// or from two, of which `width` columns and `height` rows count. Rows
+    /// that `planes` doesn't have any more or that are filtered there already
+    /// are in `above`.
+    fn load(
+        &mut self,
+        planes: &[Plane],
+        above: &[Plane],
+        y: usize,
+        h: usize,
+        (width, height): (usize, usize),
+    ) {
         self.step = planes.len();
         let border = REACH * self.step;
         // A few more, so that a window can take whole rows.
@@ -93,16 +111,13 @@ impl Band {
             to[..border].fill(OUTSIDE);
             to[border + width * self.step..].fill(OUTSIDE);
             let to = &mut to[border..];
-            match planes {
-                [plane] => {
-                    for (to, &sample) in to.iter_mut().zip(&plane.row(row)[..width]) {
-                        *to = sample as i16;
-                    }
-                }
+            let is_above = above.first().is_some_and(|above| above.holds(row));
+            match if is_above { above } else { planes } {
+                [plane] => to[..width].copy_from_slice(&plane.row(row)[..width]),
                 [u, v] => {
                     let both = u.row(row)[..width].iter().zip(v.row(row));
                     for (to, (&u, &v)) in to.as_chunks_mut().0.iter_mut().zip(both) {
-                        *to = [u as i16, v as i16];
+                        *to = [u, v];
                     }
                 }
                 _ => {}
@@ -110,13 +125,15 @@ impl Band {
         }
     }
 
-    /// Fills the window for the block at column `x`.
+    /// Fills the window for the block of `h` rows at column `x`.
     #[inline(always)]
-    fn move_window(&mut self, x: usize) {
-        let from = &self.samples[x * self.step..];
+    fn move_window(&mut self, x: usize, h: usize) {
         let rows = self.window.as_chunks_mut::<WINDOW_STRIDE>().0;
-        for (to, line) in rows.iter_mut().zip(from.chunks(self.stride)) {
-            *to = *line.first_chunk().expect("rows are longer than they need to be");
+        for (i, to) in rows.iter_mut().enumerate().take(h + 2 * REACH) {
+            let from: &[u16; WINDOW_STRIDE] = self.samples[i * self.stride + x * self.step..]
+                .first_chunk()
+                .expect("rows are longer than they need to be");
+            *to = from.map(|sample| sample as i16);
         }
     }
 
@@ -125,43 +142,60 @@ impl Band {
         (REACH * (WINDOW_STRIDE + self.step)) as u8
     }
 
-    /// Eight samples of the window.
-    #[inline(always)]
-    fn at(&self, at: u8) -> &Lanes {
-        self.window[usize::from(at)..].first_chunk().expect("any place has eight samples")
-    }
 }
 
-/// The CDEF process (7.15) for the whole frame.
-pub fn cdef(frame: &mut Frame, header: &FrameHeader, bit_depth: u8, bands: &mut [Band; 3]) {
-    let used = 1 << header.cdef.bits;
-    let has_strength = |set: &[(u8, u8); 8]| set[..used].iter().any(|s| *s != (0, 0));
-    if !has_strength(&header.cdef.y) && !has_strength(&header.cdef.uv) {
-        return;
+/// The CDEF process (7.15) of one frame.
+#[derive(Default)]
+pub struct Cdef {
+    bands: [Band; 3],
+}
+
+impl Cdef {
+    /// Gets ready for a frame. Gives whether it uses CDEF at all.
+    pub fn start(&mut self, header: &FrameHeader) -> bool {
+        for band in &mut self.bands {
+            band.loaded = None;
+        }
+        let used = 1 << header.cdef.bits;
+        let has_strength = |set: &[(u8, u8); 8]| set[..used].iter().any(|s| *s != (0, 0));
+        has_strength(&header.cdef.y) || has_strength(&header.cdef.uv)
     }
-    for band in bands.iter_mut() {
-        band.loaded = None;
-    }
-    let shift = u32::from(bit_depth - 8);
-    let cols64 = frame.mi_cols.div_ceil(16);
-    for row in (0..frame.mi_rows).step_by(2) {
-        let mut is_loaded = false;
-        for col in (0..frame.mi_cols).step_by(2) {
-            let idx = frame.cdef_idx[row / 16 * cols64 + col / 16];
-            let Ok(idx) = usize::try_from(idx) else { continue };
-            let strengths = (header.cdef.y[idx], header.cdef.uv[idx]);
-            if strengths == ((0, 0), (0, 0)) || is_skipped(frame, row, col) {
-                continue;
-            }
-            if !is_loaded {
-                is_loaded = true;
-                for (planes, band) in groups(frame).into_iter().zip(bands.iter_mut()) {
-                    let (sx, sy) = frame.subsampling(planes.start);
-                    let limits = ((frame.mi_cols * 4) >> sx, (frame.mi_rows * 4) >> sy);
-                    band.load(&frame.planes[planes], (row * 4) >> sy, 8 >> sy, limits);
+
+    /// Filters the rows `mi_rows` of 4x4 blocks, in pairs. `planes` holds two
+    /// rows more below them, not filtered yet, and `above` the two rows above
+    /// them from before CDEF.
+    pub fn filter_rows(
+        &mut self,
+        frame: &Frame,
+        header: &FrameHeader,
+        bit_depth: u8,
+        planes: &mut [Plane; 3],
+        above: &[Plane; 3],
+        mi_rows: Range<usize>,
+    ) {
+        let bands = &mut self.bands;
+        let shift = u32::from(bit_depth - 8);
+        let cols64 = frame.mi_cols.div_ceil(16);
+        for row in mi_rows.step_by(2) {
+            let mut is_loaded = false;
+            for col in (0..frame.mi_cols).step_by(2) {
+                let idx = frame.cdef_idx[row / 16 * cols64 + col / 16];
+                let Ok(idx) = usize::try_from(idx) else { continue };
+                let strengths = (header.cdef.y[idx], header.cdef.uv[idx]);
+                if strengths == ((0, 0), (0, 0)) || is_skipped(frame, row, col) {
+                    continue;
                 }
+                if !is_loaded {
+                    is_loaded = true;
+                    for (group, band) in groups(frame).into_iter().zip(bands.iter_mut()) {
+                        let (sx, sy) = frame.subsampling(group.start);
+                        let limits = ((frame.mi_cols * 4) >> sx, (frame.mi_rows * 4) >> sy);
+                        let (planes, above) = (&planes[group.clone()], &above[group]);
+                        band.load(planes, above, (row * 4) >> sy, 8 >> sy, limits);
+                    }
+                }
+                cdef_block(frame, header.cdef.damping, strengths, shift, (row, col), planes, bands);
             }
-            cdef_block(frame, header.cdef.damping, strengths, shift, (row, col), bands);
         }
     }
 }
@@ -183,17 +217,17 @@ fn is_skipped(frame: &Frame, row: usize, col: usize) -> bool {
 /// The CDEF block process (7.15.1). `strengths` are the primary and the
 /// secondary one for luma, then those for chroma.
 fn cdef_block(
-    frame: &mut Frame,
+    frame: &Frame,
     damping: u8,
     strengths: ((u8, u8), (u8, u8)),
     shift: u32,
     (row, col): (usize, usize),
+    all_planes: &mut [Plane; 3],
     bands: &mut [Band; 3],
 ) {
-    bands[0].move_window(col * 4);
     // Only a primary filter has a direction.
     let (direction, variance) = if strengths.0.0 != 0 || strengths.1.0 != 0 {
-        find_direction(&bands[0], shift)
+        find_direction(&mut bands[0], col * 4, shift)
     } else {
         (0, 0)
     };
@@ -228,13 +262,11 @@ fn cdef_block(
         if (primary, secondary) == (0, 0) {
             continue;
         }
-        if !is_luma {
-            band.move_window(x);
-        }
+        band.move_window(x, h);
         let filter = Filter { primary, secondary, damping, dir, shift };
         let mut filtered = [[0; 8]; 8];
         filter.run(band, is_at_edge, &mut filtered[..h]);
-        match &mut frame.planes[planes] {
+        match &mut all_planes[planes] {
             [plane] => {
                 for (i, row) in filtered[..h].iter().enumerate() {
                     plane.row_mut(y + i)[x..][..8].copy_from_slice(row);
@@ -254,113 +286,140 @@ fn cdef_block(
     }
 }
 
-type Lanes = [i16; 8];
+/// Samples of two rows, eight of each, or what is computed for them.
+type Lanes = [i16; 16];
 
-/// A row of up to eight samples or sums between zeros, so that the row can
-/// be read moved to the right by up to eight places.
-type Padded = [i16; 24];
+/// Eight samples of the window from a place on, and those below them.
+#[inline(always)]
+fn two_rows(window: &Window, at: u8) -> Lanes {
+    let at = usize::from(at);
+    let mut rows = [0; 16];
+    rows[..8].copy_from_slice(&window[at..][..8]);
+    rows[8..].copy_from_slice(&window[at + WINDOW_STRIDE..][..8]);
+    rows
+}
 
-/// The CDEF direction process (7.15.2) for a luma block: the direction and
-/// its variance.
-fn find_direction(luma: &Band, shift: u32) -> (usize, i32) {
-    // The samples as 8 bits less 128, the sums of two next to each other in
-    // a row, and of two in a column.
-    let (mut rows, mut wide, mut high) = ([[0; 24]; 8], [[0; 24]; 8], [[0; 24]; 4]);
-    load_rows(luma, shift, &mut rows);
-    add_pairs(&rows, &mut wide, &mut high);
-    let [down, across] = straight_costs(&rows);
-    let [up_right, down_right] = diagonal_costs::<8, 14>(&rows, &DIAGONAL_WEIGHTS);
-    let [flat_up, flat_down] = diagonal_costs::<8, 10>(&wide, &STEEP_WEIGHTS);
-    let [steep_up, steep_down] = diagonal_costs::<4, 10>(&high, &STEEP_WEIGHTS);
-    let cost =
-        [up_right, flat_up, across, flat_down, down_right, steep_down, down, steep_up];
+/// The CDEF direction process (7.15.2) for the luma block at column `x`: the
+/// direction and its variance.
+fn find_direction(luma: &mut Band, x: usize, shift: u32) -> (usize, i32) {
+    let start = REACH * (luma.stride + luma.step) + x * luma.step;
+    let samples = &luma.samples[start..];
+    let cost = avx2::run(Costs { samples, stride: luma.stride, shift, room: &mut luma.room });
     let (mut best, mut direction) = (0, 0);
     for (i, &cost) in cost.iter().enumerate() {
         if cost > best {
             (best, direction) = (cost, i);
         }
     }
-    (direction, (best - cost[(direction + 4) & 7]) >> 10)
+    (direction, ((best - cost[(direction + 4) & 7]) >> 10) as i32)
 }
 
-// The four functions below are not inlined: only on their own do they
-// become vector code.
+/// A row of eight samples between zeros, so that the row can be read moved to
+/// the right by up to eight places.
+type Padded = [i16; 24];
 
-#[inline(never)]
-fn load_rows(luma: &Band, shift: u32, rows: &mut [Padded; 8]) {
-    for (i, row) in rows.iter_mut().enumerate() {
-        let samples: &Lanes = luma.at(luma.start() + (i * WINDOW_STRIDE) as u8);
-        for k in 0..8 {
-            row[8 + k] = (samples[k] >> (shift & 15)) - 128;
-        }
-    }
+/// A block for `Costs`: its rows, and its columns.
+#[derive(Debug, Default)]
+struct Room {
+    rows: [Padded; 8],
+    columns: [Padded; 8],
 }
 
-#[inline(never)]
-fn add_pairs(rows: &[Padded; 8], wide: &mut [Padded; 8], high: &mut [Padded; 4]) {
-    for (row, wide) in rows.iter().zip(wide) {
-        for k in 0..4 {
-            wide[8 + k] = row[8 + 2 * k] + row[8 + 2 * k + 1];
-        }
-    }
-    for (i, high) in high.iter_mut().enumerate() {
-        for k in 8..16 {
-            high[k] = rows[2 * i][k] + rows[2 * i + 1][k];
-        }
-    }
+/// `cost` for each direction, but for one thing: the process takes 128 from
+/// every sample first. That lowers all eight costs by the same, so neither
+/// the best one nor the difference of two depends on it.
+struct Costs<'a> {
+    /// From the first one of the block on.
+    samples: &'a [u16],
+    stride: usize,
+    /// What makes samples of 8 bits.
+    shift: u32,
+    room: &'a mut Room,
 }
 
-/// `cost` for the lines down the columns and along the rows.
-#[inline(never)]
-fn straight_costs(rows: &[Padded; 8]) -> [i32; 2] {
-    let (mut columns, mut across) = ([0i16; 8], 0);
-    for row in rows {
-        let row: &Lanes = row[8..].first_chunk().expect("a row");
-        for (sum, sample) in columns.iter_mut().zip(row) {
-            *sum += sample;
-        }
-        let sum: i32 = row.iter().map(|&sample| i32::from(sample)).sum();
-        across += sum * sum;
-    }
-    let down: i32 = columns.iter().map(|&sum| i32::from(sum) * i32::from(sum)).sum();
-    // Eight samples in each line.
-    [down * 105, across * 105]
-}
+/// `Div_Table` (7.15.2) for each line of each direction. There are 15 lines in
+/// a diagonal direction, 11 in one between a diagonal and an axis and 8 along
+/// an axis.
+static WEIGHTS: [[u32; 16]; 8] = {
+    const DIAGONAL: [u32; 16] =
+        [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0];
+    const BETWEEN: [u32; 16] =
+        [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0];
+    const STRAIGHT: [u32; 16] =
+        [105, 105, 105, 105, 105, 105, 105, 105, 0, 0, 0, 0, 0, 0, 0, 0];
+    [DIAGONAL, BETWEEN, STRAIGHT, BETWEEN, DIAGONAL, BETWEEN, STRAIGHT, BETWEEN]
+};
 
-/// `cost` for two directions that mirror each other: every row lies one
-/// line further than the one above it, or one line back. The two lines that
-/// are as far from the first and from the last one, `LAST`, have the same
-/// weight.
-#[inline(never)]
-fn diagonal_costs<const N: usize, const LAST: usize>(
-    rows: &[Padded; N],
-    weights: &[i32; 8],
-) -> [i32; 2] {
-    let mut lines = [[0i16; 16]; 2];
-    for (i, row) in rows.iter().enumerate() {
-        for (lines, by) in lines.iter_mut().zip([i, N - 1 - i]) {
-            let moved: &[i16; 16] = row[8 - by..].first_chunk().expect("a row of 24");
-            for (line, sample) in lines.iter_mut().zip(moved) {
-                *line += sample;
+impl Kernel for Costs<'_> {
+    type Output = [u32; 8];
+
+    /// `black_box` keeps three steps apart that the compiler would otherwise
+    /// join. It then follows every sample on its own from the first step to
+    /// the last, which takes three times as long.
+    #[inline(always)]
+    fn run(self) -> [u32; 8] {
+        let mut block = [0u16; 64];
+        for (i, to) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            to.copy_from_slice(&self.samples[i * self.stride..][..8]);
+        }
+        for sample in &mut block {
+            *sample >>= self.shift & 15;
+        }
+        let mut block = block.map(|sample| sample as i16);
+        fill(&mut self.room.rows, &block);
+        transpose(&mut block);
+        fill(&mut self.room.columns, &block);
+
+        // Every row is moved by some samples against the one above it, after
+        // which the samples of a line are below each other.
+        let Room { rows, columns } = &*black_box(self.room);
+        let lines = [
+            lines(rows, [0, 1, 2, 3, 4, 5, 6, 7]),
+            lines(columns, [0, 0, 1, 1, 2, 2, 3, 3]),
+            lines(columns, [0; 8]),
+            lines(columns, [3, 3, 2, 2, 1, 1, 0, 0]),
+            lines(rows, [7, 6, 5, 4, 3, 2, 1, 0]),
+            lines(rows, [3, 3, 2, 2, 1, 1, 0, 0]),
+            lines(rows, [0; 8]),
+            lines(rows, [0, 0, 1, 1, 2, 2, 3, 3]),
+        ];
+
+        let mut costs = [0u32; 8];
+        let lines = black_box(&lines).iter().zip(black_box(&WEIGHTS));
+        for (cost, (lines, weights)) in costs.iter_mut().zip(lines) {
+            // At most 64 * 255 * 255 * 840, which fits.
+            let mut sum = 0u32;
+            for k in 0..16 {
+                let line = i32::from(lines[k]);
+                sum = sum.wrapping_add((line * line) as u32 * weights[k]);
             }
+            *cost = sum;
         }
+        costs
     }
-    let [ahead, back] = &lines;
-    [weigh_lines::<LAST>(ahead, weights), weigh_lines::<LAST>(back, weights)]
 }
 
-/// The weighted squares of the lines for [`diagonal_costs`].
-#[inline(never)]
-fn weigh_lines<const LAST: usize>(lines: &[i16; 16], weights: &[i32; 8]) -> i32 {
-    // A line from the eighth on is the partner of one before it.
-    let partners: [i16; 8] =
-        std::array::from_fn(|k| if LAST - k >= 8 { lines[LAST - k] } else { 0 });
-    let mut cost = 0;
-    for k in 0..8 {
-        let (line, partner) = (i32::from(lines[k]), i32::from(partners[k]));
-        cost += (line * line + partner * partner) * weights[k];
+/// Puts the rows of a block between their zeros.
+#[inline(always)]
+fn fill(rows: &mut [Padded; 8], block: &[i16; 64]) {
+    for (to, from) in rows.iter_mut().zip(block.as_chunks::<8>().0) {
+        to[8..16].copy_from_slice(from);
     }
-    cost
+}
+
+/// The sums of the columns after row `i` was moved to the right by `moves[i]`.
+#[inline(always)]
+fn lines(rows: &[Padded; 8], moves: [usize; 8]) -> [i16; 16] {
+    let mut lines = [0i16; 16];
+    for (row, by) in rows.iter().zip(moves) {
+        let row: &[i16; 16] = row[8 - by..].first_chunk().expect("rows of 24");
+        for k in 0..16 {
+            // Eight samples of 8 bits never get near the limit. But such sums
+            // can't be put in another order, which keeps vectors whole.
+            lines[k] = lines[k].saturating_add(row[k]);
+        }
+    }
+    lines
 }
 
 /// The parameters of the CDEF filter process (7.15.3).
@@ -378,8 +437,8 @@ struct Filter {
 /// for the damping of `constrain()`.
 struct Side<const N: usize> {
     offsets: [u8; N],
-    taps: [Lanes; N],
-    strength: [u16; 8],
+    taps: [i16; N],
+    strength: u16,
     shift: u32,
 }
 
@@ -398,70 +457,74 @@ impl Filter {
         };
         let primary = Side {
             offsets: [offset(0, 0), offset(0, 1)],
-            taps: CDEF_PRI_TAPS[(self.primary >> self.shift & 1) as usize].map(|tap| [tap; 8]),
-            strength: [self.primary as u16; 8],
+            taps: CDEF_PRI_TAPS[(self.primary >> self.shift & 1) as usize],
+            strength: self.primary as u16,
             shift: adjusted(self.primary),
         };
         let [near, far] = CDEF_SEC_TAPS;
         let secondary = Side {
             offsets: [offset(6, 0), offset(2, 0), offset(6, 1), offset(2, 1)],
-            taps: [[near; 8], [near; 8], [far; 8], [far; 8]],
-            strength: [self.secondary as u16; 8],
+            taps: [near, near, far, far],
+            strength: self.secondary as u16,
             shift: adjusted(self.secondary),
         };
-        let filter_row = match (self.primary != 0, self.secondary != 0, is_at_edge) {
-            (true, false, _) => filter_row::<true, false, false>,
-            (false, _, _) => filter_row::<false, true, false>,
-            (true, true, false) => filter_row::<true, true, false>,
-            (true, true, true) => filter_row::<true, true, true>,
-        };
-        for (row, out) in out.iter_mut().enumerate() {
-            let middle = band.start() + (row * WINDOW_STRIDE) as u8;
-            filter_row(band, middle, &primary, &secondary, out);
+        let (window, start) = (&band.window, band.start());
+        let out = out.as_flattened_mut().as_chunks_mut().0;
+        let (primary, secondary) = (&primary, &secondary);
+        match (self.primary != 0, self.secondary != 0, is_at_edge) {
+            (true, false, _) => {
+                avx2::run(Rows::<true, false, false> { window, start, primary, secondary, out });
+            }
+            (false, _, _) => {
+                avx2::run(Rows::<false, true, false> { window, start, primary, secondary, out });
+            }
+            (true, true, false) => {
+                avx2::run(Rows::<true, true, false> { window, start, primary, secondary, out });
+            }
+            (true, true, true) => {
+                avx2::run(Rows::<true, true, true> { window, start, primary, secondary, out });
+            }
         }
     }
 }
 
-/// `constrain()` (7.15.3) for the differences between `p` and `x`: as much
-/// of each as `strength` lets through.
+/// `constrain()` (7.15.3) for the difference between `p` and `x`: as much of it
+/// as `strength` lets through.
 #[inline(always)]
-fn constrain(p: &Lanes, x: &Lanes, strength: &[u16; 8], shift: u32) -> Lanes {
-    std::array::from_fn(|i| {
-        let difference = p[i].wrapping_sub(x[i]);
-        let size = difference.wrapping_abs() as u16;
-        let limit = strength[i].saturating_sub(size >> (shift & 15)) as i16;
-        difference.max(-limit).min(limit)
-    })
+fn constrain(p: i16, x: i16, strength: u16, shift: u32) -> i16 {
+    let difference = p.wrapping_sub(x);
+    let size = difference.wrapping_abs() as u16;
+    let limit = strength.saturating_sub(size >> (shift & 15)) as i16;
+    difference.max(-limit).min(limit)
 }
 
-/// What the filter adds up for eight samples.
+/// What the filter adds up for the samples `x`.
 struct Sums {
+    x: Lanes,
     sum: Lanes,
     max: Lanes,
     min: Lanes,
 }
 
 impl Sums {
-    /// Takes in the two samples on opposite sides of each of `x`. With
+    /// Takes in the two samples `a` and `b` on opposite sides of each. With
     /// `LIMITS` the highest and the lowest are kept too.
     #[inline(always)]
     fn add<const LIMITS: bool, const EDGE: bool>(
         &mut self,
-        x: &Lanes,
-        [a, b]: [&Lanes; 2],
-        taps: &Lanes,
-        (strength, shift): (&[u16; 8], u32),
+        [a, b]: [Lanes; 2],
+        tap: i16,
+        strength: u16,
+        shift: u32,
     ) {
-        let near = constrain(a, x, strength, shift);
-        let far = constrain(b, x, strength, shift);
-        for i in 0..8 {
-            self.sum[i] += taps[i] * (near[i] + far[i]);
-        }
-        if LIMITS {
-            for i in 0..8 {
+        // All in one loop, so long that the compiler makes vectors of it before
+        // it could unroll it.
+        for i in 0..16 {
+            let near = constrain(a[i], self.x[i], strength, shift);
+            let far = constrain(b[i], self.x[i], strength, shift);
+            self.sum[i] += tap * (near + far);
+            if LIMITS {
                 self.max[i] = self.max[i].max(a[i]).max(b[i]);
-            }
-            for i in 0..8 {
                 self.min[i] = if EDGE {
                     (self.min[i] as u16).min(a[i] as u16).min(b[i] as u16) as i16
                 } else {
@@ -472,50 +535,62 @@ impl Sums {
     }
 }
 
-/// The filter itself for a row of eight samples, with the primary samples,
-/// the secondary ones or both. `EDGE` says that some may be [`OUTSIDE`],
-/// which only matters where the limits do. Not inlined: inside a loop over
-/// rows the compiler makes vectors across the rows instead.
-#[inline(never)]
-fn filter_row<const PRIMARY: bool, const SECONDARY: bool, const EDGE: bool>(
-    band: &Band,
-    middle: u8,
-    primary: &Side<2>,
-    secondary: &Side<4>,
-    out: &mut [u16; 8],
-) {
-    let x = band.at(middle);
-    let mut sums = Sums { sum: [0; 8], max: *x, min: *x };
-    macro_rules! add {
-        ($side:expr, $k:literal) => {{
-            let offset = $side.offsets[$k];
-            let ends =
-                [band.at(middle.wrapping_add(offset)), band.at(middle.wrapping_sub(offset))];
-            let limits = (&$side.strength, $side.shift);
-            if PRIMARY && SECONDARY {
-                sums.add::<true, EDGE>(x, ends, &$side.taps[$k], limits);
-            } else {
-                sums.add::<false, EDGE>(x, ends, &$side.taps[$k], limits);
+/// The filter itself, two rows of eight samples at a time, with the primary
+/// samples, the secondary ones or both. `EDGE` says that some may be
+/// [`OUTSIDE`], which only matters where the limits do.
+struct Rows<'a, const PRIMARY: bool, const SECONDARY: bool, const EDGE: bool> {
+    window: &'a Window,
+    start: u8,
+    primary: &'a Side<2>,
+    secondary: &'a Side<4>,
+    out: &'a mut [[u16; 16]],
+}
+
+impl<const PRIMARY: bool, const SECONDARY: bool, const EDGE: bool> Kernel
+    for Rows<'_, PRIMARY, SECONDARY, EDGE>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { window, start, primary, secondary, out } = self;
+        for (y, out) in out.iter_mut().enumerate() {
+            let at = start + (y * 2 * WINDOW_STRIDE) as u8;
+            let x = two_rows(window, at);
+            let mut sums = Sums { x, sum: [0; 16], max: x, min: x };
+            // Written out for each pair of samples: the compiler makes no
+            // vectors of a loop over them.
+            macro_rules! add {
+                ($side:expr, $k:literal) => {{
+                    let Side { offsets, taps, strength, shift } = $side;
+                    let ends = [at.wrapping_add(offsets[$k]), at.wrapping_sub(offsets[$k])];
+                    let ends = ends.map(|at| two_rows(window, at));
+                    if PRIMARY && SECONDARY {
+                        sums.add::<true, EDGE>(ends, taps[$k], *strength, *shift);
+                    } else {
+                        sums.add::<false, EDGE>(ends, taps[$k], *strength, *shift);
+                    }
+                }};
             }
-        }};
+            if PRIMARY {
+                add!(primary, 0);
+                add!(primary, 1);
+            }
+            if SECONDARY {
+                add!(secondary, 0);
+                add!(secondary, 1);
+                add!(secondary, 2);
+                add!(secondary, 3);
+            }
+            let Sums { x, sum, max, min } = sums;
+            for i in 0..16 {
+                let y = x[i] + ((8 + sum[i] + (sum[i] >> 15)) >> 4);
+                // One set of samples alone weighs 12 / 16 at most, so the
+                // result can't pass the farthest of them.
+                out[i] = (if PRIMARY && SECONDARY { y.max(min[i]).min(max[i]) } else { y }) as u16;
+            }
+        }
     }
-    if PRIMARY {
-        add!(primary, 0);
-        add!(primary, 1);
-    }
-    if SECONDARY {
-        add!(secondary, 0);
-        add!(secondary, 1);
-        add!(secondary, 2);
-        add!(secondary, 3);
-    }
-    let Sums { sum, max, min } = sums;
-    *out = std::array::from_fn(|i| {
-        let y = x[i] + ((8 + sum[i] + (sum[i] >> 15)) >> 4);
-        // One set of samples alone weighs 12 / 16 at most, so the result
-        // can't pass the farthest of them.
-        (if PRIMARY && SECONDARY { y.max(min[i]).min(max[i]) } else { y }) as u16
-    });
 }
 
 #[cfg(test)]
@@ -536,14 +611,14 @@ mod tests {
     /// The band from row `y` on with its window at column `x`.
     fn band(plane: &Plane, y: usize, x: usize) -> Band {
         let mut band = Band::default();
-        band.load(std::slice::from_ref(plane), y, 8, (24, 24));
-        band.move_window(x);
+        band.load(std::slice::from_ref(plane), &[], y, 8, (24, 24));
+        band.move_window(x, 8);
         band
     }
 
     /// The direction of the block in the middle.
     fn direction(plane: &Plane, shift: u32) -> (usize, i32) {
-        find_direction(&band(plane, 8, 8), shift)
+        find_direction(&mut band(plane, 8, 8), 8, shift)
     }
 
     #[test]
@@ -616,7 +691,7 @@ mod tests {
         // rounded to -4.
         assert_eq!(out[1][6], 104);
         // The highest and the lowest sample leave the missing ones out.
-        for sample in band.window.iter_mut().filter(|sample| **sample != OUTSIDE) {
+        for sample in band.window.iter_mut().filter(|sample| **sample != OUTSIDE as i16) {
             *sample = 0;
         }
         filter.run(&band, true, &mut out);
@@ -632,13 +707,18 @@ mod tests {
         let mut band = band(&plane, 0, 0);
         // The filter writes the first band.
         plane.data[..8 * 24].fill(77);
-        band.load(std::slice::from_ref(&plane), 8, 8, (24, 24));
-        let column: Vec<i16> = band.samples.chunks(band.stride).map(|row| row[2]).collect();
-        assert_eq!(column, (6..18).collect::<Vec<i16>>());
-        // Without the band before it, the rows come from the plane.
+        band.load(std::slice::from_ref(&plane), &[], 8, 8, (24, 24));
+        let column = |band: &Band| -> Vec<u16> {
+            band.samples.chunks(band.stride).map(|row| row[2]).collect()
+        };
+        let expected: Vec<u16> = (6..18).collect();
+        assert_eq!(column(&band), expected);
+        // Without the band before it, the rows come from those that were
+        // kept, even if the plane has them.
         band.loaded = None;
-        band.load(std::slice::from_ref(&plane), 8, 8, (24, 24));
-        assert_eq!(band.samples[2], 77);
+        let kept = Plane { data: [[6; 24], [7; 24]].concat(), top: 6, ..plane.clone() };
+        band.load(std::slice::from_ref(&plane), &[kept], 8, 8, (24, 24));
+        assert_eq!(column(&band), expected);
     }
 
     #[test]
@@ -646,10 +726,12 @@ mod tests {
         let u = plane(|i, j| (10 * i + j) as u16);
         let v = plane(|i, j| (100 + 10 * i + j) as u16);
         let mut band = Band::default();
-        band.load(&[u, v], 8, 4, (24, 24));
-        band.move_window(8);
-        assert_eq!(*band.at(band.start() + 16), [10, 110, 11, 111, 12, 112, 13, 113]);
+        band.load(&[u, v], &[], 8, 4, (24, 24));
+        band.move_window(8, 4);
+        let second_row = two_rows(&band.window, band.start() + 16);
+        assert_eq!(second_row[..8], [10, 110, 11, 111, 12, 112, 13, 113]);
         // The next sample of the same plane is two places further.
-        assert_eq!(*band.at(band.start() + 16 + 2), [11, 111, 12, 112, 13, 113, 14, 114]);
+        let next = two_rows(&band.window, band.start() + 16 + 2);
+        assert_eq!(next[..8], [11, 111, 12, 112, 13, 113, 14, 114]);
     }
 }

@@ -1,5 +1,5 @@
 //! Writing an MPEG transport stream (ISO/IEC 13818-1): H.264 or H.265
-//! pictures, and AAC, MP3, MP2 or Opus sound.
+//! pictures, and AAC, MP3, MP2, Opus, AC-3 or E-AC-3 sound.
 //!
 //! [`TsMuxer`] writes as it goes and never back, so its output can be a pipe.
 //! It holds back up to 16 pictures of each track to find their decode times,
@@ -20,7 +20,8 @@ pub(crate) mod track;
 
 use std::io::Write;
 
-use crate::media::{Codec, Packet, Track};
+use crate::media::tags::language;
+use crate::media::{Codec, Metadata, Packet, Track};
 use crate::Error;
 
 use super::Muxer;
@@ -76,6 +77,8 @@ struct Lane {
 /// of their decode times.
 pub(crate) struct TsWriter {
     lanes: Vec<Lane>,
+    /// What the PMT says about them.
+    entries: Vec<tables::Entry>,
     /// PAT, PMT and SDT.
     tables: [(PacketStream, Vec<u8>); 3],
     /// The lane whose packets carry the clock.
@@ -105,7 +108,7 @@ impl TsWriter {
             let (carriage, announcement) = Carriage::new(track)?;
             // `stream_id`: ISO/IEC 13818-1, table 2-22. There are 16 for
             // video and 32 for sound; a PID is what tells tracks apart.
-            let stream_id = if track.codec == Codec::Opus {
+            let stream_id = if matches!(track.codec, Codec::Opus | Codec::Ac3 | Codec::Eac3) {
                 0xbd
             } else if track.codec.is_video() {
                 pictures += 1;
@@ -135,6 +138,7 @@ impl TsWriter {
         ];
         Ok(TsWriter {
             lanes,
+            entries,
             tables,
             clock_lane,
             origin: None,
@@ -143,6 +147,25 @@ impl TsWriter {
             tables_sent: None,
             is_discontinuous: false,
         })
+    }
+
+    /// Say what language the sound is in, before the first packet. For everything
+    /// else that is known about a file there is no place.
+    pub(crate) fn set_metadata(&mut self, about: &Metadata) {
+        let mut entries = self.entries.clone();
+        let sounds = entries.iter_mut().zip(&self.lanes).zip(&about.tracks);
+        for ((entry, lane), info) in sounds {
+            let code = info.language.as_deref().and_then(language::code);
+            if let (Some(code), false) = (code, matches!(lane.carriage, Carriage::Pictures(_))) {
+                entry.descriptors.extend_from_slice(&[tables::LANGUAGE, 4]);
+                entry.descriptors.extend_from_slice(&code);
+                entry.descriptors.push(0); // sound for everybody
+            }
+        }
+        // With very many tracks there may be no room for it.
+        if let Ok(table) = tables::pmt(entries[self.clock_lane].pid, &entries) {
+            self.tables[1].1 = table;
+        }
     }
 
     /// Add the packets for `unit` to `out`. Sound may wait for more to come.
@@ -323,6 +346,12 @@ impl<W: Write> TsMuxer<W> {
         })
     }
 
+    /// What the file is to say about itself, of which there is only room for the
+    /// language of sound. Has to come before the first packet.
+    pub fn set_metadata(&mut self, about: Metadata) {
+        self.writer.set_metadata(&about);
+    }
+
     /// Add a packet, and write what can be written by now. The packets of a
     /// track come in decode order, and those of different tracks less than ten
     /// seconds apart.
@@ -381,5 +410,9 @@ impl<W: Write> Muxer for TsMuxer<W> {
 
     fn flush(&mut self) -> Result<(), Error> {
         TsMuxer::flush(self)
+    }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        TsMuxer::set_metadata(self, metadata);
     }
 }

@@ -21,7 +21,8 @@ const TRACK_ID: TrackId = TrackId(1);
 pub struct AnnexBDemuxer {
     track: Track,
     units: std::vec::IntoIter<Vec<u8>>,
-    frame_rate: u32,
+    /// Pictures, and the seconds they take.
+    frame_rate: (u32, u32),
     /// Display position of each packet in file order.
     order: Vec<usize>,
     index: usize,
@@ -29,7 +30,12 @@ pub struct AnnexBDemuxer {
 
 impl AnnexBDemuxer {
     pub fn new(data: &[u8], frame_rate: u32) -> Result<Self, Error> {
-        if frame_rate == 0 {
+        Self::with_rate(data, (frame_rate, 1))
+    }
+
+    /// The same for a rate like 30000/1001.
+    pub fn with_rate(data: &[u8], frame_rate: (u32, u32)) -> Result<Self, Error> {
+        if frame_rate.0 == 0 || frame_rate.1 == 0 {
             return Err(Error::Demux("frame rate must be nonzero".into()));
         }
         if hevc_annexb::detect_codec(data) == Codec::H265 {
@@ -69,7 +75,7 @@ impl AnnexBDemuxer {
 }
 
 impl AnnexBDemuxer {
-    fn new_h265(data: &[u8], frame_rate: u32) -> Result<Self, Error> {
+    fn new_h265(data: &[u8], frame_rate: (u32, u32)) -> Result<Self, Error> {
         let extra_data = hevc_annexb::parameter_sets(data);
         let info = hevc_info::from_extra_data(&extra_data)
             .ok_or_else(|| Error::Demux("no SPS found in Annex B stream".into()))?;
@@ -115,8 +121,10 @@ impl Demuxer for AnnexBDemuxer {
             nal_units(&data).any(|nal| nal.first().is_some_and(|b| b & 0x1f == 5))
         };
         let position = self.order[self.index];
-        let nanos = position as u64 * 1_000_000_000 / u64::from(self.frame_rate);
-        let pts = Duration::from_nanos(nanos);
+        let (pictures, seconds) = self.frame_rate;
+        let units = position as u128 * u128::from(seconds) * 1_000_000_000;
+        let nanos = units / u128::from(pictures);
+        let pts = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
         self.index += 1;
 
         Ok(Some(Packet {

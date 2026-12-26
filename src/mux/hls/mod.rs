@@ -20,6 +20,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::demux::images::NamePattern;
 use crate::media::{Packet, Rotation, Track, TrackKind};
 use crate::Error;
 
@@ -97,6 +98,21 @@ pub struct HlsOptions {
     pub kind: PlaylistKind,
     /// `None` leaves the segments readable for everyone.
     pub key: Option<HlsKey>,
+    pub names: SegmentNames,
+}
+
+/// What the segments are called.
+#[derive(Debug, Clone, Default)]
+pub struct SegmentNames {
+    /// The files, as seen from the playlist's folder, with `%d` or `%05d` for
+    /// the number. Their folder has to exist. `None` is for `NAME-00000.ts`
+    /// next to `NAME.m3u8`.
+    pub files: Option<NamePattern>,
+    /// Stands in front of the bare name of a segment in the playlist, for those
+    /// that players get from elsewhere.
+    pub base_url: String,
+    /// The number of the first one.
+    pub first: u64,
 }
 
 impl Default for HlsOptions {
@@ -106,6 +122,7 @@ impl Default for HlsOptions {
             format: SegmentFormat::default(),
             kind: PlaylistKind::default(),
             key: None,
+            names: SegmentNames::default(),
         }
     }
 }
@@ -206,7 +223,8 @@ pub struct HlsMuxer {
 impl HlsMuxer {
     /// Start a playlist at `path`, whose folder has to exist. The segments
     /// are written next to it, and are named after it: `NAME-00000.ts` and so
-    /// on for `NAME.m3u8`. Files of that name are written over.
+    /// on for `NAME.m3u8`, unless [`HlsOptions::names`] says otherwise. Files of
+    /// that name are written over.
     ///
     /// Fails when the segments can't hold one of the tracks, and for more
     /// than one track of pictures: that is what several playlists are for.
@@ -225,6 +243,14 @@ impl HlsMuxer {
             return Err(Error::Mux(
                 "an HLS playlist has one video track; write one playlist for each".into(),
             ));
+        }
+        if options.names.files.as_ref().is_some_and(|names| !names.is_numbered()) {
+            return Err(Error::Mux(
+                "the name of the segments needs a `%d` for their number, as in part%03d.ts".into(),
+            ));
+        }
+        if options.names.base_url.chars().any(char::is_control) {
+            return Err(Error::Mux("a URL has no control characters".into()));
         }
         let lead = tracks.iter().position(|track| track.codec.is_video()).unwrap_or(0);
         let packager = Packager::new(options.format, tracks.clone(), &stem)?;
@@ -245,13 +271,13 @@ impl HlsMuxer {
         Ok(HlsMuxer {
             path,
             stem,
-            playlist: Playlist::new(options.kind, options.target, key_uri),
+            playlist: Playlist::new(&options, key_uri),
+            segments: options.names.first,
             options,
             interleaver: Interleaver::new(tracks),
             packager,
             lead,
             open: None,
-            segments: 0,
             lead_time: i64::MIN,
             end: i64::MIN,
             pictures: Pictures::default(),
@@ -323,7 +349,7 @@ impl HlsMuxer {
         if let Some(open) = &mut self.open {
             if is_lead && !open.has_picture {
                 // Sound may come a little before the first picture.
-                if self.segments == 1 && unit.first_shown - open.start < CLOCK / 2 {
+                if self.segments == self.options.names.first + 1 && unit.first_shown - open.start < CLOCK / 2 {
                     open.start = unit.first_shown;
                 }
                 open.has_picture = true;
@@ -358,7 +384,13 @@ impl HlsMuxer {
         }
         let number = self.segments;
         self.segments += 1;
-        let name = format!("{}-{number:05}.{}", self.stem, self.packager.extension());
+        let name = match &self.options.names.files {
+            Some(names) => {
+                let number = u32::try_from(number).unwrap_or(u32::MAX);
+                names.path(number).to_string_lossy().into_owned()
+            }
+            None => format!("{}-{number:05}.{}", self.stem, self.packager.extension()),
+        };
         let path = self.path.with_file_name(&name);
         let file = File::create(&path).map_err(|error| failed("create", &path, &error))?;
         self.open = Some(Open {
@@ -367,7 +399,7 @@ impl HlsMuxer {
                 init: self.packager.init_name().map(str::to_owned),
                 micros: 0,
                 bytes: 0,
-                is_discontinuous: change.is_new_setup && number > 0,
+                is_discontinuous: change.is_new_setup && number > self.options.names.first,
                 is_independent: true,
             },
             file: BufWriter::with_capacity(1 << 17, file),

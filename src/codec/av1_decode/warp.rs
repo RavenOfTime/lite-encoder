@@ -162,14 +162,14 @@ fn estimate(
 
 /// The local warp of a block with `motion_mode` `LOCALWARP`, `None` when
 /// `LocalValid` is 0 after both processes.
-pub fn local_warp(b: &Block) -> Option<Warp> {
-    let params = estimate(&b.warp_samples, (b.row, b.col), (b.w4, b.h4), b.mvs[0])?;
+pub fn local_warp(b: &Block, samples: &WarpSamples) -> Option<Warp> {
+    let params = estimate(samples, (b.row, b.col), (b.w4, b.h4), b.mvs[0])?;
     Warp::new(params)
 }
 
 impl TileDecoder<'_> {
     /// The find warp samples process (7.10.4).
-    pub fn find_warp_samples(&self, b: &mut Block) {
+    pub fn find_warp_samples(&mut self, b: &Block) {
         let (mut top_left, mut top_right) = (true, true);
         let mut samples = WarpSamples::default();
         if b.avail_up {
@@ -217,7 +217,7 @@ impl TileDecoder<'_> {
             // Only long differences: the first one has to do.
             samples.count = 1;
         }
-        b.warp_samples = samples;
+        self.work.warp_samples = samples;
     }
 
     /// The add sample process (7.10.4.2).
@@ -381,10 +381,9 @@ mod tests {
         // A model of its own can be too much for the warp process.
         let b = Block { row: 8, col: 8, w4: 4, h4: 4, mvs: [[4, 8], [0; 2]], ..Block::default() };
         let with = |list: &[[i32; 4]]| {
-            let mut b = b.clone();
-            b.warp_samples.count = list.len();
-            b.warp_samples.list[..list.len()].copy_from_slice(list);
-            local_warp(&b).map(|warp| warp.params)
+            let mut samples = WarpSamples { count: list.len(), ..WarpSamples::default() };
+            samples.list[..list.len()].copy_from_slice(list);
+            local_warp(&b, &samples).map(|warp| warp.params)
         };
         assert_eq!(with(&samples), model(&samples));
         assert_eq!(with(&[]), None);

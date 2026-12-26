@@ -9,14 +9,10 @@
 use std::sync::{Arc, OnceLock};
 
 use super::planes::Mv;
-use super::scene::{difference, Block4, Small, SIDE};
+use super::scene::{walk, Small, Step, Wide4, SIDE};
 
 /// Steps a block's search may take, at each of its three sizes of a step.
 const STEPS: usize = 16;
-
-/// A vector in quarters of a small sample, which are whole samples of the
-/// picture.
-type Step = (i32, i32);
 
 /// The rough motion of one picture against another.
 pub(super) struct Guide {
@@ -36,40 +32,42 @@ impl Guide {
     pub(super) fn row(&self, y: usize) -> &[Mv] {
         self.rows[y].get_or_init(|| {
             let above = y.checked_sub(1).map_or(&[][..], |y| self.row(y));
-            let above = |x: usize| above.get(x).map_or((0, 0), |mv| (i32::from(mv.x) / 4, i32::from(mv.y) / 4));
-            let mut left = (0, 0);
-            let blocks = (0..self.now.size().0 / SIDE).map(|x| {
-                let (up, right) = (above(x), above(x + 1));
-                let median = |a: i32, b: i32, c: i32| a.max(b).min(a.min(b).max(c));
-                let middle = (median(left.0, up.0, right.0), median(left.1, up.1, right.1));
-                left = self.search((x * SIDE, y * SIDE), [left, up, right, middle]);
-                Mv::new(4 * left.0, 4 * left.1)
-            });
-            blocks.collect()
+            self.find(y, above)
         })
+    }
+
+    /// Searches for the vectors of a row, given those of the one above if
+    /// there is one. In here they count quarters of a small sample, which are
+    /// whole samples of the picture.
+    fn find(&self, y: usize, above: &[Mv]) -> Vec<Mv> {
+        let above = |x: usize| above.get(x).map_or((0, 0), |mv| (i32::from(mv.x) / 4, i32::from(mv.y) / 4));
+        let width = self.now.size().0 / SIDE;
+        let mut out = Vec::with_capacity(width);
+        let mut left = (0, 0);
+        for x in 0..width {
+            let (up, right) = (above(x), above(x + 1));
+            let median = |a: i32, b: i32, c: i32| a.max(b).min(a.min(b).max(c));
+            let middle = (median(left.0, up.0, right.0), median(left.1, up.1, right.1));
+            left = self.search((x * SIDE, y * SIDE), [left, up, right, middle]);
+            out.push(Mv::new(4 * left.0, 4 * left.1));
+        }
+        out
     }
 
     /// Walks from the best of these places, and of no motion, to where the
     /// block at (`x`, `y`) fits best.
     fn search(&self, at: (usize, usize), starts: [Step; 4]) -> Step {
-        let block: Block4 = self.now.block(at.0, at.1);
-        let cost = |mv: Step| self.before.shifted(at, mv).map_or(u32::MAX, |other| difference(&block, &other));
+        let block = Wide4::new(&self.now, at);
+        let cost = |mv: Step| self.before.off_by_quarters(&block, at, mv);
         let mut best = (cost((0, 0)), (0, 0));
-        for start in starts {
-            if start != best.1 {
+        for (i, start) in starts.into_iter().enumerate() {
+            // Often they are the same.
+            if start != (0, 0) && !starts[..i].contains(&start) {
                 best = best.min((cost(start), start));
             }
         }
-        for step in [4, 2, 1] {
-            for _ in 0..STEPS {
-                let (x, y) = best.1;
-                let around = [(x - step, y), (x + step, y), (x, y - step), (x, y + step)];
-                let next = around.into_iter().map(|mv| (cost(mv), mv)).min().expect("four places");
-                if next.0 >= best.0 {
-                    break;
-                }
-                best = next;
-            }
+        for apart in [4, 2, 1] {
+            best = walk(best, apart, STEPS, cost);
         }
         best.1
     }

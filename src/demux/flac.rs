@@ -4,66 +4,98 @@
 //! the CRC-16 of the bytes so far comes out right and the next frame's
 //! header stands.
 
+use std::ops::Range;
+use std::time::Duration;
+
 use crate::audio::frames_to_time;
 use crate::codec::flac::frame::{has_sync, parse_header, FrameHeader};
-use crate::codec::flac::metadata::{self, StreamInfo, BLOCK_STREAMINFO, MARKER, STREAMINFO_LEN};
-use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
+use crate::codec::flac::metadata::{self, StreamInfo, BLOCK_STREAMINFO, MARKER};
+use crate::media::tags::{comments, id3};
+use crate::media::{Codec, Metadata, Packet, Track, TrackId, TrackKind};
 use crate::Error;
 
 use super::{without_tags, Demuxer};
 
-/// Metadata block type 4.
-const BLOCK_VORBIS_COMMENT: u8 = 4;
+pub(crate) const BLOCK_VORBIS_COMMENT: u8 = 4;
+const BLOCK_PICTURE: u8 = 6;
 /// Marks the last metadata block, in its first byte.
 const LAST_BLOCK: u8 = 0x80;
-/// The comment that says which speakers the channels are for, when they are
-/// not the usual ones for that many channels (RFC 9639, section 8.6.2).
-const MASK_COMMENT: &str = "WAVEFORMATEXTENSIBLE_CHANNEL_MASK";
 
 /// The setup data for a FLAC track: what its file starts with, without the
 /// blocks that are not needed to play it. `speakers` is a WAV speaker mask,
 /// for channels that are not the usual ones.
 pub fn setup_data(info: &StreamInfo, speakers: Option<u32>) -> Vec<u8> {
+    file_start(info, speakers, &Metadata::default())
+}
+
+/// The same with what the file says about itself.
+pub(crate) fn file_start(info: &StreamInfo, speakers: Option<u32>, about: &Metadata) -> Vec<u8> {
+    let mut blocks = vec![(BLOCK_STREAMINFO, info.to_bytes().to_vec())];
+    // Speakers that are not the usual ones for that many channels are in a
+    // comment (RFC 9639, section 8.6.2).
+    let mask = speakers.map(mask_comment);
+    if mask.is_some() || !about.tags.is_empty() || !about.chapters.is_empty() {
+        let mask = mask.as_slice();
+        blocks.push((BLOCK_VORBIS_COMMENT, comments::write(about, mask, false)));
+    }
+    let pictures = about.covers.iter().map(comments::write_picture);
+    blocks.extend(pictures.map(|picture| (BLOCK_PICTURE, picture)));
+    // The length of a block has 24 bits.
+    blocks.retain(|(_, body)| body.len() < 1 << 24);
     let mut out = MARKER.to_vec();
-    let last = if speakers.is_none() { LAST_BLOCK } else { 0 };
-    out.extend_from_slice(&[last | BLOCK_STREAMINFO, 0, 0, STREAMINFO_LEN as u8]);
-    out.extend_from_slice(&info.to_bytes());
-    if let Some(mask) = speakers {
-        let comment = format!("{MASK_COMMENT}=0x{mask:x}");
-        let mut body = with_length("liteenc");
-        body.extend_from_slice(&1u32.to_le_bytes());
-        body.extend(with_length(&comment));
-        out.extend_from_slice(&[LAST_BLOCK | BLOCK_VORBIS_COMMENT, 0, 0, body.len() as u8]);
-        out.extend_from_slice(&body);
+    let last = blocks.len() - 1;
+    for (n, (kind, body)) in blocks.iter().enumerate() {
+        out.push(if n == last { LAST_BLOCK | kind } else { *kind });
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(body);
     }
     out
 }
 
-/// A text the way a VORBIS_COMMENT block has it.
-fn with_length(text: &str) -> Vec<u8> {
-    let mut out = (text.len() as u32).to_le_bytes().to_vec();
-    out.extend_from_slice(text.as_bytes());
-    out
+/// The comment for a speaker mask.
+pub(crate) fn mask_comment(mask: u32) -> String {
+    format!("{}=0x{mask:x}", comments::MASK)
+}
+
+/// The body of every metadata block and its type.
+pub(crate) fn blocks(data: &[u8]) -> Vec<(u8, Range<usize>)> {
+    let sizes = metadata::read(data).map(|metadata| metadata.blocks).unwrap_or_default();
+    let mut end = MARKER.len();
+    let place = |(kind, length)| {
+        let start = end + 4;
+        end = start + length;
+        (kind, start..end)
+    };
+    sizes.into_iter().map(place).collect()
+}
+
+/// What the blocks of a FLAC stream say about it. `end` is where it ends.
+pub(crate) fn read_about(data: &bytes::Bytes, end: Option<Duration>) -> Metadata {
+    let mut about = Metadata::default();
+    for (kind, body) in blocks(data) {
+        match kind {
+            BLOCK_VORBIS_COMMENT => {
+                let more = comments::read(&data[body], end);
+                about.tags.fill_from(&more.tags);
+                about.chapters.extend(more.chapters);
+                about.covers.extend(more.covers);
+            }
+            BLOCK_PICTURE => about.covers.extend(comments::read_picture(&data.slice(body))),
+            _ => {}
+        }
+    }
+    about
 }
 
 /// The WAV speaker mask in the comments of a FLAC stream, if there is one.
 pub fn speaker_mask(data: &[u8]) -> Option<u32> {
-    let blocks = metadata::read(data).ok()?.blocks;
-    let mut end = MARKER.len();
-    let mut comments = blocks.into_iter().find_map(|(kind, length)| {
-        let start = end + 4;
-        end = start + length;
-        (kind == BLOCK_VORBIS_COMMENT).then(|| &data[start..end])
-    })?;
-    // The program's name, the number of comments, and those.
-    split_text(&mut comments)?;
-    comments = comments.get(4..)?;
-    while let Some(comment) = split_text(&mut comments) {
+    let (_, block) = blocks(data).into_iter().find(|(kind, _)| *kind == BLOCK_VORBIS_COMMENT)?;
+    for comment in comments::comments(&data[block]) {
         let comment = std::str::from_utf8(comment).unwrap_or_default();
         let Some((name, value)) = comment.split_once('=') else {
             continue;
         };
-        if name.eq_ignore_ascii_case(MASK_COMMENT) {
+        if name.eq_ignore_ascii_case(comments::MASK) {
             let digits = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X"))?;
             return u32::from_str_radix(digits, 16).ok();
         }
@@ -71,18 +103,12 @@ pub fn speaker_mask(data: &[u8]) -> Option<u32> {
     None
 }
 
-/// Takes a text with its length in front off `data`.
-fn split_text<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (length, rest) = data.split_first_chunk()?;
-    let (text, rest) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
-    *data = rest;
-    Some(text)
-}
-
 /// Reads a FLAC file. Each packet is one frame, and gets its time from the
 /// number in its header, so a frame that was lost leaves a gap.
 pub struct FlacDemuxer {
     data: bytes::Bytes,
+    /// The same with the tags of other formats around it.
+    file: bytes::Bytes,
     tracks: Vec<Track>,
     info: StreamInfo,
     position: usize,
@@ -102,8 +128,8 @@ impl FlacDemuxer {
 
     /// Read from `data`, with each packet's bytes a slice of the same buffer.
     pub fn from_bytes(data: bytes::Bytes) -> Result<Self, Error> {
-        let sound = without_tags(&data);
-        let data = data.slice(sound);
+        let file = data;
+        let data = file.slice(without_tags(&file));
         let metadata = metadata::read(&data)?;
         let info = metadata.stream_info;
         if info.sample_rate == 0 {
@@ -125,6 +151,7 @@ impl FlacDemuxer {
             expected: 0,
             info,
             data,
+            file,
         };
         if let Some((_, header)) = demuxer.next_header(demuxer.position) {
             demuxer.block_size = header.block_size;
@@ -261,6 +288,22 @@ impl Demuxer for FlacDemuxer {
         self.position = end;
         self.expected = sample + u64::from(header.block_size);
         Ok(Some(packet))
+    }
+
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        let samples = Some(self.info.total_samples).filter(|&total| total > 0);
+        let end = samples.map(|samples| frames_to_time(samples, self.info.sample_rate));
+        let mut about = read_about(&self.data, end);
+        // FLAC has its own tags. Those of MP3 files don't belong here, but they
+        // may be all there is.
+        let others = id3::read_file(&self.file);
+        if about.tags.is_empty() {
+            about.tags = others.tags;
+        }
+        if about.covers.is_empty() {
+            about.covers = others.covers;
+        }
+        Ok(about)
     }
 }
 

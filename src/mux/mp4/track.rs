@@ -2,6 +2,7 @@
 //! codec can be carried, turn times into track ticks, and note what the
 //! sample entry has to say.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,10 +11,13 @@ use crate::codec::aac::AudioSpecificConfig;
 use crate::codec::flac::frame;
 use crate::codec::flac::metadata::{self, StreamInfo};
 use crate::codec::h265::hvcc;
-use crate::media::{Codec, Packet, Track, TrackKind};
+use crate::codec::mp3::FrameHeader;
+use crate::audio::packet_frames;
+use crate::media::{Carried, Codec, Packet, Track, TrackKind};
 use crate::mux::Trim;
 use crate::Error;
 
+use super::ac3::Ac3Track;
 use super::{av1, opus, vp9};
 
 /// The video track timescale. Pictures at 24, 25, 30, 50, 60 or 120 a second,
@@ -33,6 +37,12 @@ pub(super) enum Setup {
     Aac(AudioSpecificConfig),
     Opus(opus::OpusConfig),
     Flac(StreamInfo),
+    Ac3(Ac3Track),
+    /// MP3 or MP2, which says everything in its frames.
+    MpegAudio,
+    /// A codec that is only copied. Of sound, how long the last packet was that
+    /// said so.
+    Carried(Carried, u32),
 }
 
 /// A track of a file being written.
@@ -72,9 +82,17 @@ impl TrackWriter {
             Codec::Aac => ("AAC", false),
             Codec::Opus => ("Opus", false),
             Codec::Flac => ("FLAC", false),
+            Codec::Ac3 => ("AC-3", false),
+            Codec::Eac3 => ("E-AC-3", false),
+            Codec::Mp3 => ("MP3", false),
+            Codec::Mp2 => ("MP2", false),
+            Codec::Carried(
+                Carried::Mpeg1Video | Carried::Mpeg2Video | Carried::Mpeg4Video,
+            ) => (track.codec.name(), true),
+            Codec::Carried(Carried::Dts | Carried::Alac) => (track.codec.name(), false),
             other => {
                 return Err(Error::Mux(format!(
-                    "{other:?} is not carried by this MP4 muxer (H.264, H.265, AV1 or VP9 video and AAC, Opus or FLAC audio only)"
+                    "{other:?} is not carried by this MP4 muxer (H.264, H.265, AV1 or VP9 video and AAC, Opus, FLAC, AC-3, E-AC-3, MP3 or MP2 audio only)"
                 )));
             }
         };
@@ -134,6 +152,33 @@ impl TrackWriter {
                 let rate = info.sample_rate;
                 (Setup::Flac(info), rate)
             }
+            Codec::Ac3 | Codec::Eac3 => {
+                let rate = match track.kind {
+                    TrackKind::Audio { sample_rate, .. } if sample_rate > 0 => sample_rate,
+                    _ => return Err(Error::Mux("AC-3 sample rate is zero".into())),
+                };
+                (Setup::Ac3(Ac3Track::new(track.codec == Codec::Eac3)), rate)
+            }
+            Codec::Mp3 | Codec::Mp2 => {
+                let rate = match track.kind {
+                    TrackKind::Audio { sample_rate, .. } if sample_rate > 0 => sample_rate,
+                    _ => return Err(Error::Mux(format!("{name} sample rate is zero"))),
+                };
+                (Setup::MpegAudio, rate)
+            }
+            Codec::Carried(codec) => {
+                let rate = match track.kind {
+                    TrackKind::Video { .. } => VIDEO_TIMESCALE,
+                    TrackKind::Audio { sample_rate: 0, .. } => {
+                        return Err(Error::Mux(format!("{name} sample rate is zero")));
+                    }
+                    TrackKind::Audio { sample_rate, .. } => sample_rate,
+                };
+                if codec == Carried::Alac && track.extra_data.len() < 24 {
+                    return Err(Error::Mux("ALAC track without its setup record".into()));
+                }
+                (Setup::Carried(codec, 0), rate)
+            }
             _ => {
                 let config = opus::OpusConfig::from_head(&track.extra_data)?;
                 (Setup::Opus(config), opus::RATE)
@@ -176,12 +221,35 @@ impl TrackWriter {
         self.trim.start
     }
 
+    /// The sample that `pkt` makes, together with those before it that it
+    /// belongs to. `None` if it takes more.
+    pub(super) fn gather<'a>(&mut self, pkt: &'a Packet) -> Option<Cow<'a, Packet>> {
+        match &mut self.setup {
+            Setup::Ac3(track) => track.gather(pkt),
+            _ => Some(Cow::Borrowed(pkt)),
+        }
+    }
+
+    /// The packets that are not a whole sample yet, when no more come.
+    pub(super) fn take_open(&mut self) -> Option<Packet> {
+        match &mut self.setup {
+            Setup::Ac3(track) => track.take_open(),
+            _ => None,
+        }
+    }
+
+    /// Whether this is an AC-3 track without any packets so far, which nothing
+    /// can be said about.
+    pub(super) fn is_unknown_ac3(&self) -> bool {
+        matches!(&self.setup, Setup::Ac3(track) if track.is_unknown())
+    }
+
     /// Get a packet ready to be stored, and note what the sample entry needs
     /// to know about it.
     pub(super) fn prepare(&mut self, pkt: &Packet) -> Result<Prepared, Error> {
         let mut data = pkt.data.clone();
         let mut length = 0;
-        match &self.setup {
+        match &mut self.setup {
             Setup::H264 => {}
             Setup::H265 { length_size } => {
                 if hvcc::sample_has_parameter_sets(&data, *length_size) {
@@ -195,6 +263,13 @@ impl TrackWriter {
                 }
             }
             Setup::Aac(config) => length = config.samples_per_packet,
+            Setup::Carried(_, usual) => {
+                if let Some(samples) = packet_frames(&self.track, &data) {
+                    *usual = samples;
+                }
+                length = *usual;
+            }
+            Setup::Ac3(track) => length = track.note(pkt)?,
             Setup::Flac(_) => {
                 let header = frame::parse_header(&data).map_err(|error| {
                     Error::Mux(format!(
@@ -203,6 +278,15 @@ impl TrackWriter {
                     ))
                 })?;
                 length = header.block_size;
+            }
+            Setup::MpegAudio => {
+                let header = FrameHeader::parse(&data).ok_or_else(|| {
+                    Error::Mux(format!(
+                        "the {:?} packet at {:?} is not a frame",
+                        self.track.codec, pkt.pts
+                    ))
+                })?;
+                length = header.samples;
             }
             Setup::Opus(_) => {
                 length = opus::packet_duration(&data).ok_or_else(|| {

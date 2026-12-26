@@ -200,6 +200,28 @@ fn scale_block<const N: usize>(
     }
 }
 
+/// `LevelScale4x4( m, i, j )` for every position, equation 8-313.
+#[inline]
+pub(super) fn level_scale_4x4(m: usize, weight_scale: &[u8; 16]) -> [i16; 16] {
+    level_scale(&NORM_4X4[m], weight_scale)
+}
+
+/// `LevelScale8x8( m, i, j )` for every position, equation 8-316.
+#[inline]
+pub(super) fn level_scale_8x8(m: usize, weight_scale: &[u8; 64]) -> [i16; 64] {
+    level_scale(&NORM_8X8[m], weight_scale)
+}
+
+/// Weight times norm, at most 255 * 58.
+#[inline(always)]
+fn level_scale<const N: usize>(norm: &[i16; N], weight_scale: &[u8; N]) -> [i16; N] {
+    let mut scale = *norm;
+    for (scale, &weight) in scale.iter_mut().zip(weight_scale) {
+        *scale *= i16::from(weight);
+    }
+    scale
+}
+
 /// Scaling process for residual 4x4 blocks, 8.5.12.1.
 ///
 /// `skip_dc` leaves element (0, 0) as it is (equation 8-335), for the blocks
@@ -289,7 +311,7 @@ pub fn dequant_chroma_dc(dc: &mut [i16; 4], qp: u8, weight_scale: &[u8; 16]) {
 
 /// The one-dimensional transform of 8.5.12.2, equations 8-338 to 8-345.
 #[inline(always)]
-fn transform_4([d0, d1, d2, d3]: [i16; 4]) -> [i16; 4] {
+pub(super) fn transform_4([d0, d1, d2, d3]: [i16; 4]) -> [i16; 4] {
     let e0 = d0.wrapping_add(d2);
     let e1 = d0.wrapping_sub(d2);
     let e2 = (d1 >> 1).wrapping_sub(d3);
@@ -304,7 +326,7 @@ fn transform_4([d0, d1, d2, d3]: [i16; 4]) -> [i16; 4] {
 
 /// The one-dimensional transform of 8.5.13.2, equations 8-358 to 8-381.
 #[inline(always)]
-fn transform_8([d0, d1, d2, d3, d4, d5, d6, d7]: [i16; 8]) -> [i16; 8] {
+pub(super) fn transform_8([d0, d1, d2, d3, d4, d5, d6, d7]: [i16; 8]) -> [i16; 8] {
     let e0 = d0.wrapping_add(d4);
     let e1 = d5.wrapping_sub(d3).wrapping_sub(d7).wrapping_sub(d7 >> 1);
     let e2 = d0.wrapping_sub(d4);
@@ -427,7 +449,7 @@ pub fn inverse_8x8(block: &mut [i16; 64]) {
 
 /// Equations 8-354 and 8-406.
 #[inline(always)]
-fn round(h: i16) -> i16 {
+pub(super) fn round(h: i16) -> i16 {
     h.wrapping_add(32) >> 6
 }
 

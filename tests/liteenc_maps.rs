@@ -164,7 +164,6 @@ fn a_map_that_chooses_nothing_is_refused() {
         ("-i in -map -0:a out.mkv", 2, "put `-map 0` in front"),
         ("-i in -map 0:a -an out.mkv", 3, "only what is left out"),
         ("-i in -map 0:v out.wav", 3, "`-map` chooses no sound"),
-        ("-i in -map 0:a -c:v h264 out.mkv", 3, "no video stream to encode"),
         ("-i in -map 0 -map 0:1 out.mkv", 3, "stream 0:1 again"),
         ("-i in -map x out.mkv", 2, "`-map`: `x` is not like"),
         ("-map 0 -i in out.mkv", 2, "`-map` goes after -i"),

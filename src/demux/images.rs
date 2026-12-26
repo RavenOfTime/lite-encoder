@@ -117,6 +117,18 @@ impl NamePattern {
         self.digits.is_some()
     }
 
+    /// The same files as seen from `folder`, or from the root of the file system
+    /// if they are not in it.
+    pub fn seen_from(&self, folder: &Path) -> NamePattern {
+        let absolute = |path: &Path| std::path::absolute(path).unwrap_or(path.to_path_buf());
+        let start = self.before.rfind('/').map_or(0, |slash| slash + 1);
+        let (parent, name) = self.before.split_at(start);
+        let parent = absolute(&Path::new(".").join(parent));
+        let folder = absolute(&Path::new(".").join(folder));
+        let parent = parent.strip_prefix(&folder).unwrap_or(&parent);
+        NamePattern { before: parent.join(name).to_string_lossy().into_owned(), ..self.clone() }
+    }
+
     /// The file with this number. A single file has every number.
     pub fn path(&self, number: u32) -> PathBuf {
         match self.digits {
@@ -144,10 +156,16 @@ impl Default for ImageReaderOptions {
     }
 }
 
+#[derive(Debug, Clone)]
+enum Names {
+    Pattern(NamePattern),
+    Files(Vec<PathBuf>),
+}
+
 /// Reads one file after the other, up to the first number that is missing.
 #[derive(Debug, Clone)]
 pub struct ImageReader {
-    names: NamePattern,
+    names: Names,
     frame_rate: (u32, u32),
     is_looped: bool,
     first: u32,
@@ -187,19 +205,40 @@ impl ImageReader {
         } else {
             start
         };
-        Ok(ImageReader {
+        Ok(Self::new(Names::Pattern(names), first, options))
+    }
+
+    /// Read these files, whatever their names are.
+    pub fn of_files(files: Vec<PathBuf>, options: &ImageReaderOptions) -> ImageReader {
+        Self::new(Names::Files(files), 0, options)
+    }
+
+    fn new(names: Names, first: u32, options: &ImageReaderOptions) -> ImageReader {
+        ImageReader {
             names,
             frame_rate: options.frame_rate,
             is_looped: options.is_looped,
             first,
             next: Some(first),
             count: 0,
-        })
+        }
     }
 
     /// Whether the name has a number in it.
     pub fn is_numbered(&self) -> bool {
-        self.names.is_numbered()
+        matches!(&self.names, Names::Pattern(names) if names.is_numbered())
+    }
+
+    /// File `number`, unless it is behind the last. That the first is missing
+    /// shows when it is read.
+    fn path(&self, number: u32) -> Option<PathBuf> {
+        match &self.names {
+            Names::Files(files) => files.get(number as usize).cloned(),
+            Names::Pattern(names) => {
+                let path = names.path(number);
+                (self.count == 0 || names.is_numbered() && path.is_file()).then_some(path)
+            }
+        }
     }
 
     /// When picture `index` appears.
@@ -215,15 +254,18 @@ impl ImageReader {
         let Some(mut number) = self.next else {
             return Ok(None);
         };
-        let mut path = self.names.path(number);
-        if self.count > 0 && (!self.names.is_numbered() || !path.is_file()) {
-            if !self.is_looped {
-                self.next = None;
-                return Ok(None);
-            }
+        let mut path = self.path(number);
+        if path.is_none() && self.is_looped {
             number = self.first;
-            path = self.names.path(number);
+            path = match &self.names {
+                Names::Files(files) => files.first().cloned(),
+                Names::Pattern(names) => Some(names.path(number)),
+            };
         }
+        let Some(path) = path else {
+            self.next = None;
+            return Ok(None);
+        };
         let data = std::fs::read(&path)
             .map_err(|error| Error::Demux(format!("cannot read {}: {error}", path.display())))?;
         let start = self.time(self.count);
@@ -320,6 +362,23 @@ impl StillImage {
         }
     }
 
+    /// How much each pixel covers, if the file says so.
+    pub fn alpha(&self) -> Result<Option<Picture>> {
+        let Content::Other(picture) = &self.content else {
+            return Ok(None);
+        };
+        if picture.format != PixelFormat::Rgba {
+            return Ok(None);
+        }
+        let mut alpha = Picture::new(PixelFormat::Gray, picture.width, picture.height)?;
+        for y in 0..picture.height as usize {
+            let row = &mut alpha.planes[0][y * alpha.strides[0]..];
+            let (pixels, _) = picture.row(0, y).as_chunks::<4>();
+            row.iter_mut().zip(pixels).for_each(|(alpha, pixel)| *alpha = pixel[3]);
+        }
+        Ok(Some(alpha))
+    }
+
     /// The picture for an encoder of videos, with samples as [`FRAME_COLOUR`]
     /// says. Alpha is dropped.
     pub fn to_frame(&self, pts: Duration) -> Result<Frame> {
@@ -363,6 +422,22 @@ mod tests {
         assert_eq!(path("a%%b.png", 3), "a%%b.png");
         assert_eq!(path("a%x%03d.png", 3), "a%x003.png");
         assert!(!NamePattern::new("a%%d.png").unwrap().is_numbered());
+    }
+
+    #[test]
+    fn names_are_seen_from_a_folder() {
+        let seen = |name: &str, folder: &str| {
+            let names = NamePattern::new(name).unwrap().seen_from(Path::new(folder));
+            names.path(7).to_string_lossy().into_owned()
+        };
+        assert_eq!(seen("s%d.ts", ""), "s7.ts");
+        assert_eq!(seen("out/s%d.ts", "out"), "s7.ts");
+        assert_eq!(seen("out/%d.ts", "./out/"), "7.ts");
+        assert_eq!(seen("out/a/%d.ts", "out"), "a/7.ts");
+        assert_eq!(seen("/x/s%d.ts", "/x"), "s7.ts");
+        assert_eq!(seen("/y/s%d.ts", "/x"), "/y/s7.ts");
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(seen("s%d.ts", "out"), here.join("s7.ts").to_string_lossy());
         assert!(NamePattern::new("a%d%d.png").is_err());
         assert!(NamePattern::new("a%4d.png").is_err());
         assert!(NamePattern::new("a%0999999999999999999999d.png").is_err());

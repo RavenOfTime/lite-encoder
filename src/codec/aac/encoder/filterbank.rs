@@ -11,6 +11,7 @@ use std::f64::consts::PI;
 use std::sync::OnceLock;
 
 use crate::codec::aac::decoder::filterbank::{kbd_half, sine_half, WindowSequence};
+use crate::codec::sound_coding::fft::Fft;
 
 /// Samples one frame moves on by, and spectral lines in it.
 pub(crate) const FRAME: usize = 1024;
@@ -18,143 +19,6 @@ pub(crate) const FRAME: usize = 1024;
 pub(crate) const SHORT: usize = 128;
 /// Full scale of the spectral values, against samples of ±1.0.
 const FULL_SCALE: f32 = 32768.0;
-
-/// The twiddle factors of a stage that joins four transforms of `size`
-/// points: `e^(-i pi k / (2 size))` to the powers 1, 2 and 3, `cos` and then
-/// `sin` of each.
-struct Stage {
-    size: usize,
-    twiddles: [Vec<f32>; 6],
-}
-
-/// A complex FFT of a fixed power-of-two length, at least 4.
-pub(crate) struct Fft {
-    length: usize,
-    /// Index pairs the bit-reversal permutation swaps.
-    swaps: Vec<(u16, u16)>,
-    stages: Vec<Stage>,
-    /// For a length that is no power of 4, the twiddles of the last stage,
-    /// which joins two transforms.
-    last: Option<[Vec<f32>; 2]>,
-}
-
-/// `cos` and `sin` of `-2 pi k step / length` for `count` values of k.
-fn twiddles(count: usize, step: usize, length: usize) -> [Vec<f32>; 2] {
-    let angle = |k: usize| -2.0 * PI * (k * step) as f64 / length as f64;
-    [
-        (0..count).map(|k| angle(k).cos() as f32).collect(),
-        (0..count).map(|k| angle(k).sin() as f32).collect(),
-    ]
-}
-
-/// Join four transforms of `n` points, given in bit-reversed order: those of
-/// the inputs 0, 2, 1 and 3 modulo 4. Separate arguments let the compiler
-/// know that nothing overlaps.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn join_four(
-    n: usize,
-    ar: &mut [f32],
-    ai: &mut [f32],
-    br: &mut [f32],
-    bi: &mut [f32],
-    cr: &mut [f32],
-    ci: &mut [f32],
-    dr: &mut [f32],
-    di: &mut [f32],
-    twiddles: &[Vec<f32>; 6],
-) {
-    let (ar, ai, br, bi) = (&mut ar[..n], &mut ai[..n], &mut br[..n], &mut bi[..n]);
-    let (cr, ci, dr, di) = (&mut cr[..n], &mut ci[..n], &mut dr[..n], &mut di[..n]);
-    let [c1, s1, c2, s2, c3, s3] = twiddles;
-    let (c1, s1, c2, s2, c3, s3) = (&c1[..n], &s1[..n], &c2[..n], &s2[..n], &c3[..n], &s3[..n]);
-    for k in 0..n {
-        let (xr, xi) = (br[k] * c2[k] - bi[k] * s2[k], br[k] * s2[k] + bi[k] * c2[k]);
-        let (yr, yi) = (cr[k] * c1[k] - ci[k] * s1[k], cr[k] * s1[k] + ci[k] * c1[k]);
-        let (zr, zi) = (dr[k] * c3[k] - di[k] * s3[k], dr[k] * s3[k] + di[k] * c3[k]);
-        let (sum_r, sum_i, dif_r, dif_i) = (ar[k] + xr, ai[k] + xi, ar[k] - xr, ai[k] - xi);
-        let (odd_r, odd_i, odr, odi) = (yr + zr, yi + zi, yr - zr, yi - zi);
-        ar[k] = sum_r + odd_r;
-        ai[k] = sum_i + odd_i;
-        br[k] = dif_r + odi;
-        bi[k] = dif_i - odr;
-        cr[k] = sum_r - odd_r;
-        ci[k] = sum_i - odd_i;
-        dr[k] = dif_r - odi;
-        di[k] = dif_i + odr;
-    }
-}
-
-/// Join two transforms of `n` points.
-#[inline(never)]
-fn join_two(n: usize, ar: &mut [f32], ai: &mut [f32], br: &mut [f32], bi: &mut [f32], c: &[f32], s: &[f32]) {
-    let (ar, ai, br, bi) = (&mut ar[..n], &mut ai[..n], &mut br[..n], &mut bi[..n]);
-    let (c, s) = (&c[..n], &s[..n]);
-    for k in 0..n {
-        let (xr, xi) = (br[k] * c[k] - bi[k] * s[k], br[k] * s[k] + bi[k] * c[k]);
-        br[k] = ar[k] - xr;
-        bi[k] = ai[k] - xi;
-        ar[k] += xr;
-        ai[k] += xi;
-    }
-}
-
-impl Fft {
-    pub(crate) fn new(length: usize) -> Fft {
-        debug_assert!(length.is_power_of_two() && length >= 4);
-        let bits = length.trailing_zeros();
-        let swaps = (0..length)
-            .map(|i| (i, i.reverse_bits() >> (usize::BITS - bits)))
-            .filter(|&(i, j)| i < j)
-            .map(|(i, j)| (i as u16, j as u16))
-            .collect();
-        let mut stages = Vec::new();
-        let mut size = 4;
-        while 4 * size <= length {
-            let [c1, s1] = twiddles(size, 1, 4 * size);
-            let [c2, s2] = twiddles(size, 2, 4 * size);
-            let [c3, s3] = twiddles(size, 3, 4 * size);
-            stages.push(Stage { size, twiddles: [c1, s1, c2, s2, c3, s3] });
-            size *= 4;
-        }
-        let last = (size < length).then(|| twiddles(size, 1, length));
-        Fft { length, swaps, stages, last }
-    }
-
-    /// Forward transform in place: `X[k] = sum x[n] e^(-2 pi i n k / L)`.
-    pub(crate) fn forward(&self, re: &mut [f32], im: &mut [f32]) {
-        let (re, im) = (&mut re[..self.length], &mut im[..self.length]);
-        for &(i, j) in &self.swaps {
-            re.swap(usize::from(i), usize::from(j));
-            im.swap(usize::from(i), usize::from(j));
-        }
-        // The first stage's twiddles are all 1.
-        for (r, i) in re.as_chunks_mut::<4>().0.iter_mut().zip(im.as_chunks_mut::<4>().0) {
-            let (ar, ai, br, bi) = (r[0] + r[1], i[0] + i[1], r[0] - r[1], i[0] - i[1]);
-            let (cr, ci, dr, di) = (r[2] + r[3], i[2] + i[3], r[2] - r[3], i[2] - i[3]);
-            *r = [ar + cr, br + di, ar - cr, br - di];
-            *i = [ai + ci, bi - dr, ai - ci, bi + dr];
-        }
-        for Stage { size, twiddles } in &self.stages {
-            let n = *size;
-            for (re, im) in re.chunks_exact_mut(4 * n).zip(im.chunks_exact_mut(4 * n)) {
-                let (ar, rest) = re.split_at_mut(n);
-                let (br, rest) = rest.split_at_mut(n);
-                let (cr, dr) = rest.split_at_mut(n);
-                let (ai, rest) = im.split_at_mut(n);
-                let (bi, rest) = rest.split_at_mut(n);
-                let (ci, di) = rest.split_at_mut(n);
-                join_four(n, ar, ai, br, bi, cr, ci, dr, di, twiddles);
-            }
-        }
-        if let Some([c, s]) = &self.last {
-            let n = self.length / 2;
-            let (ar, br) = re.split_at_mut(n);
-            let (ai, bi) = im.split_at_mut(n);
-            join_two(n, ar, ai, br, bi, c, s);
-        }
-    }
-}
 
 /// The forward MDCT of one window length.
 struct Mdct {
@@ -332,26 +196,6 @@ mod tests {
                 state as i32 as f32 / 2f32.powi(31)
             })
             .collect()
-    }
-
-    #[test]
-    fn fft_matches_the_definition() {
-        for length in [4, 8, 64, 128] {
-            let x = noise(2 * length);
-            let (mut re, mut im) = (x[..length].to_vec(), x[length..].to_vec());
-            Fft::new(length).forward(&mut re, &mut im);
-            for k in 0..length {
-                let (mut sum_re, mut sum_im) = (0f64, 0f64);
-                for n in 0..length {
-                    let angle = -2.0 * PI * (n * k) as f64 / length as f64;
-                    let (a, b) = (f64::from(x[n]), f64::from(x[length + n]));
-                    sum_re += a * angle.cos() - b * angle.sin();
-                    sum_im += a * angle.sin() + b * angle.cos();
-                }
-                assert!((sum_re - f64::from(re[k])).abs() < 1e-5, "{length} {k}");
-                assert!((sum_im - f64::from(im[k])).abs() < 1e-5, "{length} {k}");
-            }
-        }
     }
 
     #[test]

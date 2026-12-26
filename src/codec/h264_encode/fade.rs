@@ -57,6 +57,21 @@ const WORTHWHILE_ALONE: f64 = 0.6;
 const MOST_SCALE: f64 = 3.9;
 
 impl Shade {
+    /// How many ways of fading [`Self::likely`] gives.
+    pub(super) const KINDS: usize = 2;
+
+    /// How the luma of the picture `now` may follow from that of `before`, the
+    /// best guess first. `None` if they are about the same.
+    pub(super) fn likely(before: &Small, now: &Small) -> Option<[Shade; Self::KINDS]> {
+        let shade = Shade::between(before.luma(), now.luma());
+        (!shade.is_plain()).then_some([shade, Shade { scale: 1.0, ..shade }])
+    }
+
+    /// The luma of the small picture `before` as this makes it.
+    pub(super) fn apply(&self, before: &Small) -> Small {
+        before.with_luma(weighed(before.luma(), self.weight(self.finest())))
+    }
+
     fn between(before: &[u8], now: &[u8]) -> Self {
         let ((before, spread_before), (now, spread)) = (moments(before), moments(now));
         let scale = if spread_before < LEAST_SPREAD { 1.0 } else { spread / spread_before };
@@ -105,24 +120,16 @@ fn weighed(samples: &[u8], weight: Weight) -> Vec<u8> {
 }
 
 impl Fade {
-    /// How the picture `now` follows from `before`, if that is worth telling.
-    /// `plain` are the differences without it; what is left with it comes
-    /// back.
-    pub(super) fn find(before: &Small, now: &Small, plain: Sums) -> (Option<Fade>, Sums) {
-        let mut fade = Fade::default();
-        let mut sums = plain;
-        let shade = Shade::between(&before.luma, &now.luma);
-        if !shade.is_plain() {
-            let shifted = Shade { scale: 1.0, ..shade };
-            for shade in [shade, shifted] {
-                let before = before.with_luma(weighed(&before.luma, shade.weight(shade.finest())));
-                let left = Sums::between(now, &before);
-                if left.pays_against(plain, WORTHWHILE) {
-                    (fade.luma, sums) = (Some(shade), left);
-                    break;
-                }
-            }
-        }
+    /// Whether a fade is worth telling that leaves so much difference, where
+    /// `plain` is how much there is without it.
+    pub(super) fn is_worth_it(left: Sums, plain: Sums) -> bool {
+        left.pays_against(plain, WORTHWHILE)
+    }
+
+    /// The fade from the picture `before` to `now` with what is known about the
+    /// luma. `None` if chroma does not change either.
+    pub(super) fn with(luma: Option<Shade>, before: &Small, now: &Small) -> Option<Fade> {
+        let mut fade = Fade { luma, ..Fade::default() };
         let worthwhile = if fade.luma.is_some() { WORTHWHILE } else { WORTHWHILE_ALONE };
         for ((before, now), out) in before.chroma.iter().zip(&now.chroma).zip(&mut fade.chroma) {
             let shade = Shade::between(before, now);
@@ -135,13 +142,13 @@ impl Fade {
             let with = left(&weighed(before, shade.weight(shade.finest())));
             *out = (f64::from(with) < f64::from(left(before)) * worthwhile).then_some(shade);
         }
-        ((fade != Fade::default()).then_some(fade), sums)
+        (fade != Fade::default()).then_some(fade)
     }
 
     /// The luma of the small picture `before` as this makes it.
     pub(super) fn apply(&self, before: &Arc<Small>) -> Arc<Small> {
         match self.luma {
-            Some(shade) => Arc::new(before.with_luma(weighed(&before.luma, shade.weight(shade.finest())))),
+            Some(shade) => Arc::new(shade.apply(before)),
             None => Arc::clone(before),
         }
     }
@@ -188,6 +195,9 @@ pub(super) fn write_weights(w: &mut BitWriter, weights: &[Weights]) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::crew::Work;
+    use super::super::decide::Scratch;
+    use super::super::look::{Compare, Promised};
     use super::super::planes::Picture;
     use super::*;
 
@@ -209,7 +219,17 @@ mod tests {
     }
 
     fn find(before: &Small, now: &Small) -> Option<Fade> {
-        Fade::find(before, now, Sums::between(now, before)).0
+        let promise = |small: &Small| {
+            let promised = Promised::default();
+            let _ = promised.set(Arc::new(small.clone()));
+            promised
+        };
+        let (now, before) = (promise(now), promise(before));
+        let compare = Arc::new(Compare::new(&now, Some(&before), 8, true, Arc::default()));
+        while let Some(piece) = Arc::clone(&compare).take() {
+            piece(&mut Scratch::default());
+        }
+        compare.result().0
     }
 
     #[test]

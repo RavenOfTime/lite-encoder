@@ -10,16 +10,21 @@
 //! are: the file on disk is always playable, and a crash costs at most one
 //! cluster. The Segment is left unknown-sized while open and clusters are
 //! buffered then written whole, so a truncated file stays valid up to its
-//! last complete cluster.
+//! last complete cluster. Where the output can go back, a file that comes to
+//! its end gets its length and an index: see [`index`].
 
 use super::ebml::{self, id};
+use super::mp4::av1::without_temporal_delimiters;
 use crate::demux::{avcc_pixel_aspect, hvcc_pixel_aspect};
 use crate::media::time::{self, webm_block_offset, webm_ticks, MAX_CLUSTER_SPAN};
 use crate::audio::{decoded_rate, frames_to_time};
 use crate::codec::mp3::{FrameHeader, Layer};
-use crate::media::{Codec, Colour, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind};
+use crate::media::tags::{language, matroska};
+use crate::media::{
+    Codec, Colour, Metadata, Packet, PixelAspect, Rotation, Track, TrackId, TrackInfo, TrackKind,
+};
 use crate::Error;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::time::Duration;
 
 /// Nanoseconds of padding at the end of what a block decodes to. A signed
@@ -28,9 +33,21 @@ pub(crate) const DISCARD_PADDING: u32 = 0x75A2;
 /// Nanoseconds a decoder needs to hear before its output is right.
 const SEEK_PRE_ROLL: u32 = 0x56BB;
 
+mod index;
+
+use index::{Go, Index};
+
 pub(super) struct MatroskaMuxer<W: Write> {
     out: W,
+    /// For an `out` that can go back.
+    index: Option<(Index, Go<W>)>,
+    /// The track to jump to at the start of the open cluster.
+    cue: Option<TrackId>,
     tracks: Vec<Track>,
+    delays: Vec<(TrackId, u32)>,
+    is_webm: bool,
+    /// Everything before the first cluster, until it is written.
+    head: Option<Vec<u8>>,
     cluster: Vec<u8>,
     cluster_base: Option<Duration>,
     bytes_written: u64,
@@ -39,7 +56,7 @@ pub(super) struct MatroskaMuxer<W: Write> {
 }
 
 impl<W: Write> MatroskaMuxer<W> {
-    /// Write the EBML header and track headers.
+    /// Make the EBML header and track headers.
     ///
     /// `accept` rejects any track this muxer's flavour cannot legally carry,
     /// so an invalid file is never created in the first place.
@@ -47,7 +64,7 @@ impl<W: Write> MatroskaMuxer<W> {
     /// `delays` says which sound tracks start with samples that are not meant
     /// to be heard, and with how many. The others get no `CodecDelay`.
     pub(super) fn new(
-        mut out: W,
+        out: W,
         tracks: Vec<Track>,
         delays: Vec<(TrackId, u32)>,
         doctype: &str,
@@ -59,36 +76,84 @@ impl<W: Write> MatroskaMuxer<W> {
             ));
         }
 
-        let mut head = Vec::new();
-        Self::write_ebml_header(&mut head, doctype, &tracks, &delays);
-        ebml::write_id(&mut head, id::SEGMENT);
-        head.extend_from_slice(&ebml::UNKNOWN_SIZE);
-        Self::write_info(&mut head);
-        Self::write_tracks(&mut head, &tracks, &delays, accept, doctype == "webm")?;
-
-        out.write_all(&head)?;
-        let bytes_written = head.len() as u64;
+        let is_webm = doctype == "webm";
+        let head = Self::head(is_webm, &tracks, &delays, accept, None)?;
 
         Ok(MatroskaMuxer {
             out,
+            index: None,
+            cue: None,
+            bytes_written: head.len() as u64,
+            head: Some(head),
             tracks,
+            delays,
+            is_webm,
             cluster: Vec::with_capacity(256 * 1024),
             cluster_base: None,
-            bytes_written,
             last_pts: Duration::ZERO,
             finalized: false,
         })
     }
 
-    fn write_ebml_header(
-        out: &mut Vec<u8>,
-        doctype: &str,
+    /// What the file is to say about itself. Comes too late after the first packet.
+    pub(super) fn set_metadata(&mut self, about: &Metadata) {
+        // All tracks were accepted before.
+        let head = Self::head(self.is_webm, &self.tracks, &self.delays, &|_| true, Some(about));
+        if let (Some(old), Ok(head)) = (&mut self.head, head) {
+            self.bytes_written = head.len() as u64;
+            *old = head;
+        }
+    }
+
+    /// Whether the file has room for covers.
+    pub(super) fn takes_covers(&self) -> bool {
+        !self.is_webm
+    }
+
+    fn head(
+        is_webm: bool,
         tracks: &[Track],
         delays: &[(TrackId, u32)],
+        accept: &dyn Fn(Codec) -> bool,
+        about: Option<&Metadata>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut head = Vec::new();
+        Self::write_ebml_header(&mut head, is_webm, tracks, delays, about);
+        ebml::write_id(&mut head, id::SEGMENT);
+        head.extend_from_slice(&ebml::UNKNOWN_SIZE);
+        Self::write_info(&mut head, about);
+        Self::write_tracks(&mut head, tracks, delays, accept, is_webm, about)?;
+        if let Some(about) = about {
+            matroska::write(&mut head, about, is_webm);
+        }
+        Ok(head)
+    }
+
+    fn write_head(&mut self) -> Result<(), Error> {
+        if let Some(mut head) = self.head.take() {
+            if let Some((index, _)) = &mut self.index {
+                head = index.reserve(&head);
+                self.bytes_written = head.len() as u64;
+            }
+            self.out.write_all(&head)?;
+        }
+        Ok(())
+    }
+
+    fn write_ebml_header(
+        out: &mut Vec<u8>,
+        is_webm: bool,
+        tracks: &[Track],
+        delays: &[(TrackId, u32)],
+        about: Option<&Metadata>,
     ) {
-        // `Colour`, `Projection`, `CodecDelay` and `DiscardPadding` came with
-        // version 4 of the format.
-        let needs_v4 = tracks.iter().any(|t| match t.kind {
+        // `Colour`, `Projection`, `CodecDelay`, `DiscardPadding`, `LanguageBCP47`
+        // and `FlagCommentary` came with version 4 of the format.
+        let is_said = about.is_some_and(|about| {
+            let tag = |info: &TrackInfo| info.language.as_deref().and_then(language::tag).is_some();
+            about.tracks.iter().any(|info| info.is_commentary || tag(info))
+        });
+        let needs_v4 = is_said || tracks.iter().any(|t| match t.kind {
             TrackKind::Video { display, .. } => {
                 display.colour.is_known() || is_turn(display.rotation)
             }
@@ -99,17 +164,20 @@ impl<W: Write> MatroskaMuxer<W> {
         ebml::write_uint(&mut b, id::EBML_READ_VERSION, 1);
         ebml::write_uint(&mut b, id::EBML_MAX_ID_LENGTH, 4);
         ebml::write_uint(&mut b, id::EBML_MAX_SIZE_LENGTH, 8);
-        ebml::write_string(&mut b, id::DOC_TYPE, doctype);
+        ebml::write_string(&mut b, id::DOC_TYPE, if is_webm { "webm" } else { "matroska" });
         ebml::write_uint(&mut b, id::DOC_TYPE_VERSION, if needs_v4 { 4 } else { 2 });
         ebml::write_uint(&mut b, id::DOC_TYPE_READ_VERSION, 2);
         ebml::write_master(out, id::EBML, &b);
     }
 
-    fn write_info(out: &mut Vec<u8>) {
+    fn write_info(out: &mut Vec<u8>, about: Option<&Metadata>) {
         let mut b = Vec::new();
         ebml::write_uint(&mut b, id::TIMESTAMP_SCALE, time::WEBM_TIMESTAMP_SCALE_NS);
         ebml::write_string(&mut b, id::MUXING_APP, "liteenc");
         ebml::write_string(&mut b, id::WRITING_APP, "liteenc");
+        if let Some(about) = about {
+            matroska::write_info(&mut b, &about.tags);
+        }
         // Duration is deliberately omitted: it is unknown while recording,
         // and players treat its absence as "live".
         ebml::write_master(out, id::INFO, &b);
@@ -121,9 +189,10 @@ impl<W: Write> MatroskaMuxer<W> {
         delays: &[(TrackId, u32)],
         accept: &dyn Fn(Codec) -> bool,
         webm: bool,
+        about: Option<&Metadata>,
     ) -> Result<(), Error> {
         let mut all = Vec::new();
-        for t in tracks {
+        for (index, t) in tracks.iter().enumerate() {
             let codec_id = t
                 .codec
                 .matroska_id()
@@ -140,6 +209,9 @@ impl<W: Write> MatroskaMuxer<W> {
             ebml::write_uint(&mut e, id::TRACK_UID, t.id.0 as u64);
             ebml::write_uint(&mut e, id::FLAG_LACING, 0);
             ebml::write_string(&mut e, id::CODEC_ID, codec_id);
+            if let Some(about) = about {
+                matroska::write_track(&mut e, about.tracks.get(index));
+            }
 
             match &t.kind {
                 TrackKind::Video {
@@ -181,6 +253,9 @@ impl<W: Write> MatroskaMuxer<W> {
                     let mut a = Vec::new();
                     ebml::write_float(&mut a, id::SAMPLING_FREQUENCY, *sample_rate as f64);
                     ebml::write_uint(&mut a, id::CHANNELS, *channels as u64);
+                    if let Codec::Pcm(format) = t.codec {
+                        ebml::write_uint(&mut a, id::BIT_DEPTH, 8 * format.bytes() as u64);
+                    }
                     ebml::write_master(&mut e, id::AUDIO, &a);
                 }
             }
@@ -243,6 +318,16 @@ impl<W: Write> MatroskaMuxer<W> {
         {
             return Err(Error::Mux("MPEG audio Layer I is not carried by this muxer".into()));
         }
+        // Every block of AV1 is a temporal unit, so nothing has to say where one
+        // starts, and the rules for AV1 in Matroska want that left out.
+        let data = match track.codec {
+            Codec::Av1 => without_temporal_delimiters(&pkt.data),
+            _ => pkt.data.clone(),
+        };
+
+        if let Some((index, _)) = &mut self.index {
+            index.add_packet(track, pkt, Duration::from_nanos(discard_ns));
+        }
 
         let base = match self.cluster_base {
             None => {
@@ -261,6 +346,10 @@ impl<W: Write> MatroskaMuxer<W> {
             }
         };
 
+        if self.cluster.is_empty() {
+            let has_video = self.tracks.iter().any(|track| track.codec.is_video());
+            self.cue = (pkt.keyframe && is_video == has_video).then_some(pkt.track);
+        }
         let rel_ms = webm_block_offset(pkt.pts, base)?;
 
         if discard_ns == 0 {
@@ -269,16 +358,16 @@ impl<W: Write> MatroskaMuxer<W> {
                 track_num,
                 rel_ms,
                 pkt.keyframe,
-                &pkt.data,
+                &data,
             );
         } else {
             // Only a `BlockGroup` can say it. The block inside is laid out
             // like a `SimpleBlock`, but has no flag for key frames.
-            let mut block = Vec::with_capacity(pkt.data.len() + 8);
+            let mut block = Vec::with_capacity(data.len() + 8);
             ebml::write_size(&mut block, track_num);
             block.extend_from_slice(&rel_ms.to_be_bytes());
             block.push(0);
-            block.extend_from_slice(&pkt.data);
+            block.extend_from_slice(&data);
             let mut group = Vec::with_capacity(block.len() + 24);
             ebml::write_bytes(&mut group, id::BLOCK, &block);
             ebml::write_bytes(&mut group, DISCARD_PADDING, &signed(discard_ns));
@@ -289,6 +378,7 @@ impl<W: Write> MatroskaMuxer<W> {
     }
 
     fn flush_cluster(&mut self) -> Result<(), Error> {
+        self.write_head()?;
         let Some(base) = self.cluster_base else {
             return Ok(());
         };
@@ -296,6 +386,9 @@ impl<W: Write> MatroskaMuxer<W> {
             return Ok(());
         }
 
+        if let (Some((index, _)), Some(track)) = (&mut self.index, self.cue.take()) {
+            index.add_cue(base, track, self.bytes_written);
+        }
         let mut timestamp = Vec::new();
         ebml::write_uint(&mut timestamp, id::TIMESTAMP, webm_ticks(base));
         let body_len = (timestamp.len() + self.cluster.len()) as u64;
@@ -325,6 +418,10 @@ impl<W: Write> MatroskaMuxer<W> {
     pub(super) fn finalize(mut self) -> Result<u64, Error> {
         self.flush()?;
         self.finalized = true;
+        if let Some((index, go)) = self.index.take() {
+            self.bytes_written = index.finish(&mut self.out, go, self.bytes_written)?;
+            self.out.flush()?;
+        }
         Ok(self.bytes_written)
     }
 
@@ -336,6 +433,15 @@ impl<W: Write> MatroskaMuxer<W> {
     /// Media duration seen so far.
     pub(super) fn media_duration(&self) -> Duration {
         self.last_pts
+    }
+}
+
+impl<W: Write + Seek> MatroskaMuxer<W> {
+    /// At the end go back and write down how long the file is and where one can
+    /// start to play. Comes too late after the first packet.
+    pub(super) fn with_index(mut self) -> Self {
+        self.index = Some((Index::default(), index::go));
+        self
     }
 }
 

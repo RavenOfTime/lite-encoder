@@ -1,6 +1,8 @@
 //! Palette blocks: their colours (5.11.46), the index of each sample
 //! (5.11.49, 5.11.50) and the prediction (7.11.4).
 
+use super::reconstruct::Reconstructor;
+use super::records::Palette;
 use super::tables::*;
 use super::tile::{Block, TileDecoder, SB};
 
@@ -132,13 +134,18 @@ impl TileDecoder<'_> {
     }
 
     /// `palette_tokens()` (5.11.49).
-    pub fn palette_tokens(&mut self, b: &Block) {
+    pub fn palette_tokens(&mut self, b: &mut Block) {
+        if b.palette_sizes == [0; 2] {
+            return;
+        }
+        let mut palette = Palette { colors: self.work.palette, maps: [(0, 0); 2] };
         let (mut width, mut height) = (b.w4 * 4, b.h4 * 4);
         let mut on_screen_width = width.min((self.frame.mi_cols - b.col) * 4);
         let mut on_screen_height = height.min((self.frame.mi_rows - b.row) * 4);
         if b.palette_sizes[0] > 0 {
             let size = (width, height);
-            self.read_color_map(0, b.palette_sizes[0], size, (on_screen_width, on_screen_height));
+            palette.maps[0] =
+                self.read_color_map(0, b.palette_sizes[0], size, (on_screen_width, on_screen_height));
         }
         if b.palette_sizes[1] > 0 {
             let (sx, sy) = (self.frame.sub_x, self.frame.sub_y);
@@ -155,20 +162,24 @@ impl TileDecoder<'_> {
                 on_screen_height += 2;
             }
             let size = (width, height);
-            self.read_color_map(1, b.palette_sizes[1], size, (on_screen_width, on_screen_height));
+            palette.maps[1] =
+                self.read_color_map(1, b.palette_sizes[1], size, (on_screen_width, on_screen_height));
         }
+        b.palette = self.records.palettes.len() as u32;
+        self.records.palettes.push(palette);
     }
 
     /// One colour map, diagonal by diagonal, each from its top right end.
+    /// Gives where it is in the records and the length of its rows.
     fn read_color_map(
         &mut self,
         plane: usize,
         colors: usize,
         (width, height): (usize, usize),
         (on_screen_width, on_screen_height): (usize, usize),
-    ) {
+    ) -> (usize, usize) {
         let first = self.non_symmetric(colors as u32) as u8;
-        let map = &mut *self.work.color_map[plane];
+        let map = &mut *self.work.color_map;
         map[0] = first;
         for i in 1..on_screen_height + on_screen_width - 1 {
             let from = (i + 1).saturating_sub(on_screen_height);
@@ -202,25 +213,36 @@ impl TileDecoder<'_> {
             let last = (on_screen_height - 1) * MAP_STRIDE;
             map.copy_within(last..last + width, y * MAP_STRIDE);
         }
+        let maps = &mut self.records.color_maps;
+        let start = maps.len();
+        for row in map.as_chunks::<MAP_STRIDE>().0.iter().take(height) {
+            maps.extend_from_slice(&row[..width]);
+        }
+        (start, width)
     }
+}
+
+impl Reconstructor<'_> {
 
     /// The palette prediction process (7.11.4) for a transform block at
     /// (`start_x`, `start_y`), which is (`x4`, `y4`) into the block.
     pub fn predict_palette(
         &mut self,
+        palette: &Palette,
         plane: usize,
         (start_x, start_y): (usize, usize),
         (x4, y4): (usize, usize),
         tx: usize,
     ) {
         let (w, h) = (1 << TX_WIDTH_LOG2[tx], 1 << TX_HEIGHT_LOG2[tx]);
-        let palette = &self.work.palette[plane];
-        let map = &self.work.color_map[plane.min(1)];
+        let colors = &palette.colors[plane];
+        let (start, stride) = palette.maps[plane.min(1)];
+        let map = &self.records.color_maps[start..];
         for y in 0..h {
-            let from = (y4 * 4 + y) * MAP_STRIDE + x4 * 4;
-            let row = &mut self.frame.planes[plane].row_mut(start_y + y)[start_x..start_x + w];
+            let from = (y4 * 4 + y) * stride + x4 * 4;
+            let row = &mut self.window.planes[plane].row_mut(start_y + y)[start_x..start_x + w];
             for (sample, &index) in row.iter_mut().zip(&map[from..from + w]) {
-                *sample = palette[usize::from(index & 7)];
+                *sample = colors[usize::from(index & 7)];
             }
         }
     }

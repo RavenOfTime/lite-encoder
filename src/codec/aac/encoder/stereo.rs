@@ -3,14 +3,13 @@
 //! Herre, Brandenburg and Lederer, 1994), or as noise (perceptual noise
 //! substitution; Herre and Schulz, 1998).
 
-use super::math::{energy, exp2, log2};
-use super::search::{audible, information, worthwhile, Channel, FAR, NOISE_BITS};
+use super::search::{Channel, NOISE_BITS};
 use super::AacTools;
+use crate::codec::sound_coding::cost::{cost, FAR};
+use crate::codec::sound_coding::math::{energy, exp2, log2};
 
 /// Longest band of a window group.
 const MOST_LINES: usize = 512;
-/// What information takes in practice, as a ratio.
-const BITS_PER_INFORMATION: f32 = 1.1;
 /// Audibility of made-up noise in place of a noise of the same energy, and
 /// in place of tones.
 const FOR_NOISE: f32 = 0.7;
@@ -46,16 +45,6 @@ pub(crate) struct Band {
     /// Whether the band lies high enough for noise substitution and
     /// intensity stereo.
     pub high: bool,
-}
-
-/// Rough cost of sending a band: bits at `price` each plus audible noise.
-fn cost(values: &[f32], audibility: f32, partitions: f32, price: f32) -> f32 {
-    let count = values.len() as f32;
-    let noise = worthwhile(price, count, partitions);
-    let scale = audibility * count / noise;
-    // Energy per line in units of the noise that would be left.
-    let energy = energy(values) * scale / count;
-    price * information(values, scale) * BITS_PER_INFORMATION + audible(noise * energy.min(1.0), partitions)
 }
 
 /// Audibility of a band of noise in place of a sound of `energy`.

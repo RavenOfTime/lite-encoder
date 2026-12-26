@@ -6,11 +6,12 @@
 //!
 //! A frame goes through these steps:
 //!
-//! 1. [`attack`] looks for sudden onsets, which decide between one long and
+//! 1. [`attack`](crate::codec::sound_coding::attack) looks for sudden onsets, which decide between one long and
 //!    eight short windows.
 //! 2. [`filterbank`] gives the spectrum the decoder will be sent (MDCT) and
 //!    the one the ear model works from (FFT).
-//! 3. [`ear`] works out how much noise every part of the spectrum hides.
+//! 3. [`ear`](crate::codec::sound_coding::ear) works out how much noise every part
+//!    of the spectrum hides.
 //! 4. [`tns`] flattens frames whose sound swells and fades within a window,
 //!    and [`stereo`] picks for every band of a pair how its channels are sent
 //!    together.
@@ -24,12 +25,8 @@
 //! never repeats a frame unless it breaks the format's limits.
 
 mod adts;
-mod attack;
-mod bits;
-mod ear;
 mod filterbank;
 mod frame;
-mod math;
 mod quantise;
 mod rate;
 mod search;
@@ -42,10 +39,9 @@ pub use adts::AdtsHeaders;
 
 use std::collections::VecDeque;
 
-use bits::BitWriter;
 use filterbank::{Work, FRAME};
 use frame::{Analyser, Element, Tools};
-use rate::{BitCurve, RateControl};
+use rate::RateControl;
 use search::{Choice, Habit, Scratch};
 use stream::CodedChannel;
 
@@ -53,6 +49,8 @@ use super::decoder::config::{fixed_layout, ElementKind, Slot};
 use super::decoder::filterbank::WindowSequence;
 use super::decoder::ics::{INTENSITY_HCB, INTENSITY_HCB2, NOISE_HCB, ZERO_HCB};
 use super::decoder::tables::SAMPLE_RATES;
+use crate::codec::sound_coding::bits::BitWriter;
+use crate::codec::sound_coding::price::{raise, BitCurve};
 use crate::Error;
 
 /// How many bits the encoder may use.
@@ -235,6 +233,17 @@ struct Frame {
     curve: BitCurve,
 }
 
+impl Frame {
+    /// Roughly the bits the frame takes at a price in log2, before correction.
+    fn bits(&mut self, price: f32) -> f64 {
+        let elements = &self.elements;
+        self.curve.bits(price, |price| {
+            let channels = elements.iter().flat_map(|e| e.channels.iter().map(|c| (c, &e.layout.offsets)));
+            channels.map(|(channel, offsets)| channel.entropy(offsets, price)).sum()
+        })
+    }
+}
+
 /// Encodes interleaved samples as AAC-LC.
 ///
 /// Blocks come out a few frames later than their samples go in, since the
@@ -411,7 +420,7 @@ impl AacEncoder {
             if writer.bit_length() + stream::END_BITS <= most {
                 break (writer, stats);
             }
-            price = rate::raise(planned, price);
+            price = raise(planned, price);
         };
         self.stats = stats;
         std::mem::swap(&mut self.habits, &mut self.next_habits);

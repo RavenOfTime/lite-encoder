@@ -8,9 +8,14 @@
 //! together.
 
 use super::cavlc::MAX_LEVEL;
+use crate::avx2::{self, Kernel};
 
 /// Coefficients or samples of `B` blocks, as `[raster position][block]`.
-pub(super) type Blocks<const B: usize> = [[i16; B]; 16];
+pub(super) type Blocks = [[i16; LANES]; 16];
+/// Always as many as in a macroblock. Eight blocks with eight empty ones
+/// beside them take less time than eight alone: the compiler unrolls the
+/// shorter loops, and then does not find its way back to whole registers.
+pub(super) const LANES: usize = 16;
 
 /// Raster position of each step of the zigzag scan, spec table 8-2.
 pub(super) const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
@@ -18,36 +23,58 @@ pub(super) const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7
 /// The differences between a 16x16 block and its prediction. Block `b` is at
 /// column `b % 4` and row `b / 4`.
 #[inline(never)]
-pub(super) fn residual_luma(source: &[u8; 256], prediction: &[u8; 256]) -> Blocks<16> {
+pub(super) fn residual_luma(source: &[u8; 256], prediction: &[u8; 256]) -> Blocks {
     let mut out = [[0i16; 16]; 16];
-    let (source, prediction) = (source.as_chunks::<16>().0, prediction.as_chunks::<16>().0);
-    for (y, (s, p)) in source.iter().zip(prediction).enumerate() {
-        for x in 0..16 {
-            out[y % 4 * 4 + x % 4][y / 4 * 4 + x / 4] = i16::from(s[x]) - i16::from(p[x]);
-        }
+    for (r, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let place = |b: usize| (b / 4 * 4 + r) * 16 + b % 4 * 4;
+        let fours = |samples: &[u8; 256]| std::array::from_fn::<_, LANES, _>(|b| four(samples, place(b)));
+        take_apart(&fours(source), &fours(prediction), out);
     }
     out
 }
 
-/// The same for both 8x8 chroma blocks: blocks 0 to 3 are Cb, 4 to 7 Cr.
+/// The same for both 8x8 chroma blocks: blocks 0 to 3 are Cb, 4 to 7 Cr, and
+/// the others are empty.
 #[inline(never)]
-pub(super) fn residual_chroma(source: &[[u8; 64]; 2], prediction: &[[u8; 64]; 2]) -> Blocks<8> {
-    let mut out = [[0i16; 8]; 16];
-    for (c, (source, prediction)) in source.iter().zip(prediction).enumerate() {
-        let (source, prediction) = (source.as_chunks::<8>().0, prediction.as_chunks::<8>().0);
-        for (y, (s, p)) in source.iter().zip(prediction).enumerate() {
-            for x in 0..8 {
-                out[y % 4 * 4 + x % 4][c * 4 + y / 4 * 2 + x / 4] = i16::from(s[x]) - i16::from(p[x]);
-            }
+pub(super) fn residual_chroma(source: &[[u8; 64]; 2], prediction: &[[u8; 64]; 2]) -> Blocks {
+    let mut out = [[0i16; LANES]; 16];
+    let [sources, predictions] = [source, prediction].map(|both| both.each_ref().map(|s| s.as_chunks::<8>().0));
+    for (r, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (mut source, mut prediction) = ([0; 8], [0; 8]);
+        for i in 0..4 {
+            let (component, y) = (i / 2, i % 2 * 4 + r);
+            let (from, by) = (&sources[component][y], &predictions[component][y]);
+            (source[2 * i], source[2 * i + 1]) = (four(from, 0), four(from, 4));
+            (prediction[2 * i], prediction[2 * i + 1]) = (four(by, 0), four(by, 4));
         }
+        take_apart(&source, &prediction, out);
     }
     out
+}
+
+/// Four samples in a row as one number.
+#[inline(always)]
+pub(super) fn four<const N: usize>(samples: &[u8; N], at: usize) -> u32 {
+    u32::from_le_bytes([samples[at], samples[at + 1], samples[at + 2], samples[at + 3]])
+}
+
+/// The differences between one row of each block and its prediction, by the
+/// column in the block. Shifts and masks take the samples apart, which needs
+/// no shuffling of vector lanes.
+#[inline(always)]
+pub(super) fn take_apart<const B: usize>(source: &[u32; B], prediction: &[u32; B], out: &mut [[i16; LANES]; 4]) {
+    for (x, out) in out.iter_mut().enumerate() {
+        for b in 0..B {
+            let sample = |row: &[u32; B]| (row[b] >> (8 * x) & 0xff) as i16;
+            out[b] = sample(source) - sample(prediction);
+        }
+    }
 }
 
 /// Takes four positions of `B` blocks from the side-by-side layout to rows of
 /// samples: `out[row of blocks][column]`, where a row holds `W / 4` blocks.
 #[inline(always)]
-fn to_rows<const B: usize, const W: usize>(positions: &[[i16; B]; 4], out: &mut [[i16; W]]) {
+fn to_rows<const W: usize>(positions: &[[i16; LANES]; 4], out: &mut [[i16; W]]) {
     for (r, out) in out.iter_mut().enumerate() {
         for x in 0..W {
             out[x] = positions[x % 4][r * (W / 4) + x / 4];
@@ -65,7 +92,7 @@ fn add_row<const W: usize>(prediction: &[u8; W], residual: &[i16; W], out: &mut 
 
 /// Adds the differences of sixteen blocks to their prediction.
 #[inline(never)]
-pub(super) fn add_luma(prediction: &[u8; 256], residual: &Blocks<16>, out: &mut [u8; 256]) {
+pub(super) fn add_luma(prediction: &[u8; 256], residual: &Blocks, out: &mut [u8; 256]) {
     let (prediction, out) = (prediction.as_chunks::<16>().0, out.as_chunks_mut::<16>().0);
     for (y, positions) in residual.as_chunks::<4>().0.iter().enumerate() {
         let mut rows = [[0i16; 16]; 4];
@@ -78,7 +105,7 @@ pub(super) fn add_luma(prediction: &[u8; 256], residual: &Blocks<16>, out: &mut 
 
 /// The chroma counterpart of [`add_luma`].
 #[inline(never)]
-pub(super) fn add_chroma(prediction: &[[u8; 64]; 2], residual: &Blocks<8>, out: &mut [[u8; 64]; 2]) {
+pub(super) fn add_chroma(prediction: &[[u8; 64]; 2], residual: &Blocks, out: &mut [[u8; 64]; 2]) {
     for (y, positions) in residual.as_chunks::<4>().0.iter().enumerate() {
         let mut rows = [[0i16; 8]; 4];
         to_rows(positions, &mut rows);
@@ -90,16 +117,36 @@ pub(super) fn add_chroma(prediction: &[[u8; 64]; 2], residual: &Blocks<8>, out: 
     }
 }
 
-/// The 4x4 forward transform: rows, then columns, of
-/// `1 1 1 1 / 2 1 -1 -2 / 1 -1 -1 1 / 1 -2 2 -1`. The matrix is the one whose
-/// inverse is in spec 8.5.12.2. The largest result is 36 * 255, so 16 bits
-/// hold everything.
+/// One line of a transform, for many blocks side by side. A trait and no
+/// function to pass on, because the compiler does not always inline those.
+trait Line {
+    /// Has to be `#[inline(always)]`.
+    fn line(d: [&[i16; LANES]; 4]) -> [[i16; LANES]; 4];
+}
+
+/// Applies `Rows` to the four lines of every block, and then `Columns`.
 #[inline(always)]
-pub(super) fn forward<const B: usize>(c: &mut Blocks<B>) {
+fn both_ways<Rows: Line, Columns: Line>(c: &mut Blocks) {
+    let mut t = [[0; LANES]; 16];
+    for (c, t) in c.as_chunks::<4>().0.iter().zip(t.as_chunks_mut::<4>().0) {
+        *t = Rows::line(c.each_ref());
+    }
+    for x in 0..4 {
+        let [a, b, e, d] = Columns::line([&t[x], &t[4 + x], &t[8 + x], &t[12 + x]]);
+        c[x] = a;
+        c[4 + x] = b;
+        c[8 + x] = e;
+        c[12 + x] = d;
+    }
+}
+
+struct There;
+
+impl Line for There {
     #[inline(always)]
-    fn line<const B: usize>(d: [&[i16; B]; 4]) -> [[i16; B]; 4] {
-        let mut out = [[0; B]; 4];
-        for b in 0..B {
+    fn line(d: [&[i16; LANES]; 4]) -> [[i16; LANES]; 4] {
+        let mut out = [[0; LANES]; 4];
+        for b in 0..LANES {
             let (s0, s1) = (d[0][b] + d[3][b], d[1][b] + d[2][b]);
             let (s2, s3) = (d[1][b] - d[2][b], d[0][b] - d[3][b]);
             out[0][b] = s0 + s1;
@@ -109,37 +156,16 @@ pub(super) fn forward<const B: usize>(c: &mut Blocks<B>) {
         }
         out
     }
-    both_ways(c, line, line);
 }
 
-/// Applies `rows` to the four lines of every block, and then `columns`.
-#[inline(always)]
-fn both_ways<const B: usize>(
-    c: &mut Blocks<B>,
-    rows: impl Fn([&[i16; B]; 4]) -> [[i16; B]; 4],
-    columns: impl Fn([&[i16; B]; 4]) -> [[i16; B]; 4],
-) {
-    let mut t = [[0; B]; 16];
-    for (c, t) in c.as_chunks::<4>().0.iter().zip(t.as_chunks_mut::<4>().0) {
-        *t = rows(c.each_ref());
-    }
-    for x in 0..4 {
-        let [a, b, e, d] = columns([&t[x], &t[4 + x], &t[8 + x], &t[12 + x]]);
-        c[x] = a;
-        c[4 + x] = b;
-        c[8 + x] = e;
-        c[12 + x] = d;
-    }
-}
+/// The way back. It adds `ROUND` and shifts by `SHIFT` at the end.
+struct Back<const ROUND: i16, const SHIFT: i16>;
 
-/// The 4x4 inverse transform, spec 8.5.12.2, with its final rounding shift.
-/// The input must be [`legal`], which keeps every step inside 16 bits.
-#[inline(always)]
-pub(super) fn inverse<const B: usize>(c: &mut Blocks<B>) {
+impl<const ROUND: i16, const SHIFT: i16> Line for Back<ROUND, SHIFT> {
     #[inline(always)]
-    fn line<const B: usize, const ROUND: i16, const SHIFT: i16>(d: [&[i16; B]; 4]) -> [[i16; B]; 4] {
-        let mut out = [[0; B]; 4];
-        for b in 0..B {
+    fn line(d: [&[i16; LANES]; 4]) -> [[i16; LANES]; 4] {
+        let mut out = [[0; LANES]; 4];
+        for b in 0..LANES {
             let (d0, d1, d2, d3) = (d[0][b].wrapping_add(ROUND), d[1][b], d[2][b], d[3][b]);
             let (e0, e1) = (d0.wrapping_add(d2), d0.wrapping_sub(d2));
             let e2 = (d1 >> 1).wrapping_sub(d3);
@@ -151,7 +177,22 @@ pub(super) fn inverse<const B: usize>(c: &mut Blocks<B>) {
         }
         out
     }
-    both_ways(c, line::<B, 0, 0>, line::<B, 32, 6>);
+}
+
+/// The 4x4 forward transform: rows, then columns, of
+/// `1 1 1 1 / 2 1 -1 -2 / 1 -1 -1 1 / 1 -2 2 -1`. The matrix is the one whose
+/// inverse is in spec 8.5.12.2. The largest result is 36 * 255, so 16 bits
+/// hold everything.
+#[inline(always)]
+fn forward(c: &mut Blocks) {
+    both_ways::<There, There>(c);
+}
+
+/// The 4x4 inverse transform, spec 8.5.12.2, with its final rounding shift.
+/// The input must be [`legal`], which keeps every step inside 16 bits.
+#[inline(always)]
+fn inverse(c: &mut Blocks) {
+    both_ways::<Back<0, 0>, Back<32, 6>>(c);
 }
 
 /// Whether every value that turns up while a decoder transforms these blocks
@@ -162,10 +203,10 @@ pub(super) fn inverse<const B: usize>(c: &mut Blocks<B>) {
 /// Only a coarse quantizer on extreme samples ever breaks the rule, and then
 /// refusing a few legal blocks too does no harm.
 #[inline(always)]
-pub(super) fn legal<const B: usize>(c: &Blocks<B>) -> [bool; B] {
-    let mut sums = [0u16; B];
+fn legal(c: &Blocks) -> [bool; LANES] {
+    let mut sums = [0u16; LANES];
     for row in c {
-        for b in 0..B {
+        for b in 0..LANES {
             sums[b] = sums[b].saturating_add(row[b].unsigned_abs());
         }
     }
@@ -197,7 +238,9 @@ pub(super) const ONE: i32 = 256;
 pub(super) struct Quantiser {
     /// `level = (|c| + rounding) * factor >> 15 + octave`, per raster position.
     factors: [u16; 16],
-    rounding: [u16; 16],
+    /// Twice the factor, and the rounding, once for each block side by side.
+    /// Making a vector of one number takes as long as all the rest.
+    lanes: Box<[Lanes; 16]>,
     /// `qp / 6`: the step doubles with each.
     octave: u32,
     /// What a decoder multiplies a level by.
@@ -206,16 +249,32 @@ pub(super) struct Quantiser {
     dc_rounding: i32,
 }
 
+/// What quantising one position takes, sixteen times over.
+#[derive(Debug, Clone, Copy)]
+struct Lanes {
+    /// Doubled, so that the shift down by 15 becomes the high half of a 16-bit
+    /// product. The factor is at most 13107.
+    factor: [u16; 16],
+    rounding: [u16; 16],
+    /// The bit for the position: its place in the scan.
+    bit: [u16; 16],
+}
+
 impl Quantiser {
     /// `rounding` is what is added before rounding down, in units of [`ONE`]:
     /// 128 rounds to nearest, and less makes more levels zero.
     pub(super) fn new(qp: u8, rounding: i32) -> Self {
         let (octave, rest) = (u32::from(qp) / 6, usize::from(qp) % 6);
         let factors = CLASS.map(|class| factor(NORM[rest][class], class));
+        let lanes = std::array::from_fn(|position| {
+            let factor = factors[position];
+            let rounding = ((rounding as u32) << (15 + octave)).div_ceil(factor * ONE as u32);
+            let step = ZIGZAG.iter().position(|&at| at == position).expect("the scan has them all");
+            Lanes { factor: [2 * factor as u16; 16], rounding: [rounding as u16; 16], bit: [1 << step; 16] }
+        });
         Quantiser {
             factors: factors.map(|f| f as u16),
-            rounding: factors
-                .map(|f| ((rounding as u32) << (15 + octave)).div_ceil(f * ONE as u32) as u16),
+            lanes: Box::new(lanes),
             octave,
             scale: CLASS.map(|class| (NORM[rest][class] << octave) as i16),
             dc_rounding: rounding,
@@ -226,29 +285,31 @@ impl Quantiser {
     /// where the levels other than 0 are: one bit per position in scan order,
     /// from the position `first` on.
     #[inline(always)]
-    pub(super) fn quantise<const B: usize>(
+    fn quantise(
         &self,
-        c: &Blocks<B>,
+        c: &Blocks,
         first: usize,
-        levels: &mut Blocks<B>,
-    ) -> [u16; B] {
-        let mut masks = [0i16; B];
-        for (i, position) in ZIGZAG.into_iter().enumerate() {
-            // Doubled, so that the shift down by 15 becomes the high half of
-            // a 16-bit product. The factor is at most 13107.
-            let factor = u32::from(2 * self.factors[position]);
-            let rounding = self.rounding[position];
-            let bit = if i < first { 0 } else { (1u16 << i) as i16 };
-            let (row, out) = (&c[position], &mut levels[position]);
-            for b in 0..B {
-                let size = row[b].unsigned_abs() + rounding;
-                let level = (((u32::from(size) * factor) >> 16) as u16 >> (self.octave & 15)) as i16;
+        levels: &mut Blocks,
+    ) -> [u16; LANES] {
+        let mut masks = [0u16; LANES];
+        for ((row, out), lanes) in c.iter().zip(levels).zip(self.lanes.iter()) {
+            // Copies, or the compiler takes the levels for something that could
+            // change these.
+            let Lanes { factor, rounding, bit } = *lanes;
+            let row = *row;
+            let mut found = [0u16; LANES];
+            for b in 0..LANES {
+                let size = row[b].unsigned_abs() + rounding[b];
+                let level = ((u32::from(size) * u32::from(factor[b])) >> 16) as u16 >> (self.octave & 15);
                 let sign = row[b] >> 15;
-                out[b] = (level.min(MAX_LEVEL) ^ sign) - sign;
-                masks[b] |= if level == 0 { 0 } else { bit };
+                out[b] = ((level as i16).min(MAX_LEVEL) ^ sign) - sign;
+                found[b] = if level == 0 { 0 } else { bit[b] };
+            }
+            for b in 0..LANES {
+                masks[b] |= found[b];
             }
         }
-        masks.map(|mask| mask as u16)
+        masks.map(|mask| mask >> first << first)
     }
 
     /// A coefficient's size as an unrounded level, in units of [`ONE`].
@@ -290,13 +351,74 @@ impl Quantiser {
     /// Levels back to coefficients, spec 8.5.12.1 with flat scaling lists,
     /// where every case is a plain product.
     #[inline(always)]
-    pub(super) fn restore<const B: usize>(&self, levels: &Blocks<B>, c: &mut Blocks<B>) {
+    fn restore(&self, levels: &Blocks, c: &mut Blocks) {
         for position in 0..16 {
             let scale = self.scale[position];
-            for b in 0..B {
+            for b in 0..LANES {
                 c[position][b] = levels[position][b].wrapping_mul(scale);
             }
         }
+    }
+}
+
+/// Transforms the blocks and quantises them, see [`Quantiser::quantise`].
+pub(super) fn to_levels(
+    c: &mut Blocks,
+    q: &Quantiser,
+    first: usize,
+    levels: &mut Blocks,
+) -> [u16; LANES] {
+    avx2::run(ToLevels { c, q, first, levels })
+}
+
+struct ToLevels<'a> {
+    c: &'a mut Blocks,
+    q: &'a Quantiser,
+    first: usize,
+    levels: &'a mut Blocks,
+}
+
+impl Kernel for ToLevels<'_> {
+    type Output = [u16; LANES];
+
+    #[inline(always)]
+    fn run(self) -> [u16; LANES] {
+        forward(self.c);
+        self.q.quantise(self.c, self.first, self.levels)
+    }
+}
+
+/// The way back to differences, which takes the DC coefficients from somewhere
+/// else if there are any. Returns which blocks are [`legal`]; what `c` has of
+/// the others means nothing.
+pub(super) fn from_levels(
+    levels: &Blocks,
+    dc: Option<&[i16; LANES]>,
+    q: &Quantiser,
+    c: &mut Blocks,
+) -> [bool; LANES] {
+    avx2::run(FromLevels { levels, dc, q, c })
+}
+
+struct FromLevels<'a> {
+    levels: &'a Blocks,
+    dc: Option<&'a [i16; LANES]>,
+    q: &'a Quantiser,
+    c: &'a mut Blocks,
+}
+
+impl Kernel for FromLevels<'_> {
+    type Output = [bool; LANES];
+
+    #[inline(always)]
+    fn run(self) -> [bool; LANES] {
+        self.q.restore(self.levels, self.c);
+        if let Some(dc) = self.dc {
+            self.c[0] = *dc;
+        }
+        let legal = legal(self.c);
+        inverse(self.c);
+        legal
     }
 }
 
@@ -366,7 +488,7 @@ mod tests {
         const M: [[i32; 4]; 4] = [[1, 1, 1, 1], [2, 1, -1, -2], [1, -1, -1, 1], [1, -2, 2, -1]];
         let mut random = Random(7);
         for round in 0..200 {
-            let mut blocks: Blocks<16> = [[0; 16]; 16];
+            let mut blocks: Blocks = [[0; 16]; 16];
             for value in blocks.as_flattened_mut() {
                 *value = match round {
                     0 => 255,
@@ -423,14 +545,14 @@ mod tests {
         for qp in 0..52u8 {
             let q = Quantiser::new(qp, 128);
             for _ in 0..20 {
-                let mut levels: Blocks<8> = [[0; 8]; 16];
+                let mut levels: Blocks = [[0; LANES]; 16];
                 let limit = (6000 >> (qp / 6)) / 29 + 1;
                 for value in levels.as_flattened_mut() {
                     *value = random.below(2 * limit + 1) as i16 - limit as i16;
                 }
-                let mut c = [[0; 8]; 16];
+                let mut c = [[0; LANES]; 16];
                 q.restore(&levels, &mut c);
-                if legal(&c) != [true; 8] {
+                if legal(&c) != [true; LANES] {
                     continue;
                 }
                 inverse(&mut c);
@@ -452,7 +574,7 @@ mod tests {
         for qp in 0..52u8 {
             let q = Quantiser::new(qp, 128);
             for start in (-9180..=9180).step_by(16) {
-                let c: Blocks<16> = std::array::from_fn(|_| std::array::from_fn(|b| start + b as i16));
+                let c: Blocks = std::array::from_fn(|_| std::array::from_fn(|b| start + b as i16));
                 let mut levels = [[0; 16]; 16];
                 q.quantise(&c, 0, &mut levels);
                 for p in 0..16 {
@@ -482,7 +604,7 @@ mod tests {
             let q = Quantiser::new(qp, 128);
             let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
             for _ in 0..50 {
-                let mut c: Blocks<16> = [[0; 16]; 16];
+                let mut c: Blocks = [[0; 16]; 16];
                 for value in c.as_flattened_mut() {
                     *value = random.below(101) as i16 - 50;
                 }
@@ -558,9 +680,9 @@ mod tests {
         add_chroma(&prediction, &r, &mut out);
         assert_eq!(out, source);
         // Clipping at both ends.
-        add_chroma(&prediction, &[[300; 8]; 16], &mut out);
+        add_chroma(&prediction, &[[300; LANES]; 16], &mut out);
         assert_eq!(out, [[255; 64]; 2]);
-        add_chroma(&prediction, &[[-300; 8]; 16], &mut out);
+        add_chroma(&prediction, &[[-300; LANES]; 16], &mut out);
         assert_eq!(out, [[0; 64]; 2]);
     }
 
@@ -576,7 +698,7 @@ mod tests {
         assert!(!refused(&coarse.restore_chroma_dc([4; 4])));
         // At QP 0 the sum of the levels already is too large.
         assert!(refused(&Quantiser::new(0, 128).restore_luma_dc(&[MAX_LEVEL; 16])));
-        let mut c: Blocks<16> = [[0; 16]; 16];
+        let mut c: Blocks = [[0; 16]; 16];
         c[0] = coarse.restore_luma_dc(&[7; 16]);
         assert_eq!(legal(&c), [false; 16]);
     }

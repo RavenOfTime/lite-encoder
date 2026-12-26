@@ -13,6 +13,7 @@
 //!
 //! The tests hold the clauses as they are written, and compare.
 
+use crate::avx2::{self, Kernel};
 use super::sample::{Depth, Sample};
 
 /// `bdShift` (8-295), without `extended_precision_processing_flag`.
@@ -209,15 +210,49 @@ fn lanes<const N: usize, const HALF: usize, const LANES: usize, const DST: bool>
             to[..4].copy_from_slice(&from[..4]);
         }
     } else if DST {
-        dst_lanes::<N, HALF, LANES>(x, shift, y);
+        avx2::run(Dst::<N, HALF, LANES> { x, shift, y });
     } else if N == 4 || nonzero <= 4 {
-        dct_lanes::<N, HALF, LANES, 4>(x, shift, y);
+        avx2::run(Dct::<N, HALF, LANES, 4> { x, shift, y });
     } else if N == 8 || nonzero <= 8 {
-        dct_lanes::<N, HALF, LANES, 8>(x, shift, y);
+        avx2::run(Dct::<N, HALF, LANES, 8> { x, shift, y });
     } else if N == 16 || nonzero <= 16 {
-        dct_lanes::<N, HALF, LANES, 16>(x, shift, y);
+        avx2::run(Dct::<N, HALF, LANES, 16> { x, shift, y });
     } else {
-        dct_lanes::<N, HALF, LANES, 32>(x, shift, y);
+        avx2::run(Dct::<N, HALF, LANES, 32> { x, shift, y });
+    }
+}
+
+/// The arguments of [`dst_lanes`].
+struct Dst<'a, const N: usize, const HALF: usize, const LANES: usize> {
+    x: &'a [[i16; LANES]; N],
+    shift: u32,
+    y: &'a mut [[Pair; LANES]; HALF],
+}
+
+impl<const N: usize, const HALF: usize, const LANES: usize> Kernel for Dst<'_, N, HALF, LANES> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        dst_lanes(self.x, self.shift, self.y);
+    }
+}
+
+/// The arguments of [`dct_lanes`].
+struct Dct<'a, const N: usize, const HALF: usize, const LANES: usize, const NONZERO: usize> {
+    x: &'a [[i16; LANES]; N],
+    shift: u32,
+    y: &'a mut [[Pair; LANES]; HALF],
+}
+
+impl<const N: usize, const HALF: usize, const LANES: usize, const NONZERO: usize> Kernel
+    for Dct<'_, N, HALF, LANES, NONZERO>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        dct_lanes::<N, HALF, LANES, NONZERO>(self.x, self.shift, self.y);
     }
 }
 
@@ -234,7 +269,7 @@ fn finish(sum: i32, shift: u32) -> i16 {
 }
 
 /// The transform for `trType` 1 (8-315), with the matrix (8-316).
-#[inline(never)]
+#[inline(always)]
 fn dst_lanes<const N: usize, const HALF: usize, const LANES: usize>(
     x: &[[i16; LANES]; N],
     shift: u32,
@@ -272,7 +307,7 @@ type Sums = [i32; 32];
 /// No sum can overflow: the sizes in a column of the matrix add up to at most
 /// 32 * 90 = 2880, times 32768 is below 2^27, and every partial sum here is a
 /// sum of some of these products and the rounding.
-#[inline(never)]
+#[inline(always)]
 fn dct_lanes<const N: usize, const HALF: usize, const LANES: usize, const NONZERO: usize>(
     x: &[[i16; LANES]; N],
     shift: u32,
@@ -376,22 +411,36 @@ pub fn add_residual<S: Sample>(
         return;
     }
     match size {
-        4 => add::<S, 4>(plane, at, stride, residual, depth),
-        8 => add::<S, 8>(plane, at, stride, residual, depth),
-        16 => add::<S, 16>(plane, at, stride, residual, depth),
-        32 => add::<S, 32>(plane, at, stride, residual, depth),
+        4 => avx2::run(Add::<S, 4> { plane, at, stride, residual, depth }),
+        8 => avx2::run(Add::<S, 8> { plane, at, stride, residual, depth }),
+        16 => avx2::run(Add::<S, 16> { plane, at, stride, residual, depth }),
+        32 => avx2::run(Add::<S, 32> { plane, at, stride, residual, depth }),
         _ => {}
     }
 }
 
 /// The picture construction process (8.6.7) for one width.
-fn add<S: Sample, const N: usize>(plane: &mut [S], at: usize, stride: usize, residual: &[i16], depth: Depth<S>) {
-    let rows = plane[at..].chunks_mut(stride);
-    for (row, residual) in rows.zip(residual.as_chunks::<N>().0.iter().take(N)) {
-        let row: &mut [S; N] = row.first_chunk_mut().expect("the block is inside the plane");
-        for (sample, residual) in row.iter_mut().zip(residual) {
-            // Saturation comes long after the end of the sample range.
-            *sample = depth.clip(residual.saturating_add(sample.to_i16()));
+struct Add<'a, S, const N: usize> {
+    plane: &'a mut [S],
+    at: usize,
+    stride: usize,
+    residual: &'a [i16],
+    depth: Depth<S>,
+}
+
+impl<S: Sample, const N: usize> Kernel for Add<'_, S, N> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { plane, at, stride, residual, depth } = self;
+        let rows = plane[at..].chunks_mut(stride);
+        for (row, residual) in rows.zip(residual.as_chunks::<N>().0.iter().take(N)) {
+            let row: &mut [S; N] = row.first_chunk_mut().expect("the block is inside the plane");
+            for (sample, residual) in row.iter_mut().zip(residual) {
+                // Saturation comes long after the end of the sample range.
+                *sample = depth.clip(residual.saturating_add(sample.to_i16()));
+            }
         }
     }
 }

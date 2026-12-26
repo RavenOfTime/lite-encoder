@@ -1,14 +1,10 @@
 //! Finding attacks: the moments a sound sets in so suddenly that the noise a
 //! long window spreads before it would be heard (pre-echo).
 
-use super::filterbank::FRAME;
 use super::math::sum_of;
 
 /// Samples the energy is measured over.
 const BLOCK: usize = 64;
-/// The samples a frame decides on, of its 2048: those that a long window
-/// before short ones no longer covers.
-pub(crate) const FIRST_SAMPLE: usize = 576;
 /// Blocks the energy before an attack is averaged over.
 const HISTORY: usize = 12;
 /// An attack has this many times the energy of what came before it.
@@ -29,10 +25,11 @@ impl AttackFinder {
         AttackFinder { history: [0.0; HISTORY], oldest: 0, last_sample: 0.0 }
     }
 
-    /// Whether there is an attack in the next 1024 samples.
+    /// Whether there is an attack in the next samples, a number of whole
+    /// blocks of 64.
     pub(crate) fn follow(&mut self, samples: &[f32]) -> bool {
         let mut found = false;
-        for block in samples[..FRAME].as_chunks::<BLOCK>().0 {
+        for block in samples.as_chunks::<BLOCK>().0 {
             // The difference of neighbouring samples keeps the bass, whose
             // slow swings look like attacks in short blocks, out of it.
             let first = block[0] - self.last_sample;
@@ -50,6 +47,8 @@ impl AttackFinder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FRAME: usize = 1024;
 
     fn found(sound: impl Fn(usize) -> f32) -> Vec<bool> {
         let samples: Vec<f32> = (0..6 * FRAME).map(sound).collect();

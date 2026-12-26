@@ -3,11 +3,15 @@
 //! Deliberately small. We support few formats on purpose, so these types
 //! describe what we actually carry rather than a universal media model.
 
+pub mod tags;
 pub mod time;
+
+pub use tags::{Chapter, Cover, Metadata, Tags, TrackInfo};
 
 use std::time::Duration;
 
 use crate::audio::format::SampleFormat;
+use crate::filter::PixelFormat;
 
 /// Codecs we can carry. Narrow by design.
 ///
@@ -43,9 +47,91 @@ pub enum Codec {
     Mp3,
     /// MPEG audio Layers I and II.
     Mp2,
+    /// Dolby Digital. `extra_data` is empty: each frame says what it is. A
+    /// packet is one frame.
+    Ac3,
+    /// Dolby Digital Plus. A packet has all frames that are played at the same
+    /// time, or several such groups one after the other.
+    Eac3,
     /// Samples as they are, little-endian and interleaved. `extra_data` is
     /// empty, or a WAV speaker mask in four bytes, little-endian.
     Pcm(SampleFormat),
+    /// Pictures as they are, in ffmpeg's raw layout: the planes in order,
+    /// without padding.
+    RawVideo(PixelFormat),
+    /// One that can be copied, and nothing else.
+    Carried(Carried),
+}
+
+/// Codecs without a decoder here. Their packets go from one file into another
+/// as they are. `extra_data` is what Matroska has as `CodecPrivate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Carried {
+    Mpeg1Video,
+    /// Also known as H.262: DVDs and television.
+    Mpeg2Video,
+    /// MPEG-4 Part 2, of which XviD and DivX are kinds.
+    Mpeg4Video,
+    Theora,
+    Ffv1,
+    /// DTS, with all its extensions.
+    Dts,
+    TrueHd,
+    /// Apple Lossless.
+    Alac,
+}
+
+impl Carried {
+    const ALL: [Carried; 8] = [
+        Carried::Mpeg1Video,
+        Carried::Mpeg2Video,
+        Carried::Mpeg4Video,
+        Carried::Theora,
+        Carried::Ffv1,
+        Carried::Dts,
+        Carried::TrueHd,
+        Carried::Alac,
+    ];
+
+    fn is_video(self) -> bool {
+        !matches!(self, Carried::Dts | Carried::TrueHd | Carried::Alac)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Carried::Mpeg1Video => "mpeg1video",
+            Carried::Mpeg2Video => "mpeg2video",
+            Carried::Mpeg4Video => "mpeg4",
+            Carried::Theora => "theora",
+            Carried::Ffv1 => "ffv1",
+            Carried::Dts => "dts",
+            Carried::TrueHd => "truehd",
+            Carried::Alac => "alac",
+        }
+    }
+
+    fn matroska_id(self) -> &'static str {
+        match self {
+            Carried::Mpeg1Video => "V_MPEG1",
+            Carried::Mpeg2Video => "V_MPEG2",
+            Carried::Mpeg4Video => "V_MPEG4/ISO/ASP",
+            Carried::Theora => "V_THEORA",
+            Carried::Ffv1 => "V_FFV1",
+            Carried::Dts => "A_DTS",
+            Carried::TrueHd => "A_TRUEHD",
+            Carried::Alac => "A_ALAC",
+        }
+    }
+
+    /// The codec that Matroska calls `id`.
+    pub(crate) fn from_matroska_id(id: &str) -> Option<Carried> {
+        Some(match id {
+            // Simpler and more advanced profiles of the same.
+            "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => Carried::Mpeg4Video,
+            "A_DTS/EXPRESS" | "A_DTS/LOSSLESS" => Carried::Dts,
+            _ => Self::ALL.into_iter().find(|codec| codec.matroska_id() == id)?,
+        })
+    }
 }
 
 impl Codec {
@@ -63,8 +149,14 @@ impl Codec {
     pub fn is_video(self) -> bool {
         matches!(
             self,
-            Codec::H264 | Codec::H265 | Codec::Av1 | Codec::Vp9 | Codec::Vp8
+            Codec::H264
+                | Codec::H265
+                | Codec::Av1
+                | Codec::Vp9
+                | Codec::Vp8
+                | Codec::RawVideo(_)
         ) || self.is_picture()
+            || matches!(self, Codec::Carried(codec) if codec.is_video())
     }
 
     /// Whether each packet is a whole picture file, or a JPEG of a stream.
@@ -72,7 +164,13 @@ impl Codec {
         matches!(self, Codec::Mjpeg | Codec::Png | Codec::Gif | Codec::Bmp)
     }
 
-    /// Every codec this crate has a name for, in matrix order.
+    /// The codec of an AC-3 packet, by whether any of its frames is E-AC-3.
+    pub fn ac3(enhanced: bool) -> Codec {
+        if enhanced { Codec::Eac3 } else { Codec::Ac3 }
+    }
+
+    /// Every codec this crate has a name for, in matrix order, but not raw
+    /// video, which is none.
     ///
     /// Exists so `liteenc formats` and the registry tests can enumerate the
     /// support matrix instead of restating it.
@@ -94,12 +192,22 @@ impl Codec {
         Codec::Flac,
         Codec::Mp3,
         Codec::Mp2,
+        Codec::Ac3,
+        Codec::Eac3,
         Codec::Pcm(SampleFormat::U8),
         Codec::Pcm(SampleFormat::S16),
         Codec::Pcm(SampleFormat::S24),
         Codec::Pcm(SampleFormat::S32),
         Codec::Pcm(SampleFormat::F32),
         Codec::Pcm(SampleFormat::F64),
+        Codec::Carried(Carried::Mpeg1Video),
+        Codec::Carried(Carried::Mpeg2Video),
+        Codec::Carried(Carried::Mpeg4Video),
+        Codec::Carried(Carried::Theora),
+        Codec::Carried(Carried::Ffv1),
+        Codec::Carried(Carried::Dts),
+        Codec::Carried(Carried::TrueHd),
+        Codec::Carried(Carried::Alac),
     ];
 
     /// The CLI's name for this codec. ffmpeg's spelling wherever one exists,
@@ -123,12 +231,16 @@ impl Codec {
             Codec::Flac => "flac",
             Codec::Mp3 => "mp3",
             Codec::Mp2 => "mp2",
+            Codec::Ac3 => "ac3",
+            Codec::Eac3 => "eac3",
             Codec::Pcm(SampleFormat::U8) => "pcm_u8",
             Codec::Pcm(SampleFormat::S16) => "pcm_s16le",
             Codec::Pcm(SampleFormat::S24) => "pcm_s24le",
             Codec::Pcm(SampleFormat::S32) => "pcm_s32le",
             Codec::Pcm(SampleFormat::F32) => "pcm_f32le",
             Codec::Pcm(SampleFormat::F64) => "pcm_f64le",
+            Codec::RawVideo(_) => "rawvideo",
+            Codec::Carried(codec) => codec.name(),
         }
     }
 
@@ -139,9 +251,19 @@ impl Codec {
             return Some(*c);
         }
         Some(match lower.as_str() {
-            "avc" | "avc1" | "x264" => Codec::H264,
-            "h265" | "hvc1" => Codec::H265,
-            "libaom-av1" | "librav1e" => Codec::Av1,
+            // With the names of the libraries that ffmpeg encodes with.
+            "avc" | "avc1" | "x264" | "libx264" | "libopenh264" => Codec::H264,
+            "h264_nvenc" | "h264_qsv" | "h264_vaapi" | "h264_amf" | "h264_mf"
+            | "h264_videotoolbox" | "h264_v4l2m2m" => Codec::H264,
+            "h265" | "hvc1" | "libx265" => Codec::H265,
+            "hevc_nvenc" | "hevc_qsv" | "hevc_vaapi" | "hevc_amf" | "hevc_mf"
+            | "hevc_videotoolbox" | "hevc_v4l2m2m" => Codec::H265,
+            "libaom-av1" | "librav1e" | "libsvtav1" => Codec::Av1,
+            "av1_nvenc" | "av1_qsv" | "av1_vaapi" | "av1_amf" => Codec::Av1,
+            "libvpx" => Codec::Vp8,
+            "libvpx-vp9" => Codec::Vp9,
+            "libfdk_aac" => Codec::Aac,
+            "libmp3lame" => Codec::Mp3,
             "libopus" => Codec::Opus,
             "libvorbis" => Codec::Vorbis,
             "mulaw" | "g711u" => Codec::Pcmu,
@@ -168,13 +290,17 @@ impl Codec {
             Codec::Flac => "A_FLAC",
             Codec::Mp3 => "A_MPEG/L3",
             Codec::Mp2 => "A_MPEG/L2",
+            Codec::Ac3 => "A_AC3",
+            Codec::Eac3 => "A_EAC3",
+            Codec::Carried(codec) => codec.matroska_id(),
             // No plain Matroska CodecID for G.711; it rides inside an ACM
             // wrapper we do not build. Out of scope until something needs it.
             Codec::Pcmu | Codec::Pcma => return None,
-            // Read, but not written: see `demux::mkv`.
-            Codec::Pcm(_) => return None,
+            // How many bits a sample has stands next to it.
+            Codec::Pcm(SampleFormat::F32 | SampleFormat::F64) => "A_PCM/FLOAT/IEEE",
+            Codec::Pcm(_) => "A_PCM/INT/LIT",
             // Only as files of their own.
-            Codec::Png | Codec::Gif | Codec::Bmp => return None,
+            Codec::Png | Codec::Gif | Codec::Bmp | Codec::RawVideo(_) => return None,
         })
     }
 }

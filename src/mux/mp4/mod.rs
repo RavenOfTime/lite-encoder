@@ -1,5 +1,5 @@
-//! MP4 (ISOBMFF) muxers: H.264, H.265, AV1 and VP9 video, AAC, Opus and FLAC
-//! audio.
+//! MP4 (ISOBMFF) muxers: H.264, H.265, AV1 and VP9 video, AAC, Opus, FLAC,
+//! AC-3 and E-AC-3 audio.
 //!
 //! [`Mp4Muxer`] writes a plain file: `ftyp`, the samples in `mdat`, then
 //! `moov` at [`Mp4Muxer::finalize`] — the sample table (`stts`/`stsz`/`stco`/
@@ -19,8 +19,11 @@
 //! record. VP9 needs none. AAC's `extra_data` must be an `AudioSpecificConfig`
 //! (see [`crate::codec::aac::AudioSpecificConfig`]) and is written inside
 //! `esds`; Opus's must be an `OpusHead`, written as `dOps`, and FLAC's the
-//! start of a FLAC file up to its first frame, written as `dfLa`.
+//! start of a FLAC file up to its first frame, written as `dfLa`. AC-3 and
+//! E-AC-3 need none: `dac3` and `dec3` repeat what the first packet says.
 
+mod about;
+mod ac3;
 pub(crate) mod av1;
 mod boxes;
 mod fragment;
@@ -31,8 +34,10 @@ pub(crate) mod vp9;
 pub use fragment::{FragmentOptions, FragmentedMp4Muxer};
 
 use super::Trim;
-use crate::media::{Packet, Track, TrackId};
+use crate::media::tags::ilst;
+use crate::media::{Metadata, Packet, Track, TrackId};
 use crate::Error;
+use about::{chapter_sample, chapter_trak, creation_time, Naming, CHAPTER_TIMESCALE};
 use boxes::{bx, Edit, SampleSummary, TrakHeader, MOVIE_TIMESCALE};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
@@ -183,6 +188,9 @@ pub struct Mp4Muxer<W: Write> {
     /// Where in `out` the file starts.
     origin: u64,
     tracks: Vec<TrackBuf>,
+    about: Metadata,
+    /// The names of the chapters, once they are written.
+    chapters: Vec<Sample>,
     /// Packet bytes of each `mdat` in arrival order, kept as `Bytes` so
     /// cloning is cheap. Empty lists when they have been written already.
     mdats: Vec<Vec<bytes::Bytes>>,
@@ -231,6 +239,8 @@ impl<W: Write> Mp4Muxer<W> {
             seek: None,
             origin: 0,
             tracks: bufs,
+            about: Metadata::default(),
+            chapters: Vec::new(),
             mdats: vec![Vec::new()],
             mdat_start: 0,
             position: 0,
@@ -245,6 +255,11 @@ impl<W: Write> Mp4Muxer<W> {
         boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), false)
     }
 
+    /// What the file is to say about itself.
+    pub fn set_metadata(&mut self, metadata: Metadata) {
+        self.about = metadata;
+    }
+
     /// Store a sample: in `out` after [`Self::new_seekable`], else in memory
     /// until [`Self::finalize`].
     pub fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
@@ -256,12 +271,40 @@ impl<W: Write> Mp4Muxer<W> {
             .iter()
             .position(|t| t.writer.track.id == pkt.track)
             .ok_or_else(|| Error::Mux(format!("unknown track {:?}", pkt.track)))?;
+        match self.tracks[index].writer.gather(pkt) {
+            Some(whole) => self.write_sample(index, &whole),
+            None => Ok(()),
+        }
+    }
+
+    fn write_sample(&mut self, index: usize, pkt: &Packet) -> Result<(), Error> {
         let buf = &mut self.tracks[index];
         if buf.samples.len() >= u32::MAX as usize {
             return Err(Error::Mux("a track holds at most 4294967295 packets".into()));
         }
         let prepared = buf.writer.prepare(pkt)?;
-        let size = prepared.data.len() as u64;
+        let sample = Sample {
+            offset: 0,
+            size: 0,
+            pts_ticks: prepared.pts,
+            length: prepared.length,
+            keyframe: pkt.keyframe,
+        };
+        let sample = self.store(prepared.data, sample)?;
+
+        let buf = &mut self.tracks[index];
+        buf.start = Some(match buf.start {
+            Some(start) => start.min(pkt.pts),
+            None => pkt.pts,
+        });
+        buf.samples.push(sample);
+        Ok(())
+    }
+
+    /// Puts the bytes of a sample behind the others, and gives the sample with its
+    /// place.
+    fn store(&mut self, data: bytes::Bytes, sample: Sample) -> Result<Sample, Error> {
+        let size = data.len() as u64;
         if size > MAX_MDAT_PAYLOAD {
             return Err(Error::Mux(format!(
                 "a packet of {size} bytes is too large for an MP4 file"
@@ -280,25 +323,38 @@ impl<W: Write> Mp4Muxer<W> {
             }
         }
         if self.seek.is_some() {
-            self.out.write_all(&prepared.data)?;
+            self.out.write_all(&data)?;
         } else if let Some(mdat) = self.mdats.last_mut() {
-            mdat.push(prepared.data);
+            mdat.push(data);
         }
-
-        let buf = &mut self.tracks[index];
-        buf.start = Some(match buf.start {
-            Some(start) => start.min(pkt.pts),
-            None => pkt.pts,
-        });
-        buf.samples.push(Sample {
-            offset: self.position,
-            size: size as u32, // at most `MAX_MDAT_PAYLOAD`
-            pts_ticks: prepared.pts,
-            length: prepared.length,
-            keyframe: pkt.keyframe,
-        });
+        let offset = self.position;
         self.position += size;
+        // `size` is at most `MAX_MDAT_PAYLOAD`.
+        Ok(Sample { offset, size: size as u32, ..sample })
+    }
+
+    /// Write the names of the chapters behind the last packet.
+    fn write_chapters(&mut self) -> Result<(), Error> {
+        self.about = std::mem::take(&mut self.about).counted_from(self.start());
+        for chapter in std::mem::take(&mut self.about.chapters) {
+            let ticks = chapter.start.as_nanos() * u128::from(CHAPTER_TIMESCALE);
+            let sample = Sample {
+                offset: 0,
+                size: 0,
+                pts_ticks: u64::try_from((ticks + 500_000_000) / 1_000_000_000).unwrap_or(u64::MAX),
+                length: 0,
+                keyframe: true,
+            };
+            let sample = self.store(chapter_sample(&chapter).into(), sample)?;
+            self.chapters.push(sample);
+            self.about.chapters.push(chapter);
+        }
         Ok(())
+    }
+
+    /// When the first track starts to be heard or seen.
+    fn start(&self) -> Duration {
+        self.tracks.iter().filter_map(TrackBuf::audible_start).min().unwrap_or(Duration::ZERO)
     }
 
     /// Say how much at the ends of a sound track is not meant to be heard.
@@ -364,6 +420,8 @@ impl<W: Write> Mp4Muxer<W> {
     /// Write what is still missing, `moov` last, and report the total byte
     /// count.
     pub fn finalize(mut self) -> Result<u64, Error> {
+        self.write_open_samples()?;
+        self.write_chapters()?;
         let moov = self.moov()?;
         if self.seek.is_some() {
             self.finish_mdat()?;
@@ -387,6 +445,8 @@ impl<W: Write> Mp4Muxer<W> {
         mut self,
         file: &mut (impl Read + Write + Seek),
     ) -> Result<u64, Error> {
+        self.write_open_samples()?;
+        self.write_chapters()?;
         let ftyp = self.ftyp();
         let front = ftyp.len() as u64;
         // `moov` holds the samples' places, which depend on its own size: a
@@ -399,7 +459,8 @@ impl<W: Write> Mp4Muxer<W> {
             if size == moved {
                 break moov;
             }
-            for sample in self.tracks.iter_mut().flat_map(|track| &mut track.samples) {
+            let samples = self.tracks.iter_mut().flat_map(|track| &mut track.samples);
+            for sample in samples.chain(&mut self.chapters) {
                 sample.offset = sample.offset - moved + size;
             }
             moved = size;
@@ -423,6 +484,16 @@ impl<W: Write> Mp4Muxer<W> {
         Ok(self.position + moved)
     }
 
+    /// Write what still waited for more of its sample.
+    fn write_open_samples(&mut self) -> Result<(), Error> {
+        for index in 0..self.tracks.len() {
+            if let Some(rest) = self.tracks[index].writer.take_open() {
+                self.write_sample(index, &rest)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Write the samples that were kept in memory.
     fn write_mdats(&mut self) -> Result<(), Error> {
         for mdat in std::mem::take(&mut self.mdats) {
@@ -437,12 +508,11 @@ impl<W: Write> Mp4Muxer<W> {
     }
 
     fn moov(&self) -> Result<Vec<u8>, Error> {
-        let file_start = self
-            .tracks
-            .iter()
-            .filter_map(TrackBuf::audible_start)
-            .min()
-            .unwrap_or(Duration::ZERO);
+        let file_start = self.start();
+        let next_id = self.tracks.len() as u32 + 1;
+        let are_sound = self.tracks.iter().map(|t| t.writer.is_audio());
+        let chapters = (!self.chapters.is_empty()).then_some(next_id);
+        let namings = Naming::of_all(&self.about, are_sound, chapters);
         let mut traks = Vec::new();
         let mut duration = 0;
         for (i, t) in self.tracks.iter().enumerate() {
@@ -492,12 +562,20 @@ impl<W: Write> Mp4Muxer<W> {
             traks.extend_from_slice(&boxes::trak_box(
                 &t.writer,
                 &header,
+                &namings[i],
                 &entry,
                 &sample_tables(t, &timing),
             ));
         }
-        let mut b = boxes::mvhd_box(duration, self.tracks.len() as u32 + 1);
+        if let Some(last) = self.about.chapters.last() {
+            let end = u64::try_from(last.end.as_millis()).unwrap_or(u64::MAX);
+            let end = if last.end == Duration::MAX { duration } else { end };
+            traks.extend(chapter_trak(next_id, &self.chapters, end, duration));
+        }
+        let next_id = next_id + u32::from(chapters.is_some());
+        let mut b = boxes::mvhd_box(duration, creation_time(&self.about), next_id);
         b.extend_from_slice(&traks);
+        b.extend_from_slice(&ilst::write(&self.about));
         Ok(bx(b"moov", &b))
     }
 }

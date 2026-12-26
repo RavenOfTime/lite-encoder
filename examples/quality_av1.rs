@@ -228,6 +228,7 @@ fn settings(speed: u8, tiles: usize, low_latency: bool) -> Av1Settings {
         low_latency,
         threads: 0,
         colour: lite_encoder::media::Colour::default(),
+        quantizer: Av1Settings::default().quantizer,
     }
 }
 

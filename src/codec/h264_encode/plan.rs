@@ -340,25 +340,28 @@ impl Quarter {
 
 /// The prediction of an inter macroblock at `origin` in luma samples, from the
 /// pictures of each list: the mean of both for a part that uses both, spec
-/// 8.4.2.3.1. `shape` says how its parts lie.
+/// 8.4.2.3.1. `shape` says how its parts lie. All of `out` is overwritten.
 pub(super) fn predict(
     lists: [&[Lens<'_>]; 2],
     origin: (i32, i32),
     shape: Shape,
     moves: &[Moves; 2],
-) -> Samples {
-    let mut out = Samples::EMPTY;
-    let mut other = Samples::EMPTY;
+    out: &mut Samples,
+) {
+    let mut other = None;
     let mut part = |place: (usize, usize), size: (usize, usize)| {
         let [first, second] = moves.each_ref().map(|moves| moves.of(place.1 * 4 + place.0));
         if let Some((reference, mv)) = first {
-            predict_part(lists[0][reference as usize], origin, place, size, mv, &mut out);
+            predict_part(lists[0][reference as usize], origin, place, size, mv, out);
         }
         if let Some((reference, mv)) = second {
-            let to = if first.is_some() { &mut other } else { &mut out };
-            predict_part(lists[1][reference as usize], origin, place, size, mv, to);
+            let lens = lists[1][reference as usize];
             if first.is_some() {
-                average_part(place, size, &other, &mut out);
+                let other = other.get_or_insert(Samples::EMPTY);
+                predict_part(lens, origin, place, size, mv, other);
+                average_part(place, size, other, out);
+            } else {
+                predict_part(lens, origin, place, size, mv, out);
             }
         }
     };
@@ -374,7 +377,6 @@ pub(super) fn predict(
             }
         }
     }
-    out
 }
 
 /// Makes a part the mean of itself and of the same one elsewhere.
@@ -414,13 +416,11 @@ fn predict_part(
         _ => lens.predict_luma::<4>(at, mv, height * 4, luma, 16),
     }
     let at = (at.0 / 2, at.1 / 2);
-    for (component, out) in out.chroma.iter_mut().enumerate() {
-        let out = &mut out[y * 16 + x * 2..];
-        match width {
-            4 => lens.predict_chroma::<8>(component, at, mv, height * 2, out, 8),
-            2 => lens.predict_chroma::<4>(component, at, mv, height * 2, out, 8),
-            _ => lens.predict_chroma::<2>(component, at, mv, height * 2, out, 8),
-        }
+    let (start, chroma) = (y * 16 + x * 2, &mut out.chroma);
+    match width {
+        4 => lens.predict_chroma::<8>(at, mv, height * 2, start, chroma),
+        2 => lens.predict_chroma::<4>(at, mv, height * 2, start, chroma),
+        _ => lens.predict_chroma::<2>(at, mv, height * 2, start, chroma),
     }
 }
 
@@ -481,9 +481,9 @@ mod tests {
             let ways = [(); 2].map(|()| Mv::new(away(), away()));
             let [left, above] = ways.map(|mv| {
                 let kind = Kind::Inter(Shape::Whole);
-                Some(Record { kind, moves: [Moves::whole(0, mv), Moves::NONE], ..Record::EMPTY })
+                Record { kind, moves: [Moves::whole(0, mv), Moves::NONE], ..Record::EMPTY }
             });
-            let around = Around { left, above, above_right: None, above_left: None };
+            let around = Around { left: Some(&left), above: Some(&above), above_right: None, above_left: None };
             let mut source = [0; 256];
             for b in 0..16 {
                 let (x, y) = (b % 4 * 4, b / 4 * 4);

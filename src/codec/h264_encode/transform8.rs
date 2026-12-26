@@ -8,6 +8,7 @@
 
 use super::cavlc::MAX_LEVEL;
 use super::transform::ONE;
+use crate::avx2::{self, Kernel};
 use crate::codec::h264::residual::ZIGZAG_8X8;
 
 /// Samples as `[row][column]`, or coefficients and levels transposed.
@@ -26,15 +27,16 @@ pub(super) const SCAN: [u8; 64] = {
     scan
 };
 
-/// The step of the scan at each place of a transposed block.
-const STEP: [u8; 64] = {
-    let mut step = [0; 64];
+/// The bit for each place of a transposed block, which is its step of the
+/// scan, in one of four words of sixteen.
+const BITS: [[u16; 64]; 4] = {
+    let mut bits = [[0; 64]; 4];
     let mut i = 0;
     while i < 64 {
-        step[SCAN[i] as usize] = i as u8;
+        bits[i / 16][SCAN[i] as usize] = 1 << (i % 16);
         i += 1;
     }
-    step
+    bits
 };
 
 /// How far a block of samples in raster order is from its prediction.
@@ -61,7 +63,7 @@ pub(super) fn add(samples: &mut [u8; 64], residual: &Square) {
 }
 
 #[inline(always)]
-pub(super) fn transposed(c: &Square) -> Square {
+fn transposed(c: &Square) -> Square {
     // Three rounds of interleaving, each a vector instruction per row.
     #[inline(always)]
     fn round(c: &Square) -> Square {
@@ -150,8 +152,7 @@ pub(super) fn inverse(c: &mut Square) {
 /// demands of a stream. As for 4x4 blocks this looks at the sum of the sizes,
 /// but here a coefficient of odd frequency can count one and a half times in
 /// each direction.
-#[inline(always)]
-pub(super) fn legal(c: &Square) -> bool {
+fn legal(c: &Square) -> bool {
     let mut sums = [0u16; 8];
     for (x, row) in c.iter().enumerate() {
         for i in 0..8 {
@@ -238,33 +239,8 @@ impl Quantiser {
 
     /// Quantises a block into `levels`, with sign, and returns where the
     /// levels other than 0 are: one bit per step of the scan.
-    #[inline(never)]
     pub(super) fn quantise(&self, c: &Square, levels: &mut Square) -> u64 {
-        let mut found = [0i16; 8];
-        for r in 0..8 {
-            let (row, out) = (&c[r], &mut levels[r]);
-            let (factors, rounding) = (&self.factors[r], &self.rounding[r]);
-            for i in 0..8 {
-                let size = u32::from(row[i].unsigned_abs() + rounding[i]);
-                let level = ((size * u32::from(factors[i])) >> 16) as u16 >> (self.octave & 15);
-                let sign = row[i] >> 15;
-                let level = (level as i16).min(MAX_LEVEL);
-                out[i] = (level ^ sign) - sign;
-                found[i] |= if level == 0 { 0 } else { 1 << r };
-            }
-        }
-        if found == [0; 8] {
-            return 0;
-        }
-        let mut mask = 0;
-        for (i, rows) in found.into_iter().enumerate() {
-            let mut rest = rows as u32;
-            while rest != 0 {
-                mask |= 1 << STEP[(rest.trailing_zeros() as usize * 8 + i) & 63];
-                rest &= rest - 1;
-            }
-        }
-        mask
+        avx2::run(ToLevels { q: self, c, levels })
     }
 
     /// The size of a coefficient as an unrounded level, in units of [`ONE`],
@@ -277,24 +253,77 @@ impl Quantiser {
     }
 
     /// Levels back to coefficients, spec 8.5.13 with flat scaling lists.
+    /// Returns whether they are [`legal`].
+    pub(super) fn restore(&self, levels: &Square, c: &mut Square) -> bool {
+        // The exact answer is at most 9/4 of all sizes, and what rounding up
+        // adds.
+        const ALWAYS: u32 = (i16::MAX as u32 - 64 - 32) * 4 / 9;
+        avx2::run(FromLevels { q: self, levels, c }) <= ALWAYS || legal(c)
+    }
+}
+
+/// Returns the sum of the coefficients' sizes.
+struct FromLevels<'a> {
+    q: &'a Quantiser,
+    levels: &'a Square,
+    c: &'a mut Square,
+}
+
+impl Kernel for FromLevels<'_> {
+    type Output = u32;
+
     #[inline(always)]
-    pub(super) fn restore(&self, levels: &Square, c: &mut Square) {
-        if self.octave >= 2 {
-            let shift = self.octave - 2;
-            for r in 0..8 {
-                for i in 0..8 {
-                    c[r][i] = levels[r][i].wrapping_mul(self.scale[r][i] << shift);
-                }
+    fn run(self) -> u32 {
+        let levels = self.levels.as_flattened();
+        let scale = self.q.scale.as_flattened();
+        let c: &mut [i16; 64] = self.c.as_flattened_mut().first_chunk_mut().expect("64 places");
+        let octave = self.q.octave & 15;
+        if octave >= 2 {
+            for ((c, level), scale) in c.iter_mut().zip(levels).zip(scale) {
+                *c = level.wrapping_mul(scale << (octave - 2));
             }
         } else {
-            let shift = 2 - self.octave;
-            for r in 0..8 {
-                for i in 0..8 {
-                    let product = i32::from(levels[r][i]) * i32::from(self.scale[r][i]);
-                    c[r][i] = ((product + (1 << (shift - 1))) >> shift) as i16;
-                }
+            let shift = 2 - octave;
+            for ((c, level), scale) in c.iter_mut().zip(levels).zip(scale) {
+                let product = i32::from(*level) * i32::from(*scale);
+                *c = ((product + (1 << (shift - 1))) >> shift) as i16;
             }
         }
+        c.iter().map(|c| u32::from(c.unsigned_abs())).sum()
+    }
+}
+
+struct ToLevels<'a> {
+    q: &'a Quantiser,
+    c: &'a Square,
+    levels: &'a mut Square,
+}
+
+impl Kernel for ToLevels<'_> {
+    type Output = u64;
+
+    #[inline(always)]
+    fn run(self) -> u64 {
+        let octave = self.q.octave & 15;
+        let all = |rows: &[[u16; 8]; 8]| -> [u16; 64] { *rows.as_flattened().first_chunk().expect("64 places") };
+        let (factors, rounding) = (all(&self.q.factors), all(&self.q.rounding));
+        let c: &[i16; 64] = self.c.as_flattened().first_chunk().expect("64 places");
+        let levels: &mut [i16; 64] = self.levels.as_flattened_mut().first_chunk_mut().expect("64 places");
+        let [mut m0, mut m1, mut m2, mut m3] = [0u16; 4];
+        // One loop over all places, which the compiler does not unroll before
+        // it puts them into whole registers.
+        for i in 0..64 {
+            let size = u32::from(c[i].unsigned_abs() + rounding[i]);
+            let level = ((size * u32::from(factors[i])) >> 16) as u16 >> octave;
+            let sign = c[i] >> 15;
+            levels[i] = ((level as i16).min(MAX_LEVEL) ^ sign) - sign;
+            let found = if level == 0 { 0 } else { u16::MAX };
+            m0 |= found & BITS[0][i];
+            m1 |= found & BITS[1][i];
+            m2 |= found & BITS[2][i];
+            m3 |= found & BITS[3][i];
+        }
+        [m3, m2, m1, m0].into_iter().fold(0, |mask, word| mask << 16 | u64::from(word))
     }
 }
 
@@ -391,7 +420,7 @@ mod tests {
                     }
                 }
                 let mut c = [[0; 8]; 8];
-                q.restore(&levels, &mut c);
+                assert_eq!(q.restore(&levels, &mut c), legal(&c));
                 if !legal(&c) {
                     continue;
                 }
@@ -498,8 +527,7 @@ mod tests {
                 let (mut c, mut levels) = (before, [[0; 8]; 8]);
                 forward(&mut c);
                 q.quantise(&c, &mut levels);
-                q.restore(&levels, &mut c);
-                assert!(legal(&c));
+                assert!(q.restore(&levels, &mut c));
                 inverse(&mut c);
                 for (a, b) in before.as_flattened().iter().zip(c.as_flattened()) {
                     squares += f64::from(a - b).powi(2) / 3200.0;

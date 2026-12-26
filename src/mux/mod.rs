@@ -1,29 +1,40 @@
 pub mod adts;
+pub mod checksum;
 pub mod ebml;
 pub mod flac;
+pub mod flv;
+pub mod frames;
 pub mod hls;
 pub mod images;
+pub mod ivf;
 pub(crate) mod matroska;
 pub mod mkv;
 pub mod mp3;
 pub mod mp4;
+pub mod ogg;
 pub mod ts;
 pub mod wav;
 pub mod webm;
 pub mod y4m;
 
 pub use adts::AdtsMuxer;
+pub use checksum::{Checksum, ChecksumMuxer};
 pub use flac::FlacMuxer;
+pub use frames::FramesMuxer;
 pub use hls::HlsMuxer;
+pub use ivf::IvfMuxer;
 pub use mkv::MkvMuxer;
 pub use mp3::Mp3Muxer;
+pub use flv::FlvMuxer;
+pub use ogg::OggMuxer;
 pub use ts::TsMuxer;
 pub use mp4::{FragmentOptions, FragmentedMp4Muxer, Mp4Muxer};
 pub use wav::WavMuxer;
 pub use webm::WebmMuxer;
 pub use y4m::Y4mWriter;
 
-use crate::media::{Codec, Packet, Track};
+use crate::media::tags::ilst;
+use crate::media::{Codec, Cover, Metadata, Packet, Track};
 use crate::Error;
 
 /// Samples per channel at the two ends of a sound track that are not meant
@@ -53,14 +64,25 @@ fn only_track(
 ///
 /// `WebmMuxer` and `MkvMuxer` share their cluster-writing core
 /// (`matroska::MatroskaMuxer`); `Mp4Muxer` and `FragmentedMp4Muxer` write
-/// ISOBMFF instead, and [`WavMuxer`], [`FlacMuxer`], [`Mp3Muxer`] and
-/// [`AdtsMuxer`] write files that are only sound. `finalize`
+/// ISOBMFF instead, and [`WavMuxer`], [`FlacMuxer`], [`Mp3Muxer`],
+/// [`AdtsMuxer`] and [`OggMuxer`] write files that are only sound. [`IvfMuxer`]
+/// and [`FramesMuxer`] write one track with nothing around it. `finalize`
 /// stays an inherent method per muxer rather than part of this trait: it
 /// consumes the muxer to report a final byte count, which is not
 /// object-safe.
 pub trait Muxer {
     fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error>;
     fn flush(&mut self) -> Result<(), Error>;
+
+    /// What the file is to say about itself. This comes before the first packet,
+    /// for most formats have it in front. What a format has no place for is left
+    /// out.
+    fn set_metadata(&mut self, _metadata: Metadata) {}
+
+    /// Whether the format has a place for this picture.
+    fn takes_cover(&self, _cover: &Cover) -> bool {
+        false
+    }
 }
 
 impl<W: std::io::Write> Muxer for WebmMuxer<W> {
@@ -70,6 +92,14 @@ impl<W: std::io::Write> Muxer for WebmMuxer<W> {
 
     fn flush(&mut self) -> Result<(), Error> {
         WebmMuxer::flush(self)
+    }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        WebmMuxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, cover: &Cover) -> bool {
+        WebmMuxer::takes_cover(self, cover)
     }
 }
 
@@ -81,6 +111,14 @@ impl<W: std::io::Write> Muxer for MkvMuxer<W> {
     fn flush(&mut self) -> Result<(), Error> {
         MkvMuxer::flush(self)
     }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        MkvMuxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, cover: &Cover) -> bool {
+        MkvMuxer::takes_cover(self, cover)
+    }
 }
 
 impl<W: std::io::Write> Muxer for FragmentedMp4Muxer<W> {
@@ -90,6 +128,14 @@ impl<W: std::io::Write> Muxer for FragmentedMp4Muxer<W> {
 
     fn flush(&mut self) -> Result<(), Error> {
         FragmentedMp4Muxer::flush(self)
+    }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        FragmentedMp4Muxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, cover: &Cover) -> bool {
+        ilst::holds(cover)
     }
 }
 
@@ -101,6 +147,14 @@ impl<W: std::io::Write> Muxer for Mp4Muxer<W> {
     fn flush(&mut self) -> Result<(), Error> {
         Mp4Muxer::flush(self)
     }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        Mp4Muxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, cover: &Cover) -> bool {
+        ilst::holds(cover)
+    }
 }
 
 impl<W: std::io::Write + std::io::Seek> Muxer for WavMuxer<W> {
@@ -110,6 +164,14 @@ impl<W: std::io::Write + std::io::Seek> Muxer for WavMuxer<W> {
 
     fn flush(&mut self) -> Result<(), Error> {
         WavMuxer::flush(self)
+    }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        WavMuxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, _cover: &Cover) -> bool {
+        true
     }
 }
 
@@ -121,6 +183,14 @@ impl<W: std::io::Write + std::io::Seek> Muxer for FlacMuxer<W> {
     fn flush(&mut self) -> Result<(), Error> {
         FlacMuxer::flush(self)
     }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        FlacMuxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, _cover: &Cover) -> bool {
+        true
+    }
 }
 
 impl<W: std::io::Write + std::io::Seek> Muxer for Mp3Muxer<W> {
@@ -131,6 +201,42 @@ impl<W: std::io::Write + std::io::Seek> Muxer for Mp3Muxer<W> {
     fn flush(&mut self) -> Result<(), Error> {
         Mp3Muxer::flush(self)
     }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        Mp3Muxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, _cover: &Cover) -> bool {
+        true
+    }
+}
+
+impl<W: std::io::Write> Muxer for OggMuxer<W> {
+    fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
+        OggMuxer::write_packet(self, pkt)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        OggMuxer::flush(self)
+    }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        OggMuxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, _cover: &Cover) -> bool {
+        true
+    }
+}
+
+impl<W: std::io::Write + std::io::Seek> Muxer for FlvMuxer<W> {
+    fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
+        FlvMuxer::write_packet(self, pkt)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        FlvMuxer::flush(self)
+    }
 }
 
 impl<W: std::io::Write> Muxer for AdtsMuxer<W> {
@@ -140,5 +246,25 @@ impl<W: std::io::Write> Muxer for AdtsMuxer<W> {
 
     fn flush(&mut self) -> Result<(), Error> {
         AdtsMuxer::flush(self)
+    }
+}
+
+impl<W: std::io::Write> Muxer for FramesMuxer<W> {
+    fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
+        FramesMuxer::write_packet(self, pkt)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        FramesMuxer::flush(self)
+    }
+}
+
+impl<W: std::io::Write + std::io::Seek> Muxer for IvfMuxer<W> {
+    fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
+        IvfMuxer::write_packet(self, pkt)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        IvfMuxer::flush(self)
     }
 }

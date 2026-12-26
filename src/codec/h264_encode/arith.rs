@@ -73,6 +73,16 @@ fn probability(state: u8) -> f64 {
 }
 
 impl Contexts {
+    /// Whether one of the `count` contexts from this one on, at most 16, is
+    /// not as in another set.
+    #[inline(always)]
+    pub(super) fn differ(&self, other: &Contexts, first: usize, count: usize) -> bool {
+        let states = |of: &Contexts| {
+            u128::from_le_bytes(*of.states[first..].first_chunk().expect("no block uses the last contexts"))
+        };
+        (states(self) ^ states(other)) << (8 * (16 - count)) != 0
+    }
+
     /// The start values for a slice at this quantizer.
     pub(super) fn new(start: Start, qp: u8) -> Self {
         let column = match start {

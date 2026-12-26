@@ -5,7 +5,8 @@
 //! vectors (7.2.6) is here too.
 
 use super::header::FrameHeader;
-use super::mode_info::{ModeMap, Mv};
+use super::mode_info::{BlockInfo, BlockMvs, Mv};
+use super::modes::ModeRow;
 use super::tables::*;
 
 /// MV_BORDER (section 3): how far past the frame edge a candidate may point,
@@ -47,16 +48,25 @@ pub fn use_mv_hp(mv: Mv) -> bool {
 /// The block whose motion vectors are predicted, and where its candidates
 /// come from.
 pub struct MvSearch<'a> {
-    pub map: &'a ModeMap,
-    /// The previous frame's blocks, when UsePrevFrameMvs is 1.
-    pub prev: Option<&'a ModeMap>,
+    /// The blocks of the block's own row of superblocks, and of the one above
+    /// it. No candidate is further up.
+    pub here: &'a ModeRow,
+    pub above: Option<&'a ModeRow>,
+    /// The previous frame's blocks around the same place, when
+    /// UsePrevFrameMvs is 1.
+    pub prev: Option<&'a ModeRow>,
     pub sign_bias: [bool; 4],
     pub mi_row: usize,
     pub mi_col: usize,
     pub mi_size: u8,
     pub mi_col_start: usize,
     pub mi_col_end: usize,
+    pub mi_rows: usize,
+    pub mi_cols: usize,
 }
+
+/// A block that may give a candidate.
+type Candidate<'a> = (&'a BlockInfo, &'a BlockMvs);
 
 /// RefListMv and RefMvCount, filled until `wanted` vectors are found.
 struct RefList {
@@ -85,14 +95,18 @@ impl RefList {
     }
 }
 
-impl MvSearch<'_> {
-    /// Index in the map of candidate position `offset` (row, column), if
+impl<'a> MvSearch<'a> {
+    /// The block at candidate position `offset` (row, column), if
     /// is_inside( ) (6.5.2) allows it.
-    fn candidate(&self, offset: [i8; 2]) -> Option<usize> {
+    #[inline(always)]
+    fn candidate(&self, offset: [i8; 2]) -> Option<Candidate<'a>> {
         let row = self.mi_row.checked_add_signed(isize::from(offset[0]))?;
         let col = self.mi_col.checked_add_signed(isize::from(offset[1]))?;
-        (row < self.map.rows && col >= self.mi_col_start && col < self.mi_col_end)
-            .then(|| self.map.index(row, col))
+        if row >= self.mi_rows || col < self.mi_col_start || col >= self.mi_col_end {
+            return None;
+        }
+        let map = if row >= self.here.row { self.here } else { self.above? };
+        Some(block_at(map, row, col))
     }
 
     /// ModeContext (6.5.1): how the first two neighbours were coded.
@@ -100,7 +114,7 @@ impl MvSearch<'_> {
         let counter: u8 = MV_REF_BLOCKS[usize::from(self.mi_size)][..2]
             .iter()
             .filter_map(|&offset| self.candidate(offset))
-            .map(|at| MODE_2_COUNTER[usize::from(self.map.blocks[at].y_mode)])
+            .map(|(info, _)| MODE_2_COUNTER[usize::from(info.y_mode)])
             .sum();
         usize::from(COUNTER_TO_CONTEXT[usize::from(counter)])
     }
@@ -119,7 +133,7 @@ impl MvSearch<'_> {
         let search = &MV_REF_BLOCKS[usize::from(self.mi_size)];
         // The two nearest neighbours, by 4x4 block where asked for.
         for &offset in &search[..2] {
-            let Some(at) = self.candidate(offset) else {
+            let Some((info, mvs)) = self.candidate(offset) else {
                 continue;
             };
             // get_sub_block_mv( ) (6.5.11)
@@ -127,45 +141,43 @@ impl MvSearch<'_> {
                 Some(block) => usize::from(IDX_N_COLUMN_TO_SUBBLOCK[block][usize::from(offset[1] == 0)]),
                 None => 3,
             };
-            let refs = self.map.blocks[at].ref_frame;
-            if let Some(j) = refs.iter().position(|&frame| frame == ref_frame) {
-                if list.add(self.map.mvs[at][sub_block][j]) {
+            if let Some(j) = info.ref_frame.iter().position(|&frame| frame == ref_frame) {
+                if list.add(mvs[sub_block][j]) {
                     return;
                 }
             }
         }
         // if_same_ref_frame_add_mv( ) (6.5.7) for the others, then for the
         // same place in the previous frame.
-        let same_ref = |map: &ModeMap, at: usize, list: &mut RefList| {
-            let refs = map.blocks[at].ref_frame;
-            match refs.iter().position(|&frame| frame == ref_frame) {
-                Some(j) => list.add(map.mvs[at][3][j]),
+        let same_ref = |(info, mvs): Candidate, list: &mut RefList| {
+            match info.ref_frame.iter().position(|&frame| frame == ref_frame) {
+                Some(j) => list.add(mvs[3][j]),
                 None => false,
             }
         };
         for &offset in &search[2..] {
-            if let Some(at) = self.candidate(offset) {
-                if same_ref(self.map, at, list) {
+            if let Some(candidate) = self.candidate(offset) {
+                if same_ref(candidate, list) {
                     return;
                 }
             }
         }
-        let prev = self.prev.map(|prev| (prev, prev.index(self.mi_row, self.mi_col)));
-        if let Some((prev, at)) = prev {
-            if same_ref(prev, at, list) {
+        let prev = self.prev.map(|prev| block_at(prev, self.mi_row, self.mi_col));
+        if let Some(prev) = prev {
+            if same_ref(prev, list) {
                 return;
             }
         }
         // Then the vectors to other references, in the same order.
         for &offset in search {
-            if let Some(at) = self.candidate(offset) {
-                if self.different_ref(self.map, at, ref_frame, list) {
+            if let Some(candidate) = self.candidate(offset) {
+                if self.different_ref(candidate, ref_frame, list) {
                     return;
                 }
             }
         }
-        if let Some((prev, at)) = prev {
-            self.different_ref(prev, at, ref_frame, list);
+        if let Some(prev) = prev {
+            self.different_ref(prev, ref_frame, list);
         }
     }
 
@@ -173,9 +185,9 @@ impl MvSearch<'_> {
     /// vectors to other references than `ref_frame`, turned around when the
     /// two references lie on opposite sides. Returns whether the list is
     /// full.
-    fn different_ref(&self, map: &ModeMap, at: usize, ref_frame: u8, list: &mut RefList) -> bool {
-        let refs = map.blocks[at].ref_frame;
-        let mvs = map.mvs[at][3];
+    fn different_ref(&self, (info, mvs): Candidate, ref_frame: u8, list: &mut RefList) -> bool {
+        let refs = info.ref_frame;
+        let mvs = mvs[3];
         let scaled = |j: usize| {
             if self.sign_bias[usize::from(refs[j])] != self.sign_bias[usize::from(ref_frame)] {
                 mvs[j].negated()
@@ -201,8 +213,8 @@ impl MvSearch<'_> {
             i32::from(value).clamp(to_start - border, to_end + border) as i16
         };
         Mv {
-            row: limit(mv.row, self.mi_row, high, self.map.rows),
-            col: limit(mv.col, self.mi_col, wide, self.map.cols),
+            row: limit(mv.row, self.mi_row, high, self.mi_rows),
+            col: limit(mv.col, self.mi_col, wide, self.mi_cols),
         }
     }
 
@@ -240,17 +252,32 @@ impl MvSearch<'_> {
     }
 }
 
+#[inline(always)]
+fn block_at(map: &ModeRow, row: usize, col: usize) -> Candidate<'_> {
+    let at = map.index(row, col);
+    (&map.blocks[at], &map.mvs[at])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::vp9::mode_info::BlockInfo;
 
     fn mv(row: i16, col: i16) -> Mv {
         Mv { row, col }
     }
 
+    /// A row of superblocks of 8x8 positions from (`row`, 0) on, covered by an
+    /// intra block.
+    fn superblock(row: usize) -> ModeRow {
+        let mut map = ModeRow::default();
+        map.begin(row, 0, 8, 8);
+        let info = BlockInfo { mi_size: BLOCK_64X64, ..BlockInfo::default() };
+        map.store(row, 0, info, BlockMvs::default());
+        map
+    }
+
     /// Stores an 8x8 block at (`row`, `col`).
-    fn put(map: &mut ModeMap, row: usize, col: usize, y_mode: u8, ref_frame: [u8; 2], mvs: [Mv; 2]) {
+    fn put(map: &mut ModeRow, row: usize, col: usize, y_mode: u8, ref_frame: [u8; 2], mvs: [Mv; 2]) {
         let info = BlockInfo {
             mi_size: BLOCK_8X8,
             y_mode,
@@ -261,9 +288,10 @@ mod tests {
     }
 
     /// The search for an 8x8 block at (4, 4) of an 8x8 block frame.
-    fn search<'a>(map: &'a ModeMap, prev: Option<&'a ModeMap>) -> MvSearch<'a> {
+    fn search<'a>(map: &'a ModeRow, prev: Option<&'a ModeRow>) -> MvSearch<'a> {
         MvSearch {
-            map,
+            here: map,
+            above: None,
             prev,
             sign_bias: [false, false, false, true],
             mi_row: 4,
@@ -271,6 +299,8 @@ mod tests {
             mi_size: BLOCK_8X8,
             mi_col_start: 0,
             mi_col_end: 8,
+            mi_rows: 8,
+            mi_cols: 8,
         }
     }
 
@@ -284,7 +314,7 @@ mod tests {
     #[test]
     fn candidates_come_in_scan_order_and_stop_at_two() {
         // Every neighbour uses LAST_FRAME with a vector of its own.
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         for (i, &(row, col)) in POSITIONS.iter().enumerate() {
             put(&mut map, row, col, NEWMV, LAST, [mv(i as i16 + 1, 0), Mv::default()]);
         }
@@ -306,7 +336,7 @@ mod tests {
 
     #[test]
     fn equal_candidates_count_once() {
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         for (i, &(row, col)) in POSITIONS.iter().enumerate() {
             put(&mut map, row, col, NEWMV, LAST, [mv(if i < 5 { 7 } else { i as i16 }, 0), Mv::default()]);
         }
@@ -315,28 +345,28 @@ mod tests {
 
     #[test]
     fn other_references_come_after_the_same_one_and_the_previous_frame() {
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         // The nearest neighbour uses another reference, one further on the
         // same reference, second in its list.
         put(&mut map, 3, 4, NEWMV, GOLDEN, [mv(10, 20), Mv::default()]);
         put(&mut map, 2, 3, NEWMV, [GOLDEN_FRAME, LAST_FRAME], [mv(30, 0), mv(40, 0)]);
-        let mut prev = ModeMap::new(8, 8);
+        let mut prev = superblock(0);
         put(&mut prev, 4, 4, NEWMV, LAST, [mv(50, 0), Mv::default()]);
         assert_eq!(search(&map, None).find_mv_refs(LAST_FRAME, None, 2), [mv(40, 0), mv(10, 20)]);
         assert_eq!(search(&map, Some(&prev)).find_mv_refs(LAST_FRAME, None, 2), [mv(40, 0), mv(50, 0)]);
         // The previous frame's vector to another reference is the last
         // resort.
-        let mut prev = ModeMap::new(8, 8);
+        let mut prev = superblock(0);
         put(&mut prev, 4, 4, NEWMV, GOLDEN, [mv(60, 0), Mv::default()]);
         assert_eq!(search(&map, Some(&prev)).find_mv_refs(LAST_FRAME, None, 2), [mv(40, 0), mv(10, 20)]);
-        let empty = ModeMap::new(8, 8);
+        let empty = superblock(0);
         assert_eq!(search(&empty, Some(&prev)).find_mv_refs(LAST_FRAME, None, 2), [mv(60, 0), mv(0, 0)]);
     }
 
     #[test]
     fn vectors_to_the_other_side_are_negated() {
         // ALTREF_FRAME has the opposite sign bias of the other two.
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         put(&mut map, 3, 4, NEWMV, ALTREF, [mv(10, -20), Mv::default()]);
         assert_eq!(search(&map, None).find_mv_refs(LAST_FRAME, None, 1)[0], mv(-10, 20));
         assert_eq!(search(&map, None).find_mv_refs(ALTREF_FRAME, None, 1)[0], mv(10, -20));
@@ -350,15 +380,15 @@ mod tests {
         put(&mut map, 3, 4, NEWMV, [LAST_FRAME, ALTREF_FRAME], [mv(10, 0), mv(12, 0)]);
         assert_eq!(search(&map, None).find_mv_refs(GOLDEN_FRAME, None, 2), [mv(10, 0), mv(-12, 0)]);
         // The previous frame's vector is turned by this frame's biases.
-        let empty = ModeMap::new(8, 8);
-        let mut prev = ModeMap::new(8, 8);
+        let empty = superblock(0);
+        let mut prev = superblock(0);
         put(&mut prev, 4, 4, NEWMV, ALTREF, [mv(9, 9), Mv::default()]);
         assert_eq!(search(&empty, Some(&prev)).find_mv_refs(LAST_FRAME, None, 1)[0], mv(-9, -9));
     }
 
     #[test]
     fn neighbours_outside_the_tile_are_not_used() {
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         for (i, &(row, col)) in POSITIONS.iter().enumerate() {
             put(&mut map, row, col, NEWMV, LAST, [mv(i as i16 + 1, 0), Mv::default()]);
         }
@@ -376,9 +406,29 @@ mod tests {
         assert_eq!(top.find_mv_refs(LAST_FRAME, None, 2), [mv(0, 0), mv(0, 0)]);
     }
 
+    /// A block on the first line of a row of superblocks: its candidates are
+    /// in two rows.
+    #[test]
+    fn candidates_come_from_the_row_above_too() {
+        let (mut above, mut here) = (superblock(0), superblock(8));
+        for (i, &(row, col)) in POSITIONS.iter().enumerate() {
+            let map = if row < 4 { &mut above } else { &mut here };
+            put(map, row + 4, col, NEWMV, LAST, [mv(i as i16 + 1, 0), Mv::default()]);
+        }
+        let search = |above| MvSearch {
+            above,
+            mi_row: 8,
+            mi_rows: 16,
+            ..search(&here, None)
+        };
+        assert_eq!(search(Some(&above)).find_mv_refs(LAST_FRAME, None, 2), [mv(1, 0), mv(2, 0)]);
+        // Without it only the two to the left are there.
+        assert_eq!(search(None).find_mv_refs(LAST_FRAME, None, 2), [mv(2, 0), mv(5, 0)]);
+    }
+
     #[test]
     fn mode_context_counts_the_two_nearest_neighbours() {
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         let mut context = |above: u8, left: u8| {
             put(&mut map, 3, 4, above, LAST, [Mv::default(); 2]);
             put(&mut map, 4, 3, left, LAST, [Mv::default(); 2]);
@@ -400,7 +450,7 @@ mod tests {
 
     #[test]
     fn best_vectors_lose_the_eighth_unless_short() {
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         put(&mut map, 3, 4, NEWMV, LAST, [mv(-13, 63), Mv::default()]);
         put(&mut map, 4, 3, NEWMV, LAST, [mv(-13, 65), Mv::default()]);
         // 63 is under 8 whole samples, 65 is not. Odd values step to zero.
@@ -412,7 +462,7 @@ mod tests {
 
     #[test]
     fn candidates_are_clamped_to_the_frame() {
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         put(&mut map, 3, 4, NEWMV, LAST, [mv(-3000, 3000), Mv::default()]);
         // Up: 4 blocks of 64 and 128 more. Right: 3 blocks to the edge.
         let list = search(&map, None).find_mv_refs(LAST_FRAME, None, 1);
@@ -429,7 +479,7 @@ mod tests {
             ref_frame: LAST,
             ..BlockInfo::default()
         };
-        let mut map = ModeMap::new(8, 8);
+        let mut map = superblock(0);
         map.store(3, 4, info, split(10));
         map.store(4, 3, info, split(20));
         let split_search = MvSearch {

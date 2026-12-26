@@ -13,8 +13,8 @@
 //!
 //! A frame can be coded as two pictures, one per field, or as one: [`decoder`]
 //! puts the fields together, so what comes out are always frames, and
-//! [`scan`] says which of them are interlaced. Frames that choose between field
-//! and frame coding for every pair of macroblocks (MBAFF) are refused.
+//! [`scan`] says which of them are interlaced. A frame can also choose between
+//! field and frame coding for every pair of macroblocks (MBAFF).
 //!
 //! Everything a macroblock goes through is generic over `INTERLACED`, which is
 //! false for progressive video. That way nothing in its inner loops asks what
@@ -22,6 +22,12 @@
 //! the height. What differs is the coefficient scan, the numbering of its
 //! references, how far apart lines are when it is deblocked, and direct
 //! prediction from a picture that was coded the other way ([`colocated`]).
+//!
+//! In a frame of macroblock pairs both kinds stand side by side, which changes
+//! who is whose neighbour ([`neighbour`]). Motion and contexts are converted
+//! when they are read from a neighbour of the other kind ([`state`],
+//! [`syntax`]), [`picture_decode`] has lists for frames and for each field at
+//! hand, and [`window`] moves on by two rows at a time.
 //!
 //! # What we do not write ourselves
 //!
@@ -51,6 +57,7 @@
 //! - `colocated` — motion of a frame for a field, and the other way round
 //! - `scan`      — which field of a frame comes first
 //! - `picture_decode` — everything one picture needs, as a job of its own
+//! - `turns`     — who works while others wait for rows
 //! - `decoder`   — the way in: [`decoder::Frontend`]
 //!
 //! # Decoding on several cores
@@ -68,7 +75,8 @@
 //!    publishes the rows nothing can change any more.
 //! 3. A picture that predicts from another one waits until the rows it reads
 //!    are published. [`frame_threads`](crate::codec::frame_threads) has that
-//!    part, and says why it cannot deadlock.
+//!    part, and says why it cannot deadlock. While it waits, one of a few more
+//!    pictures than there are processors to use takes its [turn](turns).
 //!
 //! [`parallel`] is the other way to use several cores: whole groups of pictures
 //! at once. It needs the complete file and an IDR picture every now and then,
@@ -85,6 +93,7 @@
 //! `differential`, behind the off-by-default `reference-decoder` feature.
 
 pub mod annexb;
+pub mod around;
 pub mod avcc;
 pub mod cabac;
 pub mod cabac_tables;
@@ -110,6 +119,7 @@ pub mod poc;
 pub mod parallel;
 pub mod picture;
 pub mod picture_decode;
+pub mod quarter;
 pub mod recon;
 #[cfg(feature = "reference-decoder")]
 pub mod reference;
@@ -119,4 +129,6 @@ pub mod slice;
 pub mod state;
 pub mod syntax;
 pub mod transform;
+pub mod turns;
+pub mod two_edges;
 pub mod window;

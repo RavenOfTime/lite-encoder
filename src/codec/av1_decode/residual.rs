@@ -4,33 +4,17 @@
 
 use super::cdf::Cdf;
 use super::header::TxMode;
-use super::intra::Position;
 use super::qm_tables;
 use super::quant_tables::{AC_QLOOKUP, DC_QLOOKUP};
-use super::scan::{scan, TxClass};
+use super::records::{Coefficient, Transform};
+use super::scan::{scan, Step, TxClass};
+use super::symbol::SymbolDecoder;
 use super::tables::*;
-use super::tile::{err, Block, TileDecoder, LEVEL_STRIDE, SB};
-use super::transform::{add_inverse, Shape};
+use super::tile::{err, Block, TileDecoder, Work, LEVEL_STRIDE, SB};
 use crate::Error;
 
 /// `MAX_VARTX_DEPTH` (3).
 const MAX_VARTX_DEPTH: usize = 2;
-
-/// `Coeff_Base_Ctx_Offset` (8.3.2) for square, tall and wide transforms, by
-/// row and column, both up to 4.
-const COEFF_BASE_CTX_OFFSET: [[[u8; 5]; 5]; 3] = [
-    [[0, 1, 6, 6, 21], [1, 6, 6, 21, 21], [6, 6, 21, 21, 21], [6, 21, 21, 21, 21], [21; 5]],
-    [[0, 11, 11, 11, 11], [11; 5], [6, 6, 21, 21, 21], [6, 21, 21, 21, 21], [21; 5]],
-    [
-        [0, 16, 6, 6, 21],
-        [16, 16, 6, 21, 21],
-        [16, 16, 21, 21, 21],
-        [16, 16, 21, 21, 21],
-        [16, 16, 21, 21, 21],
-    ],
-];
-/// `SIG_COEF_CONTEXTS_2D` (3).
-const SIG_COEF_CONTEXTS_2D: usize = 26;
 
 /// Where a transform block is and how it is coded.
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +26,8 @@ struct TxBlock {
     tx: usize,
 }
 
-/// What `coeffs()` found out about the coefficients in `Work::coeffs`.
+/// What `coeffs()` found out about the coefficients it added to the records.
+#[derive(Default)]
 struct Coefficients {
     tx_type: u8,
     /// Rows up to the last one with a coefficient.
@@ -199,15 +184,15 @@ impl TileDecoder<'_> {
                 let planes = if b.has_chroma { 3 } else { 1 };
                 for (plane, quantizer) in quantizers[..planes].iter().enumerate() {
                     let (sx, sy) = self.frame.subsampling(plane);
-                    let x4 = ((b.col + chunk_x * 16) >> sx, (chunk_x * 16) >> sx);
-                    let y4 = ((b.row + chunk_y * 16) >> sy, (chunk_y * 16) >> sy);
+                    let x4 = (b.col + chunk_x * 16) >> sx;
+                    let y4 = (b.row + chunk_y * 16) >> sy;
                     let (w4, h4) = if plane == 0 {
                         block_size4(chunk_size)
                     } else {
                         block_size4(subsampled_size(chunk_size, sx == 1, sy == 1))
                     };
                     if b.is_inter && !b.lossless && plane == 0 {
-                        self.transform_tree(b, quantizer, x4.0, y4.0, w4, h4)?;
+                        self.transform_tree(b, quantizer, x4, y4, w4, h4)?;
                         continue;
                     }
                     let tx = if b.lossless {
@@ -220,41 +205,14 @@ impl TileDecoder<'_> {
                     let (step_x, step_y) = tx_size4(tx);
                     for y in (0..h4).step_by(step_y) {
                         for x in (0..w4).step_by(step_x) {
-                            let at = TxBlock { plane, x4: x4.0 + x, y4: y4.0 + y, tx };
-                            self.transform_block(b, quantizer, at, (x4.1 + x, y4.1 + y))?;
+                            let at = TxBlock { plane, x4: x4 + x, y4: y4 + y, tx };
+                            self.transform_block(b, quantizer, at)?;
                         }
                     }
                 }
             }
         }
         Ok(())
-    }
-
-    /// The intra prediction of a block that blends it with an inter one
-    /// (5.11.33): `w` by `h` samples at (`x`, `y`) of a plane.
-    pub fn predict_intra_part(
-        &mut self,
-        b: &Block,
-        plane: usize,
-        (x, y): (usize, usize),
-        (w, h): (usize, usize),
-        mode: u8,
-    ) {
-        let (sx, sy) = self.frame.subsampling(plane);
-        let sub_x4 = (x / 4) & ((self.sb_size4 >> sx) - 1);
-        let sub_y4 = (y / 4) & ((self.sb_size4 >> sy) - 1);
-        let decoded = &self.work.decoded[plane];
-        let position = Position {
-            plane,
-            x,
-            y,
-            have_left: if plane == 0 { b.avail_left } else { b.avail_left_chroma },
-            have_above: if plane == 0 { b.avail_up } else { b.avail_up_chroma },
-            have_above_right: decoded[sub_y4] >> (sub_x4 + w / 4 + 1) & 1 == 1,
-            have_below_left: decoded[sub_y4 + h / 4 + 1] >> sub_x4 & 1 == 1,
-        };
-        let tx = find_tx_size((w / 4).ilog2() as u8, (h / 4).ilog2() as u8);
-        self.predict_intra(b, position, mode, tx);
     }
 
     /// `transform_tree()` (5.11.36), in units of 4 samples.
@@ -273,7 +231,7 @@ impl TileDecoder<'_> {
         let (tx_w4, tx_h4) = tx_size4(usize::from(self.work.inter_tx[y4 % SB][x4 % SB]));
         if w4 <= tx_w4 && h4 <= tx_h4 {
             let tx = find_tx_size(w4.ilog2() as u8, h4.ilog2() as u8);
-            return self.transform_block(b, quantizer, TxBlock { plane: 0, x4, y4, tx }, (0, 0));
+            return self.transform_block(b, quantizer, TxBlock { plane: 0, x4, y4, tx });
         }
         let (half_w, half_h) = (w4 / 2, h4 / 2);
         let mut tree = |x, y, w, h| self.transform_tree(b, quantizer, x4 + x, y4 + y, w, h);
@@ -291,14 +249,13 @@ impl TileDecoder<'_> {
         }
     }
 
-    /// `transform_block()` (5.11.35). `inside` is the place in the block, in
-    /// 4x4 blocks.
+    /// `transform_block()` (5.11.35), as far as it reads symbols. What is left
+    /// of it is [`super::reconstruct`].
     fn transform_block(
         &mut self,
         b: &Block,
         quantizer: &Quantizer,
         at: TxBlock,
-        inside: (usize, usize),
     ) -> Result<(), Error> {
         let TxBlock { plane, x4, y4, tx } = at;
         let (sx, sy) = self.frame.subsampling(plane);
@@ -307,60 +264,27 @@ impl TileDecoder<'_> {
             return Ok(());
         }
         let (step_x, step_y) = tx_size4(tx);
-        let (x, y) = (x4 * 4, y4 * 4);
         // The place in the superblock, for BlockDecoded.
         let sub_x4 = x4 & ((self.sb_size4 >> sx) - 1);
         let sub_y4 = y4 & ((self.sb_size4 >> sy) - 1);
-        if !b.is_inter {
-            if b.palette_sizes[plane.min(1)] > 0 {
-                self.predict_palette(plane, (x, y), inside, tx);
-            } else {
-                let is_cfl = plane > 0 && b.uv_mode == UV_CFL_PRED;
-                let mode = match plane {
-                    0 => b.y_mode,
-                    _ if is_cfl => DC_PRED,
-                    _ => b.uv_mode,
-                };
-                let (left, above) = if plane == 0 {
-                    (b.avail_left, b.avail_up)
-                } else {
-                    (b.avail_left_chroma, b.avail_up_chroma)
-                };
-                // Row y is at y + 1 and column x is bit x + 1.
-                let decoded = &self.work.decoded[plane];
-                let position = Position {
-                    plane,
-                    x,
-                    y,
-                    have_left: left || inside.0 > 0,
-                    have_above: above || inside.1 > 0,
-                    have_above_right: decoded[sub_y4] >> (sub_x4 + step_x + 1) & 1 == 1,
-                    have_below_left: decoded[sub_y4 + step_y + 1] >> sub_x4 & 1 == 1,
-                };
-                self.predict_intra(b, position, mode, tx);
-                if is_cfl {
-                    self.predict_chroma_from_luma(b, plane, (x, y), tx);
-                }
-            }
-            if plane == 0 {
-                self.work.max_luma = (x + step_x * 4, y + step_y * 4);
-            }
-        }
-        if !b.skip {
-            if let Some(found) = self.coeffs(b, quantizer, at)? {
-                let shape = Shape {
-                    tx,
-                    tx_type: found.tx_type,
-                    lossless: b.lossless,
-                    bit_depth: self.seq.bit_depth,
-                    rows: found.rows,
-                    only_dc: found.only_dc,
-                };
-                let target = &mut self.frame.planes[plane];
-                let stride = target.stride;
-                let out = &mut target.data[y * stride + x..];
-                add_inverse(&mut self.work.coeffs, &shape, &mut self.work.residual, out, stride);
-            }
+        let first = self.records.coefficient_count();
+        let found = if b.skip { None } else { self.coeffs(b, quantizer, at)? };
+        if found.is_some() || !b.is_inter {
+            let found = found.unwrap_or_default();
+            // Row y is at y + 1 and column x is bit x + 1.
+            let decoded = &self.work.decoded[plane];
+            self.records.transforms.push(Transform {
+                x4: x4 as u16,
+                y4: y4 as u16,
+                count: (self.records.coefficient_count() - first) as u16,
+                plane: plane as u8,
+                tx: tx as u8,
+                tx_type: found.tx_type,
+                rows: found.rows as u8,
+                only_dc: found.only_dc,
+                have_above_right: decoded[sub_y4] >> (sub_x4 + step_x + 1) & 1 == 1,
+                have_below_left: decoded[sub_y4 + step_y + 1] >> sub_x4 & 1 == 1,
+            });
         }
         let cols = x4..(x4 + step_x).min(max_x4);
         for row in y4..(y4 + step_y).min(max_y4) {
@@ -521,13 +445,14 @@ impl TileDecoder<'_> {
         let class = TxClass::of(tx_type);
         let ptype = usize::from(plane > 0);
         let eob = self.read_eob(tx, size_ctx, ptype, class);
-        match class {
-            TxClass::TwoD => self.read_levels::<0>(tx, size_ctx, ptype, eob),
-            TxClass::Horizontal => self.read_levels::<1>(tx, size_ctx, ptype, eob),
-            TxClass::Vertical => self.read_levels::<2>(tx, size_ctx, ptype, eob),
-        }
-        let found = self.read_signs(quantizer, &at, tx_type, eob)?;
-        Ok(Some(found))
+        let steps = &scan(tx, class)[..eob];
+        let count = match class {
+            TxClass::TwoD => self.read_levels::<0>(steps, tx, size_ctx, ptype),
+            TxClass::Horizontal => self.read_levels::<1>(steps, tx, size_ctx, ptype),
+            TxClass::Vertical => self.read_levels::<2>(steps, tx, size_ctx, ptype),
+        };
+        let rows = self.read_signs(quantizer, &at, tx_type, count)?;
+        Ok(Some(Coefficients { tx_type, rows, only_dc: eob == 1 }))
     }
 
     /// `eob_pt_*`, `eob_extra` and `eob_extra_bit`: one more than the scan
@@ -555,40 +480,30 @@ impl TileDecoder<'_> {
         (1 << bits) + 1 + rest as usize
     }
 
-    /// `coeff_base_eob`, `coeff_base` and `coeff_br`, from the last
-    /// coefficient to the first. `CLASS` is `get_tx_class()`: 0 for 2D, 1
-    /// for horizontal and 2 for vertical.
+    /// `coeff_base_eob`, `coeff_base` and `coeff_br` for the coefficients of
+    /// `steps`, from the last to the first. Those that aren't 0 get into
+    /// `Work::found` in this order. Gives their number. `CLASS` is
+    /// `get_tx_class()`: 0 for 2D, 1 for horizontal and 2 for vertical.
     fn read_levels<const CLASS: usize>(
         &mut self,
+        steps: &[Step],
         tx: usize,
         size_ctx: usize,
         ptype: usize,
-        eob: usize,
-    ) {
-        let (log2_w, log2_h) = (TX_WIDTH_LOG2[tx].min(5), TX_HEIGHT_LOG2[tx].min(5));
-        let class = [TxClass::TwoD, TxClass::Horizontal, TxClass::Vertical][CLASS];
-        let scan = &scan(tx, class)[..eob];
-        // Here the size counts as it is, 64 included.
-        let offsets = &COEFF_BASE_CTX_OFFSET[match TX_WIDTH_LOG2[tx].cmp(&TX_HEIGHT_LOG2[tx]) {
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Less => 1,
-            std::cmp::Ordering::Greater => 2,
-        }];
+    ) -> usize {
         let br_cdfs = &mut self.cdfs.coeff_br[size_ctx.min(3)][ptype];
-        let symbols = &mut self.symbols;
-        let levels = &mut *self.work.levels;
-        let mask = (1 << log2_w) - 1;
+        let base_cdfs = &mut self.cdfs.coeff_base[size_ctx][ptype];
+        // The compiler can keep a decoder of its own in registers.
+        let mut symbols = self.symbols.clone();
+        let Work { levels, found, .. } = &mut *self.work;
 
         /// Up to 4 increments of up to 3 on a level of 3.
         #[inline(always)]
-        fn more(
-            symbols: &mut super::symbol::SymbolDecoder,
-            cdf: &mut Cdf<5>,
-        ) -> u8 {
+        fn more(symbols: &mut SymbolDecoder, cdf: &mut Cdf<5>) -> u32 {
             let mut level = 3;
             for _ in 0..4 {
-                let increment = symbols.symbol(cdf);
-                level += increment as u8;
+                let increment = symbols.symbol_here(cdf) as u32;
+                level += increment;
                 if increment < 3 {
                     break;
                 }
@@ -596,149 +511,130 @@ impl TileDecoder<'_> {
             level
         }
 
-        /// The context of `coeff_br`.
-        #[inline(always)]
-        fn br_ctx<const CLASS: usize>(near: &[u8], row: usize, col: usize) -> usize {
-            let sum = near[1]
-                + near[LEVEL_STRIDE]
-                + match CLASS {
-                    0 => near[LEVEL_STRIDE + 1],
-                    1 => near[2],
-                    _ => near[2 * LEVEL_STRIDE],
-                };
-            let mag = usize::from((sum + 1) >> 1).min(6);
-            let first = match CLASS {
-                0 => row < 2 && col < 2,
-                1 => col == 0,
-                _ => row == 0,
-            };
-            match (row | col, first) {
-                (0, _) => mag,
-                (_, true) => mag + 7,
-                (_, false) => mag + 14,
-            }
-        }
-
-        // The last coefficient is known not to be 0.
-        let last = eob - 1;
-        let pos = usize::from(scan[last]);
-        let (row, col) = (pos >> log2_w, pos & mask);
-        let area = 1 << (log2_w + log2_h);
-        let ctx = match last {
+        // The last coefficient is known not to be 0, and nothing is decoded
+        // around it.
+        let (&last, steps) = steps.split_last().expect("there is a last coefficient");
+        let area = 1 << (TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5));
+        let ctx = match steps.len() {
             0 => 0,
             c if c <= area / 8 => 1,
             c if c <= area / 4 => 2,
             _ => 3,
         };
         let cdf = &mut self.cdfs.coeff_base_eob[size_ctx][ptype][ctx];
-        let mut level = symbols.symbol(cdf) as u8 + 1;
-        let at = row * LEVEL_STRIDE + col;
+        let mut level = symbols.symbol(cdf) as u32 + 1;
         if level == 3 {
-            // Nothing is decoded around it.
-            level = more(symbols, &mut br_cdfs[br_ctx::<CLASS>(&[0; 73], row, col)]);
+            level = more(&mut symbols, &mut br_cdfs[usize::from(last.br_ctx)]);
         }
-        levels[at] = level;
+        levels[usize::from(last.level_at)] = around(level);
+        found[0] = Coefficient::found(level, last);
+        let mut count = 1;
 
-        let base_cdfs = &mut self.cdfs.coeff_base[size_ctx][ptype];
-        for &pos in scan[..last].iter().rev() {
-            let pos = usize::from(pos);
-            let (row, col) = (pos >> log2_w, pos & mask);
-            let at = row * LEVEL_STRIDE + col;
+        for &step in steps.iter().rev() {
+            let at = usize::from(step.level_at);
             // From here to 4 rows below and 4 columns to the right.
             let near = &mut levels[at..at + 4 * LEVEL_STRIDE + 1];
-            let low = |i: usize| near[i].min(3);
-            let sum = low(1)
-                + low(LEVEL_STRIDE)
+            // `coeff_br` looks at three of the levels.
+            let three = near[1]
+                + near[LEVEL_STRIDE]
                 + match CLASS {
-                    0 => low(LEVEL_STRIDE + 1) + low(2) + low(2 * LEVEL_STRIDE),
-                    1 => low(2) + low(3) + low(4),
-                    _ => low(2 * LEVEL_STRIDE) + low(3 * LEVEL_STRIDE) + low(4 * LEVEL_STRIDE),
+                    0 => near[LEVEL_STRIDE + 1],
+                    1 => near[2],
+                    _ => near[2 * LEVEL_STRIDE],
                 };
-            let mag = usize::from((sum + 1) >> 1).min(4);
-            let ctx = match CLASS {
-                0 if pos == 0 => 0,
-                0 => mag + usize::from(offsets[row.min(4)][col.min(4)]),
-                1 => mag + SIG_COEF_CONTEXTS_2D + 5 * col.min(2),
-                _ => mag + SIG_COEF_CONTEXTS_2D + 5 * row.min(2),
+            let five = three
+                + match CLASS {
+                    0 => near[2] + near[2 * LEVEL_STRIDE],
+                    1 => near[3] + near[4],
+                    _ => near[3 * LEVEL_STRIDE] + near[4 * LEVEL_STRIDE],
+                };
+            let ctx = if CLASS == 0 && step.pos == 0 {
+                0
+            } else {
+                usize::from(((five >> 8) + 1) >> 1).min(4) + usize::from(step.base_ctx)
             };
-            let mut level = symbols.symbol(&mut base_cdfs[ctx]) as u8;
+            let mut level = symbols.symbol_here(&mut base_cdfs[ctx]) as u32;
             if level == 3 {
-                level = more(symbols, &mut br_cdfs[br_ctx::<CLASS>(near, row, col)]);
+                let ctx = usize::from(((three & 0xff) + 1) >> 1).min(6);
+                level = more(&mut symbols, &mut br_cdfs[ctx + usize::from(step.br_ctx)]);
             }
-            near[0] = level;
+            near[0] = around(level);
+            // Always written, but only counted where there is something.
+            found[count & 1023] = Coefficient::found(level, step);
+            count += usize::from(level != 0);
         }
+        self.symbols = symbols;
+        count
     }
 
-    /// The second half of `coeffs()`: signs and the rest of large levels,
-    /// from the first coefficient to the last, with steps 1a to 1f of the
-    /// reconstruction (7.12.3).
+    /// The second half of `coeffs()`: signs and the rest of large levels, for
+    /// the first `count` entries of `Work::found` from the last to the first,
+    /// with steps 1a to 1f of the reconstruction (7.12.3). Gives the number
+    /// of rows up to the last one with a coefficient.
     fn read_signs(
         &mut self,
         quantizer: &Quantizer,
         at: &TxBlock,
         tx_type: u8,
-        eob: usize,
-    ) -> Result<Coefficients, Error> {
-        let tx = at.tx;
-        let log2_w = TX_WIDTH_LOG2[tx].min(5);
-        let dc_ctx = self.dc_sign_ctx(at);
-        let scan = &scan(tx, TxClass::of(tx_type))[..eob];
+        count: usize,
+    ) -> Result<usize, Error> {
+        let log2_w = TX_WIDTH_LOG2[at.tx].min(5);
         // dqDenom, as a shift.
-        let shift = match tx {
+        let shift = match at.tx {
             TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 1,
             TX_64X64 | TX_32X64 | TX_64X32 => 2,
             _ => 0,
         };
-        let limit = 1i32 << (7 + self.seq.bit_depth);
+        let limit = 1u32 << (7 + self.seq.bit_depth);
         let matrix = quantizer.matrix.filter(|_| tx_type < IDTX);
+        let weight = |pos: usize| {
+            let (row, col) = (pos >> log2_w, pos & ((1 << log2_w) - 1));
+            matrix.map(|level| matrix_weight(level, at.plane, at.tx, row, col))
+        };
         let mut cul_level = 0u32;
         let mut dc_category = 0;
-        let mut last_row = 0;
-        for (c, &pos) in scan.iter().enumerate() {
-            let pos = usize::from(pos);
-            let row = pos >> log2_w;
-            let level_at = row * LEVEL_STRIDE + (pos & ((1 << log2_w) - 1));
-            let mut level = u32::from(std::mem::take(&mut self.work.levels[level_at]));
-            if level == 0 {
-                continue;
-            }
-            let negative = if c == 0 {
-                let cdf = &mut self.cdfs.dc_sign[usize::from(at.plane > 0)][dc_ctx];
-                let negative = self.symbols.flag(cdf);
-                dc_category = if negative { 1 } else { 2 };
-                negative
-            } else {
-                self.symbols.bit() == 1
+        // Only the first coefficient has a context.
+        let mut dc_sign = None;
+        if self.work.found[count - 1].pos() == 0 {
+            let ctx = self.dc_sign_ctx(at);
+            let cdf = &mut self.cdfs.dc_sign[usize::from(at.plane > 0)][ctx];
+            let negative = self.symbols.flag(cdf);
+            dc_category = if negative { 1 } else { 2 };
+            dc_sign = Some(negative);
+        }
+        let mut symbols = self.symbols.clone();
+        let Work { levels, found, .. } = &mut *self.work;
+        let found = &mut found[..count];
+        let mut last_pos = 0;
+        for entry in found.iter_mut().rev() {
+            levels[entry.level_at()] = 0;
+            let (pos, mut level) = (entry.pos(), entry.level());
+            let (negative, mut q) = match dc_sign.take() {
+                Some(negative) => (negative, quantizer.dc),
+                None => (symbols.bit() == 1, quantizer.ac),
             };
-            if level > 14 {
-                level = (self.read_golomb()? + 14) & 0xFFFFF;
+            // A level of up to 14 times the largest step is below the limit.
+            let mut size = (level * q) >> shift;
+            if level > 14 || matrix.is_some() {
+                if level > 14 {
+                    level = (read_golomb(&mut symbols)? + 14) & 0xFFFFF;
+                }
+                if let Some(weight) = weight(pos) {
+                    q = (q * weight + 16) >> 5;
+                }
+                // Only 24 bits of the product count, so it may wrap around.
+                size = (level.wrapping_mul(q) & 0xFF_FFFF) >> shift;
+                size = size.min(if negative { limit } else { limit - 1 });
             }
             cul_level += level;
-            let mut q = if c == 0 { quantizer.dc } else { quantizer.ac };
-            if let Some(matrix) = matrix {
-                let weight = matrix_weight(matrix, at.plane, tx, row, pos & ((1 << log2_w) - 1));
-                q = (q * weight + 16) >> 5;
-            }
-            // Only 24 bits of the product count, so it may wrap around.
-            let value = ((level.wrapping_mul(q) & 0xFF_FFFF) >> shift) as i32;
-            self.work.coeffs[pos] =
-                if negative { (-value).max(-limit) } else { value.min(limit - 1) };
-            last_row = last_row.max(row);
+            last_pos = last_pos.max(pos);
+            let value = if negative { -(size as i32) } else { size as i32 };
+            *entry = Coefficient::new(pos, value);
         }
+        self.symbols = symbols;
+        self.records.add_coefficients(found);
         self.store_coeff_ctx(at, cul_level.min(63) as u8, dc_category);
-        Ok(Coefficients { tx_type, rows: last_row + 1, only_dc: eob == 1 })
-    }
-
-    /// `golomb_length_bit` and `golomb_data_bit`.
-    fn read_golomb(&mut self) -> Result<u32, Error> {
-        let mut length = 1;
-        while self.symbols.bit() == 0 {
-            length += 1;
-            if length > 20 {
-                return err("AV1 coefficient is too large");
-            }
-        }
-        Ok(1 << (length - 1) | self.symbols.literal(length - 1))
+        Ok((last_pos >> log2_w) + 1)
     }
 
     /// `AboveLevelContext` and the other three arrays at the end of
@@ -760,6 +656,26 @@ impl TileDecoder<'_> {
         fill(&mut self.work.left_level[plane][left.clone()], inside, cul_level);
         fill(&mut self.work.left_dc[plane][left], inside, dc_category);
     }
+}
+
+/// `golomb_length_bit` and `golomb_data_bit`.
+fn read_golomb(symbols: &mut SymbolDecoder) -> Result<u32, Error> {
+    let mut length = 1;
+    while symbols.bit() == 0 {
+        length += 1;
+        if length > 20 {
+            return err("AV1 coefficient is too large");
+        }
+    }
+    Ok(1 << (length - 1) | symbols.literal(length - 1))
+}
+
+/// A level as the contexts of others use it: up to 15 in the low byte for
+/// `coeff_br`, and up to 3 in the high one for `coeff_base`. The sum of five
+/// has both sums.
+#[inline(always)]
+fn around(level: u32) -> u16 {
+    (level | level.min(3) << 8) as u16
 }
 
 /// `Quantizer_Matrix` (9.5) at a row and column of a transform size. All

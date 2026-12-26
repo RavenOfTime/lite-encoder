@@ -59,11 +59,9 @@ fn assert_same_packets(mut roundtrip: impl Demuxer, original: &[Packet]) {
         assert_eq!(pkt.keyframe, orig.keyframe, "packet {index} keyframe");
         assert_eq!(pkt.data.len(), orig.data.len(), "packet {index} size");
         assert_eq!(&pkt.data[..], &orig.data[..], "packet {index} bytes");
-        assert_eq!(
-            pkt.pts.as_millis(),
-            orig.pts.as_millis(),
-            "packet {index} time"
-        );
+        // Matroska has whole milliseconds, the nearest ones.
+        let distance = pkt.pts.abs_diff(orig.pts);
+        assert!(distance.as_micros() <= 500, "packet {index} is {distance:?} off");
     }
     assert!(roundtrip.read_packet().unwrap().is_none());
 }

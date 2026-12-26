@@ -27,12 +27,14 @@ pub trait Sink {
     /// A temporal delimiter: a new temporal unit starts.
     fn temporal_unit(&mut self) {}
     /// A header with `show_existing_frame`. The header slots are not yet
-    /// refreshed.
+    /// refreshed. `before` is what the headers knew before this one.
     fn show_existing(
         &mut self,
+        seq: &Arc<SequenceHeader>,
         slot: usize,
         frame_type: FrameType,
         spatial_id: u32,
+        before: HeaderReader,
     ) -> Result<(), Error>;
     /// A new frame. Its tiles follow.
     fn frame(
@@ -43,8 +45,9 @@ pub trait Sink {
     ) -> Result<(), Error>;
     /// One tile of the current frame.
     fn tile(&mut self, number: usize, data: &[u8]) -> Result<(), Error>;
-    /// The current frame has all its tiles.
-    fn frame_end(&mut self) -> Result<(), Error>;
+    /// The current frame has all its tiles. `before` is what the headers knew
+    /// before that of the frame.
+    fn frame_end(&mut self, before: HeaderReader) -> Result<(), Error>;
 }
 
 /// One OBU with its header taken off.
@@ -173,7 +176,7 @@ impl StreamReader {
                         return err("AV1 frame OBU shows an existing frame");
                     }
                     HeaderOutcome::ShowExisting { slot, frame_type } => {
-                        sink.show_existing(slot, frame_type, layer.1)?;
+                        sink.show_existing(&seq, slot, frame_type, layer.1, before)?;
                         if frame_type == FrameType::Key {
                             self.headers.refresh_all(slot);
                         }
@@ -230,8 +233,8 @@ impl StreamReader {
         }
         current.next_tile = end + 1;
         if current.next_tile == count {
-            sink.frame_end()?;
             let header = current.header.clone();
+            sink.frame_end(current.before.clone())?;
             self.current = None;
             self.headers.update(&header);
         }

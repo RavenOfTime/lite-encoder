@@ -17,7 +17,7 @@ use super::spectrum::Spectrum;
 const SUBBANDS: usize = LINES / SUBBAND;
 
 /// Table B.9: the coefficients `c` of the alias reduction butterflies.
-const ALIAS: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037];
+pub(super) const ALIAS: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037];
 
 struct Tables {
     /// `1 / sqrt(1 + c^2)` and `c / sqrt(1 + c^2)`.
@@ -57,7 +57,7 @@ fn tables() -> &'static Tables {
 }
 
 /// Sample `i` of a block type's window (section 2.4.3.4.10.3).
-fn window(block: BlockType, i: usize) -> f64 {
+pub(super) fn window(block: BlockType, i: usize) -> f64 {
     let long = (PI / 36.0 * (i as f64 + 0.5)).sin();
     let short = |i: usize| (PI / 12.0 * (i as f64 + 0.5)).sin();
     match (block, i) {

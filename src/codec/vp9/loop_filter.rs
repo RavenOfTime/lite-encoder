@@ -3,10 +3,14 @@
 //! superblock loop filter (8.8.2), the filter size (8.8.3), the filter
 //! strength (8.8.4) and the 4-, 8- and 16-wide sample filters (8.8.5).
 
+use std::ops::Range;
+
 use super::header::{FrameHeader, LoopFilter, Segmentation, SEG_LVL_ALT_L};
-use super::mode_info::ModeMap;
+use super::modes::ModeRow;
+use super::parse::uv_tx_size;
+use super::picture::ABOVE;
 use super::tables::{NUM_8X8_BLOCKS_HIGH_LOOKUP, NUM_8X8_BLOCKS_WIDE_LOOKUP};
-use super::tile::{uv_tx_size, FrameBuffer};
+use crate::avx2::{self, Kernel};
 
 const MAX_LOOP_FILTER: i32 = 63;
 
@@ -70,257 +74,346 @@ pub fn strength(lvl: u8, sharpness: u8) -> Strength {
     }
 }
 
-/// Applies the loop filter to the whole frame (8.8).
-pub fn filter_frame(frame: &mut FrameBuffer, header: &FrameHeader, modes: &ModeMap) {
-    let context = Context::new(header, modes);
-    for row in (0..context.mi_rows).step_by(8) {
-        for col in (0..context.mi_cols).step_by(8) {
-            let squares = context.squares(row, col);
-            for plane in 0..3 {
-                context.superblock::<0>(frame, &squares, plane, row, col);
-                context.superblock::<1>(frame, &squares, plane, row, col);
-            }
-        }
+/// `Strength` for each of 32 lines.
+#[derive(Clone, Copy)]
+struct Limits {
+    limit: [u8; 32],
+    blimit: [u8; 32],
+    thresh: [u8; 32],
+}
+
+impl Limits {
+    fn new(strength: Strength) -> Self {
+        Limits { limit: [strength.limit; 32], blimit: [strength.blimit; 32], thresh: [strength.thresh; 32] }
     }
 }
 
-/// What the loop filter has to know about one mode info position.
-#[derive(Clone, Copy, Default)]
-struct Square {
-    /// The filter level (8.8.4), and 0 for no filter.
-    level: u8,
-    /// The transform sizes in luma and in chroma.
-    tx_size: [u8; 2],
-    /// Whether transform edges are filtered: without coefficients an inter
-    /// block has none.
-    transform_edges: bool,
-    /// The width and the height of the block in 8x8 blocks, less 1.
-    size: [u8; 2],
-}
-
-struct Context<'a> {
+/// The loop filter of one picture.
+pub struct FrameFilter {
     mi_rows: usize,
     mi_cols: usize,
-    modes: &'a ModeMap,
     lookup: [[[u8; 2]; 4]; 8],
-    strengths: [Strength; 64],
+    /// By filter level.
+    limits: Box<[Limits; 64]>,
 }
 
-impl<'a> Context<'a> {
-    fn new(header: &FrameHeader, modes: &'a ModeMap) -> Self {
-        Context {
-            mi_rows: header.mi_rows() as usize,
-            mi_cols: header.mi_cols() as usize,
-            modes,
-            lookup: level_lookup(&header.loop_filter, &header.segmentation),
-            strengths: std::array::from_fn(|lvl| strength(lvl as u8, header.loop_filter.sharpness)),
-        }
+impl FrameFilter {
+    /// `None` for a picture that is not filtered.
+    pub fn new(header: &FrameHeader) -> Option<Self> {
+        let LoopFilter { level, sharpness, .. } = header.loop_filter;
+        let lookup = level_lookup(&header.loop_filter, &header.segmentation);
+        (level != 0).then(|| Self::with_levels(header.mi_rows() as usize, header.mi_cols() as usize, lookup, sharpness))
     }
 
-    /// The positions of a superblock, row by row. Those outside the frame
-    /// are never used.
-    fn squares(&self, row: usize, col: usize) -> [Square; 64] {
-        let mut squares = [Square::default(); 64];
-        for (mi_row, line) in (row..self.mi_rows).zip(squares.as_chunks_mut::<8>().0) {
-            for (mi_col, square) in (col..self.mi_cols).zip(line) {
-                let info = self.modes.block(mi_row, mi_col);
-                // Filter strength (8.8.4). Intra modes and ZEROMV have mode
-                // type 0.
-                let mode_type = usize::from(info.y_mode >= 10 && info.y_mode != 12);
-                let size = usize::from(info.mi_size);
-                *square = Square {
-                    level: self.lookup[usize::from(info.segment_id)][usize::from(info.ref_frame[0])][mode_type],
-                    tx_size: [info.tx_size, uv_tx_size(info)],
-                    transform_edges: !(info.skip && info.is_inter()),
-                    size: [NUM_8X8_BLOCKS_WIDE_LOOKUP[size] - 1, NUM_8X8_BLOCKS_HIGH_LOOKUP[size] - 1],
-                };
+    fn with_levels(mi_rows: usize, mi_cols: usize, lookup: [[[u8; 2]; 4]; 8], sharpness: u8) -> Self {
+        let limits = Box::new(std::array::from_fn(|level| Limits::new(strength(level as u8, sharpness))));
+        FrameFilter { mi_rows, mi_cols, lookup, limits }
+    }
+
+    /// Applies the loop filter to one row of superblocks (8.8), after the row
+    /// above it. `planes` holds the row and the [`ABOVE`] lines before it, and
+    /// `parts` its blocks from left to right.
+    pub fn row<'m>(&self, planes: &mut [Vec<u8>; 3], strides: [usize; 3], parts: impl Iterator<Item = &'m ModeRow>) {
+        for part in parts {
+            // Four squares at a time only pay where a register holds a sample
+            // of each of their 32 lines.
+            if avx2::available() {
+                avx2::run(PartFilter::<4> { filter: self, planes, strides, part });
+            } else {
+                PartFilter::<2> { filter: self, planes, strides, part }.run();
             }
         }
-        squares
+    }
+}
+
+/// The edges to filter in one superblock, for luma or chroma and for one pass:
+/// the vertical edges in pass 0, the horizontal ones in pass 1.
+///
+/// The spec decides for each sample along an edge. All of its inputs are the
+/// same over 8 samples of the plane, which one mode info position covers (in
+/// chroma, one with an even row and column). So everything here is about
+/// squares of 8x8 samples, and there is one bit for each of them: bit
+/// `8 * across + along`, where `across` counts the squares across the edges of
+/// the pass, and `along` those along them. So a byte is one edge.
+#[derive(Clone, Copy, Default)]
+struct EdgeMasks {
+    /// The edges at the start of the squares, by filter size (8.8.3): 4, 8 or
+    /// 16 samples.
+    first: [u64; 3],
+    /// The edges in the middle of the squares, all with 4 samples.
+    middle: u64,
+}
+
+/// The squares at whose start a transform block can begin, by transform size.
+const TX_EDGES: [u64; 4] = [!0, !0, 0x00ff_00ff_00ff_00ff, 0x0000_00ff_0000_00ff];
+
+/// The first so many squares across the edges, each one along them.
+const ACROSS: [u64; 9] = {
+    let mut table = [0; 9];
+    let mut i = 1;
+    while i < 9 {
+        table[i] = table[i - 1] << 8 | 1;
+        i += 1;
+    }
+    table
+};
+
+impl EdgeMasks {
+    /// Adds the edges of a block that covers the squares `across` and `along`,
+    /// which may be none.
+    ///
+    /// Blocks and transform blocks lie at multiples of their own size, so it
+    /// makes no difference whether edges are counted from the block or from the
+    /// superblock.
+    #[inline(always)]
+    fn add(&mut self, across: Range<usize>, along: Range<usize>, tx_size: u8, transform_edges: bool) {
+        let covered = (ACROSS[across.len()] * ((1 << along.len()) - 1)) << (8 * across.start + along.start);
+        let block_edge = 0xff << (8 * across.start);
+        let edges = covered & if transform_edges { TX_EDGES[usize::from(tx_size & 3)] } else { block_edge };
+        match tx_size {
+            0 => {
+                // Every 32 samples even these get the wider filter (8.8.3).
+                self.first[0] |= edges & !TX_EDGES[3];
+                self.first[1] |= edges & TX_EDGES[3];
+                self.middle |= if transform_edges { covered } else { 0 };
+            }
+            1 => self.first[1] |= edges,
+            _ => self.first[2] |= edges,
+        }
+    }
+}
+
+/// What the filters need to know of the blocks in a superblock.
+struct Superblock {
+    /// The filter level (8.8.4) of each mode info position: a number for each
+    /// row, whose lowest byte is the first position.
+    levels: [u64; 8],
+    /// For luma and chroma, and for each pass.
+    edges: [[EdgeMasks; 2]; 2],
+}
+
+impl Superblock {
+    /// The superblock at column `col`, whose blocks are those of `part` from
+    /// `next` on. Moves `next` past them.
+    #[inline(always)]
+    fn new(filter: &FrameFilter, part: &ModeRow, col: usize, next: &mut usize) -> Self {
+        let mut levels = [0; 8];
+        let mut edges = [[EdgeMasks::default(); 2]; 2];
+        // How much of it is inside the picture.
+        let rows = (filter.mi_rows - part.row).min(8);
+        let cols = (filter.mi_cols - col).min(8);
+        let blocks = part.blocks[*next..].iter().zip(&part.places[*next..]);
+        for (info, place) in blocks.take_while(|(_, place)| usize::from(place[1]) < col + 8) {
+            *next += 1;
+            // Filter strength (8.8.4). Intra modes and ZEROMV have mode type 0.
+            let mode_type = usize::from(info.y_mode >= 10 && info.y_mode != 12);
+            let level = filter.lookup[usize::from(info.segment_id)][usize::from(info.ref_frame[0])][mode_type];
+            if level == 0 {
+                continue;
+            }
+            let (row, col) = (usize::from(place[0] & 7), usize::from(place[1] & 7));
+            let size = usize::from(info.mi_size);
+            let high = row..(row + usize::from(NUM_8X8_BLOCKS_HIGH_LOOKUP[size])).min(rows);
+            let wide = col..(col + usize::from(NUM_8X8_BLOCKS_WIDE_LOOKUP[size])).min(cols);
+            let positions = (ACROSS[wide.len()] * 0xff) << (8 * col);
+            for line in &mut levels[high.clone()] {
+                *line = *line & !positions | positions & (u64::from(level) * ONES);
+            }
+            // Without coefficients an inter block has no transform edges.
+            let transform_edges = !(info.skip && info.is_inter());
+            edges[0][0].add(wide.clone(), high.clone(), info.tx_size, transform_edges);
+            edges[0][1].add(high.clone(), wide.clone(), info.tx_size, transform_edges);
+            // A chroma square belongs to the block with its first position.
+            let half = |squares: Range<usize>| squares.start.div_ceil(2)..squares.end.div_ceil(2);
+            let (high, wide, tx_size) = (half(high), half(wide), uv_tx_size(info));
+            edges[1][0].add(wide.clone(), high.clone(), tx_size, transform_edges);
+            edges[1][1].add(high, wide, tx_size, transform_edges);
+        }
+        // The edges of the picture are not filtered.
+        for [vertical, horizontal] in &mut edges {
+            for (masks, start) in [(vertical, col), (horizontal, part.row)] {
+                if start == 0 {
+                    masks.first = masks.first.map(|edges| edges & !0xff);
+                }
+            }
+        }
+        // With an odd number of columns or rows, half of the last chroma square
+        // is off the screen. It is filtered too: those samples are in the
+        // buffer, and nothing reads them afterwards. But then its first edge
+        // never has the widest filter (8.8.3), and none in its middle is
+        // filtered, since that is where the next position would start.
+        let [vertical, horizontal] = &mut edges[1];
+        for (masks, count) in [(&mut *vertical, cols), (&mut *horizontal, rows)] {
+            if count % 2 == 1 {
+                let last = 0xff << (8 * (count / 2));
+                masks.first[1] |= masks.first[2] & last;
+                masks.first[2] &= !last;
+                masks.middle &= !last;
+            }
+        }
+        // The horizontal ones there stop before the last odd column.
+        if cols % 2 == 1 {
+            horizontal.middle &= !(ACROSS[8] << (cols / 2));
+        }
+        Superblock { levels, edges }
     }
 
-    /// One pass of the superblock loop filter process (8.8.2) on one plane:
-    /// the vertical edges for `PASS` 0 and the horizontal ones for 1.
+    /// The filter level of the square at (`across`, `along`) in a pass.
+    #[inline(always)]
+    fn level<const PASS: usize>(&self, across: usize, along: usize) -> usize {
+        let (row, col) = if PASS == 0 { (along, across) } else { (across, along) };
+        (self.levels[row & 7] >> (8 * (col & 7))) as usize & 63
+    }
+}
+
+/// The filter for the part of a row in one tile column, on `SQUARES` squares at
+/// a time.
+struct PartFilter<'a, const SQUARES: usize> {
+    filter: &'a FrameFilter,
+    planes: &'a mut [Vec<u8>; 3],
+    strides: [usize; 3],
+    part: &'a ModeRow,
+}
+
+impl<const SQUARES: usize> Kernel for PartFilter<'_, SQUARES> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let mut next = 0;
+        for col in self.part.cols().step_by(8) {
+            let superblock = Superblock::new(self.filter, self.part, col, &mut next);
+            for (plane, (samples, stride)) in self.planes.iter_mut().zip(self.strides).enumerate() {
+                let sub = usize::from(plane > 0);
+                let start = ABOVE * stride + ((col * 8) >> sub);
+                self.filter.pass::<0, SQUARES>(samples, start, stride, &superblock, sub);
+                self.filter.pass::<1, SQUARES>(samples, start, stride, &superblock, sub);
+            }
+        }
+    }
+}
+
+impl FrameFilter {
+    /// One pass of the superblock loop filter process (8.8.2) on one plane.
+    /// `start` is the first sample of the superblock.
     ///
-    /// The spec decides for each sample along an edge. All of its inputs
-    /// are the same over 8 samples of the plane, which one mode info
-    /// position covers (in chroma, the even ones), so this decides once for
-    /// such a square: for the edge at its start, then for the one 4 samples
-    /// in. The filters of a pass only reach along their own line, so the
-    /// order from one line to the next does not matter, and all squares side
-    /// by side along an edge are filtered together.
-    ///
-    /// With an odd number of mode info columns or rows, half of the last
-    /// chroma square is off the screen. It is filtered too: those samples
-    /// are in the buffer, and nothing reads them afterwards.
-    fn superblock<const PASS: usize>(
+    /// The filters of a pass only reach along their own line, so the order from
+    /// one line to the next does not matter, and squares along an edge are
+    /// filtered together.
+    #[inline(always)]
+    fn pass<const PASS: usize, const SQUARES: usize>(
         &self,
-        frame: &mut FrameBuffer,
-        squares: &[Square; 64],
-        plane: usize,
-        row: usize,
-        col: usize,
+        samples: &mut [u8],
+        start: usize,
+        stride: usize,
+        superblock: &Superblock,
+        sub: usize,
     ) {
-        let sub = usize::from(plane > 0);
-        let stride = frame.strides[plane];
-        let samples = &mut frame.planes[plane][..];
-        // Where the squares are across the edges, and along them.
-        let ((start, end), (along_start, along_end)) = if PASS == 0 {
-            ((col, self.mi_cols), (row, self.mi_rows))
-        } else {
-            ((row, self.mi_rows), (col, self.mi_cols))
-        };
-        for at in (start..(start + 8).min(end)).step_by(1 << sub) {
-            let mut first = Edges::new();
-            let mut middle = Edges::new();
-            for along in (along_start..(along_start + 8).min(along_end)).step_by(1 << sub) {
-                let (mi_row, mi_col) = if PASS == 0 { (along, at) } else { (at, along) };
-                let square = squares[(mi_row & 7) * 8 + (mi_col & 7)];
-                if square.level == 0 {
-                    continue;
+        let masks = &superblock.edges[sub][PASS];
+        let step = if PASS == 0 { 1 } else { stride };
+        for across in 0..8 >> sub {
+            let edge = |mask: u64| (mask >> (8 * across)) as usize & 0xff;
+            let level = |along: usize| superblock.level::<PASS>(across << sub, along << sub);
+            let start = start + 8 * across * step;
+            self.edge::<PASS, SQUARES>(samples, start, stride, masks.first.map(edge), level);
+            self.edge::<PASS, SQUARES>(samples, start + 4 * step, stride, [edge(masks.middle), 0, 0], level);
+        }
+    }
+
+    /// Filters one edge. `sizes` has the squares with each filter size, and
+    /// `level` tells their filter level.
+    #[inline(always)]
+    fn edge<const PASS: usize, const SQUARES: usize>(
+        &self,
+        samples: &mut [u8],
+        start: usize,
+        stride: usize,
+        sizes: [usize; 3],
+        level: impl Fn(usize) -> usize,
+    ) {
+        let mut left = sizes[0] | sizes[1] | sizes[2];
+        while left != 0 {
+            let mut group = Group { at: [start; SQUARES], active: 0, sizes: [0; 2], levels: [0; SQUARES] };
+            // For horizontal edges the samples lie next to each other if the
+            // squares do. For vertical ones it makes no difference, and if too
+            // few squares are left the last one is there more than once. All of
+            // them get the same samples then, so it can be written twice.
+            let first = left.trailing_zeros() as usize;
+            let mut along = first & !(SQUARES - 1);
+            for i in 0..SQUARES {
+                if PASS == 1 {
+                    along = (first & !(SQUARES - 1)) + i;
+                } else if left != 0 {
+                    along = left.trailing_zeros() as usize;
                 }
-                let position = ((mi_row * 8) >> sub) * stride + ((mi_col * 8) >> sub);
-                let tx_size = square.tx_size[sub];
-                // In chroma a square belongs to a block of at least 16x16.
-                let block_size = usize::from(square.size[PASS]) | sub;
-                // The edge at the start, unless it is the frame's.
-                if at > 0 {
-                    // In units of 4 samples from the superblock's edge.
-                    let edge = ((at - start) * 2) >> sub;
-                    let is_block_edge = at & block_size == 0;
-                    let is_tx_edge = edge % (1 << tx_size) == 0;
-                    if is_block_edge || (is_tx_edge && square.transform_edges) {
-                        // Filter size (8.8.3).
-                        let is_32_edge = edge % 8 == 0;
-                        let half_square = sub == 1 && at == end - 1;
-                        let filter_size = if (tx_size == 0 && is_32_edge) || (tx_size >= 2 && half_square) {
-                            1
-                        } else {
-                            tx_size.min(2)
-                        };
-                        first.push(position, square.level, filter_size);
-                    }
-                }
-                // The edge in the middle is only ever one between 4x4
-                // transform blocks. In chroma it starts the next mode info
-                // position, which has to be on the screen. The last test is
-                // the special case of isTxEdge for an odd MiCols.
-                if tx_size == 0
-                    && square.transform_edges
-                    && at + sub < end
-                    && !(PASS == 1 && sub == 1 && mi_col + 1 == self.mi_cols)
-                {
-                    middle.push(position + if PASS == 0 { 4 } else { 4 * stride }, square.level, 0);
-                }
+                let bit = if PASS == 1 { left >> along & 1 } else { 1 };
+                left &= !(1 << along);
+                group.active |= bit << i;
+                group.sizes[0] |= ((sizes[1] | sizes[2]) >> along & bit) << i;
+                group.sizes[1] |= (sizes[2] >> along & bit) << i;
+                group.levels[i] = level(along) * bit;
+                group.at[i] = start + 8 * along * if PASS == 0 { stride } else { 1 };
             }
-            first.filter::<PASS>(samples, stride, &self.strengths);
-            middle.filter::<PASS>(samples, stride, &self.strengths);
+            match SQUARES {
+                2 => filter_edge::<PASS, SQUARES, 16>(samples, stride, &group, &self.limits),
+                _ => filter_edge::<PASS, SQUARES, 32>(samples, stride, &group, &self.limits),
+            }
         }
     }
 }
 
-/// The squares of eight lines that are filtered at one edge of a superblock.
-struct Edges {
-    count: usize,
-    positions: [usize; 8],
-    levels: [u8; 8],
-    /// Filter sizes (8.8.3): 0, 1 or 2 for 4, 8 or 16 samples.
-    sizes: [u8; 8],
+/// Squares of eight lines that are filtered together.
+struct Group<const SQUARES: usize> {
+    /// Where their first lines cross the edge.
+    at: [usize; SQUARES],
+    /// Those that are filtered, one bit for each. For vertical edges all are.
+    active: usize,
+    /// Those whose filter size is at least 1, and at least 2.
+    sizes: [usize; 2],
+    levels: [usize; SQUARES],
 }
 
-impl Edges {
-    fn new() -> Self {
-        Edges {
-            count: 0,
-            positions: [0; 8],
-            levels: [0; 8],
-            sizes: [0; 8],
-        }
-    }
-
-    #[inline(always)]
-    fn push(&mut self, position: usize, level: u8, size: u8) {
-        let i = self.count & 7;
-        self.positions[i] = position;
-        self.levels[i] = level;
-        self.sizes[i] = size;
-        self.count = i + 1;
-    }
-
-    /// Filters the squares two at a time.
-    #[inline(always)]
-    fn filter<const PASS: usize>(&self, samples: &mut [u8], stride: usize, strengths: &[Strength; 64]) {
-        for i in (0..self.count).step_by(2) {
-            let pair = |values: &[u8; 8]| [values[i], values[i + 1]];
-            let levels = pair(&self.levels).map(usize::from);
-            let bytes = |value: fn(&Strength) -> u8| join(levels.map(|lvl| u64::from(value(&strengths[lvl & 63])) * ONES));
-            let limits = Limits {
-                limit: bytes(|strength| strength.limit),
-                blimit: bytes(|strength| strength.blimit),
-                thresh: bytes(|strength| strength.thresh),
-            };
-            let both = i + 1 < self.count;
-            // Without a second square its lines are 0 with these sizes, and
-            // no filter changes them.
-            let sizes = [self.sizes[i], if both { self.sizes[i + 1] } else { 0 }];
-            let at = Pair {
-                first: self.positions[i],
-                second: both.then_some(self.positions[i + 1]),
-            };
-            filter_edge::<PASS>(samples, at, stride, &limits, sizes);
-        }
-    }
-}
-
-/// Where two squares of eight lines are, or one.
-#[derive(Clone, Copy)]
-struct Pair {
-    first: usize,
-    second: Option<usize>,
-}
-
-impl Pair {
-    fn back(self, distance: usize) -> Self {
-        Pair {
-            first: self.first - distance,
-            second: self.second.map(|position| position - distance),
-        }
-    }
-}
-
-/// One sample for each of sixteen lines across an edge.
-type Lines = [u8; 16];
+/// One sample for each of the lines across an edge.
+type Lines<const LANES: usize> = [u8; LANES];
 
 /// Each byte of the number 1.
 const ONES: u64 = 0x0101_0101_0101_0101;
 
-/// Two groups of eight lines as sixteen.
-#[inline(always)]
-fn join(halves: [u64; 2]) -> Lines {
-    // Written so that the compiler keeps the halves in vector registers.
-    let mut lines = [0; 16];
-    lines[..8].copy_from_slice(&halves[0].to_le_bytes());
-    lines[8..].copy_from_slice(&halves[1].to_le_bytes());
-    lines
-}
+/// 255 for each line of the squares whose bits are set.
+static MASKS: [[u8; 32]; 16] = {
+    let mut table = [[0; 32]; 16];
+    let mut i = 0;
+    while i < 16 * 32 {
+        table[i / 32][i % 32] = if (i / 32) >> (i % 32 / 8) & 1 == 1 { 255 } else { 0 };
+        i += 1;
+    }
+    table
+};
 
 #[inline(always)]
-fn split(lines: &Lines) -> [u64; 2] {
-    let (halves, _) = lines.as_chunks::<8>();
-    [u64::from_le_bytes(halves[0]), u64::from_le_bytes(halves[1])]
+fn mask<const LANES: usize>(squares: usize) -> &'static Lines<LANES> {
+    first(&MASKS[squares & 15])
 }
 
-/// `Strength` for each of sixteen lines.
-struct Limits {
-    limit: Lines,
-    blimit: Lines,
-    thresh: Lines,
+/// The first of 32 lines.
+#[inline(always)]
+fn first<const LANES: usize>(lines: &[u8; 32]) -> &Lines<LANES> {
+    lines.first_chunk().expect("at most 32 lines")
+}
+
+/// Groups of eight lines, one after the other.
+#[inline(always)]
+fn join<const SQUARES: usize, const LANES: usize>(squares: &[u64; SQUARES], lines: &mut Lines<LANES>) {
+    // Written so that the compiler keeps the squares in vector registers.
+    for (lines, square) in lines.as_chunks_mut::<8>().0.iter_mut().zip(squares) {
+        *lines = square.to_le_bytes();
+    }
 }
 
 /// Whether any line of a mask is set. Masks are 255 for yes and 0 for no.
 #[inline(always)]
-fn any(mask: &Lines) -> bool {
-    u128::from_le_bytes(*mask) != 0
+fn any<const LANES: usize>(mask: &Lines<LANES>) -> bool {
+    mask.as_chunks::<16>().0.iter().fold(0, |any, half| any | u128::from_le_bytes(*half)) != 0
 }
 
 #[inline(always)]
@@ -329,92 +422,101 @@ fn select(mask: u8, yes: u8, no: u8) -> u8 {
 }
 
 /// The sample filtering process (8.8.5) for the lines that cross the edge
-/// at two squares: rows for a vertical edge (`PASS` 0), and columns for a
+/// in `group`: rows for a vertical edge (`PASS` 0), and columns for a
 /// horizontal one (`PASS` 1). 8-bit only.
-fn filter_edge<const PASS: usize>(samples: &mut [u8], at: Pair, stride: usize, limits: &Limits, sizes: [u8; 2]) {
+#[inline(always)]
+fn filter_edge<const PASS: usize, const SQUARES: usize, const LANES: usize>(
+    samples: &mut [u8],
+    stride: usize,
+    group: &Group<SQUARES>,
+    limits: &[Limits; 64],
+) {
     let across = if PASS == 0 { 1 } else { stride };
     // Samples p3 to p0, then q0 to q3.
-    let inner = load::<PASS>(samples, at.back(4 * across), stride);
-    let masks = masks(&inner, limits);
+    let mut inner = [[0; LANES]; 8];
+    load::<PASS, SQUARES, LANES>(samples, group, 4 * across, stride, &mut inner);
+    let squares = [group.active, group.sizes[0], group.sizes[1]].map(mask::<LANES>);
+    let masks = if group.levels.iter().all(|&level| level == group.levels[0]) {
+        let Limits { limit, blimit, thresh } = &limits[group.levels[0] & 63];
+        masks::<LANES>(&inner, [first(limit), first(blimit), first(thresh)], squares)
+    } else {
+        let each = |pick: fn(&Limits) -> &[u8; 32]| {
+            let squares = group.levels.map(|level| u64::from_le_bytes(*row(pick(&limits[level & 63]), 0, 0)));
+            let mut lines = [0; LANES];
+            join(&squares, &mut lines);
+            lines
+        };
+        masks::<LANES>(&inner, [&each(|l| &l.limit), &each(|l| &l.blimit), &each(|l| &l.thresh)], squares)
+    };
     if !any(&masks.filter) {
         return;
     }
     let mut lines = inner;
-    narrow_filter(&mut lines, &masks);
-    let mut wide = false;
-    if sizes[0].max(sizes[1]) >= 1 {
-        let mut flat = masks.flat;
-        keep_sizes(&mut flat, sizes, 1);
+    narrow_filter(&mut lines, &masks.filter, &masks.hev);
+    // The narrow filter changes p1 to q1, and the wide one p2 to q2.
+    if !any(&masks.flat) {
+        store::<PASS, 2, SQUARES, LANES>(samples, group, 4 * across, stride, &lines);
+        return;
+    }
+    wide_filter8(&inner, &mut lines, &masks.flat);
+    if any(&masks.flat16) {
+        // Samples p7 to p4, and q4 to q7.
+        let (mut before, mut after) = ([[0; LANES]; 8], [[0; LANES]; 8]);
+        load::<PASS, SQUARES, LANES>(samples, group, 8 * across, stride, &mut before);
+        load::<PASS, SQUARES, LANES>(samples, group, 0, stride, &mut after);
+        let mut all = [[0; LANES]; 16];
+        all[..4].copy_from_slice(&before[..4]);
+        all[4..12].copy_from_slice(&inner);
+        all[12..].copy_from_slice(&after[4..]);
+        let flat = flat_mask2(&all, &masks.flat16);
         if any(&flat) {
-            wide = true;
-            wide_filter8(&inner, &mut lines, &flat);
-            if sizes[0].max(sizes[1]) >= 2 {
-                keep_sizes(&mut flat, sizes, 2);
-                if any(&flat) {
-                    // Samples p7 to p4, and q4 to q7.
-                    let before = load::<PASS>(samples, at.back(8 * across), stride);
-                    let after = load::<PASS>(samples, at, stride);
-                    let mut all = [[0; 16]; 16];
-                    all[..4].copy_from_slice(&before[..4]);
-                    all[4..12].copy_from_slice(&inner);
-                    all[12..].copy_from_slice(&after[4..]);
-                    flat_mask2(&all, &mut flat);
-                    if any(&flat) {
-                        let mut filtered = all;
-                        filtered[4..12].copy_from_slice(&lines);
-                        wide_filter16(&all, &mut filtered, &flat);
-                        let (halves, _) = filtered.as_chunks::<8>();
-                        store::<PASS, 0>(samples, at.back(8 * across), stride, &halves[0]);
-                        store::<PASS, 0>(samples, at, stride, &halves[1]);
-                        return;
-                    }
-                }
-            }
+            let mut filtered = all;
+            filtered[4..12].copy_from_slice(&lines);
+            wide_filter16(&all, &mut filtered, &flat);
+            let (halves, _) = filtered.as_chunks::<8>();
+            store::<PASS, 0, SQUARES, LANES>(samples, group, 8 * across, stride, &halves[0]);
+            store::<PASS, 0, SQUARES, LANES>(samples, group, 0, stride, &halves[1]);
+            return;
         }
     }
-    // The narrow filter changes p1 to q1, and the wide one p2 to q2.
-    if wide {
-        store::<PASS, 1>(samples, at.back(4 * across), stride, &lines);
-    } else {
-        store::<PASS, 2>(samples, at.back(4 * across), stride, &lines);
-    }
+    store::<PASS, 1, SQUARES, LANES>(samples, group, 4 * across, stride, &lines);
 }
 
-/// Clears the mask of a square whose filter size is below `size`.
-#[inline(always)]
-fn keep_sizes(mask: &mut Lines, sizes: [u8; 2], size: u8) {
-    let [first, second] = split(mask);
-    let keep = |square: u64, its: u8| if its >= size { square } else { 0 };
-    *mask = join([keep(first, sizes[0]), keep(second, sizes[1])]);
-}
-
-/// Turns eight rows of eight bytes into eight columns, for two squares.
+/// Turns eight rows of eight bytes into eight columns, for each square.
 ///
-/// Not inlined on purpose: on its own the compiler works on both squares at
-/// once in vector registers, and inlined it does not.
-#[inline(never)]
-fn transpose(m: &mut [[u64; 2]; 8]) {
+/// One square after the other, all of its steps at once: only then does the
+/// compiler do the same steps of all squares together. With the squares in the
+/// inner loops it did half of them one by one, in twice the time.
+#[inline(always)]
+fn transpose<const SQUARES: usize>(rows: &[[u64; SQUARES]; 8]) -> [[u64; SQUARES]; 8] {
     // Swaps the off-diagonal halves of 2x2 squares of 4-, then 2-, then
     // 1-byte pieces. Byte 0 is the lowest one.
     #[inline(always)]
-    fn swap<const SHIFT: u32>(m: &mut [[u64; 2]; 8], a: usize, b: usize, mask: u64) {
-        let (mut upper, mut lower) = (m[a], m[b]);
-        for (upper, lower) in upper.iter_mut().zip(&mut lower) {
-            let moved = ((*upper >> SHIFT) ^ *lower) & mask;
-            *lower ^= moved;
-            *upper ^= moved << SHIFT;
+    fn swap<const SHIFT: u32>(m: &mut [u64; 8], a: usize, b: usize, mask: u64) {
+        let moved = ((m[a] >> SHIFT) ^ m[b]) & mask;
+        m[b] ^= moved;
+        m[a] ^= moved << SHIFT;
+    }
+    let mut columns = [[0; SQUARES]; 8];
+    for square in 0..SQUARES {
+        let mut m = [0; 8];
+        for i in 0..8 {
+            m[i] = rows[i][square];
         }
-        (m[a], m[b]) = (upper, lower);
+        for i in 0..4 {
+            swap::<32>(&mut m, i, i + 4, 0x0000_0000_ffff_ffff);
+        }
+        for i in [0, 1, 4, 5] {
+            swap::<16>(&mut m, i, i + 2, 0x0000_ffff_0000_ffff);
+        }
+        for i in [0, 2, 4, 6] {
+            swap::<8>(&mut m, i, i + 1, 0x00ff_00ff_00ff_00ff);
+        }
+        for i in 0..8 {
+            columns[i][square] = m[i];
+        }
     }
-    for i in 0..4 {
-        swap::<32>(m, i, i + 4, 0x0000_0000_ffff_ffff);
-    }
-    for i in [0, 1, 4, 5] {
-        swap::<16>(m, i, i + 2, 0x0000_ffff_0000_ffff);
-    }
-    for i in [0, 2, 4, 6] {
-        swap::<8>(m, i, i + 1, 0x00ff_00ff_00ff_00ff);
-    }
+    columns
 }
 
 /// `W` samples of row `i` of `area`.
@@ -428,77 +530,79 @@ fn row_mut<const W: usize>(area: &mut [u8], stride: usize, i: usize) -> &mut [u8
     area[i * stride..].first_chunk_mut().expect("the area holds eight rows")
 }
 
-/// Reads the 8x8 samples at each position of `at`: eight lines across the
-/// edge for each, one sample of all of them after the other.
+/// Reads the 8x8 samples of each square in `group`, from `back` samples before
+/// the edge on: eight lines across the edge for each, one sample of all of them
+/// after the other.
 #[inline(always)]
-fn load<const PASS: usize>(samples: &[u8], at: Pair, stride: usize) -> [Lines; 8] {
-    let mut lines = [[0; 16]; 8];
-    if PASS == 1 && at.second == Some(at.first + 8) {
-        let area = &samples[at.first..][..7 * stride + 16];
+fn load<const PASS: usize, const SQUARES: usize, const LANES: usize>(
+    samples: &[u8],
+    group: &Group<SQUARES>,
+    back: usize,
+    stride: usize,
+    lines: &mut [Lines<LANES>; 8],
+) {
+    if PASS == 1 {
+        let area = &samples[group.at[0] - back..][..7 * stride + LANES];
         for (i, line) in lines.iter_mut().enumerate() {
             *line = *row(area, stride, i);
         }
-        return lines;
+        return;
     }
-    let mut squares = [[0; 2]; 8];
-    let area = &samples[at.first..][..7 * stride + 8];
-    for (i, square) in squares.iter_mut().enumerate() {
-        square[0] = u64::from_le_bytes(*row(area, stride, i));
-    }
-    if let Some(second) = at.second {
-        let area = &samples[second..][..7 * stride + 8];
-        for (i, square) in squares.iter_mut().enumerate() {
-            square[1] = u64::from_le_bytes(*row(area, stride, i));
+    let mut squares = [[0; SQUARES]; 8];
+    for (square, at) in group.at.iter().enumerate() {
+        let area = &samples[at - back..][..7 * stride + 8];
+        for (i, line) in squares.iter_mut().enumerate() {
+            line[square] = u64::from_le_bytes(*row(area, stride, i));
         }
     }
-    if PASS == 0 {
-        transpose(&mut squares);
+    for (line, squares) in lines.iter_mut().zip(&transpose(&squares)) {
+        join(squares, line);
     }
-    for (line, &square) in lines.iter_mut().zip(&squares) {
-        *line = join(square);
-    }
-    lines
 }
 
 /// Writes `lines` back to where `load` read them, or for a horizontal edge
 /// only lines `FROM` to `7 - FROM`.
 #[inline(always)]
-fn store<const PASS: usize, const FROM: usize>(samples: &mut [u8], at: Pair, stride: usize, lines: &[Lines; 8]) {
-    if PASS == 1 && at.second == Some(at.first + 8) {
-        let area = &mut samples[at.first..][..7 * stride + 16];
+fn store<const PASS: usize, const FROM: usize, const SQUARES: usize, const LANES: usize>(
+    samples: &mut [u8],
+    group: &Group<SQUARES>,
+    back: usize,
+    stride: usize,
+    lines: &[Lines<LANES>; 8],
+) {
+    if PASS == 1 {
+        let area = &mut samples[group.at[0] - back..][..7 * stride + LANES];
         for (i, line) in lines[FROM..8 - FROM].iter().enumerate() {
             *row_mut(area, stride, FROM + i) = *line;
         }
         return;
     }
-    let mut squares = [[0; 2]; 8];
-    for (square, line) in squares.iter_mut().zip(lines) {
-        *square = split(line);
+    let mut squares = [[0; SQUARES]; 8];
+    for (squares, line) in squares.iter_mut().zip(lines) {
+        for (square, lines) in squares.iter_mut().zip(line.as_chunks::<8>().0) {
+            *square = u64::from_le_bytes(*lines);
+        }
     }
-    if PASS == 0 {
-        transpose(&mut squares);
-    }
-    let from = if PASS == 1 { FROM } else { 0 };
-    let area = &mut samples[at.first..][..7 * stride + 8];
-    for (i, square) in squares[from..8 - from].iter().enumerate() {
-        *row_mut(area, stride, from + i) = square[0].to_le_bytes();
-    }
-    if let Some(second) = at.second {
-        let area = &mut samples[second..][..7 * stride + 8];
-        for (i, square) in squares[from..8 - from].iter().enumerate() {
-            *row_mut(area, stride, from + i) = square[1].to_le_bytes();
+    let squares = transpose(&squares);
+    for (square, at) in group.at.iter().enumerate() {
+        let area = &mut samples[at - back..][..7 * stride + 8];
+        for (i, line) in squares.iter().enumerate() {
+            *row_mut(area, stride, i) = line[square].to_le_bytes();
         }
     }
 }
 
 /// The filter mask process (8.8.5.1), as 255 for yes and 0 for no.
-struct Masks {
+struct Masks<const LANES: usize> {
     /// Whether the line is filtered at all: the opposite of the spec's
     /// filterMask.
-    filter: Lines,
-    hev: Lines,
-    /// flatMask, and only where `filter` is set.
-    flat: Lines,
+    filter: Lines<LANES>,
+    hev: Lines<LANES>,
+    /// Where the filter of 8 samples goes (8.8.5): lines that are filtered, with
+    /// a filter size of at least 1 and flatMask set.
+    flat: Lines<LANES>,
+    /// Those of them with a filter size of 2.
+    flat16: Lines<LANES>,
 }
 
 #[inline(always)]
@@ -506,50 +610,57 @@ fn yes(condition: bool) -> u8 {
     if condition { 255 } else { 0 }
 }
 
+/// `squares` are the masks of those that are filtered, and of those with a
+/// filter size of at least 1 and of 2. They are applied in the same loop: in one
+/// of its own, which would be short, the compiler moves single bytes around.
 #[inline(always)]
-fn masks(lines: &[Lines; 8], limits: &Limits) -> Masks {
-    let mut masks = Masks {
-        filter: [0; 16],
-        hev: [0; 16],
-        flat: [0; 16],
-    };
+fn masks<const LANES: usize>(
+    lines: &[Lines<LANES>; 8],
+    [limit, blimit, thresh]: [&Lines<LANES>; 3],
+    [active, size1, size2]: [&Lines<LANES>; 3],
+) -> Masks<LANES> {
+    let mut masks = Masks { filter: [0; LANES], hev: [0; LANES], flat: [0; LANES], flat16: [0; LANES] };
     let [p3, p2, p1, p0, q0, q1, q2, q3] = lines;
-    for i in 0..16 {
-        let step = |a: &Lines, b: &Lines| a[i].abs_diff(b[i]);
+    for i in 0..LANES {
+        let step = |a: &Lines<LANES>, b: &Lines<LANES>| a[i].abs_diff(b[i]);
         let near = step(p1, p0).max(step(q1, q0));
         let steps = near.max(step(p3, p2)).max(step(p2, p1)).max(step(q2, q1)).max(step(q3, q2));
         // `blimit` is at most 193, so a sum that saturates is over it too.
         let edge = step(p0, q0).saturating_add(step(p0, q0)).saturating_add(step(p1, q1) / 2);
-        let filter = yes(steps <= limits.limit[i]) & yes(edge <= limits.blimit[i]);
         let spread = near.max(step(p2, p0)).max(step(q2, q0)).max(step(p3, p0)).max(step(q3, q0));
+        let filter = yes(steps <= limit[i]) & yes(edge <= blimit[i]) & active[i];
+        let flat = yes(spread <= 1) & filter & size1[i];
         masks.filter[i] = filter;
-        masks.hev[i] = yes(near > limits.thresh[i]);
-        masks.flat[i] = yes(spread <= 1) & filter;
+        masks.hev[i] = yes(near > thresh[i]);
+        masks.flat[i] = flat;
+        masks.flat16[i] = flat & size2[i];
     }
     masks
 }
 
-/// Leaves the lines in `flat` where flatMask2 (8.8.5.1) is set too.
+/// The lines in `flat` where flatMask2 (8.8.5.1) is set too.
 #[inline(always)]
-fn flat_mask2(lines: &[Lines; 16], flat: &mut Lines) {
+fn flat_mask2<const LANES: usize>(lines: &[Lines<LANES>; 16], flat: &Lines<LANES>) -> Lines<LANES> {
+    let mut flat2 = [0; LANES];
     let [p7, p6, p5, p4, _, _, _, p0, q0, _, _, _, q4, q5, q6, q7] = lines;
-    for i in 0..16 {
-        let step = |a: &Lines, b: &Lines| a[i].abs_diff(b[i]);
+    for i in 0..LANES {
+        let step = |a: &Lines<LANES>, b: &Lines<LANES>| a[i].abs_diff(b[i]);
         let p = step(p4, p0).max(step(p5, p0)).max(step(p6, p0)).max(step(p7, p0));
         let q = step(q4, q0).max(step(q5, q0)).max(step(q6, q0)).max(step(q7, q0));
-        flat[i] &= yes(p.max(q) <= 1);
+        flat2[i] = yes(p.max(q) <= 1) & flat[i];
     }
+    flat2
 }
 
-/// Narrow filter process (8.8.5.2), on the lines that are filtered. The
+/// Narrow filter process (8.8.5.2), on the lines set in `filter`. The
 /// saturating operations on `i8` are the spec's filter4_clamp: three
 /// saturating additions of the same value end where a single clamp of the
 /// whole sum does.
 #[inline(always)]
-fn narrow_filter(lines: &mut [Lines; 8], masks: &Masks) {
+fn narrow_filter<const LANES: usize>(lines: &mut [Lines<LANES>; 8], filter: &Lines<LANES>, hev: &Lines<LANES>) {
     let [_, _, p1, p0, q0, q1, _, _] = lines;
-    for i in 0..16 {
-        let (filter_mask, hev) = (masks.filter[i] as i8, masks.hev[i] as i8);
+    for i in 0..LANES {
+        let (filter_mask, hev) = (filter[i] as i8, hev[i] as i8);
         let signed = |sample: u8| (sample ^ 128) as i8;
         let unsigned = |value: i8| value as u8 ^ 128;
         let (ps1, ps0, qs0, qs1) = (signed(p1[i]), signed(p0[i]), signed(q0[i]), signed(q1[i]));
@@ -571,14 +682,18 @@ fn narrow_filter(lines: &mut [Lines; 8], masks: &Masks) {
 /// Wide filter process (8.8.5.3) with 8 taps, which changes p2 to q2, on
 /// the lines set in `mask`.
 #[inline(always)]
-fn wide_filter8(original: &[Lines; 8], lines: &mut [Lines; 8], mask: &Lines) {
+fn wide_filter8<const LANES: usize>(
+    original: &[Lines<LANES>; 8],
+    lines: &mut [Lines<LANES>; 8],
+    mask: &Lines<LANES>,
+) {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = original;
     let [_, new_p2, new_p1, new_p0, new_q0, new_q1, new_q2, _] = lines;
-    for i in 0..16 {
+    for i in 0..LANES {
         let [p3, p2, p1, p0, q0, q1, q2, q3] = [p3, p2, p1, p0, q0, q1, q2, q3].map(|line| u16::from(line[i]));
         // Seven samples around the current one, with p3 and q3 standing in
         // for those past them, and the current one once more.
-        let set = |line: &mut Lines, sum: u16| line[i] = select(mask[i], ((sum + 4) >> 3) as u8, line[i]);
+        let set = |line: &mut Lines<LANES>, sum: u16| line[i] = select(mask[i], ((sum + 4) >> 3) as u8, line[i]);
         let around_p2 = p3 * 3 + p2 + p1 + p0 + q0;
         let around_p1 = around_p2 - p3 + q1;
         let around_p0 = around_p1 - p3 + q2;
@@ -597,21 +712,25 @@ fn wide_filter8(original: &[Lines; 8], lines: &mut [Lines; 8], mask: &Lines) {
 /// Wide filter process (8.8.5.3) with 16 taps, which changes p6 to q6, on
 /// the lines set in `mask`.
 #[inline(always)]
-fn wide_filter16(original: &[Lines; 16], lines: &mut [Lines; 16], mask: &Lines) {
+fn wide_filter16<const LANES: usize>(
+    original: &[Lines<LANES>; 16],
+    lines: &mut [Lines<LANES>; 16],
+    mask: &Lines<LANES>,
+) {
     // The sum over the 15 samples around the current one, with p7 and q7
     // standing in for those past them.
-    let mut sum = [0u16; 16];
-    for i in 0..16 {
+    let mut sum = [0u16; LANES];
+    for i in 0..LANES {
         sum[i] = u16::from(original[0][i]) * 7;
     }
     for line in &original[1..=8] {
-        for i in 0..16 {
+        for i in 0..LANES {
             sum[i] += u16::from(line[i]);
         }
     }
     for k in 1..15 {
         let (next, last) = (&original[(k + 8).min(15)], &original[k.saturating_sub(7)]);
-        for i in 0..16 {
+        for i in 0..LANES {
             let filtered = (sum[i] + u16::from(original[k][i]) + 8) >> 4;
             lines[k][i] = select(mask[i], filtered as u8, lines[k][i]);
             sum[i] = sum[i] + u16::from(next[i]) - u16::from(last[i]);
@@ -622,7 +741,9 @@ fn wide_filter16(original: &[Lines; 16], lines: &mut [Lines; 16], mask: &Lines) 
 #[cfg(test)]
 mod tests {
     use super::super::mode_info::{BlockInfo, BlockMvs};
+    use super::super::picture::{Layout, ROW_SHIFT};
     use super::super::tables::{MAX_TXSIZE_LOOKUP, SUBSIZE_LOOKUP};
+    use super::super::window::{FrameWriter, Window};
     use super::*;
 
     const BLOCK_16X16: u8 = 6;
@@ -630,9 +751,25 @@ mod tests {
     // The process of the spec as it is written, one sample along the edge
     // at a time, to compare against.
 
-    impl Context<'_> {
+    /// The samples of a whole picture, without padding.
+    #[derive(Clone)]
+    struct Samples {
+        planes: [Vec<u8>; 3],
+        strides: [usize; 3],
+    }
+
+    /// The blocks of a picture: by row of superblocks, those of each tile
+    /// column.
+    type Modes = Vec<Vec<ModeRow>>;
+
+    fn block_at(modes: &Modes, row: usize, col: usize) -> &BlockInfo {
+        let part = modes[row / 8].iter().find(|part| part.cols().contains(&col));
+        part.expect("a tile has the column").block(row, col)
+    }
+
+    impl FrameFilter {
         /// The superblock loop filter process (8.8.2).
-        fn spec_superblock(&self, frame: &mut FrameBuffer, plane: usize, pass: usize, row: usize, col: usize) {
+        fn spec_superblock(&self, modes: &Modes, frame: &mut Samples, plane: usize, pass: usize, row: usize, col: usize) {
             let (sub_x, sub_y) = if plane > 0 { (1usize, 1usize) } else { (0, 0) };
             let (sub, edge_len) = if pass == 0 { (sub_x, 64 >> sub_y) } else { (sub_y, 64 >> sub_x) };
             let stride = frame.strides[plane];
@@ -655,7 +792,7 @@ mod tests {
                     }
                     let loop_col = ((x >> 3) >> sub_x) << sub_x;
                     let loop_row = ((y >> 3) >> sub_y) << sub_y;
-                    let info = self.modes.block(loop_row, loop_col);
+                    let info = block_at(modes, loop_row, loop_col);
                     let tx_size = if plane > 0 { uv_tx_size(info) } else { info.tx_size };
                     let sb_size = if sub == 0 { info.mi_size } else { info.mi_size.max(BLOCK_16X16) };
                     let is_intra = !info.is_inter();
@@ -696,7 +833,9 @@ mod tests {
                         continue;
                     }
                     let position = (y >> sub_y) * stride + (x >> sub_x);
-                    sample_filter(samples, position, step, self.strengths[usize::from(lvl)], filter_size);
+                    let Limits { limit, blimit, thresh } = &self.limits[usize::from(lvl)];
+                    let strength = Strength { limit: limit[0], blimit: blimit[0], thresh: thresh[0] };
+                    sample_filter(samples, position, step, strength, filter_size);
                 }
             }
         }
@@ -821,37 +960,60 @@ mod tests {
         }
     }
 
+    /// The squares of an edge with their levels and filter sizes, as `edge`
+    /// takes them. `None` is one that is not filtered.
+    fn filter_squares<const PASS: usize, const SQUARES: usize>(
+        samples: &mut [u8],
+        start: usize,
+        stride: usize,
+        sharpness: u8,
+        squares: &[Option<(u8, u8)>],
+    ) {
+        let filter = FrameFilter::with_levels(8, 8, Default::default(), sharpness);
+        let mut sizes = [0; 3];
+        for (along, square) in squares.iter().enumerate() {
+            if let Some((_, size)) = square {
+                sizes[usize::from(*size)] |= 1 << along;
+            }
+        }
+        let level = |along: usize| squares.get(along).copied().flatten().map_or(0, |(level, _)| usize::from(level));
+        filter.edge::<PASS, SQUARES>(samples, start, stride, sizes, level);
+    }
+
     /// Runs both passes on eight copies of a line, with the edge at sample 8.
     fn filter_line(line: &[u8], level: u8, filter_size: u8) -> Vec<u8> {
-        let strengths = std::array::from_fn(|lvl| strength(lvl as u8, 0));
+        let square = [Some((level, filter_size))];
         let mut rows: Vec<u8> = line.repeat(8);
-        let mut edges = Edges::new();
-        edges.push(8, level, filter_size);
-        edges.filter::<0>(&mut rows, 16, &strengths);
-        let mut columns: Vec<u8> = line.iter().flat_map(|&sample| [sample; 8]).collect();
-        let mut edges = Edges::new();
-        edges.push(8 * 8, level, filter_size);
-        edges.filter::<1>(&mut columns, 8, &strengths);
+        filter_squares::<0, 2>(&mut rows, 8, 16, 0, &square);
+        // Two squares wide, as the filter takes them two at a time.
+        let mut columns: Vec<u8> = line.iter().flat_map(|&sample| [sample; 16]).collect();
+        filter_squares::<1, 2>(&mut columns, 8 * 16, 16, 0, &square);
         let filtered = rows[..16].to_vec();
         assert_eq!(rows, filtered.repeat(8));
-        let turned: Vec<u8> = filtered.iter().flat_map(|&sample| [sample; 8]).collect();
+        let turned: Vec<u8> =
+            filtered.iter().zip(line).flat_map(|(&sample, &before)| [[sample; 8], [before; 8]].concat()).collect();
         assert_eq!(columns, turned);
         filtered
     }
 
-    /// Three squares of eight lines along one edge, each with its own level
-    /// and filter size, so that there is a pair and a single one.
+    /// The eight squares of eight lines along one edge, each with its own level
+    /// and filter size, and some of them not filtered.
     #[test]
     fn squares_along_an_edge_match_the_spec_process() {
-        const LINES: usize = 24;
+        const LINES: usize = 64;
         let mut random = Random(0x1234_5678);
         // Lines whose filter changed nothing, or up to 1, 2, 3 or 7 samples
         // on one side.
         let mut reach_seen = [0u32; 8];
-        for round in 0..3000 {
+        for round in 0..1000 {
             let sharpness = random.below(8) as u8;
             let strengths: [Strength; 64] = std::array::from_fn(|lvl| strength(lvl as u8, sharpness));
-            let squares: [(u8, u8); 3] = std::array::from_fn(|_| (random.below(64) as u8, random.below(3) as u8));
+            // Often the same level for all, as in most pictures.
+            let (one_level, missing) = (random.below(64) as u8, random.below(4));
+            let squares: [Option<(u8, u8)>; 8] = std::array::from_fn(|_| {
+                let level = if round % 2 == 0 { one_level } else { random.below(64) as u8 };
+                (random.below(4) >= missing).then(|| (level, random.below(3) as u8))
+            });
             // Different lines: two levels with some noise on them.
             let (step, noise) = (random.below(24), random.below(4));
             let mut rows = [0u8; LINES * 16];
@@ -862,17 +1024,14 @@ mod tests {
                     *sample = (level + if k < 8 { 0 } else { step } + noise).min(255) as u8;
                 }
             }
-            // In every other round the squares of the horizontal edge have
-            // a gap between them.
-            let place = |line: usize| if round % 2 == 0 { line } else { line / 8 * 16 + line % 8 };
-            const STRIDE: usize = 48;
+            const STRIDE: usize = 80;
             let mut columns = [0u8; 16 * STRIDE];
             for (i, &sample) in rows.iter().enumerate() {
-                columns[(i % 16) * STRIDE + place(i / 16)] = sample;
+                columns[(i % 16) * STRIDE + i / 16] = sample;
             }
             let mut expected = rows;
             for line in 0..LINES {
-                let (level, size) = squares[line / 8];
+                let Some((level, size)) = squares[line / 8] else { continue };
                 sample_filter(&mut expected, line * 16 + 8, 1, strengths[usize::from(level)], size);
                 let reach = (0..8).rev().find(|k| {
                     expected[line * 16 + 8 + k] != rows[line * 16 + 8 + k]
@@ -880,20 +1039,18 @@ mod tests {
                 });
                 reach_seen[reach.map_or(0, |k| k + 1)] += 1;
             }
-            let mut vertical = Edges::new();
-            let mut horizontal = Edges::new();
-            for (square, &(level, size)) in squares.iter().enumerate() {
-                vertical.push(square * 8 * 16 + 8, level, size);
-                horizontal.push(8 * STRIDE + place(square * 8), level, size);
-            }
-            vertical.filter::<0>(&mut rows, 16, &strengths);
-            assert_eq!(rows, expected, "round {round}");
-            horizontal.filter::<1>(&mut columns, STRIDE, &strengths);
             let mut turned = [0u8; 16 * STRIDE];
             for (i, &sample) in expected.iter().enumerate() {
-                turned[(i % 16) * STRIDE + place(i / 16)] = sample;
+                turned[(i % 16) * STRIDE + i / 16] = sample;
             }
-            assert!(columns == turned, "round {round}");
+            let before = (rows, columns);
+            filter_squares::<0, 2>(&mut rows, 8, 16, sharpness, &squares);
+            filter_squares::<1, 2>(&mut columns, 8 * STRIDE, STRIDE, sharpness, &squares);
+            assert!(rows == expected && columns == turned, "two at a time, round {round}");
+            (rows, columns) = before;
+            filter_squares::<0, 4>(&mut rows, 8, 16, sharpness, &squares);
+            filter_squares::<1, 4>(&mut columns, 8 * STRIDE, STRIDE, sharpness, &squares);
+            assert!(rows == expected && columns == turned, "four at a time, round {round}");
         }
         for reach in [0, 1, 2, 3, 7] {
             assert!(reach_seen[reach] > 100, "{reach_seen:?}");
@@ -901,16 +1058,24 @@ mod tests {
     }
 
     /// Covers the square of `size` mode info positions at (`row`, `col`)
-    /// with random blocks.
-    fn random_blocks(modes: &mut ModeMap, random: &mut Random, row: usize, col: usize, size: usize) {
-        if row >= modes.rows || col >= modes.cols {
+    /// with random blocks, as far as it is inside a picture of `within` rows
+    /// and columns.
+    fn random_blocks(
+        modes: &mut ModeRow,
+        random: &mut Random,
+        within: (usize, usize),
+        row: usize,
+        col: usize,
+        size: usize,
+    ) {
+        if row >= within.0 || col >= within.1 {
             return;
         }
         let half = size / 2;
         let partition = random.below(4) as usize;
         if partition == 3 && size > 1 {
             for (r, c) in [(0, 0), (0, half), (half, 0), (half, half)] {
-                random_blocks(modes, random, row + r, col + c, half);
+                random_blocks(modes, random, within, row + r, col + c, half);
             }
             return;
         }
@@ -923,7 +1088,7 @@ mod tests {
             _ => vec![(0, 0)],
         };
         for (r, c) in halves {
-            if row + r >= modes.rows || col + c >= modes.cols {
+            if row + r >= within.0 || col + c >= within.1 {
                 continue;
             }
             let ref_frame = random.below(4) as u8;
@@ -940,26 +1105,42 @@ mod tests {
         }
     }
 
+    /// Pictures filtered row by row in the window, against the whole picture
+    /// filtered at once.
     #[test]
     fn frames_match_the_spec_process() {
         let mut random = Random(0x0bad_cafe);
         // Whole superblocks, odd and even numbers of 8x8 columns and rows,
         // and a frame of one block.
-        for (width, height) in [(128, 128), (200, 136), (136, 200), (208, 80), (72, 72), (80, 72), (8, 8), (16, 24)] {
+        let sizes = [(128, 128), (200, 136), (136, 200), (208, 80), (72, 72), (80, 72), (8, 8), (16, 24), (136, 328)];
+        for (width, height) in sizes {
             let (rows, cols) = (height as usize / 8, width as usize / 8);
-            let mut modes = ModeMap::new(rows, cols);
+            // Two tile columns where there is room for them.
+            let tiles = if cols > 8 { vec![(0, 8), (8, cols)] } else { vec![(0, cols)] };
+            let mut modes = Modes::new();
             for row in (0..rows).step_by(8) {
-                for col in (0..cols).step_by(8) {
-                    random_blocks(&mut modes, &mut random, row, col, 8);
-                }
+                let parts = tiles.iter().map(|&(start, end)| {
+                    let mut part = ModeRow::default();
+                    part.begin(row, start, (rows - row).min(8), end - start);
+                    for col in (start..end).step_by(8) {
+                        random_blocks(&mut part, &mut random, (rows, cols), row, col, 8);
+                    }
+                    part
+                });
+                modes.push(parts.collect());
             }
-            let mut frame = FrameBuffer::new(width, height);
-            for plane in &mut frame.planes {
-                for (i, sample) in plane.iter_mut().enumerate() {
-                    let noise = if random.below(20) == 0 { random.below(10) } else { random.below(2) };
-                    *sample = (100 + (i as u32 / 8 * 7) % 9 + noise) as u8;
-                }
-            }
+            let layout = Layout::new(width, height);
+            let before = Samples {
+                planes: std::array::from_fn(|plane| {
+                    let (wide, high) = layout.plane_size(plane);
+                    let sample = |i: usize| {
+                        let noise = if random.below(20) == 0 { random.below(10) } else { random.below(2) };
+                        (100 + (i as u32 / 8 * 7) % 9 + noise) as u8
+                    };
+                    (0..wide * high).map(sample).collect()
+                }),
+                strides: std::array::from_fn(|plane| layout.plane_size(plane).0),
+            };
             let loop_filter = LoopFilter {
                 level: 30,
                 sharpness: random.below(8) as u8,
@@ -974,36 +1155,60 @@ mod tests {
                 // the others.
                 levels.iter_mut().flatten().for_each(|level| *level = (usize::from(*level) * segment / 5) as u8);
             }
-            let context = Context {
-                mi_rows: rows,
-                mi_cols: cols,
-                modes: &modes,
-                lookup,
-                strengths: std::array::from_fn(|lvl| strength(lvl as u8, loop_filter.sharpness)),
-            };
-            let before = frame.clone();
-            let mut expected = frame.clone();
+            let filter = FrameFilter::with_levels(rows, cols, lookup, loop_filter.sharpness);
+
+            // The spec's way. An odd number of 8x8 columns or rows puts half of
+            // the last chroma square off the screen, so it needs some room.
+            let mut expected = Samples { planes: Default::default(), strides: layout.strides };
+            for plane in 0..3 {
+                let (wide, high) = layout.plane_size(plane);
+                let stride = layout.strides[plane];
+                expected.planes[plane] = vec![0; stride * (high + 64)];
+                for y in 0..high {
+                    expected.planes[plane][y * stride..][..wide].copy_from_slice(&before.planes[plane][y * wide..][..wide]);
+                }
+            }
             for row in (0..rows).step_by(8) {
                 for col in (0..cols).step_by(8) {
                     for plane in 0..3 {
-                        context.spec_superblock(&mut expected, plane, 0, row, col);
-                        context.spec_superblock(&mut expected, plane, 1, row, col);
-                        let squares = context.squares(row, col);
-                        context.superblock::<0>(&mut frame, &squares, plane, row, col);
-                        context.superblock::<1>(&mut frame, &squares, plane, row, col);
+                        filter.spec_superblock(&modes, &mut expected, plane, 0, row, col);
+                        filter.spec_superblock(&modes, &mut expected, plane, 1, row, col);
                     }
                 }
             }
+
+            // Our way.
+            let mut window = Window::default();
+            let mut writer = FrameWriter::new(layout);
+            window.begin_picture(&layout, None);
+            for (row, parts) in modes.iter().enumerate() {
+                for (plane, shift) in ROW_SHIFT.into_iter().enumerate() {
+                    let ((wide, high), stride) = (layout.plane_size(plane), layout.strides[plane]);
+                    let first = row << shift;
+                    // The line above is still the one from before the filter.
+                    if row > 0 {
+                        let line = &window.plane(plane)[(ABOVE - 1) * stride..][..wide];
+                        assert_eq!(line, &before.planes[plane][(first - 1) * wide..][..wide], "plane {plane} row {row}");
+                    }
+                    for y in first..high.min(first + (1 << shift)) {
+                        let line = &mut window.plane(plane)[(ABOVE + y - first) * stride..][..wide];
+                        line.copy_from_slice(&before.planes[plane][y * wide..][..wide]);
+                    }
+                }
+                window.filter(Some(&filter), parts.iter());
+                writer.copy(&window);
+                if row + 1 < modes.len() {
+                    window.slide(&layout, None);
+                }
+            }
+            let frame = writer.into_frame();
             for plane in 0..3 {
-                let sub = usize::from(plane > 0);
-                let (wide, high) = ((cols * 8) >> sub, (rows * 8) >> sub);
-                let stride = frame.strides[plane];
-                let on_screen = |frame: &FrameBuffer| -> Vec<Vec<u8>> {
-                    frame.planes[plane].chunks(stride).take(high).map(|row| row[..wide].to_vec()).collect()
-                };
-                assert!(on_screen(&frame) == on_screen(&expected), "{width}x{height} plane {plane}");
+                let ((wide, high), stride) = (layout.plane_size(plane), layout.strides[plane]);
+                let expected: Vec<u8> =
+                    expected.planes[plane].chunks(stride).take(high).flat_map(|line| &line[..wide]).copied().collect();
+                assert!(frame.planes[plane] == expected, "{width}x{height} plane {plane}");
                 // A plane of one or two squares may have nothing to filter.
-                assert!(width < 64 || on_screen(&frame) != on_screen(&before));
+                assert!(width < 64 || expected != before.planes[plane]);
             }
         }
     }

@@ -48,6 +48,9 @@ pub(super) struct Tools {
     /// For Intra_4x4, against the best type so far, by how much the
     /// macroblock costs as Intra_16x16.
     intra_4x4_margin: f64,
+    /// Below which part of the cost as Intra_16x16 that as Intra_8x8 makes
+    /// Intra_4x4 not worth trying.
+    wide_is_enough: f64,
     /// How many Intra_4x4 modes per block are coded in full.
     pub(super) modes_tried: usize,
     /// The same for Intra_8x8.
@@ -68,6 +71,7 @@ impl Tools {
                 plan_margin: 1.0,
                 intra_margin: 1.25,
                 intra_4x4_margin: 1.0,
+                wide_is_enough: 0.7,
                 modes_tried: 1,
                 wide_modes_tried: 1,
                 references: 1,
@@ -81,6 +85,7 @@ impl Tools {
                 plan_margin: 1.05,
                 intra_margin: 2.0,
                 intra_4x4_margin: 1.3,
+                wide_is_enough: 0.7,
                 modes_tried: 2,
                 wide_modes_tried: 1,
                 references: 2,
@@ -94,6 +99,7 @@ impl Tools {
                 plan_margin: 1.25,
                 intra_margin: 3.0,
                 intra_4x4_margin: 2.0,
+                wide_is_enough: 0.0,
                 modes_tried: 4,
                 wide_modes_tried: 3,
                 references: 4,
@@ -114,14 +120,14 @@ pub(super) fn bit_price(qp: u8) -> f64 {
 }
 
 /// The macroblock being coded and what surrounds it.
-pub(super) struct Current {
+pub(super) struct Current<'a> {
     /// In macroblocks.
     pub(super) x: usize,
     pub(super) y: usize,
     /// The row of the strip that holds this one, see [`Row::strip`].
     pub(super) line: usize,
     pub(super) source: Samples,
-    pub(super) around: Around,
+    pub(super) around: Around<'a>,
     pub(super) counts: Counts,
     pub(super) hints: Hints,
 }
@@ -288,6 +294,8 @@ pub(super) struct RowCoder<'a> {
     pub(super) best: Box<Candidate>,
     pub(super) trial: Box<Candidate>,
     other: Box<LumaCoded>,
+    /// What a skipped macroblock would be.
+    skipped: Box<Samples>,
     plans: Vec<Plan>,
 }
 
@@ -300,6 +308,7 @@ pub(super) struct Scratch {
     trial: Box<Candidate>,
     /// The luma of an inter macroblock with the other transform.
     other: Box<LumaCoded>,
+    skipped: Box<Samples>,
     plans: Vec<Plan>,
     costs: Costs,
 }
@@ -310,6 +319,7 @@ impl Default for Scratch {
             best: Candidate::new(),
             trial: Candidate::new(),
             other: Box::new(LumaCoded::EMPTY),
+            skipped: Box::new(Samples::EMPTY),
             plans: Vec::new(),
             costs: Costs::Cavlc(BitCounter::new()),
         }
@@ -336,7 +346,7 @@ impl Begun {
 
 impl<'a> RowCoder<'a> {
     pub(super) fn new(io: Inputs<'a>, tools: Tools, rules: Rules, scratch: Scratch) -> Self {
-        let Scratch { best, trial, other, plans, costs } = scratch;
+        let Scratch { best, trial, other, skipped, plans, costs } = scratch;
         let costs = match (io.contexts, costs) {
             // The prices are worked out before each use.
             (Some(_), costs) => costs,
@@ -370,13 +380,14 @@ impl<'a> RowCoder<'a> {
             best,
             trial,
             other,
+            skipped,
             plans,
         }
     }
 
     pub(super) fn into_scratch(self) -> Scratch {
-        let RowCoder { best, trial, other, plans, costs, .. } = self;
-        Scratch { best, trial, other, plans, costs }
+        let RowCoder { best, trial, other, skipped, plans, costs, .. } = self;
+        Scratch { best, trial, other, skipped, plans, costs }
     }
 
     /// Takes this quantizer for the next macroblock, and the prices that go
@@ -408,7 +419,8 @@ impl<'a> RowCoder<'a> {
                     }
                 }
             }
-            let around = Around::new(|x, y| self.io.cells.record(x, y), width, x, y);
+            let cells = self.io.cells;
+            let around = Around::new(|x, y| cells.record(x, y), width, x, y);
             let counts = Counts::new(&around);
             let hints = Hints::new(&around, self.quantizer_changed);
             let source = self.read_source(x, y);
@@ -458,7 +470,7 @@ impl<'a> RowCoder<'a> {
 
     /// Works out what everything costs as the contexts stand. With CAVLC that
     /// never changes.
-    fn update_prices(&mut self, current: &Current) {
+    fn update_prices(&mut self, current: &Current<'_>) {
         if let Some(contexts) = &self.row.tape.contexts {
             self.choices = cabac::choice_prices(contexts, &current.hints, &self.manner);
             match &mut self.costs {
@@ -484,7 +496,7 @@ impl<'a> RowCoder<'a> {
     }
 
     /// Writes the chosen candidate and notes what later ones need of it.
-    fn finish(&mut self, current: &Current) {
+    fn finish(&mut self, current: &Current<'_>) {
         let (x, y) = (current.x, current.y);
         let Candidate { header, luma, chroma, .. } = &*self.best;
         let tape = &mut self.row.tape;
@@ -571,7 +583,7 @@ impl<'a> RowCoder<'a> {
 
     /// Works out bits and cost of the trial, and makes it the best if it is.
     /// Returns the cost.
-    fn compare(&mut self, current: &Current) -> u64 {
+    fn compare(&mut self, current: &Current<'_>) -> u64 {
         let inter = self.io.picture.is_inter();
         let trial = &mut *self.trial;
         let pattern = trial.luma.pattern | trial.chroma.pattern << 4;
@@ -613,7 +625,7 @@ impl<'a> RowCoder<'a> {
     }
 
     /// Codes nothing but what the syntax asks for.
-    fn leave_blank(&mut self, current: &Current) {
+    fn leave_blank(&mut self, current: &Current<'_>) {
         let source = &current.source;
         let trial = &mut *self.trial;
         let mut prediction = Samples::EMPTY;
@@ -625,7 +637,7 @@ impl<'a> RowCoder<'a> {
                 PictureType::B => [Moves::whole(0, Mv::ZERO); 2],
                 _ => [Moves::whole(0, Mv::ZERO), Moves::NONE],
             };
-            prediction = predict(self.io.references, origin, Shape::Whole, &trial.moves);
+            predict(self.io.references, origin, Shape::Whole, &trial.moves, &mut prediction);
             trial.header = Header::new(Kind::Skip);
         } else {
             let (x, y) = (current.x, current.line);
@@ -646,7 +658,7 @@ impl<'a> RowCoder<'a> {
     }
 
     /// Tries skipping, moving, and where that goes badly intra prediction.
-    fn choose_inter(&mut self, current: &Current) {
+    fn choose_inter(&mut self, current: &Current<'_>) {
         let list = self.io.references[0];
         let origin = (current.x as i32 * 16, current.y as i32 * 16);
         let limits = Limits::new(list[0].picture, origin, self.rules.level.vertical_range);
@@ -657,7 +669,7 @@ impl<'a> RowCoder<'a> {
         // picture ends here.
         let skip = motion.skip_vector(&current.around);
         let moves = [Moves::whole(0, skip), Moves::NONE];
-        if limits.contains(skip) && self.try_skip(current, origin, &moves).0 {
+        if limits.contains(skip) && self.try_skip(current, origin, &moves) {
             return;
         }
         self.update_prices(current);
@@ -699,29 +711,25 @@ impl<'a> RowCoder<'a> {
     }
 
     /// Where the macroblock came from by a rough look.
-    fn guided(&self, current: &Current, list: usize) -> Option<Mv> {
+    fn guided(&self, current: &Current<'_>, list: usize) -> Option<Mv> {
         Some(self.io.guides[list]?.row(current.y)[current.x])
     }
 
     /// The same between two pictures.
-    fn choose_between(&mut self, current: &Current) {
+    fn choose_between(&mut self, current: &Current<'_>) {
         let lists = self.io.references;
         let origin = (current.x as i32 * 16, current.y as i32 * 16);
         let limits = Limits::new(lists[0][0].picture, origin, self.rules.level.vertical_range);
-        let mut motion = [0, 1].map(|list| Motion::new(&current.around, list));
+        let mut motion = [Motion::new(&current.around, 0), Motion::new(&current.around, 1)];
         let width = self.io.source.luma.width / 16;
         let address = current.y * width + current.x;
         let still = self.io.earlier.map_or([false; 4], |cells| cells.still(address));
 
         let direct = direct_moves(&motion, still);
         let mut corners = direct.iter().flat_map(|moves| [0, 3, 12, 15].map(|corner| moves.vectors[corner]));
-        let mut prediction = None;
-        if corners.all(|mv| limits.contains(mv)) {
-            let (nothing_left, skipped) = self.try_skip(current, origin, &direct);
-            if nothing_left {
-                return;
-            }
-            prediction = Some(skipped);
+        let possible = corners.all(|mv| limits.contains(mv));
+        if possible && self.try_skip(current, origin, &direct) {
+            return;
         }
         self.update_prices(current);
 
@@ -753,14 +761,14 @@ impl<'a> RowCoder<'a> {
         };
         let between = Between { sides: [planner(0), planner(1)] };
         let mut plans = std::mem::take(&mut self.plans);
-        let direct = prediction.as_ref().map(|prediction| Direct { moves: &direct, prediction });
+        let direct = possible.then_some(Direct { moves: &direct, prediction: &self.skipped });
         between.plan(&mut motion, starts.each_ref().map(|starts| starts.as_slice()), direct, &mut plans);
         self.try_plans(current, origin, plans);
     }
 
     /// Codes the most promising plans, and tries intra prediction if none is
     /// good.
-    fn try_plans(&mut self, current: &Current, origin: (i32, i32), plans: Vec<Plan>) {
+    fn try_plans(&mut self, current: &Current<'_>, origin: (i32, i32), plans: Vec<Plan>) {
         let least = plans.iter().map(|plan| plan.cost).min().expect("one plan at least");
         for plan in &plans {
             let most = f64::from(least) * self.tools.plan_margin;
@@ -774,11 +782,12 @@ impl<'a> RowCoder<'a> {
     }
 
     /// Tries to skip the macroblock, which then moves like this. Returns true
-    /// when that leaves nothing to code, so that nothing else needs trying, and
-    /// the prediction.
-    fn try_skip(&mut self, current: &Current, origin: (i32, i32), moves: &[Moves; 2]) -> (bool, Samples) {
+    /// when that leaves nothing to code, so that nothing else needs trying. The
+    /// prediction stays in `skipped`.
+    fn try_skip(&mut self, current: &Current<'_>, origin: (i32, i32), moves: &[Moves; 2]) -> bool {
         let source = &current.source;
-        let prediction = predict(self.io.references, origin, largest_parts(moves), moves);
+        let prediction = &mut *self.skipped;
+        predict(self.io.references, origin, largest_parts(moves), moves, prediction);
         let nothing_left = self.residual.is_empty(
             (&source.luma, &source.chroma),
             (&prediction.luma, &prediction.chroma),
@@ -799,16 +808,17 @@ impl<'a> RowCoder<'a> {
         let error = trial.luma.error + trial.chroma.error;
         trial.cost = weigh(self.lambda, error, trial.bits);
         std::mem::swap(&mut self.best, &mut self.trial);
-        (nothing_left, prediction)
+        nothing_left
     }
 
     /// Codes the residual of a plan into the trial.
-    fn code_inter(&mut self, current: &Current, origin: (i32, i32), plan: &Plan) {
+    fn code_inter(&mut self, current: &Current<'_>, origin: (i32, i32), plan: &Plan) {
         let shape = match plan.header.kind {
             Kind::Inter(shape) => shape,
             _ => largest_parts(&plan.moves),
         };
-        let prediction = &predict(self.io.references, origin, shape, &plan.moves);
+        let mut prediction = Samples::EMPTY;
+        predict(self.io.references, origin, shape, &plan.moves, &mut prediction);
         let trial = &mut *self.trial;
         let source = &current.source;
         let with = (&self.costs, &current.counts);
@@ -831,7 +841,7 @@ impl<'a> RowCoder<'a> {
 
     /// Tries the intra types. `inter` is what the best inter plan costs by
     /// transformed difference.
-    fn try_intra(&mut self, current: &Current, inter: Option<u32>) {
+    fn try_intra(&mut self, current: &Current<'_>, inter: Option<u32>) {
         let source = &current.source;
         let (x, y) = (current.x, current.line);
         // What `cost` may not exceed in a P picture.
@@ -858,6 +868,10 @@ impl<'a> RowCoder<'a> {
         let trial = &mut *self.trial;
         let with = (&self.costs, &current.counts);
         self.residual.chroma(&source.chroma, &prediction.chroma, true, with, &mut trial.chroma);
+        if weigh(self.lambda, trial.chroma.error, trial.chroma.bits) >= self.best.cost {
+            // Whatever becomes of the luma, it will not be the best.
+            return;
+        }
         let chroma = trial.chroma.clone();
         self.residual.intra_luma(&source.luma, &prediction.luma, with, &mut trial.luma);
         trial.header = Header::new(Kind::Intra16x16(mode));
@@ -870,8 +884,19 @@ impl<'a> RowCoder<'a> {
             self.trial.chroma = chroma.clone();
             self.trial.header = Header::new(Kind::Intra8x8);
             self.trial.header.chroma_mode = chroma_mode;
+            let mut wide = u64::MAX;
             if self.code_8x8(current) {
-                self.compare(current);
+                wide = self.compare(current);
+            }
+            // Where 8x8 blocks do much better than one prediction for all, 4x4
+            // blocks hardly ever do better still. In a B picture they seldom
+            // do where 8x8 blocks don't.
+            let enough = match wide == self.best.cost {
+                true => (wide as f64) < cost as f64 * self.tools.wide_is_enough,
+                false => self.io.picture == PictureType::B && self.tools.wide_is_enough > 0.0,
+            };
+            if enough {
+                return;
             }
         }
         self.trial.chroma = chroma;
@@ -884,7 +909,7 @@ impl<'a> RowCoder<'a> {
 
     /// Finds the best intra prediction for chroma, writes it to `out` and
     /// returns its mode.
-    fn predict_chroma(&self, current: &Current, out: &mut [[u8; 64]; 2]) -> u8 {
+    fn predict_chroma(&self, current: &Current<'_>, out: &mut [[u8; 64]; 2]) -> u8 {
         let source = &current.source.chroma;
         let read = |plane| Edges::<8>::read(plane, current.x * 8, current.line * 8);
         let edges = self.row.strip.chroma.each_ref().map(read);

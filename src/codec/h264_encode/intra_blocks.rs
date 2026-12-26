@@ -2,7 +2,7 @@
 //! predicted 8x8 blocks (Intra_8x8).
 
 use super::arith::BIT;
-use super::cost::{hadamard, ssd};
+use super::cost::{satd_of_blocks, satd_of_wide, ssd};
 use super::decide::{weigh, Current, RowCoder};
 use super::intra::{Predictions4x4, DC_4X4, MODES_4X4};
 use super::intra8::{Predictions8x8, Samples8x8};
@@ -11,8 +11,9 @@ use super::motion::COST_SHIFT;
 use super::planes::Plane;
 use super::residual::Costs;
 use super::residual8::{blocks_of, quarter, set_quarter, Coded8x8};
-use super::transform::Blocks;
+use super::transform::{four, take_apart, Blocks, LANES};
 use super::transform8::{add, difference};
+use crate::avx2::{self, Kernel};
 
 impl RowCoder<'_> {
     /// Codes the luma as sixteen predicted 4x4 blocks into the trial. Gives
@@ -20,7 +21,7 @@ impl RowCoder<'_> {
     ///
     /// Each block is predicted from the ones before it, so they are written
     /// into the picture on the way.
-    pub(super) fn code_4x4(&mut self, current: &Current) -> bool {
+    pub(super) fn code_4x4(&mut self, current: &Current<'_>) -> bool {
         let mut counts = current.counts;
         let mut modes = [DC_4X4; 16];
         let trial = &mut *self.trial;
@@ -29,19 +30,19 @@ impl RowCoder<'_> {
         luma.wide = false;
         (luma.pattern, luma.bits, luma.error) = (0, 0, 0);
         let mut spent = weigh(self.lambda, trial.chroma.error, trial.chroma.bits);
+        // What each block costs at least: its mode.
+        let least = weigh(self.lambda, 0, self.choices.least_mode());
         let mut group_bits = 0;
         for (i, b) in BLOCK_ORDER.into_iter().enumerate() {
             let (bx, by) = (b % 4, b / 4);
             let (x, y) = (current.x * 16 + bx * 4, current.line * 16 + by * 4);
             let predictions = predictions_4x4(&self.row.strip.luma, current, (bx, by), (x, y));
-            let source: [u8; 16] =
-                std::array::from_fn(|p| current.source.luma[(by * 4 + p / 4) * 16 + bx * 4 + p % 4]);
+            let source = [0, 1, 2, 3].map(|r| four(&current.source.luma, (by * 4 + r) * 16 + bx * 4));
 
             let likely = current.around.likely_mode(&modes, bx, by);
-            let mut differences = [[0; 16]; 16];
-            let mut costs = mode_costs(&source, &predictions.samples, &mut differences);
+            let mut costs = mode_costs(&source, &predictions);
             let mode_bits = |mode: usize| self.choices.mode(ModeCode::new(mode as u8, likely));
-            for (mode, cost) in costs.iter_mut().enumerate() {
+            for (mode, cost) in costs[..MODES_4X4].iter_mut().enumerate() {
                 *cost = (*cost << COST_SHIFT) + mode_bits(mode) * self.price / BIT;
                 if predictions.allowed >> mode & 1 == 0 {
                     *cost = u32::MAX;
@@ -52,7 +53,7 @@ impl RowCoder<'_> {
             let mut ways = 0;
             while ways < self.tools.modes_tried {
                 let (mode, &cost) =
-                    costs.iter().enumerate().min_by_key(|&(_, cost)| cost).expect("nine modes");
+                    costs[..MODES_4X4].iter().enumerate().min_by_key(|&(_, cost)| cost).expect("nine modes");
                 if cost == u32::MAX {
                     break;
                 }
@@ -60,16 +61,19 @@ impl RowCoder<'_> {
                 costs[mode] = u32::MAX;
                 ways += 1;
             }
-            let mut before = [[0i16; 8]; 16];
-            for (row, differences) in before.iter_mut().zip(&differences) {
-                for (value, &mode) in row.iter_mut().zip(&tried).take(ways) {
-                    *value = differences[mode];
+            // Side by side, with the first one again where there are less.
+            let mut before = [[0i16; LANES]; 16];
+            for (y, before) in before.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let mut rows = [predictions.row(tried[0], y); LANES];
+                for way in 1..ways {
+                    rows[way] = predictions.row(tried[way], y);
                 }
+                take_apart(&[source[y]; LANES], &rows, before);
             }
             let mut c = before;
             let slot = self.costs.luma(&counts, b, true);
             let coded = self.residual.intra_4x4(&mut c, ways, slot);
-            let errors = rebuild(&source, &before, &mut c);
+            let errors = avx2::run(Rebuild { source: &source, differences: &before, c: &mut c });
             let mut chosen: Option<(u64, usize)> = None;
             for way in 0..ways {
                 if coded[way].legal {
@@ -85,7 +89,7 @@ impl RowCoder<'_> {
             };
             // Illegal chroma has made it as high as it goes.
             spent = spent.saturating_add(cost);
-            if spent >= self.best.cost {
+            if spent.saturating_add(least * (15 - i as u64)) >= self.best.cost {
                 return false;
             }
 
@@ -119,7 +123,7 @@ impl RowCoder<'_> {
     }
 
     /// The same with four 8x8 blocks.
-    pub(super) fn code_8x8(&mut self, current: &Current) -> bool {
+    pub(super) fn code_8x8(&mut self, current: &Current<'_>) -> bool {
         let cavlc = matches!(self.costs, Costs::Cavlc(_));
         let mut counts = current.counts;
         let mut modes = [DC_4X4; 16];
@@ -130,6 +134,8 @@ impl RowCoder<'_> {
         luma.counts = [0; 16];
         (luma.pattern, luma.bits, luma.error) = (0, 0, 0);
         let mut spent = weigh(self.lambda, trial.chroma.error, trial.chroma.bits);
+        // What each block costs at least: its mode.
+        let least = weigh(self.lambda, 0, self.choices.least_mode());
         for group in 0..4 {
             let (bx, by) = (group % 2, group / 2);
             let (x, y) = (current.x * 16 + bx * 8, current.line * 16 + by * 8);
@@ -147,11 +153,10 @@ impl RowCoder<'_> {
             // The most promising modes, best first.
             let mut tried = [(u32::MAX, 0u8); 4];
             let ways = self.tools.wide_modes_tried;
+            let costs = satd_of_wide(&source, &predictions.all());
             for mode in (0..MODES_4X4 as u8).filter(|&mode| predictions.allowed >> mode & 1 == 1) {
-                let mut prediction = [0; 64];
-                predictions.predict(mode, &mut prediction);
-                let cost = hadamard(&difference(&source, &prediction));
-                let mut this = ((cost << COST_SHIFT) + mode_bits(mode) * self.price / BIT, mode);
+                let cost = costs[usize::from(mode)] << COST_SHIFT;
+                let mut this = (cost + mode_bits(mode) * self.price / BIT, mode);
                 for place in &mut tried[..ways] {
                     if this < *place {
                         std::mem::swap(place, &mut this);
@@ -189,7 +194,7 @@ impl RowCoder<'_> {
                 return false;
             };
             spent = spent.saturating_add(cost);
-            if spent >= self.best.cost {
+            if spent.saturating_add(least * (3 - group as u64)) >= self.best.cost {
                 return false;
             }
 
@@ -214,7 +219,7 @@ impl RowCoder<'_> {
 /// is at (`x`, `y`) in the picture.
 fn predictions_4x4(
     plane: &Plane,
-    current: &Current,
+    current: &Current<'_>,
     (bx, by): (usize, usize),
     (x, y): (usize, usize),
 ) -> Predictions4x4 {
@@ -243,52 +248,74 @@ fn predictions_4x4(
 /// Makes samples of what `c` adds to the predictions of one 4x4 block, which
 /// are given as their differences to the source. Returns the squared error of
 /// each.
-#[inline(never)]
-fn rebuild(source: &[u8; 16], differences: &Blocks<8>, c: &mut Blocks<8>) -> [u32; 8] {
-    let mut errors = [0i32; 8];
-    for ((c, differences), &source) in c.iter_mut().zip(differences).zip(source) {
-        let source = i16::from(source);
-        for way in 0..8 {
-            let sample = (source - differences[way]).saturating_add(c[way]).clamp(0, 255);
-            c[way] = sample;
-            let error = sample - source;
-            errors[way] += i32::from(error) * i32::from(error);
+struct Rebuild<'a> {
+    source: &'a [u32; 4],
+    differences: &'a Blocks,
+    c: &'a mut Blocks,
+}
+
+impl Kernel for Rebuild<'_> {
+    type Output = [u32; LANES];
+
+    #[inline(always)]
+    fn run(self) -> [u32; LANES] {
+        // The squares fit 16 bits without a sign. Their low and high halves
+        // are added up apart from each other, so that the sums fit as well.
+        let (mut low, mut high) = ([0u16; LANES], [0u16; LANES]);
+        for (i, (c, differences)) in self.c.iter_mut().zip(self.differences).enumerate() {
+            let source = (self.source[i / 4] >> (i % 4 * 8) & 0xff) as i16;
+            for way in 0..LANES {
+                let sample = (source - differences[way]).saturating_add(c[way]).clamp(0, 255);
+                c[way] = sample;
+                let error = sample - source;
+                let square = error.wrapping_mul(error) as u16;
+                low[way] += square & 0xff;
+                high[way] += square >> 8;
+            }
         }
+        let mut sums = [0; LANES];
+        for way in 0..LANES {
+            sums[way] = (u32::from(high[way]) << 8) + u32::from(low[way]);
+        }
+        sums
     }
-    errors.map(|error| error as u32)
 }
 
 /// Transformed differences between a 4x4 block and each of its predictions.
-/// The differences themselves are left in `d`.
-#[inline(never)]
-fn mode_costs(source: &[u8; 16], predictions: &[[u8; 16]; 16], d: &mut Blocks<16>) -> [u32; MODES_4X4] {
-    // As in the coefficient layout, all modes go side by side.
-    for ((d, &source), predictions) in d.iter_mut().zip(source).zip(predictions) {
-        for mode in 0..16 {
-            d[mode] = i16::from(source) - i16::from(predictions[mode]);
-        }
-    }
-    let mut t = [[0i16; 16]; 16];
-    for (d, t) in d.as_chunks::<4>().0.iter().zip(t.as_chunks_mut::<4>().0) {
-        for mode in 0..16 {
-            let (s0, s1) = (d[0][mode] + d[1][mode], d[0][mode] - d[1][mode]);
-            let (s2, s3) = (d[2][mode] + d[3][mode], d[2][mode] - d[3][mode]);
-            t[0][mode] = s0 + s2;
-            t[1][mode] = s0 - s2;
-            t[2][mode] = s1 + s3;
-            t[3][mode] = s1 - s3;
-        }
-    }
-    // The last butterfly and the halving are left out as in `satd`.
-    let mut sums = [0i16; 16];
-    for x in 0..4 {
-        let (a, b, c, d) = (&t[x], &t[4 + x], &t[8 + x], &t[12 + x]);
-        for mode in 0..16 {
-            let (s0, s1) = (a[mode] + b[mode], a[mode] - b[mode]);
-            let (s2, s3) = (c[mode] + d[mode], c[mode] - d[mode]);
-            sums[mode] += s0.abs().max(s2.abs()) + s1.abs().max(s3.abs());
-        }
-    }
-    std::array::from_fn(|mode| sums[mode] as u32)
+fn mode_costs(source: &[u32; 4], predictions: &Predictions4x4) -> [u32; 16] {
+    let source = source.map(|row| [row.to_le_bytes(); 16]);
+    satd_of_blocks(source.each_ref(), predictions.rows.each_ref())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuilt_blocks_are_clipped_and_measured() {
+        let mut state = 5u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as i16 & 255
+        };
+        for _ in 0..100 {
+            let samples: [i16; 16] = std::array::from_fn(|_| noise());
+            let source = [0, 4, 8, 12].map(|r| u32::from_le_bytes([0, 1, 2, 3].map(|x| samples[r + x] as u8)));
+            let predictions: Blocks = std::array::from_fn(|_| std::array::from_fn(|_| noise()));
+            let added: Blocks = std::array::from_fn(|_| std::array::from_fn(|_| 3 * (noise() - 128)));
+            let differences: Blocks =
+                std::array::from_fn(|p| std::array::from_fn(|way| samples[p] - predictions[p][way]));
+            let mut c = added;
+            let errors = avx2::run(Rebuild { source: &source, differences: &differences, c: &mut c });
+            for way in 0..LANES {
+                let mut error = 0;
+                for p in 0..16 {
+                    let sample = (predictions[p][way] + added[p][way]).clamp(0, 255);
+                    assert_eq!(c[p][way], sample);
+                    error += i32::from(samples[p] - sample).pow(2) as u32;
+                }
+                assert_eq!(errors[way], error);
+            }
+        }
+    }
+}

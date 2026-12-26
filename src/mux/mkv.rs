@@ -3,9 +3,9 @@
 //! what the `-c copy` remux path exists for.
 
 use super::matroska::MatroskaMuxer;
-use crate::media::{Codec, Packet, Track, TrackId};
+use crate::media::{Codec, Cover, Metadata, Packet, Track, TrackId};
 use crate::Error;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::time::Duration;
 
 pub struct MkvMuxer<W: Write>(MatroskaMuxer<W>);
@@ -36,6 +36,16 @@ impl<W: Write> MkvMuxer<W> {
         )?))
     }
 
+    /// What the file is to say about itself. Has to come before the first packet.
+    pub fn set_metadata(&mut self, about: Metadata) {
+        self.0.set_metadata(&about);
+    }
+
+    /// Whether the file has a place for this cover.
+    pub fn takes_cover(&self, _: &Cover) -> bool {
+        self.0.takes_covers()
+    }
+
     /// Append the last packet of a sound track that ends with `padding`
     /// samples per channel which are not meant to be heard.
     pub fn write_last_packet(&mut self, pkt: &Packet, padding: u32) -> Result<(), Error> {
@@ -60,6 +70,16 @@ impl<W: Write> MkvMuxer<W> {
 
     pub fn media_duration(&self) -> Duration {
         self.0.media_duration()
+    }
+}
+
+impl<W: Write + Seek> MkvMuxer<W> {
+    /// Write an index and the length as well, which are only known at the end:
+    /// [`Self::finalize`] goes back for that. Without it, as for a pipe, players
+    /// don't see how long the file is and find a place in it slowly. Call this
+    /// before the first packet.
+    pub fn with_index(self) -> Self {
+        MkvMuxer(self.0.with_index())
     }
 }
 
