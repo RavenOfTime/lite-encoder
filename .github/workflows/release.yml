@@ -1,0 +1,160 @@
+# Builds liteenc for each system, tests it there, and prepares a release.
+#
+# To release: put the version into Cargo.toml, merge that, and push the tag `v`
+# with that version, such as v0.1.0. When all systems are done there is a draft
+# under Releases that only people of this repository see. Look at it and press
+# "Publish release"; nothing is published before that.
+#
+# "Run workflow" on the Actions page does all but the draft, as does a pull
+# request that changes this file: the archives are with the run for two weeks.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml', 'tools/release.py']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A newer commit of a pull request takes the place of an older one. The run of
+  # a tag goes on.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu there is, for programs run with the glibc of where
+          # they were built, or a newer one.
+          - { target: x86_64-unknown-linux-gnu, system: ubuntu-22.04, python: python3 }
+          - { target: aarch64-unknown-linux-gnu, system: ubuntu-22.04-arm, python: python3 }
+          # It runs on every Linux, but its memory allocator is slow with threads.
+          - { target: x86_64-unknown-linux-musl, system: ubuntu-22.04, python: python3 }
+          - { target: x86_64-pc-windows-msvc, system: windows-2022, python: python }
+          - { target: aarch64-apple-darwin, system: macos-15, python: python3 }
+          - { target: x86_64-apple-darwin, system: macos-15-intel, python: python3 }
+    env:
+      TARGET: ${{ matrix.target }}
+      PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag is the version
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: $PYTHON tools/release.py version "$TAG"
+
+      # The one of rust-toolchain.toml.
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+          rustc --version --verbose
+
+      # Without optimising again while linking, which each of the hundred test
+      # programs would do for all of the crate.
+      - name: Test
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+        run: cargo test --release --locked --no-fail-fast --target "$TARGET" --target-dir target/tests
+
+      # All of it has to work on processors without AVX2 too.
+      - name: Test without AVX2
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          LITE_ENCODER_AVX2: 'off'
+        run: cargo test --release --locked --no-fail-fast --target "$TARGET" --target-dir target/tests
+
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          # Windows does not come with the C library of Visual Studio.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked --bin liteenc --target "$TARGET"
+
+      - name: Package
+        run: |
+          program="target/$TARGET/release/liteenc"
+          case "$TARGET" in *windows*) program="$program.exe" ;; esac
+          $PYTHON tools/release.py package "$TARGET" "$program" dist
+
+      # What people get, and not what was built.
+      - name: Try the archive
+        run: |
+          for archive in dist/*.tar.gz dist/*.zip; do
+            if [ -e "$archive" ]; then $PYTHON tools/release.py try "$archive"; fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  draft:
+    name: Draft of the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Check the files
+        run: |
+          cd dist
+          sha256sum --check -- *.sha256
+          test "$(ls -- *.sha256 | wc -l)" -eq 6
+
+      # A draft of an earlier run is filled again; what is published stays as it
+      # is.
+      - name: Write the draft
+        run: |
+          python3 tools/release.py notes dist > notes.md
+          cat dist/*.sha256 > dist/SHA256SUMS
+          rm dist/*.tar.gz.sha256 dist/*.zip.sha256
+          is_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null || echo none)"
+          case "$is_draft" in
+            none) gh release create "$TAG" dist/* --draft --verify-tag --title "liteenc ${TAG#v}" --notes-file notes.md ;;
+            true)
+              gh release upload "$TAG" dist/* --clobber
+              gh release edit "$TAG" --notes-file notes.md
+              ;;
+            *) echo "$TAG is published already; a change needs a new version"; exit 1 ;;
+          esac

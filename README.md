@@ -11,14 +11,51 @@ matrix** and bit-exact validation on the codecs we own.
 
 ## Install
 
-There are no ready-made programs yet. From source, with [Rust](https://rustup.rs) 1.98
-or newer:
+From version 0.1.0 on, the program for the command line, `liteenc`, is ready to use for
+Linux, macOS and Windows under
+[Releases](https://github.com/RavenOfTime/lite-encoder/releases): one file that needs
+nothing else. While there is no release, or for any other system, build it from source,
+at the end of this section.
+
+**Linux and macOS**, with the name from the table:
+
+```sh
+curl -fsSL https://github.com/RavenOfTime/lite-encoder/releases/latest/download/liteenc-x86_64-unknown-linux-gnu.tar.gz | tar -xz
+sudo mkdir -p /usr/local/bin && sudo cp liteenc-*/liteenc /usr/local/bin/
+liteenc -version
+```
+
+| System | Name |
+|---|---|
+| Linux on x86-64, glibc 2.35 or newer (Ubuntu 22.04, Debian 12) | `liteenc-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux on ARM, glibc 2.35 or newer | `liteenc-aarch64-unknown-linux-gnu.tar.gz` |
+| Any other Linux on x86-64, such as Alpine; slower | `liteenc-x86_64-unknown-linux-musl.tar.gz` |
+| macOS on Apple chips | `liteenc-aarch64-apple-darwin.tar.gz` |
+| macOS on Intel | `liteenc-x86_64-apple-darwin.tar.gz` |
+| Windows on x86-64 | `liteenc-x86_64-pc-windows-msvc.zip` |
+
+**Windows**, in PowerShell; `liteenc.exe` can then go into any folder of the `PATH`:
+
+```powershell
+Invoke-WebRequest https://github.com/RavenOfTime/lite-encoder/releases/latest/download/liteenc-x86_64-pc-windows-msvc.zip -OutFile liteenc.zip
+Expand-Archive liteenc.zip -DestinationPath .
+```
+
+Then use it as you would use ffmpeg, such as `liteenc -i in.mov out.mp4`; `liteenc --help`
+lists what there is.
+
+The programs are not signed. Windows says so at the first start, and so does macOS
+for a file that a browser has downloaded; `xattr -d com.apple.quarantine liteenc`
+allows it. `SHA256SUMS` next to them has the checksums, for
+`sha256sum --check --ignore-missing SHA256SUMS`.
+
+**From source**, with [Rust](https://rustup.rs) 1.98 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/RavenOfTime/lite-encoder
 ```
 
-AV1 can be decoded by every build, and encoded only by one that was built with
+AV1 can be decoded by all of them, and encoded only by a program that was built with
 `--features av1` as well, which needs [NASM](https://nasm.us) on x86-64.
 
 ## Pipeline
@@ -301,6 +338,10 @@ AV1 encode is behind `av1` (heavy build):
 ```text
 cargo build --features av1
 ```
+
+Releases are made by [release.yml](.github/workflows/release.yml), which says how at
+its top: a tag such as `v0.1.0` builds and tests all systems and leaves a draft.
+`python3 tools/release.py` has the parts of it that work at home.
 
 ## License
 
