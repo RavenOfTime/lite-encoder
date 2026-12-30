@@ -334,4 +334,37 @@ mod tests {
         assert_eq!(limits(0, 0, 64, 64, 1920, 1080), [-68, 1000, -68, 1000]);
         assert_eq!(limits(1856, 8, 8, 8, 1920, 1080), [-1000, 68, -20, 1000]);
     }
+
+    /// Neighbours and rough guides may point where this block must not go:
+    /// there are no samples to read that far out.
+    #[test]
+    fn a_start_too_far_out_is_brought_back() {
+        let before = picture(0.0, 0.0);
+        let halves = Halves([0, 1, 2].map(|which| half_plane(&before.luma, which)));
+        let reference = Reference { picture: Arc::new(before), halves };
+        let prices = Prices::new(&ProbContext::default(), false);
+        let now = picture(0.0, 0.0);
+        for (x, y) in [(0, 0), (176, 112), (64, 48)] {
+            for far in [(-8000, -8000), (8000, 8000), (-8000, 8000), (8000, -8000)].map(|(row, col)| Mv { row, col }) {
+                let bounds = limits(x, y, 16, 16, 192, 128);
+                let search = Search {
+                    source: now.luma.block(x, y),
+                    wide: 16,
+                    high: 16,
+                    x,
+                    y,
+                    reference: &reference,
+                    best: far,
+                    high_precision: true,
+                    prices: &prices,
+                    root: 0.01,
+                    limits: bounds,
+                };
+                let found = search.rough(&[far], Reach { steps: 0, transformed: false, half: false, follows: false, cross: false, thorough: false });
+                let [left, right, up, down] = bounds.map(|limit| 8 * limit);
+                let (row, col) = (i32::from(found.mv.row), i32::from(found.mv.col));
+                assert!((left..=right).contains(&col) && (up..=down).contains(&row), "{x} {y}, {far:?}: {:?}", found.mv);
+            }
+        }
+    }
 }

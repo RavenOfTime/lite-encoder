@@ -1,7 +1,12 @@
 //! What the program says next to its output, on stderr, and how much of it
-//! `-loglevel` lets through.
+//! `-loglevel` lets through; and what it answers on stdout.
+//!
+//! `println!` and `eprintln!` panic when nobody reads any more, as after
+//! `liteenc formats | head -1`, so nothing here is written with them.
 
 use std::collections::HashSet;
+use std::fmt::Arguments;
+use std::io::{ErrorKind, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -27,19 +32,36 @@ pub fn says(level: Level) -> bool {
     level as u8 <= LEVEL.load(Ordering::Relaxed)
 }
 
+/// Writes to stderr. The work goes on if that is closed.
+pub fn tell(text: Arguments) {
+    let _ = std::io::stderr().write_fmt(text);
+}
+
+/// Writes what was asked for to stdout, and ends the program if it can't be written.
+pub fn write_answer(text: Arguments) {
+    if let Err(error) = std::io::stdout().write_fmt(text) {
+        // Whoever reads it has seen enough.
+        if error.kind() == ErrorKind::BrokenPipe {
+            std::process::exit(crate::run::EXIT_OK);
+        }
+        failure(&format!("cannot write to the standard output: {error}"));
+        std::process::exit(crate::run::EXIT_ERROR);
+    }
+}
+
 /// Whether the last line is a [`status`], which the next one may write over.
 static IS_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Says how far it is, in the place of what was said last about that.
 pub fn status(line: &str, is_last: bool) {
-    eprint!("{line}{}", if is_last { "\n" } else { "\r" });
+    tell(format_args!("{line}{}", if is_last { "\n" } else { "\r" }));
     IS_OPEN.store(!is_last, Ordering::Relaxed);
 }
 
 /// Leaves the status where it is, for something else to say.
 pub fn new_line() {
     if IS_OPEN.swap(false, Ordering::Relaxed) {
-        eprintln!();
+        tell(format_args!("\n"));
     }
 }
 
@@ -47,7 +69,7 @@ pub fn new_line() {
 pub fn failure(reason: &str) {
     if says(Level::Errors) {
         new_line();
-        eprintln!("liteenc: {reason}");
+        tell(format_args!("liteenc: {reason}\n"));
     }
 }
 
@@ -66,7 +88,7 @@ pub fn line(text: String) {
     let is_new = said.as_mut().is_none_or(|said| said.insert(text.clone()));
     if is_new {
         new_line();
-        eprintln!("{text}");
+        tell(format_args!("{text}\n"));
     }
 }
 
@@ -88,4 +110,15 @@ macro_rules! caution {
     };
 }
 
-pub(crate) use {caution, note};
+/// Writes something that was asked for, without a new line at its end.
+macro_rules! answer {
+    ($($text:tt)*) => { $crate::say::write_answer(format_args!($($text)*)) };
+}
+
+/// Writes a line of what was asked for.
+macro_rules! answer_line {
+    () => { $crate::say::write_answer(format_args!("\n")) };
+    ($($text:tt)*) => { $crate::say::write_answer(format_args!("{}\n", format_args!($($text)*))) };
+}
+
+pub(crate) use {answer, answer_line, caution, note};

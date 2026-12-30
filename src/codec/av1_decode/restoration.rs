@@ -309,7 +309,14 @@ impl<S: Sample> Kernel for Wiener<'_, S> {
                 }
                 let out = &mut self.out[y * self.stride + x..];
                 match out.first_chunk_mut::<STRIP>() {
-                    Some(out) if count == STRIP => *out = samples,
+                    Some(out) if count == STRIP => {
+                        let halves = out.as_chunks_mut::<32>().0.iter_mut();
+                        for (out, samples) in halves.zip(samples.as_chunks().0) {
+                            // Without this it is a call, the same as below.
+                            row_by_row();
+                            *out = *samples;
+                        }
+                    }
                     _ => out[..count].copy_from_slice(&samples[..count]),
                 }
             }

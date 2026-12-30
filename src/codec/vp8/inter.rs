@@ -310,7 +310,7 @@ fn down<const N: usize>(to: &mut [u8], stride: usize, from: &Scratch, taps: &[i1
 /// within 16 bits. So those come first and the two middle ones are added with
 /// saturation: a sum that does not fit is far more than 255 after the shift.
 #[inline(always)]
-fn weigh<const N: usize>(to: &mut [u8; N], from: [&[u8; N]; 6], taps: &[i16; 6]) {
+pub(crate) fn weigh<const N: usize>(to: &mut [u8; N], from: [&[u8; N]; 6], taps: &[i16; 6]) {
     for i in 0..N {
         let product = |tap: usize| i16::from(from[tap][i]).wrapping_mul(taps[tap]);
         let outer = product(0).wrapping_add(product(1)).wrapping_add(product(4)).wrapping_add(product(5));

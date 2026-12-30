@@ -65,6 +65,7 @@ mod tables;
 #[cfg(test)]
 mod testing;
 mod tile;
+mod tiles;
 mod transform;
 mod turns;
 mod warp;
@@ -253,8 +254,13 @@ impl Av1Decoder {
                 step.before = None;
             }
         }
-        // Every picture that is being worked on takes memory.
-        while self.steps_left() > self.factory.at_once() || self.is_oldest_done() {
+        // Every picture that is being worked on takes memory, and so does one
+        // that is done but comes after others that are not.
+        let at_once = self.factory.at_once();
+        while self.unfinished() > at_once
+            || self.steps_left() > at_once + at_once / 2
+            || self.is_oldest_done()
+        {
             self.finish_oldest();
         }
         self.take_finished()
@@ -290,6 +296,13 @@ impl Av1Decoder {
     }
 
     /// How many pictures are being decoded.
+    fn unfinished(&mut self) -> usize {
+        let steps = self.units.iter_mut().flat_map(|unit| &mut unit.steps);
+        steps.map(|step| usize::from(!step.running.is_done())).sum()
+    }
+
+    /// How many pictures there are that were not output, whether they are
+    /// decoded or not.
     fn steps_left(&self) -> usize {
         // A unit without any is one too, so that they can't pile up.
         self.units.iter().map(|unit| unit.steps.len().max(1)).sum()

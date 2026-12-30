@@ -49,8 +49,7 @@ fn main() {
     let command = match args::parse(&argv) {
         Ok(command) => command,
         Err(e) => {
-            eprintln!("liteenc: {e}");
-            eprintln!("`liteenc --help` lists all options");
+            say::tell(format_args!("liteenc: {e}\n`liteenc --help` lists all options\n"));
             std::process::exit(run::EXIT_USAGE);
         }
     };

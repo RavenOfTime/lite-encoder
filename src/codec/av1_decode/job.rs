@@ -18,7 +18,8 @@ use super::picture::{Band, Layout, Parsed, Picture, SampleWriter, Samples, Store
 use super::reconstruct::{Buffers, Reconstructor, Window};
 use super::records::Records;
 use super::sequence::SequenceHeader;
-use super::tile::{err, TileDecoder, Work};
+use super::tile::err;
+use super::tiles::{Desk, Tiles};
 use super::turns::Turns;
 use super::Av1Frame;
 use crate::codec::frame_threads::{BandWriter, Bands, Stash, Stop, Task, Workers};
@@ -119,6 +120,7 @@ pub struct Factory {
 struct Stashes {
     parsed: Arc<Stash<Parsed>>,
     frames: Stash<Frame>,
+    desks: Stash<Desk>,
     small: SampleStashes<u8>,
     deep: SampleStashes<u16>,
 }
@@ -165,9 +167,12 @@ impl Factory {
             0 => std::thread::available_parallelism().map_or(1, usize::from),
             threads => threads,
         };
-        // Two for each picture. With two more pictures than turns there is
-        // mostly one that need not wait; each takes 15 MB or so at 1080p.
-        let count = if threads == 1 { 1 } else { 2 * (threads + 2) };
+        // Pictures wait for each other, so there have to be many more of them
+        // than turns: with 8 turns, two more keep 4 of them busy, ten more 6.
+        // Above that they gain little, and each takes 10 MB or so at 1080p.
+        let pictures = threads + (threads + 2).min(10);
+        // Two threads for each.
+        let count = if threads == 1 { 1 } else { 2 * pictures };
         Factory {
             workers: Workers::new(count),
             turns: Arc::new(Turns::new(threads)),
@@ -322,14 +327,12 @@ impl Stashes {
 /// picture, so that none has to allocate anything once there were a few of its
 /// size.
 struct Workspace<S> {
-    frame: Frame,
+    desk: Desk,
     refs: References,
-    work: Work,
     /// Of each tile.
     records: Vec<Records>,
-    /// The CDFs every tile starts with, and those of the current tile.
+    /// The CDFs every tile starts with.
     cdfs: Box<Cdfs>,
-    tile_cdfs: Box<Cdfs>,
     window: Window<S>,
     buffers: Buffers<S>,
 }
@@ -337,12 +340,10 @@ struct Workspace<S> {
 impl<S: Stored> Default for Workspace<S> {
     fn default() -> Self {
         Workspace {
-            frame: Frame::default(),
+            desk: Desk::default(),
             refs: References::default(),
-            work: Work::default(),
             records: Vec::new(),
             cdfs: Box::default(),
-            tile_cdfs: Box::default(),
             window: Window::default(),
             buffers: Buffers::default(),
         }
@@ -361,7 +362,7 @@ impl<S: Stashed> Workspace<S> {
     ) -> Result<Arc<Picture>, Error> {
         let Coded { picture, primary, references, tiles } = coded;
         let mut parsed = writer.spare().unwrap_or_default();
-        self.frame = stashes.frames.take().unwrap_or_default();
+        self.desk.frame = stashes.frames.take().unwrap_or_default();
         let (seq, header) = (&*picture.seq, &*picture.header);
         match &primary {
             Some(primary) => self.cdfs.clone_from(&primary.parsed().cdfs),
@@ -378,29 +379,24 @@ impl<S: Stashed> Workspace<S> {
         if !header.frame_type.is_intra() {
             self.refs.set_up(seq, header, references);
         }
-        self.frame.start(seq, header);
-        self.work.start(header, seq.planes());
-        self.records.resize_with(tiles.len().max(self.records.len()), Records::default);
-        for (number, (data, records)) in tiles.iter().zip(&mut self.records).enumerate() {
-            self.tile_cdfs.clone_from(&self.cdfs);
-            let Workspace { frame, work, tile_cdfs, refs, .. } = self;
-            TileDecoder::new(seq, header, frame, records, work, tile_cdfs, refs, number, data)
-                .decode(stop)?;
-            if number == header.tiles.context_update_tile_id
-                && !header.disable_frame_end_update_cdf
-            {
-                parsed.cdfs.clone_from(tile_cdfs);
-            }
-        }
+        let Workspace { desk, refs, records, cdfs, .. } = self;
+        Tiles { seq, header, refs, cdfs, data: &tiles, stop }.parse(
+            desk,
+            records,
+            &mut parsed.cdfs,
+            &stashes.desks,
+            &picture.turns,
+        )?;
         if header.disable_frame_end_update_cdf {
             parsed.cdfs.clone_from(&self.cdfs);
         }
-        motion_field::save(&self.frame, header, seq.order_hint_bits, &mut parsed.saved_mvs);
+        let frame = &self.desk.frame;
+        motion_field::save(frame, header, seq.order_hint_bits, &mut parsed.saved_mvs);
         let segmentation = &header.segmentation;
         let segment_ids = if segmentation.enabled && !segmentation.update_map {
             &self.refs.segment_ids
         } else {
-            &self.frame.segment_ids
+            &frame.segment_ids
         };
         parsed.segment_ids.clone_from(segment_ids);
         writer.publish(parsed);
@@ -419,7 +415,7 @@ impl<S: Stashed> Workspace<S> {
         let coded = Layout::new(seq, header, false);
         let sb_size4 = coded.sb_size() / 4;
         let tiles = &header.tiles;
-        let frame = Arc::new(std::mem::take(&mut self.frame));
+        let frame = Arc::new(std::mem::take(&mut self.desk.frame));
         let mut tile_row = 0;
         for row in 0..coded.count {
             stop.check()?;
@@ -428,7 +424,8 @@ impl<S: Stashed> Workspace<S> {
             }
             let first_row = tiles.row_starts[tile_row] as usize / sb_size4;
             self.window.start(&coded, row, S::of(stashes).bands.take().unwrap_or_default());
-            if let Next::Here(finisher) = &next {
+            // Only intra block copy reads them before the filters do.
+            if let (Next::Here(finisher), true) = (&next, header.allow_intrabc) {
                 finisher.add_unfinished(&mut self.window.planes);
             }
             for records in &self.records[tile_row * tiles.cols()..][..tiles.cols()] {
@@ -488,7 +485,7 @@ mod tests {
             let running = factory.decode(Job { coded, writers, output: None });
             assert_eq!(running.wait().unwrap(), None);
             let workspace = factory.stashes.small.workspaces.take().unwrap();
-            (picture.parsed().cdfs.clone(), workspace.tile_cdfs)
+            (picture.parsed().cdfs.clone(), workspace.desk.cdfs)
         };
         // The CDFs after the last tile are those of tile 1.
         let (saved, last) = decode(&|header| header.tiles.context_update_tile_id = 1);

@@ -89,17 +89,26 @@ pub struct Quantizer {
     luma: Steps,
     y2: Steps,
     chroma: Steps,
-    lambda: i64,
-    /// The same for sums of absolute differences.
-    quick_lambda: f32,
+    /// What a 256th of a bit is worth in a score.
+    pub lambda: i64,
+    /// The same for sums of absolute differences, of which each counts 16.
+    pub quick_lambda: f32,
 }
+
+/// What 256ths of a bit are worth in the pictures of WebP files, as a part of the
+/// square of the quantizer's step. Measured over photos and drawings: less makes
+/// files larger at the same PSNR, more at the same SSIM.
+const STILL: f32 = 0.28;
 
 impl Quantizer {
     pub fn new(index: u8) -> Self {
+        Self::with_worth(index, STILL)
+    }
+
+    /// The same with this instead of [`STILL`].
+    pub fn with_worth(index: u8, worth: f32) -> Self {
         let (dc, ac) = (DC_FACTORS[usize::from(index)], AC_FACTORS[usize::from(index)]);
-        // Measured over photos and drawings: less makes files larger at the same
-        // PSNR, more at the same SSIM.
-        let lambda = 0.28 * f32::from(ac) * f32::from(ac);
+        let lambda = worth * f32::from(ac) * f32::from(ac);
         Quantizer {
             luma: Steps::new([dc, ac], false),
             y2: Steps::new([dc * 2, (i32::from(ac) * 155 / 100).max(8) as i16], true),
@@ -118,6 +127,9 @@ pub struct Tries {
     /// For the whole of the luma and for the chroma, up to four. With none all
     /// macroblocks take the mean, without a look at the others.
     pub whole: usize,
+    /// Give up on modes for each block when the first ones cost far more than their
+    /// share of the limit.
+    pub is_hasty: bool,
 }
 
 const WHOLE_MODES: [WholeMode; 4] =
@@ -179,34 +191,143 @@ fn sum_of(path: &[(bool, u8)]) -> i64 {
     path.iter().map(|&(bit, p)| i64::from(price(bit, p))).sum()
 }
 
+/// What it costs to say how a macroblock is predicted from what is around it, in
+/// 256ths of a bit.
+#[derive(Clone, Copy, Debug)]
+pub struct IntraPrices {
+    /// By mode.
+    pub whole: [i64; 4],
+    /// That each block of luma has its own.
+    pub in_blocks: i64,
+    pub chroma: [i64; 4],
+    /// The modes of blocks, if they do not depend on those around.
+    pub blocks: Option<[u16; 10]>,
+}
+
+impl Default for IntraPrices {
+    /// Those of a key picture.
+    fn default() -> Self {
+        IntraPrices {
+            whole: WHOLE_MODES.map(|mode| sum_of(&whole_mode_path(mode))),
+            in_blocks: price(false, 145).into(),
+            chroma: WHOLE_MODES.map(|mode| sum_of(chroma_mode_path(mode))),
+            blocks: None,
+        }
+    }
+}
+
 /// The luma of a macroblock in which each block has a mode of its own.
 struct InBlocks {
     modes: [BlockMode; 16],
     /// As a decoder has them, before the loop filter.
     samples: [[u8; 16]; 16],
     chosen: [Chosen; 16],
+    score: i64,
 }
 
 /// A way to code the luma or the chroma of a macroblock.
 struct Whole<const N: usize> {
     mode: WholeMode,
     guess: [[u8; 16]; N],
-    /// Those of the means come last, if there are any.
     blocks: [Chosen; 16],
+    /// Those of the means, if there are any.
     y2: Chosen,
     score: i64,
+}
+
+/// What comes of the luma or the chroma after a prediction.
+#[derive(Clone, Copy, Default)]
+pub struct Rest {
+    pub blocks: [Chosen; 16],
+    pub y2: Chosen,
+    pub score: i64,
+    /// What the score would be without any coefficients, and without saying so.
+    pub alone: i64,
+}
+
+/// All that is coded of a macroblock but how it is predicted.
+#[derive(Clone)]
+pub struct Body {
+    /// The means of the luma blocks if they are on their own.
+    pub y2: Option<Chosen>,
+    pub luma: [Chosen; 16],
+    /// Two rows of four: two blocks of Cb, two of Cr.
+    pub chroma: [Chosen; 16],
+    /// As a decoder has them, before the loop filter.
+    pub samples: Samples,
+}
+
+impl Body {
+    /// One without coefficients, that looks like what was guessed.
+    pub fn empty(through_means: bool, samples: Samples) -> Self {
+        let nothing = Rest::default();
+        Body { y2: through_means.then_some(nothing.y2), luma: nothing.blocks, chroma: nothing.blocks, samples }
+    }
+}
+
+/// A macroblock that is predicted from what is around it.
+pub struct Intra {
+    pub choice: Choice,
+    pub body: Body,
 }
 
 /// Codes macroblocks of a picture, one after the other.
 pub struct Coder<'a> {
     pub quantizer: &'a Quantizer,
     pub prices: &'a TokenPrices,
+    pub modes: &'a IntraPrices,
     pub tries: Tries,
 }
 
 /// Four blocks of coefficients in rows, made of those chosen.
 fn values_of(blocks: &[Chosen], steps: &Steps) -> [Block; 4] {
     std::array::from_fn(|i| steps.multiply(&in_rows(&blocks[i].values)))
+}
+
+/// Puts the coefficients of a macroblock on the tape. `below` and `right` have what
+/// is above it and to the left, and get what it leaves on these sides. Returns
+/// whether there are any; if not, the tape is as before.
+pub fn put_coefficients(body: &Body, tape: &mut Vec<Decision>, below: &mut Side, right: &mut Side) -> bool {
+    let start = tape.len();
+    let mut is_filled = false;
+    let mut put = |values: &Block, first: usize, kind: usize, above: &mut u8, left: &mut u8| {
+        let filled = put_block(tape, values, first, kind, *above + *left);
+        is_filled |= filled;
+        (*above, *left) = (filled.into(), filled.into());
+    };
+    if let Some(y2) = &body.y2 {
+        put(&y2.values, 0, Y2, &mut below.y2, &mut right.y2);
+    }
+    let (first, kind) = if body.y2.is_some() { (1, AFTER_Y2) } else { (0, LUMA) };
+    for (i, block) in body.luma.iter().enumerate() {
+        put(&block.values, first, kind, &mut below.filled[i % 4], &mut right.filled[i / 4]);
+    }
+    for plane in 0..2 {
+        for i in 0..4 {
+            let (row, column) = (i / 2, i % 2);
+            let values = &body.chroma[4 * row + 2 * plane + column].values;
+            let (above, left) = (4 + 2 * plane + column, 4 + 2 * plane + row);
+            put(values, 0, CHROMA, &mut below.filled[above], &mut right.filled[left]);
+        }
+    }
+    if !is_filled {
+        tape.truncate(start);
+    }
+    is_filled
+}
+
+impl Side {
+    /// Takes over the samples at the lower end of a macroblock.
+    pub fn take_lowest(&mut self, samples: &Samples) {
+        self.luma = samples[15];
+        self.chroma = [0, 1].map(|plane| std::array::from_fn(|x| samples[23][8 * plane + x]));
+    }
+
+    /// And those at its right end.
+    pub fn take_rightmost(&mut self, samples: &Samples) {
+        self.luma = std::array::from_fn(|y| samples[y][15]);
+        self.chroma = [0, 1].map(|plane| std::array::from_fn(|y| samples[16 + y][8 * plane + 7]));
+    }
 }
 
 /// The samples around the luma of a macroblock, with room for its own from
@@ -267,116 +388,189 @@ impl Coder<'_> {
     /// Codes the macroblock `source`: its tokens go on the tape. Returns what it
     /// leaves for the one below and the one to the right too.
     pub fn code(&self, source: &Samples, around: &Around, tape: &mut Vec<Decision>) -> (Choice, Side, Side) {
+        let Intra { mut choice, body } = self.intra(source, around, i64::MAX).expect("there is no limit");
+        let (mut below, mut right) = (*around.above, *around.left);
+        below.modes = [12, 13, 14, 15].map(|i| choice.blocks[i]);
+        right.modes = [3, 7, 11, 15].map(|i| choice.blocks[i]);
+        choice.is_empty = !put_coefficients(&body, tape, &mut below, &mut right);
+        below.take_lowest(&body.samples);
+        right.take_rightmost(&body.samples);
+        (choice, below, right)
+    }
+
+    /// The best way to code it from what is around it, if that is better than `limit`.
+    pub fn intra(&self, source: &Samples, around: &Around, limit: i64) -> Option<Intra> {
         let whole = self.whole_luma(source, around);
-        let blocks =
-            if self.tries.blocks == 0 { None } else { self.luma_by_blocks(source, around, whole.score) };
+        let most = whole.score.min(limit);
+        let blocks = if self.tries.blocks == 0 { None } else { self.luma_by_blocks(source, around, most) };
+        if blocks.is_none() && whole.score >= limit {
+            return None;
+        }
         let chroma = self.chroma(source, around);
-        let mut done: Samples = [[0; 16]; 24];
         let mut choice =
             Choice { luma: None, blocks: [BlockMode::Mean; 16], chroma: chroma.mode, is_empty: false, segment: 0 };
-        let (mut below, mut right) = (*around.above, *around.left);
-        let start = tape.len();
-        let mut is_filled = false;
-        let mut put = |values: &Block, first: usize, kind: usize, above: &mut u8, left: &mut u8| {
-            let filled = put_block(tape, values, first, kind, *above + *left);
-            is_filled |= filled;
-            (*above, *left) = (filled.into(), filled.into());
-        };
-        let chosen = if let Some(InBlocks { modes, samples, chosen }) = &blocks {
-            choice.blocks = *modes;
-            done[..16].copy_from_slice(samples);
-            below.modes = [12, 13, 14, 15].map(|i| modes[i]);
-            right.modes = [3, 7, 11, 15].map(|i| modes[i]);
-            chosen
+        let score = chroma.score + blocks.as_ref().map_or(whole.score, |blocks| blocks.score);
+        if score >= limit {
+            return None;
+        }
+        let mut samples: Samples = [[0; 16]; 24];
+        let (y2, luma) = if let Some(InBlocks { modes, samples: done, chosen, .. }) = blocks {
+            choice.blocks = modes;
+            samples[..16].copy_from_slice(&done);
+            (None, chosen)
         } else {
             choice.luma = Some(whole.mode);
-            let mode = BlockMode::of_whole(whole.mode);
-            choice.blocks = [mode; 16];
-            (below.modes, right.modes) = ([mode; 4], [mode; 4]);
-            put(&whole.y2.values, 0, Y2, &mut below.y2, &mut right.y2);
-            let means = inverse_y2(&self.quantizer.y2.multiply(&in_rows(&whole.y2.values)));
-            for row in 0..4 {
-                let mut blocks = values_of(&whole.blocks[4 * row..], &self.quantizer.luma);
-                blocks.iter_mut().zip(&means[4 * row..]).for_each(|(block, &mean)| block[0] = mean);
-                let lines: &mut [[u8; 16]; 4] = done[4 * row..].first_chunk_mut().expect("four lines");
-                lines.copy_from_slice(&whole.guess[4 * row..][..4]);
-                add(&blocks, lines);
-            }
-            &whole.blocks
+            choice.blocks = [BlockMode::of_whole(whole.mode); 16];
+            self.rebuild_luma(&whole.guess, Some(&whole.y2), &whole.blocks, &mut samples);
+            (Some(whole.y2), whole.blocks)
         };
-        let (first, kind) = if blocks.is_some() { (0, LUMA) } else { (1, AFTER_Y2) };
-        for (i, block) in chosen.iter().enumerate() {
-            put(&block.values, first, kind, &mut below.filled[i % 4], &mut right.filled[i / 4]);
+        self.rebuild_chroma(&chroma.guess, &chroma.blocks, &mut samples);
+        Some(Intra { choice, body: Body { y2, luma, chroma: chroma.blocks, samples } })
+    }
+
+    /// Adds what is coded to what was guessed.
+    pub fn rebuild_luma(
+        &self,
+        guess: &[[u8; 16]; 16],
+        y2: Option<&Chosen>,
+        chosen: &[Chosen; 16],
+        samples: &mut Samples,
+    ) {
+        let means = y2.map(|y2| inverse_y2(&self.quantizer.y2.multiply(&in_rows(&y2.values))));
+        for row in 0..4 {
+            let mut blocks = values_of(&chosen[4 * row..], &self.quantizer.luma);
+            if let Some(means) = &means {
+                blocks.iter_mut().zip(&means[4 * row..]).for_each(|(block, &mean)| block[0] = mean);
+            }
+            let lines: &mut [[u8; 16]; 4] = samples[4 * row..].first_chunk_mut().expect("four lines");
+            lines.copy_from_slice(&guess[4 * row..][..4]);
+            add(&blocks, lines);
         }
-        for plane in 0..2 {
-            for i in 0..4 {
-                let (row, column) = (i / 2, i % 2);
-                let values = &chroma.blocks[4 * row + 2 * plane + column].values;
-                let (above, left) = (4 + 2 * plane + column, 4 + 2 * plane + row);
-                put(values, 0, CHROMA, &mut below.filled[above], &mut right.filled[left]);
+    }
+
+    pub fn rebuild_chroma(&self, guess: &[[u8; 16]; 8], chosen: &[Chosen; 16], samples: &mut Samples) {
+        for row in 0..2 {
+            let lines: &mut [[u8; 16]; 4] = samples[16 + 4 * row..].first_chunk_mut().expect("four lines");
+            lines.copy_from_slice(&guess[4 * row..][..4]);
+            add(&values_of(&chosen[4 * row..], &self.quantizer.chroma), lines);
+        }
+    }
+
+    /// The coefficients of the luma after this guess. Without `through_means` each
+    /// block keeps its own mean. `None` if both the score and that without any
+    /// coefficients reach `limit`.
+    pub fn rest_of_luma(
+        &self,
+        source: &[[u8; 16]; 16],
+        guess: &[[u8; 16]; 16],
+        around: &Around,
+        through_means: bool,
+        limit: i64,
+    ) -> Option<Rest> {
+        let judge = self.judge();
+        let mut found = Found::default();
+        let mut prepared = [Prepared::default(); 16];
+        for (row, to) in prepared.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let lines = [0, 1, 2, 3].map(|y| 4 * row + y);
+            let (source, guess) = (lines.map(|y| &source[y]), lines.map(|y| &guess[y]));
+            avx2::run(Forward { source, guess, steps: &self.quantizer.luma, to });
+        }
+        let mut rest = Rest::default();
+        let (first, kind) = if through_means { (1, AFTER_Y2) } else { (0, LUMA) };
+        if through_means {
+            let mut means = [0; 16];
+            means.iter_mut().zip(&mut prepared).for_each(|(mean, prepared)| *mean = prepared.take_mean());
+            let means = Prepared::new(forward_y2(&means), &self.quantizer.y2);
+            judge.choose(&means, &self.quantizer.y2, Y2, 0, around.above.y2 + around.left.y2, &mut found);
+            rest.y2 = found.collect(&means);
+            rest.score = found.score;
+            rest.alone = means.error(&self.quantizer.y2);
+        }
+        let (mut above, mut left) = (around.above.filled, around.left.filled);
+        // What the blocks that are not done yet take at least.
+        let steps = &self.quantizer.luma;
+        let mut to_come: i64 = if limit == i64::MAX { 0 } else { prepared.iter().map(|prepared| judge.least(prepared, steps, kind, first)).sum() };
+        for (i, (chosen, prepared)) in rest.blocks.iter_mut().zip(&prepared).enumerate() {
+            if rest.score.min(rest.alone) + to_come >= limit {
+                return None;
+            }
+            if limit < i64::MAX {
+                to_come -= judge.least(prepared, steps, kind, first);
+            }
+            let (above, left) = (&mut above[i % 4], &mut left[i / 4]);
+            judge.choose(prepared, &self.quantizer.luma, kind, first, *above + *left, &mut found);
+            *chosen = found.collect(prepared);
+            (*above, *left) = (chosen.is_filled.into(), chosen.is_filled.into());
+            rest.score += found.score;
+            rest.alone += prepared.error(&self.quantizer.luma);
+        }
+        Some(rest)
+    }
+
+    /// The same for the chroma: eight lines, with Cb to the left.
+    pub fn rest_of_chroma(&self, source: &[[u8; 16]; 8], guess: &[[u8; 16]; 8], around: &Around) -> Rest {
+        let judge = self.judge();
+        let mut found = Found::default();
+        let mut rest = Rest::default();
+        let mut prepared = [Prepared::default(); 4];
+        let (mut above, mut left) = (around.above.filled, around.left.filled);
+        for row in 0..2 {
+            let lines = [0, 1, 2, 3].map(|y| 4 * row + y);
+            let (source, guess) = (lines.map(|y| &source[y]), lines.map(|y| &guess[y]));
+            let steps = &self.quantizer.chroma;
+            avx2::run(Forward { source, guess, steps, to: &mut prepared });
+            for (i, prepared) in prepared.iter().enumerate() {
+                // The first four of them are luma.
+                let (above, left) = (&mut above[4 + i], &mut left[4 + i / 2 * 2 + row]);
+                judge.choose(prepared, steps, CHROMA, 0, *above + *left, &mut found);
+                let block = found.collect(prepared);
+                (*above, *left) = (block.is_filled.into(), block.is_filled.into());
+                rest.score += found.score;
+                rest.alone += prepared.error(steps);
+                rest.blocks[4 * row + i] = block;
             }
         }
-        if !is_filled {
-            tape.truncate(start);
-            choice.is_empty = true;
-        }
-        for row in 0..2 {
-            let lines: &mut [[u8; 16]; 4] = done[16 + 4 * row..].first_chunk_mut().expect("four lines");
-            lines.copy_from_slice(&chroma.guess[4 * row..][..4]);
-            add(&values_of(&chroma.blocks[4 * row..], &self.quantizer.chroma), lines);
-        }
-        below.luma = done[15];
-        right.luma = std::array::from_fn(|y| done[y][15]);
-        for plane in 0..2 {
-            below.chroma[plane] = std::array::from_fn(|x| done[23][8 * plane + x]);
-            right.chroma[plane] = std::array::from_fn(|y| done[16 + y][8 * plane + 7]);
-        }
-        (choice, below, right)
+        rest
     }
 
     fn whole_modes(&self) -> [WholeMode; 4] {
         if self.tries.whole == 0 { [WholeMode::Mean; 4] } else { WHOLE_MODES }
     }
 
+    /// What the best mode for all of the luma looks like: absolute errors after a
+    /// transform, 16 for each, and the bits.
+    pub fn look_at_whole(&self, source: &Samples, around: &Around) -> f32 {
+        let mut area = luma_area(around);
+        let looks = WHOLE_MODES.map(|mode| {
+            predict_whole::<16>(&mut area, LUMA_STRIDE, LUMA_AT, mode, around.inside);
+            let there = Area::new(&area[LUMA_AT..], LUMA_STRIDE);
+            let sum = satd::<16>(Area::new(source.as_flattened(), 16), there, 16);
+            sum as f32 * 16.0 + self.modes.whole[mode as usize] as f32 * self.quantizer.quick_lambda
+        });
+        looks.into_iter().fold(f32::INFINITY, f32::min)
+    }
+
     /// The best way with one mode for all of the luma.
     fn whole_luma(&self, source: &Samples, around: &Around) -> Whole<16> {
         const STRIDE: usize = LUMA_STRIDE;
         const AT: usize = LUMA_AT;
-        let judge = self.judge();
         let mut area = luma_area(around);
         let mut best: Option<Whole<16>> = None;
-        let mut found = Found::default();
         let mut order = self.whole_modes().map(|mode| {
             predict_whole::<16>(&mut area, STRIDE, AT, mode, around.inside);
             let sum = satd::<16>(Area::new(source.as_flattened(), 16), Area::new(&area[AT..], STRIDE), 16);
-            (sum as f32 * 16.0 + sum_of(&whole_mode_path(mode)) as f32 * self.quantizer.quick_lambda, mode)
+            (sum as f32 * 16.0 + self.modes.whole[mode as usize] as f32 * self.quantizer.quick_lambda, mode)
         });
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         for &(_, mode) in &order[..self.tries.whole.max(1)] {
             predict_whole::<16>(&mut area, STRIDE, AT, mode, around.inside);
             let guess: [[u8; 16]; 16] =
                 std::array::from_fn(|y| *area[AT + y * STRIDE..].first_chunk().expect("16 samples"));
-            let mut prepared = [Prepared::default(); 16];
-            for (row, prepared) in prepared.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let lines = [0, 1, 2, 3].map(|y| 4 * row + y);
-                let (source, guess) = (lines.map(|y| &source[y]), lines.map(|y| &guess[y]));
-                *prepared = avx2::run(Forward { source, guess, steps: &self.quantizer.luma });
-            }
-            let mut means = [0; 16];
-            means.iter_mut().zip(&mut prepared).for_each(|(mean, prepared)| *mean = prepared.take_mean());
-            let means = Prepared::new(forward_y2(&means), &self.quantizer.y2);
-            judge.choose(&means, &self.quantizer.y2, Y2, 0, around.above.y2 + around.left.y2, &mut found);
-            let y2 = found.collect(&means);
-            let mut score = found.score + judge.lambda * sum_of(&whole_mode_path(mode));
-            let (mut above, mut left) = (around.above.filled, around.left.filled);
-            let mut blocks = [Chosen::default(); 16];
-            for (i, (chosen, prepared)) in blocks.iter_mut().zip(&prepared).enumerate() {
-                let (above, left) = (&mut above[i % 4], &mut left[i / 4]);
-                judge.choose(prepared, &self.quantizer.luma, AFTER_Y2, 1, *above + *left, &mut found);
-                *chosen = found.collect(prepared);
-                (*above, *left) = (chosen.is_filled.into(), chosen.is_filled.into());
-                score += found.score;
-            }
+            let least = best.as_ref().map_or(i64::MAX, |best| best.score);
+            let source = source.first_chunk().expect("16 of 24");
+            let Some(rest) = self.rest_of_luma(source, &guess, around, true, least) else { continue };
+            let Rest { blocks, y2, score, .. } = rest;
+            let score = score + self.quantizer.lambda * self.modes.whole[mode as usize];
             if best.as_ref().is_none_or(|best| score < best.score) {
                 best = Some(Whole { mode, guess, blocks, y2, score });
             }
@@ -398,7 +592,7 @@ impl Coder<'_> {
         let mut chosen = [Chosen::default(); 16];
         let mut found = [Found::default(); 2];
         let (mut filled_above, mut filled_left) = (around.above.filled, around.left.filled);
-        let mut score = judge.lambda * i64::from(price(false, 145));
+        let mut score = judge.lambda * self.modes.in_blocks;
         for i in 0..16 {
             let (row, column) = (i / 4, i % 4);
             let (x, y) = (4 * column, 4 * row);
@@ -424,7 +618,8 @@ impl Coder<'_> {
                 std::array::from_fn(|n| *source[y + n][x..].first_chunk().expect("4 samples"));
             let mode_above = if row == 0 { around.above.modes[column] } else { modes[i - 4] };
             let mode_left = if column == 0 { around.left.modes[row] } else { modes[i - 1] };
-            let prices = &BLOCK_MODE_PRICES[mode_above as usize][mode_left as usize];
+            let around_it = &BLOCK_MODE_PRICES[mode_above as usize][mode_left as usize];
+            let prices = self.modes.blocks.as_ref().unwrap_or(around_it);
 
             let guesses = all_guesses(&above, &left);
             let candidates = self.candidates(&block, &guesses, prices);
@@ -432,15 +627,17 @@ impl Coder<'_> {
             let sources = block.map(|four| [four; 4]);
             let (mut block_score, mut best) = (i64::MAX, 0);
             let mut chosen_block = (0, Prepared::default());
+            let mut prepared = [Prepared::default(); 4];
             for (n, four) in candidates.as_chunks::<4>().0.iter().enumerate() {
                 if 4 * n >= self.tries.blocks {
                     break;
                 }
                 let lines = guesses.each_ref().map(|line| four.map(|mode| line[mode & 15]));
-                let prepared = avx2::run(Forward {
+                avx2::run(Forward {
                     source: sources.each_ref().map(|line| line.as_flattened().as_array().expect("four of four")),
                     guess: lines.each_ref().map(|line| line.as_flattened().as_array().expect("four of four")),
                     steps,
+                    to: &mut prepared,
                 });
                 for (prepared, &mode) in prepared.iter().zip(four).take(self.tries.blocks - 4 * n) {
                     // Into the one of the two that is not the best so far.
@@ -456,7 +653,7 @@ impl Coder<'_> {
             let (mode, prepared) = &chosen_block;
             let one = found[best].collect(prepared);
             score += block_score;
-            if score >= limit {
+            if score >= limit || self.tries.is_hasty && score / (i as i64 + 6) > limit / 21 {
                 return None;
             }
             modes[i] = BlockMode::ALL[*mode];
@@ -470,7 +667,7 @@ impl Coder<'_> {
                 line[x..x + 4].copy_from_slice(samples);
             }
         }
-        Some(InBlocks { modes, samples: done, chosen })
+        Some(InBlocks { modes, samples: done, chosen, score })
     }
 
     /// The most likely modes, the first of them in front: as many as are tried.
@@ -494,10 +691,8 @@ impl Coder<'_> {
     fn chroma(&self, source: &Samples, around: &Around) -> Whole<8> {
         const STRIDE: usize = CHROMA_STRIDE;
         const AT: usize = CHROMA_AT;
-        let judge = self.judge();
         let mut areas = chroma_areas(around);
         let mut best: Option<Whole<8>> = None;
-        let mut found = Found::default();
         let mut order = self.whole_modes().map(|mode| {
             let mut sum = 0;
             for (plane, area) in areas.iter_mut().enumerate() {
@@ -505,7 +700,7 @@ impl Coder<'_> {
                 let source = Area::new(&source.as_flattened()[256 + 8 * plane..], 16);
                 sum += satd::<8>(source, Area::new(&area[AT..], STRIDE), 8);
             }
-            (sum as f32 * 16.0 + sum_of(chroma_mode_path(mode)) as f32 * self.quantizer.quick_lambda, mode)
+            (sum as f32 * 16.0 + self.modes.chroma[mode as usize] as f32 * self.quantizer.quick_lambda, mode)
         });
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         for &(_, mode) in &order[..self.tries.whole.max(1)] {
@@ -516,23 +711,9 @@ impl Coder<'_> {
                     line[8 * plane..][..8].copy_from_slice(&area[AT + y * STRIDE..][..8]);
                 }
             }
-            let mut score = judge.lambda * sum_of(chroma_mode_path(mode));
-            let (mut above, mut left) = (around.above.filled, around.left.filled);
-            let mut blocks = [Chosen::default(); 16];
-            for row in 0..2 {
-                let lines = [0, 1, 2, 3].map(|y| 4 * row + y);
-                let (source, guess) = (lines.map(|y| &source[16 + y]), lines.map(|y| &guess[y]));
-                let steps = &self.quantizer.chroma;
-                for (i, prepared) in avx2::run(Forward { source, guess, steps }).iter().enumerate() {
-                    // The first four of them are luma.
-                    let (above, left) = (&mut above[4 + i], &mut left[4 + i / 2 * 2 + row]);
-                    judge.choose(prepared, steps, CHROMA, 0, *above + *left, &mut found);
-                    let block = found.collect(prepared);
-                    (*above, *left) = (block.is_filled.into(), block.is_filled.into());
-                    score += found.score;
-                    blocks[4 * row + i] = block;
-                }
-            }
+            let Rest { blocks, score, .. } =
+                self.rest_of_chroma(source.last_chunk().expect("8 of 24"), &guess, around);
+            let score = score + self.quantizer.lambda * self.modes.chroma[mode as usize];
             if best.as_ref().is_none_or(|best| score < best.score) {
                 best = Some(Whole { mode, guess, blocks, y2: Chosen::default(), score });
             }

@@ -223,24 +223,17 @@ impl<S: Sample> Cdef<S> {
         for row in mi_rows.step_by(2) {
             let mut is_loaded = false;
             let mut runs: [Option<Run>; 3] = [None; 3];
-            // Two rows of 4x4 blocks: a block of 8x8 is skipped if all four are.
-            let numbers = [row, row + 1].map(|row| frame.block_numbers(row));
-            let is_skipped = |col: usize| {
-                let of = |numbers: &[u32]| {
-                    numbers[col..][..2].iter().all(|&number| frame.blocks[number as usize].skip)
-                };
-                of(numbers[0]) && of(numbers[1])
-            };
-            for (idx, first) in frame.cdef_idx[row / 16 * cols64..][..cols64].iter().zip(0..) {
+            let coded = frame.coded_blocks(row).iter().enumerate();
+            for ((first, &coded), idx) in coded.zip(&frame.cdef_idx[row / 16 * cols64..]) {
                 let Ok(idx) = usize::try_from(*idx) else { continue };
                 let strengths = [header.cdef.y[idx], header.cdef.uv[idx]];
                 if strengths == [(0, 0); 2] {
                     continue;
                 }
-                for col in (first * 16..(first * 16 + 16).min(frame.mi_cols)).step_by(2) {
-                    if is_skipped(col) {
-                        continue;
-                    }
+                let mut left = coded;
+                while left != 0 {
+                    let col = first * 16 + left.trailing_zeros() as usize * 2;
+                    left &= left - 1;
                     if !is_loaded {
                         is_loaded = true;
                         for (group, band) in groups.iter().zip(bands.iter_mut()) {
@@ -578,29 +571,38 @@ impl Run {
                 let (at, stride) = (plane.at(self.x, y), plane.stride);
                 self.write(band, &mut plane.data[at..], stride);
             }
-            [u, v] => {
-                let mut both = [[S::default(); 32]; RUN_AREA / 32];
-                let both = &mut both[..self.w * band.h / 32];
-                self.write(band, both.as_flattened_mut(), self.w);
-                let mut apart = [[[S::default(); 16]; RUN_AREA / 32]; 2];
-                let [us, vs] = &mut apart;
-                avx2::run(Apart { from: both, u: us, v: vs });
-                let w = self.w / 2;
-                for (plane, rows) in [u, v].into_iter().zip(&apart) {
-                    let (at, stride) = (plane.at(self.x / 2, y), plane.stride);
-                    let (out, rows) = (&mut plane.data[at..], &rows.as_flattened()[..w * band.h]);
-                    match w {
-                        4 => spread::<S, 4>(rows.as_chunks().0, out, stride, 4),
-                        8 => spread::<S, 8>(rows.as_chunks().0, out, stride, 8),
-                        _ => {
-                            for (i, row) in rows.chunks_exact(w).enumerate() {
-                                out[i * stride..][..w].copy_from_slice(row);
-                            }
-                        }
+            // Clearing room for the longest run takes longer than most runs.
+            [u, v] => match self.w * band.h {
+                0..=32 => self.filter_two::<S, 1>(band, [u, v]),
+                33..=128 => self.filter_two::<S, 4>(band, [u, v]),
+                _ => self.filter_two::<S, { RUN_AREA / 32 }>(band, [u, v]),
+            },
+            _ => {}
+        }
+    }
+
+    /// The same for the two planes in a band, with up to `N` times 32 samples.
+    fn filter_two<S: Sample, const N: usize>(&self, band: &Band<S>, planes: [&mut Plane<S>; 2]) {
+        let y = band.loaded.unwrap_or(0);
+        let mut both = [[S::default(); 32]; N];
+        let both = &mut both[..self.w * band.h / 32];
+        self.write(band, both.as_flattened_mut(), self.w);
+        let mut apart = [[[S::default(); 16]; N]; 2];
+        let [us, vs] = &mut apart;
+        avx2::run(Apart { from: both, u: us, v: vs });
+        let w = self.w / 2;
+        for (plane, rows) in planes.into_iter().zip(&apart) {
+            let (at, stride) = (plane.at(self.x / 2, y), plane.stride);
+            let (out, rows) = (&mut plane.data[at..], &rows.as_flattened()[..w * band.h]);
+            match w {
+                4 => spread::<S, 4>(rows.as_chunks().0, out, stride, 4),
+                8 => spread::<S, 8>(rows.as_chunks().0, out, stride, 8),
+                _ => {
+                    for (i, row) in rows.chunks_exact(w).enumerate() {
+                        out[i * stride..][..w].copy_from_slice(row);
                     }
                 }
             }
-            _ => {}
         }
     }
 
@@ -1269,27 +1271,36 @@ mod tests {
 
     #[test]
     fn a_run_goes_back_into_its_planes() {
-        let samples = |first: usize| plane(move |i, j| (first + 10 * i + j) as u16);
-        let mut planes = [samples(1), samples(101)];
+        let samples = |first: usize| {
+            let mut plane = Plane::<u16>::new(48, 24, (48, 24));
+            for (at, sample) in plane.data.iter_mut().enumerate() {
+                *sample = (first + 10 * (at / plane.stride) + at % plane.stride) as u16;
+            }
+            plane
+        };
+        let mut planes = [samples(1), samples(501)];
         let before = planes.clone();
-        let mut band = Band::default();
-        band.load(&planes, &[], 8, 4, (24, 24));
         // Every difference is too large for these strengths.
         let filter = Filter { primary: 1, secondary: 0, damping: 0, dir: 2, shift: 0 };
-        for plane in &mut planes {
-            plane.data.fill(7);
-        }
-        for (x, w, is_at_edge) in [(16, 16, false), (16, 8, true)] {
-            Run { x, w, filter, is_at_edge }.filter(&band, &mut planes);
-            for (plane, before) in planes.iter_mut().zip(&before) {
-                for y in 0..24 {
-                    let mut expected = [7; 24];
-                    if (8..12).contains(&y) {
-                        expected[8..][..w / 2].copy_from_slice(&before.row(y)[8..][..w / 2]);
-                    }
-                    assert_eq!(plane.row(y), expected);
+        for h in [4, 8] {
+            let mut band = Band::default();
+            band.load(&before, &[], 8, h, (48, 24));
+            // All lengths, for which there is room of different sizes.
+            for i in 0..=8 {
+                let (w, is_at_edge) = if i == 0 { (8, true) } else { (8 * i, false) };
+                for plane in &mut planes {
+                    plane.data.fill(7);
                 }
-                plane.data.fill(7);
+                Run { x: 16, w, filter, is_at_edge }.filter(&band, &mut planes);
+                for (plane, before) in planes.iter().zip(&before) {
+                    for y in 0..24 {
+                        let mut expected = [7; 48];
+                        if (8..8 + h).contains(&y) {
+                            expected[8..][..w / 2].copy_from_slice(&before.row(y)[8..][..w / 2]);
+                        }
+                        assert_eq!(plane.row(y)[..48], expected, "{w} columns, {h} rows, row {y}");
+                    }
+                }
             }
         }
     }

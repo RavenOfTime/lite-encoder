@@ -217,11 +217,19 @@ impl<'a, S: Stored> Source<'a, S> {
                 return Pieces::one(&rows.data[rows.at(x, y)..], rows.stride, h);
             }
         }
-        self.several_pieces(x, y, h)
+        let mut pieces = Pieces([const { None }; 6]);
+        self.several_pieces(x, y, h, &mut pieces.0);
+        pieces
     }
 
     /// Those of [`Self::pieces`] where one is not enough.
-    fn several_pieces(&self, x: usize, y: i32, h: usize) -> Pieces<'_, S> {
+    fn several_pieces<'b>(
+        &'b self,
+        x: usize,
+        y: i32,
+        h: usize,
+        pieces: &mut [Option<Piece<'b, S>>],
+    ) {
         let layout = &self.picture.layout;
         let height = layout.shapes[self.plane].height as i32;
         // The rows of the block that lie above the picture, and those down to
@@ -230,18 +238,17 @@ impl<'a, S: Stored> Source<'a, S> {
         let inside = (height - y).clamp(0, h as i32) as usize;
         let row_of = |i: usize| (y + i as i32).clamp(0, height - 1) as usize;
         let mut band = layout.band_of(self.plane, row_of(0));
-        let mut pieces = Pieces([const { None }; 6]);
+        let mut end = layout.rows(self.plane, band).end;
         let mut from = 0;
-        for piece in &mut pieces.0 {
+        for piece in pieces {
             if from == h {
                 break;
             }
             let row = row_of(from);
-            let end = layout.rows(self.plane, band).end;
             if row >= end {
                 band += 1;
+                end = layout.rows(self.plane, band).end;
             }
-            let end = layout.rows(self.plane, band).end;
             let rows = self.band(band);
             let (to, stride) = if from < above {
                 (above, 0)
@@ -253,7 +260,6 @@ impl<'a, S: Stored> Source<'a, S> {
             *piece = Some(Piece { data: &rows.data[rows.at(x, row)..], stride, rows: from..to });
             from = to;
         }
-        pieces
     }
 
     /// The copy of [`Self::area`].

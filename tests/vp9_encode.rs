@@ -272,8 +272,8 @@ fn key_pictures_come_at_the_interval_on_request_and_at_cuts() {
 
 #[test]
 fn any_number_of_threads_gives_the_same_stream() {
-    // Wide enough for several tile columns.
-    let clip = busy_clip((530, 66), 4);
+    // Wide enough for up to four tile columns.
+    let clip = busy_clip((1040, 40), 4);
     for effort in EFFORTS {
         let streams: Vec<Vec<Packet>> = std::thread::scope(|scope| {
             let clip = &clip;
@@ -295,9 +295,15 @@ fn more_effort_and_finer_quantizers_do_what_they_should() {
         assert!(pair[0].bytes() > pair[1].bytes());
         assert!(pair[0].error(&clip) < pair[1].error(&clip));
     }
+    // One quantizer alone says little on a clip this small: the differences
+    // between efforts are a few percent, and so is chance.
+    let clip = busy_clip((128, 80), 17);
     let cost = |effort| {
-        let encoded = encode(&clip, settings(36, effort));
-        (encoded.bytes() as f64).ln() + 0.7 * encoded.error(&clip).ln()
+        let one = |quantizer| {
+            let encoded = encode(&clip, settings(quantizer, effort));
+            (encoded.bytes() as f64).ln() + 0.7 * encoded.error(&clip).ln()
+        };
+        [24, 30, 36, 42, 48].into_iter().map(one).sum::<f64>() / 5.0
     };
     let costs = EFFORTS.map(cost);
     assert!(costs[1] < costs[0] && costs[2] < costs[1], "{costs:?}");
@@ -350,6 +356,24 @@ fn an_average_rate_is_met() {
     });
 }
 
+/// A second of noise in the middle takes many times its share. What it gets has
+/// to be little enough to be saved again before the end.
+#[test]
+fn an_average_rate_survives_a_burst_of_noise() {
+    let mut random = Random(5);
+    let clip: Vec<Frame> = (0..200)
+        .map(|index| match index {
+            50..75 => picture((160, 96), index, |_, _, _| random.below(256) as u8),
+            _ => busy_picture((160, 96), index, i32::from(index >= 75)),
+        })
+        .collect();
+    let average = 400_000;
+    let rate = RateControl::Bitrate { average, limit: None };
+    let encoded = check(&clip, Vp9Settings { rate, ..settings(0, Effort::Fast) });
+    let off = rate_of(&encoded) / average as f64;
+    assert!((0.9..1.1).contains(&off), "{off}");
+}
+
 /// With a limit no picture is ever late, whatever comes. A burst of noise is
 /// more than fits; the least a picture can be is one like the one before.
 #[test]
@@ -379,6 +403,28 @@ fn the_buffer_never_runs_empty() {
             });
         }
     });
+}
+
+/// Black and white squares that are others in every picture cost something at
+/// any quantizer. When even the coarsest is too large, a picture is left blank.
+#[test]
+fn what_never_fits_is_left_blank() {
+    let mut random = Random(9);
+    let clip: Vec<Frame> = (0..12)
+        .map(|index| {
+            let white: Vec<bool> = (0..16 * 12).map(|_| random.below(2) == 1).collect();
+            picture((128, 96), index, |plane, x, y| {
+                let size = if plane == 0 { 8 } else { 4 };
+                if white[(y / size * 16 + x / size) as usize] { 235 } else { 16 }
+            })
+        })
+        .collect();
+    let limit = Limit { max_rate: 20_000, buffer: 3_000 };
+    let rate = RateControl::Quality { number: 30.0, most: None, limit: Some(limit) };
+    let encoded = check(&clip, Vp9Settings { rate, ..settings(0, Effort::Fast) });
+    let least = least_fill(&encoded, limit);
+    assert!(least >= 0.0, "{least}");
+    assert!(encoded.statistics.blank > 0 && encoded.statistics.too_large == 0, "{:?}", encoded.statistics);
 }
 
 #[test]

@@ -73,8 +73,8 @@ impl Default for Probabilities {
 
 impl Probabilities {
     /// Those that suit `counts`, where it pays to say so.
-    pub fn fitting(counts: &Counts) -> Self {
-        let mut fitting = Self::default();
+    pub fn fitting(&self, counts: &Counts) -> Self {
+        let mut fitting = self.clone();
         let updates = flat(&TOKEN_UPDATES);
         for ((old, &update), count) in fitting.0.iter_mut().zip(updates.iter()).zip(counts.0.as_chunks::<2>().0) {
             let [no, yes] = count.map(u64::from);
@@ -91,10 +91,10 @@ impl Probabilities {
         fitting
     }
 
-    /// Writes what differs from the start (13.4).
-    pub fn write(&self, bits: &mut BoolWriter) {
+    /// Writes what differs from `old` (13.4).
+    pub fn write(&self, old: &Probabilities, bits: &mut BoolWriter) {
         let updates = flat(&TOKEN_UPDATES);
-        for ((&new, old), &update) in self.0.iter().zip(flat(&TOKENS).iter()).zip(updates.iter()) {
+        for ((&new, old), &update) in self.0.iter().zip(old.0.iter()).zip(updates.iter()) {
             bits.put(new != *old, update);
             if new != *old {
                 bits.literal(new.into(), 8);
@@ -193,13 +193,18 @@ pub struct TokenPrices {
     pub classes: [[[[u16; 16]; 4]; 17]; 4],
     /// If the block ends here instead.
     pub ends: [[[u16; 4]; 17]; 4],
+    /// What a block costs at least that is not empty, by its kind, its first
+    /// coefficient (0 or 1) and what is before that.
+    pub least: [[[u16; 4]; 2]; 4],
+    /// The least of those, whatever is before it.
+    pub least_of: [[u16; 2]; 4],
     pub sizes: Box<[Size; MOST + 1]>,
 }
 
 impl TokenPrices {
     pub fn new(probabilities: &Probabilities) -> Box<Self> {
         let (classes, ends) = ([[[[0; 16]; 4]; 17]; 4], [[[0; 4]; 17]; 4]);
-        let mut prices = Box::new(TokenPrices { classes, ends, sizes: sizes() });
+        let mut prices = Box::new(TokenPrices { classes, ends, least: [[[0; 4]; 2]; 4], least_of: [[0; 2]; 4], sizes: sizes() });
         for kind in 0..4 {
             for place in 0..16 {
                 for state in 0..4 {
@@ -212,6 +217,26 @@ impl TokenPrices {
                         let path: u32 = path.iter().map(|&(node, bit)| price(bit, p[usize::from(node)])).sum();
                         classes[class] = (start + price(true, p[1]) + path) as u16;
                     }
+                }
+            }
+            // From the last coefficient on: up to the first one that is not 0, and
+            // the end after that, or at least that there is no end.
+            let mut least = [u16::MAX; 4];
+            for place in (0..16).rev() {
+                let (classes, ends) = (&prices.classes[kind][place], &prices.ends[kind][place + 1]);
+                let more = |state: usize| match place {
+                    15 => 0,
+                    _ => ends[state].min(price(true, probabilities.of(kind, place + 1, state)[0]) as u16),
+                };
+                let after = more(1).min(more(2));
+                least = std::array::from_fn(|state| {
+                    let filled = classes[state][1..11].iter().fold(u16::MAX, |least, &price| least.min(price));
+                    let sign = 256;
+                    (filled + sign + after).min(classes[state][0].saturating_add(least[AFTER_ZERO]))
+                });
+                if let Some(entry) = prices.least[kind].get_mut(place) {
+                    *entry = least;
+                    prices.least_of[kind][place] = least.into_iter().fold(u16::MAX, u16::min);
                 }
             }
         }
@@ -255,4 +280,40 @@ pub fn put_block(tape: &mut Vec<Decision>, values: &[i16; 16], first: usize, kin
         put(number(kind, end, context), false);
     }
     end > first
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blocks that cannot gain as much as the least they cost are left empty without a
+    /// closer look, so it must not be too high.
+    #[test]
+    fn no_block_costs_less_than_the_least() {
+        let probabilities = Probabilities::default();
+        let prices = TokenPrices::new(&probabilities);
+        let bits = |tape: &[Decision]| -> u32 {
+            let price = |&decision: &Decision| {
+                let number = usize::from(decision >> 1);
+                let own = probabilities.0.get(number).copied();
+                price(decision & 1 == 1, own.unwrap_or(number.wrapping_sub(COUNT) as u8))
+            };
+            tape.iter().map(price).sum()
+        };
+        for (kind, first, context) in (0..4).flat_map(|kind| [0, 1].map(|first| (kind, first))).flat_map(|(kind, first)| {
+            [0u8, 1, 2].map(|context| (kind, first, context))
+        }) {
+            let state = if context == 0 { AT_START } else { usize::from(context) };
+            let least = u32::from(prices.least[kind][first][state]);
+            assert!(prices.least_of[kind][first] <= prices.least[kind][first][state]);
+            let mut cheapest = u32::MAX;
+            for (place, value) in (first..16).flat_map(|place| [1, -1, 2, 7, 90].map(|value| (place, value))) {
+                let (mut values, mut tape) = ([0; 16], Vec::new());
+                values[place] = value;
+                put_block(&mut tape, &values, first, kind, context);
+                cheapest = cheapest.min(bits(&tape));
+            }
+            assert!(least <= cheapest, "{kind} {first} {context}: {least} {cheapest}");
+        }
+    }
 }

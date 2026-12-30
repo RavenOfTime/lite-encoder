@@ -1448,6 +1448,8 @@ mod tests {
         // none goes beyond twice an input that is alone, none goes beyond twice
         // the sum of several. A rotation of two such values adds half of that.
         let input = SMALL_SUM as i32;
+        // The identity of 32 values.
+        assert!(4 * input <= i32::from(i16::MAX));
         let sizes = [(Kind::Dct, 2), (Kind::Dct, 3), (Kind::Dct, 4), (Kind::Dct, 5)];
         let sizes = sizes.into_iter().chain([(Kind::Dct, 6), (Kind::Adst, 2)]);
         for (kind, log2) in sizes.chain([(Kind::Adst, 3), (Kind::Adst, 4)]) {
@@ -1504,10 +1506,16 @@ mod tests {
                     let shape = Shape { tx, tx_type, ..shape };
                     let coded = 1usize
                         << (TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5));
-                    // Only the first coefficient, then only one other.
-                    for (at, value) in
-                        [(0, 1234), (0, -77), (1, 900), (coded / 3, -1500), (coded - 1, 3000)]
-                    {
+                    // Only the first coefficient, then only one other. The last
+                    // one has more than 16 bits in samples of more than 8.
+                    for (at, value) in [
+                        (0, 1234),
+                        (0, -77),
+                        (1, 900),
+                        (coded / 3, -1500),
+                        (coded - 1, 3000),
+                        (coded / 5, 10_000),
+                    ] {
                         let mut coeffs = [0; 1024];
                         coeffs[at] = value << (bit_depth - 8);
                         check(&coeffs, shape);

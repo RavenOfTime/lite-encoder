@@ -13,22 +13,37 @@
 
 mod bits;
 mod blocks;
+mod filter;
+mod group;
 mod guesses;
+mod inter;
+mod interp;
+mod job;
 mod macroblock;
+mod places;
+mod rate;
 mod rows;
+mod search;
 mod segments;
+mod syntax;
 #[cfg(test)]
 mod tests;
 mod tokens;
+mod tries;
+mod vectors;
+mod video;
+mod zones;
 
 use bits::BoolWriter;
-use macroblock::{block_mode_path, chroma_mode_path, whole_mode_path, Quantizer, Tries};
+use macroblock::{block_mode_path, chroma_mode_path, whole_mode_path, IntraPrices, Quantizer, Tries};
 pub use rows::Source;
 use rows::{Job, Row};
 use segments::Segments;
 use tokens::{Counts, Probabilities, TokenPrices};
 
-use super::deflate::Effort;
+pub use super::deflate::Effort;
+pub use video::{Limit, RateControl, Statistics, Vp8Encoder, Vp8Settings};
+
 use super::vp8::modes::BlockMode;
 use super::vp8::tables::{AC_FACTORS, KEY_BLOCK_MODES};
 use crate::{Error, Result};
@@ -122,16 +137,17 @@ fn encode_parts(source: Source, options: &KeyFrameOptions, thrift: Thrift) -> (V
         false => Segments::new(&source, options.quantizer, options.threads),
     };
     let tries = match options.effort {
-        _ if is_plain => Tries { blocks: 0, whole: 0 },
-        Effort::Fast => Tries { blocks: 1, whole: 1 },
-        Effort::Normal => Tries { blocks: 3, whole: 1 },
-        Effort::Slow => Tries { blocks: 8, whole: 4 },
+        _ if is_plain => Tries { blocks: 0, whole: 0, is_hasty: false },
+        Effort::Fast => Tries { blocks: 1, whole: 1, is_hasty: false },
+        Effort::Normal => Tries { blocks: 3, whole: 1, is_hasty: false },
+        Effort::Slow => Tries { blocks: 8, whole: 4, is_hasty: false },
     };
     let job = Job {
         source,
         quantizers: &segments.quantizers.map(Quantizer::new),
         segments: &segments,
         prices: &TokenPrices::new(&Probabilities::default()),
+        modes: &IntraPrices::default(),
         tries,
         mode_bits: match thrift {
             Thrift::FewBlocks { room } => Some(room),
@@ -141,7 +157,7 @@ fn encode_parts(source: Source, options: &KeyFrameOptions, thrift: Thrift) -> (V
     let rows = job.run(options.threads);
     let mut counts = Counts::default();
     rows.iter().for_each(|row| counts.add(&row.counts));
-    let probabilities = Probabilities::fitting(&counts);
+    let probabilities = Probabilities::default().fitting(&counts);
     let mut tokens = BoolWriter::new();
     rows.iter().for_each(|row| probabilities.write_tape(&row.tape, &mut tokens));
     (first_part(source.columns(), options.quantizer, &segments, &rows, &probabilities), tokens.finish())
@@ -199,7 +215,7 @@ fn first_part(
     bits.literal(0, 5);
     // The probabilities are not for later frames.
     bits.flag(false);
-    probabilities.write(&mut bits);
+    probabilities.write(&Probabilities::default(), &mut bits);
     let choices = || rows.iter().flat_map(|row| &row.choices);
     let empty = choices().filter(|choice| choice.is_empty).count();
     let not_empty = share(choices().count() - empty, empty);

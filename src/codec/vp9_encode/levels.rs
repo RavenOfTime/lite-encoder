@@ -408,6 +408,62 @@ mod tests {
         assert_eq!(residual.coefs.iter().filter(|&&c| c != 0).count(), 2);
     }
 
+    /// What these levels cost, position by position, as 9.3.2 has the contexts.
+    fn plain_count(levels: &[i16], kind: Kind, prices: &Prices) -> u32 {
+        let scan = scan(kind.tx_size, kind.tx_type);
+        let costs = |band: u8, around: usize| {
+            &prices.coefs[coef_context(kind.tx_size.into(), kind.chroma.into(), kind.inter.into(), band.into(), around)]
+        };
+        let mut sizes = [0u8; 1024];
+        let (mut bits, mut after_zero) = (0, false);
+        for (i, step) in scan.steps.iter().enumerate() {
+            let [a, b] = step.around.map(|place| usize::from(sizes[usize::from(place)]));
+            let costs = costs(step.band, if i == 0 { kind.context } else { (1 + a + b) >> 1 });
+            let Some(level) = levels.get(i).map(|level| u32::from(level.unsigned_abs())) else {
+                return bits + u32::from(costs.end);
+            };
+            bits += if after_zero { 0 } else { u32::from(costs.more) } + u32::from(costs.token[token(level)]);
+            bits += if level > 0 { rest_of(level) } else { 0 };
+            sizes[usize::from(step.place)] = size_class(level);
+            after_zero = level == 0;
+        }
+        bits
+    }
+
+    /// Runs of zeros are skipped when levels are chosen. What it says they cost
+    /// has to be right all the same, block after block in the same room.
+    #[test]
+    fn bits_are_those_of_a_plain_count() {
+        let prices = Prices::new(&ProbContext::default(), false);
+        let mut room = Room::default();
+        let mut state = 77u32;
+        let mut below = |end: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % end
+        };
+        let mut seen = [0; 2];
+        for round in 0..600 {
+            let tx_size = (round % 4) as u8;
+            let tx_type = if tx_size == 3 { 0 } else { below(4) as u8 };
+            let mut coefs = Coefs::default();
+            let count = 16u32 << (2 * tx_size);
+            // From a single one to all of them.
+            let part = 1 + below(count);
+            for _ in 0..1 + below(1 + count / part) {
+                let most = if below(9) == 0 { 40_000 } else { 400 };
+                coefs.0[below(count) as usize] = below(most) as f32 - 200.0;
+            }
+            let kind = Kind { tx_type, chroma: below(2) == 1, context: below(3) as usize, ..kind(tx_size, [70, 80]) };
+            let effort = Effort { lambda: 0.03, weigh: below(3) > 0 };
+            let mut levels = Vec::new();
+            let outcome = choose(&coefs, kind, effort, &prices, &mut room, &mut levels);
+            assert_eq!(outcome.end, levels.len());
+            assert_eq!(outcome.bits, plain_count(&levels, kind, &prices), "{round}: {levels:?}");
+            seen[usize::from(levels.contains(&0))] += 1;
+        }
+        assert!(seen[0] > 50 && seen[1] > 200, "{seen:?}");
+    }
+
     /// The dearer bits are, the fewer are spent; and nothing beats the choice
     /// that was made by leaving out its end.
     #[test]

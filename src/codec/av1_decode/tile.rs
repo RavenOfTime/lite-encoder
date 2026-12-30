@@ -227,9 +227,7 @@ impl<'a> TileDecoder<'a> {
         number: usize,
         data: &'a [u8],
     ) -> TileDecoder<'a> {
-        let tiles = &header.tiles;
-        let (row, col) = (number / tiles.cols(), number % tiles.cols());
-        let range = |starts: &[u32], i: usize| starts[i] as usize..starts[i + 1] as usize;
+        let (rows, cols) = header.tiles.place(number);
         TileDecoder {
             seq,
             header,
@@ -239,8 +237,8 @@ impl<'a> TileDecoder<'a> {
             symbols: SymbolDecoder::new(data, !header.disable_cdf_update),
             cdfs,
             refs,
-            rows: range(&tiles.row_starts, row),
-            cols: range(&tiles.col_starts, col),
+            rows,
+            cols,
             sb_size4: if seq.use_128x128_superblock { 32 } else { 16 },
             current_q_index: header.quant.base_q_idx,
             delta_lf: [0; 4],

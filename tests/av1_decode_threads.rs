@@ -138,19 +138,21 @@ fn one_thread_gives_each_picture_with_its_unit() {
     }
 }
 
-/// With threads they may come later, but only two more units are kept than
-/// there are threads.
+/// With threads they may come later, but only so many units are kept.
 #[test]
 fn pictures_come_later_but_not_much() {
-    let units = units(INTER);
+    // The file starts with a key frame, so it can follow itself.
+    let units = [INTER; 4].map(units).concat();
     let mut decoder = Av1Decoder::with_threads(3);
     let mut missing = 0;
     for unit in &units {
         missing += 1;
         missing -= decoder.decode(unit).unwrap().len();
-        // Five pictures, hidden ones included, are in at most five units.
-        assert!(missing <= 5);
+        // Eight pictures being decoded and four that wait for them, hidden
+        // ones included, are in at most twelve units.
+        assert!(missing <= 12);
     }
+    assert!(units.len() > 3 * 12);
     while missing > 0 {
         missing -= decoder.flush().unwrap().len();
     }

@@ -203,6 +203,92 @@ impl Ceiling {
     }
 }
 
+/// Keeps to an average rate when a scene takes far more than its share.
+///
+/// The controller looks for one quality for the whole stream, and gives a hard
+/// scene what it needs in the belief that easier ones follow. A burst of noise
+/// takes ten times its share, though, and nothing says how long the stream
+/// goes on. So when more than [`FREE_AHEAD`] has been taken in advance, pictures
+/// get coarser fast.
+#[derive(Debug, Clone)]
+struct Guard {
+    /// What an average picture and a second of them may take.
+    each: f64,
+    second: f64,
+    /// Bits taken beyond those that were there.
+    ahead: f64,
+    /// How many average pictures' bits an outer picture usually takes, and one
+    /// of each kind between.
+    outer: f64,
+    between: [f64; 3],
+    /// How many average pictures' bits the group so far has usually taken beyond
+    /// one for each picture: the first ones of a group are the largest.
+    early: f64,
+    /// Seconds so far, and since the last cut.
+    seconds: f64,
+    age: f64,
+}
+
+/// How many seconds' worth of bits may be taken in advance: always, for each
+/// second that the stream has lasted, and at most.
+const FREE_AHEAD: (f64, f64, f64) = (0.3, 0.01, 3.0);
+/// How much more it may be right after a cut, and when that ends.
+const FREE_AFTER_CUT: (f64, f64) = (0.6, 2.0);
+/// So many seconds beyond that make pictures coarser by one halving, three times
+/// as many by two, and so on.
+const FIRST_HALVING: f64 = 0.2;
+/// How many seconds' worth of bits may be left over before pictures get finer.
+/// The controller uses them up too, but after a burst it is careful for long.
+const FREE_LEFT: f64 = 0.5;
+
+impl Guard {
+    fn new(average: u64, pictures_per_second: f64, group: usize) -> Self {
+        let weights = [0, 1, 2].map(|kind| {
+            let Between { coarser, usual } = TUNING.between[kind];
+            usual * 2f64.powf(-coarser / HALVING)
+        });
+        let mix = mix(group);
+        let others: f64 = mix.parts.iter().zip(weights).map(|(part, weight)| part * mix.count as f64 * weight).sum();
+        let outer = group as f64 / (1.0 + others);
+        Guard {
+            each: average as f64 / pictures_per_second,
+            second: average as f64,
+            ahead: 0.0,
+            outer,
+            between: weights.map(|weight| outer * weight),
+            early: 0.0,
+            seconds: 0.0,
+            age: 0.0,
+        }
+    }
+
+    /// How much coarser the next picture has to be, or finer if it is negative.
+    fn plan(&mut self, scene: bool) -> f64 {
+        if scene {
+            self.age = 0.0;
+        }
+        let (always, by_second, most) = FREE_AHEAD;
+        let (more, until) = FREE_AFTER_CUT;
+        let free = (always + by_second * self.seconds).min(most) + more * (1.0 - self.age / until).max(0.0);
+        let beyond = (self.ahead - self.early.max(0.0) * self.each) / self.second - free;
+        let left = -self.ahead / self.second - FREE_LEFT;
+        // Twice the bits is as far as it goes: more would only be waste.
+        let finer = (1.0 + left.clamp(0.0, 1.0)).log2();
+        HALVING * ((1.0 + beyond.max(0.0) / FIRST_HALVING).log2() - finer)
+    }
+
+    fn finish(&mut self, bits: f64, role: rate::Role) {
+        self.ahead += bits - self.each;
+        self.seconds += self.each / self.second;
+        self.age += self.each / self.second;
+        self.early = match role {
+            rate::Role::Key => 0.0,
+            rate::Role::Outer => self.outer - 1.0,
+            rate::Role::Between(kind) => self.early + self.between[kind] - 1.0,
+        };
+    }
+}
+
 /// Picks the quantizers of the pictures one after the other.
 #[derive(Debug, Clone)]
 pub(super) struct Rate {
@@ -215,6 +301,8 @@ pub(super) struct Rate {
     macroblocks: f64,
     /// Seconds planned so far, if there is a bit rate to meet.
     seconds: Option<f64>,
+    guard: Option<Guard>,
+    role: rate::Role,
     pictures_per_second: f64,
 }
 
@@ -237,7 +325,7 @@ impl Rate {
             Some(rate::Limit { max_rate: limit.max_rate, buffer: buffer.min(limit.buffer) })
         };
         let within = |number: f64| (0.0..=f64::from(MAX_QUANTIZER)).contains(&number);
-        let (mut fixed, mut ceiling) = (None, None);
+        let (mut fixed, mut ceiling, mut guard) = (None, None, None);
         let control = match control {
             RateControl::Quantizer(quantizer) if quantizer > MAX_QUANTIZER => {
                 return Err(format!("quantizer {quantizer} is above {MAX_QUANTIZER}"));
@@ -256,6 +344,7 @@ impl Rate {
                 rate::RateControl::Quality { number, limit: limit(buffer) }
             }
             RateControl::Bitrate { average, limit: buffer } => {
+                guard = Some(Guard::new(average, pictures_per_second, group));
                 rate::RateControl::Bitrate { average, limit: limit(buffer) }
             }
         };
@@ -267,7 +356,7 @@ impl Rate {
         let mix = mix(group);
         let controller =
             Controller::new(control, &TUNING, frame_rate, macroblocks, mix, (f64::INFINITY, least_key));
-        Ok(Rate { fixed, controller, ceiling, beyond: 0.0, macroblocks: macroblocks as f64, seconds, pictures_per_second })
+        Ok(Rate { fixed, controller, ceiling, beyond: 0.0, macroblocks: macroblocks as f64, seconds, guard, role: rate::Role::Key, pictures_per_second })
     }
 
     /// Whether every picture has the quantizer that was asked for.
@@ -287,6 +376,7 @@ impl Rate {
             };
         }
         self.beyond = deeper;
+        self.role = kind;
         let level = self.controller.plan(change, kind, scene);
         if let Some(ceiling) = &mut self.ceiling {
             let weight = TUNING.plain_weight * self.macroblocks * (0.1 + f64::from(change.intra));
@@ -298,6 +388,9 @@ impl Rate {
                 self.beyond += FIRST_COARSER / (1.0 + *seconds);
             }
             *seconds += 1.0 / self.pictures_per_second;
+        }
+        if let Some(guard) = &mut self.guard {
+            self.beyond += guard.plan(scene);
         }
         level + self.beyond
     }
@@ -323,6 +416,9 @@ impl Rate {
         let bits = bits_of(bytes);
         if let Some(ceiling) = &mut self.ceiling {
             ceiling.finish(bits);
+        }
+        if let Some(guard) = &mut self.guard {
+            guard.finish(bits, self.role);
         }
         self.controller.finish(bits, level - self.beyond, blank)
     }
@@ -358,5 +454,40 @@ mod tests {
         assert_eq!(count, 15);
         assert!(parts.iter().zip([1.0, 6.0, 8.0]).all(|(part, of)| (part * 15.0 - of).abs() < 1e-9), "{parts:?}");
         assert_eq!(mix(1).count, 0);
+    }
+
+    /// The large first pictures of a group are nothing to worry about. A burst
+    /// that takes ten times its share is, and is forgotten once it is paid for.
+    #[test]
+    fn only_a_burst_wakes_the_guard() {
+        let roles: Vec<rate::Role> = group::steps(16)
+            .iter()
+            .filter_map(|step| match step {
+                Step::Code { role, .. } => Some(kind(*role).0),
+                Step::Show(_) => None,
+            })
+            .collect();
+        assert_eq!(roles.len(), 16);
+        let mut guard = Guard::new(1_000_000, 25.0, 16);
+        let usual = |guard: &Guard, role: rate::Role| match role {
+            rate::Role::Between(kind) => guard.between[kind] * guard.each,
+            _ => guard.outer * guard.each,
+        };
+        assert_eq!(guard.plan(true), 0.0);
+        guard.finish(12.0 * guard.each, rate::Role::Key);
+        let (mut most_raise, mut most_ahead) = (0.0f64, 0.0f64);
+        for group in 0..60 {
+            let hard = if (20..24).contains(&group) { 10.0 } else { 0.9 };
+            for &role in &roles {
+                let raise = guard.plan(group == 20 && role == rate::Role::Outer);
+                most_raise = most_raise.max(raise);
+                guard.finish(hard * usual(&guard, role) * 2f64.powf(-raise / HALVING), role);
+            }
+            most_ahead = most_ahead.max(guard.ahead / guard.second);
+            assert!(group >= 20 || most_raise <= 0.0, "group {group}: {most_raise}");
+        }
+        assert!(most_raise > 2.0 * HALVING && most_ahead < 2.5, "{most_raise} {most_ahead}");
+        // 40 groups of easy pictures later there are bits left over.
+        assert!((-HALVING..0.0).contains(&guard.plan(false)), "{}", guard.plan(false));
     }
 }
