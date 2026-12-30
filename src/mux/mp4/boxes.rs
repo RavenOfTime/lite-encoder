@@ -4,7 +4,7 @@
 use crate::codec::flac::metadata;
 use crate::codec::h265::hvcc;
 use crate::demux::{avcc_pixel_aspect, hvcc_pixel_aspect};
-use crate::media::{Carried, Codec, Colour, PixelAspect, Rotation, Track, TrackKind};
+use crate::media::{Codec, Colour, PixelAspect, Rotation, Track, TrackKind};
 use crate::Error;
 
 use super::about::Naming;
@@ -365,7 +365,7 @@ pub(super) fn sample_entry(
                 Setup::Carried(..) | Setup::Mpeg4 => {
                     let object_type = match setup {
                         Setup::Mpeg4 => 0x20,
-                        Setup::Carried(Carried::Mpeg1Video, _) => 0x6a,
+                        Setup::Carried(Codec::Mpeg1Video, _) => 0x6a,
                         // MPEG-2, main profile.
                         _ => 0x61,
                     };

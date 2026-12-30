@@ -129,6 +129,7 @@ impl Colocated {
 
 #[cfg(test)]
 mod tests {
+    use super::super::format::SampleFormat;
     use super::super::picture::{part_name, Picture};
     use super::*;
     use std::sync::Arc;
@@ -147,7 +148,7 @@ mod tests {
     /// 1 are the top field.
     fn picture(in_fields: bool) -> Picture {
         if in_fields {
-            let (picture, writers) = Picture::in_fields(1, 4, &Arc::default());
+            let (picture, writers) = Picture::in_fields(SampleFormat::COMMON, 1, 4, &Arc::default());
             for (parity, mut writer) in writers.into_iter().enumerate() {
                 for row in 0..2 {
                     writer.motion([motion(2 * parity + row)].into_iter());

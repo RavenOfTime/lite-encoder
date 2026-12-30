@@ -6,15 +6,17 @@
 
 use super::around::Around;
 use super::cavlc_tables::{
-    Code, CBP_INTER, CBP_INTRA, COEFF_TOKEN, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CHROMA_DC,
+    Code, CBP_INTER, CBP_INTRA, COEFF_TOKEN, COEFF_TOKEN_TALL_CHROMA_DC, LUMA_CBP_INTER,
+    LUMA_CBP_INTRA, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CHROMA_DC, TOTAL_ZEROS_TALL_CHROMA_DC,
 };
 use super::entropy::Entropy;
 use super::mb::{self, BSubMbType, MbType, SubMbType};
-use super::neighbour::MbAddr;
+use super::neighbour::{BlockRef, MbAddr};
 use super::recon::{ReconParams, Residual};
 use super::slice::SliceKind;
-use super::state::{MbInfo, PictureState};
+use super::state::{Counts, MbInfo, PictureState};
 use super::syntax::MbContext;
+use super::wide::residual::Coefficients;
 use crate::Error;
 
 /// One entry of a direct-indexed code lookup. A length of zero is not a code.
@@ -118,15 +120,23 @@ const fn total_zeros_lookup() -> [[Entry; 512]; 15] {
     out
 }
 
-const fn chroma_total_zeros_lookup() -> [[Entry; 8]; 3] {
-    let mut out = [[INVALID; 8]; 3];
+/// For blocks of `MAX` coefficients whose longest code has `BITS` bits.
+const fn chroma_total_zeros_lookup<
+    const MAX: usize,
+    const ROWS: usize,
+    const BITS: usize,
+    const SIZE: usize,
+>(
+    src: &[[Code; MAX]; ROWS],
+) -> [[Entry; SIZE]; ROWS] {
+    let mut out = [[INVALID; SIZE]; ROWS];
     let mut row = 0usize;
-    while row < 3 {
+    while row < ROWS {
         let mut zeros = 0usize;
-        while zeros < 4 {
-            let (code, len) = TOTAL_ZEROS_CHROMA_DC[row][zeros];
+        while zeros < MAX {
+            let (code, len) = src[row][zeros];
             if len != 0 {
-                let shift = 3 - len as u32;
+                let shift = BITS as u32 - len as u32;
                 let free = 1u32 << shift;
                 let base = (code as u32) << shift;
                 let mut i = 0u32;
@@ -200,7 +210,11 @@ static TOKEN_1: [Entry; 104] = token_lookup::<104>(&COEFF_TOKEN[1]);
 static TOKEN_2: [Entry; 80] = token_lookup::<80>(&COEFF_TOKEN[2]);
 static TOKEN_CHROMA_DC: [Entry; 256] = chroma_token_lookup();
 static TOTAL_ZEROS_T: [[Entry; 512]; 15] = total_zeros_lookup();
-static TOTAL_ZEROS_CHROMA_DC_T: [[Entry; 8]; 3] = chroma_total_zeros_lookup();
+static TOTAL_ZEROS_CHROMA_DC_T: [[Entry; 8]; 3] =
+    chroma_total_zeros_lookup::<4, 3, 3, 8>(&TOTAL_ZEROS_CHROMA_DC);
+static TOKEN_TALL_CHROMA_DC: [Entry; 88] = token_lookup::<88>(&COEFF_TOKEN_TALL_CHROMA_DC);
+static TOTAL_ZEROS_TALL_CHROMA_DC_T: [[Entry; 32]; 7] =
+    chroma_total_zeros_lookup::<8, 7, 5, 32>(&TOTAL_ZEROS_TALL_CHROMA_DC);
 static RUN_SHORT_T: [[Entry; 8]; 6] = run_short_lookup();
 static RUN_LONG_T: [Entry; 2048] = run_long_lookup();
 
@@ -369,7 +383,7 @@ impl<'a> Bits<'a> {
     }
 
     fn coeff_token(&mut self, nc: i32) -> Result<(u8, u8), Error> {
-        if nc < 0 {
+        if nc == CHROMA_DC {
             let idx = self.peek(8) as usize;
             let entry = TOKEN_CHROMA_DC[idx];
             if entry.len == 0 {
@@ -398,6 +412,7 @@ impl<'a> Bits<'a> {
         let (table, max_lz): (&[Entry], usize) = match nc {
             0..=1 => (&TOKEN_0, 14),
             2..=3 => (&TOKEN_1, 12),
+            TALL_CHROMA_DC => (&TOKEN_TALL_CHROMA_DC, 10),
             _ => (&TOKEN_2, 9),
         };
         let window = self.peek(32);
@@ -419,13 +434,12 @@ impl<'a> Bits<'a> {
         Ok((total, ones))
     }
 
-    fn total_zeros(&mut self, total: u8, chroma_dc: bool) -> Result<u8, Error> {
-        let entry = if chroma_dc {
-            let row = (total as usize) - 1;
-            TOTAL_ZEROS_CHROMA_DC_T[row][self.peek(3) as usize]
-        } else {
-            let row = (total as usize) - 1;
-            TOTAL_ZEROS_T[row][self.peek(9) as usize]
+    fn total_zeros(&mut self, total: u8, nc: i32) -> Result<u8, Error> {
+        let row = (total as usize) - 1;
+        let entry = match nc {
+            CHROMA_DC => TOTAL_ZEROS_CHROMA_DC_T[row][self.peek(3) as usize],
+            TALL_CHROMA_DC => TOTAL_ZEROS_TALL_CHROMA_DC_T[row][self.peek(5) as usize],
+            _ => TOTAL_ZEROS_T[row][self.peek(9) as usize],
         };
         if entry.len == 0 {
             return invalid("total_zeros");
@@ -448,21 +462,26 @@ impl<'a> Bits<'a> {
     }
 }
 
+/// The table selector `nC` of the chroma DC block with four coefficients.
+pub(super) const CHROMA_DC: i32 = -1;
+/// That of the one with eight, in 4:2:2.
+pub(super) const TALL_CHROMA_DC: i32 = -2;
+
 /// Decodes the levels of one CAVLC block into `out`, in scan order.
 ///
-/// `nc` is the neighbour-derived table selector, or -1 for the chroma DC
+/// `nc` is the neighbour-derived table selector, or [`CHROMA_DC`] for that
 /// block. `out` is as long as the block has positions: 4 or 16. Returns whether
 /// it has any coefficients.
 fn decode_dc(bits: &mut Bits<'_>, nc: i32, out: &mut [i16]) -> Result<bool, Error> {
     out.fill(0);
-    let total = decode_block(bits, nc, out.len(), |position, level| out[position] = level)?;
+    let total = decode_block(bits, nc, out.len(), |position, level| out[position] = level as i16)?;
     Ok(total > 0)
 }
 
 /// Decodes the levels of one CAVLC block and hands them to `put`, each with its
 /// position in the scan.
 ///
-/// `max` is 4, 15 or 16, the number of coefficient positions the block has, and
+/// `max` is 4, 8, 15 or 16, the number of coefficient positions the block has, and
 /// every position is below that. Returns the block's total coefficient count
 /// for the neighbours of later blocks.
 #[inline]
@@ -470,9 +489,8 @@ pub(super) fn decode_block(
     bits: &mut Bits<'_>,
     nc: i32,
     max: usize,
-    mut put: impl FnMut(usize, i16),
+    mut put: impl FnMut(usize, i32),
 ) -> Result<u8, Error> {
-    let chroma_dc = nc < 0;
     let (total_u8, ones_u8) = bits.coeff_token(nc)?;
     let total = total_u8 as usize;
     if total > max {
@@ -529,7 +547,7 @@ pub(super) fn decode_block(
     }
 
     let mut zeros_left: i32 = if total < max {
-        i32::from(bits.total_zeros(total_u8, chroma_dc)?)
+        i32::from(bits.total_zeros(total_u8, nc)?)
     } else {
         0
     };
@@ -541,8 +559,7 @@ pub(super) fn decode_block(
         if position < 0 || position as usize >= max {
             return invalid("coefficient position outside block");
         }
-        // 8.5.12.1 allows no level past 16 bits.
-        put(position as usize, value as i16);
+        put(position as usize, value);
         let run = if zeros_left > 0 && i < total - 1 {
             i32::from(bits.run_before(zeros_left as u8)?)
         } else {
@@ -560,22 +577,80 @@ pub(super) fn decode_block(
 /// The CAVLC reader: the bit stream, the per-macroblock coefficient counts
 /// used to derive nC, and the current skip run in P and B slices.
 pub(super) struct Cavlc<'a> {
-    bits: Bits<'a>,
+    pub(super) bits: Bits<'a>,
     counts: Vec<[u8; 24]>,
+    /// See [`Counts::chroma`].
+    pub(super) chroma_counts: Vec<[[u8; 16]; 2]>,
     run: Option<u32>,
 }
 
 impl<'a> Cavlc<'a> {
-    pub(super) fn new(bits: Bits<'a>, counts: Vec<[u8; 24]>) -> Self {
+    pub(super) fn new(bits: Bits<'a>, counts: Counts) -> Self {
         Self {
             bits,
-            counts,
+            counts: counts.common,
+            chroma_counts: counts.chroma,
             run: None,
         }
     }
 
-    pub(super) fn into_counts(self) -> Vec<[u8; 24]> {
-        self.counts
+    pub(super) fn into_counts(self) -> Counts {
+        Counts { common: self.counts, chroma: self.chroma_counts }
+    }
+
+    /// Sets the counts of all blocks of a macroblock, if there are any for
+    /// chroma blocks of their own.
+    fn fill_chroma_counts(&mut self, addr: MbAddr, count: u8) {
+        if let Some(counts) = self.chroma_counts.get_mut(addr) {
+            *counts = [[count; 16]; 2];
+        }
+    }
+
+    /// The table selector of a 4x4 luma block, or of a chroma block that is
+    /// coded like one.
+    pub(super) fn nc_of<const INTERLACED: bool>(
+        &self,
+        state: &PictureState<INTERLACED>,
+        addr: MbAddr,
+        plane: usize,
+        blk: u8,
+    ) -> i32 {
+        if plane == 0 {
+            return Self::luma_nc(&self.counts, state, addr, blk);
+        }
+        let n = &state.neighbours;
+        self.nc_beside(plane, n.luma_4x4_a(addr, blk), n.luma_4x4_b(addr, blk))
+    }
+
+    /// The table selector of a chroma block between these two.
+    pub(super) fn nc_beside(
+        &self,
+        plane: usize,
+        left: Option<BlockRef>,
+        above: Option<BlockRef>,
+    ) -> i32 {
+        let count = |b: BlockRef| {
+            i32::from(self.chroma_counts[b.mb][plane - 1][usize::from(b.blk)])
+        };
+        match (left.map(count), above.map(count)) {
+            (Some(left), Some(above)) => (left + above + 1) >> 1,
+            (Some(value), None) | (None, Some(value)) => value,
+            (None, None) => 0,
+        }
+    }
+
+    /// Keeps the count of a block for [`Self::nc_of`] and [`Self::nc_beside`].
+    pub(super) fn set_count(&mut self, addr: MbAddr, plane: usize, blk: u8, count: u8) {
+        match plane {
+            0 => self.counts[addr][usize::from(blk)] = count,
+            _ => self.chroma_counts[addr][plane - 1][usize::from(blk)] = count,
+        }
+    }
+
+    /// Forgets the counts of whatever was at `addr` before.
+    pub(super) fn clear_counts(&mut self, addr: MbAddr) {
+        self.counts[addr] = [0; 24];
+        self.fill_chroma_counts(addr, 0);
     }
 
     fn luma_nc<const INTERLACED: bool>(counts: &[[u8; 24]], state: &PictureState<INTERLACED>, addr: MbAddr, blk: u8) -> i32 {
@@ -628,7 +703,7 @@ impl Entropy for Cavlc<'_> {
         // A run that has reached 0 is kept: the next macroblock is coded,
         // and no new run is read before it.
         self.run = Some(run - 1);
-        self.counts[c.around.addr] = [0; 24];
+        self.clear_counts(c.around.addr);
         Ok(true)
     }
 
@@ -681,27 +756,34 @@ impl Entropy for Cavlc<'_> {
         Ok(mode as u8)
     }
 
-    fn coded_block_pattern<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<(u8, u8), Error> {
+    fn coded_block_pattern<const INTERLACED: bool>(
+        &mut self,
+        c: &MbContext<'_, INTERLACED>,
+        has_chroma: bool,
+    ) -> Result<(u8, u8), Error> {
         let value = self.bits.ue()?;
-        if value >= 48 {
-            return Err(Error::Decode(format!(
-                "CAVLC coded_block_pattern {value} is outside 0..=47"
-            )));
-        }
-        let table = if c.cur.mb_type == MbType::IntraNxN {
-            &CBP_INTRA
-        } else {
-            &CBP_INTER
+        let table: &[u8] = match (c.cur.mb_type == MbType::IntraNxN, has_chroma) {
+            (true, true) => &CBP_INTRA,
+            (false, true) => &CBP_INTER,
+            (true, false) => &LUMA_CBP_INTRA,
+            (false, false) => &LUMA_CBP_INTER,
         };
-        let packed = table[value as usize];
+        let Some(&packed) = table.get(value as usize) else {
+            return Err(Error::Decode(format!(
+                "CAVLC coded_block_pattern {value} is outside 0..={}",
+                table.len() - 1
+            )));
+        };
         Ok((packed & 15, packed >> 4))
     }
 
-    fn mb_qp_delta(&mut self, _previous_was_nonzero: bool) -> Result<i32, Error> {
+    fn mb_qp_delta(&mut self, _previous_was_nonzero: bool, below_zero: u8) -> Result<i32, Error> {
         let delta = self.bits.se()?;
-        if !(-26..=25).contains(&delta) {
+        let most = 25 + i32::from(below_zero / 2);
+        if !(-most - 1..=most).contains(&delta) {
             return Err(Error::Decode(format!(
-                "CAVLC mb_qp_delta {delta} is outside -26..=25"
+                "CAVLC mb_qp_delta {delta} is outside {}..={most}",
+                -most - 1
             )));
         }
         Ok(delta)
@@ -751,6 +833,7 @@ impl Entropy for Cavlc<'_> {
         let scales = &params.scales;
         self.counts[addr] = [0; 24];
         out.flat = Residual::ALL_FLAT;
+        // In 8-bit video no level goes past 16 bits, 8.5.12.1.
         let intra16 = matches!(info.mb_type, MbType::Intra16x16 { .. });
         if intra16 {
             let nc = Self::luma_nc(&self.counts, state, addr, 0);
@@ -772,14 +855,14 @@ impl Entropy for Cavlc<'_> {
                     // Every fourth level of the 8x8 block.
                     decode_block(&mut self.bits, nc, 16, |position, level| {
                         positions |= 4 * position + within;
-                        large.put(quarter, 0, 4 * position + within, level);
+                        large.put(quarter, 0, 4 * position + within, level as i16);
                     })?
                 } else {
                     // The DC coefficient of an `I_16x16` block is elsewhere.
                     let skipped = usize::from(intra16);
                     decode_block(&mut self.bits, nc, 16 - skipped, |position, level| {
                         positions |= skipped + position;
-                        small.put(quarter, within * apart, skipped + position, level);
+                        small.put(quarter, within * apart, skipped + position, level as i16);
                     })?
                 };
                 self.counts[addr][blk] = total;
@@ -793,7 +876,7 @@ impl Entropy for Cavlc<'_> {
         }
         if info.cbp_chroma != 0 {
             for comp in 0..2 {
-                info.cbf_chroma_dc[comp] = decode_dc(&mut self.bits, -1, &mut out.chroma_dc[comp])?;
+                info.cbf_chroma_dc[comp] = decode_dc(&mut self.bits, CHROMA_DC, &mut out.chroma_dc[comp])?;
             }
         }
         if info.cbp_chroma == 2 {
@@ -803,7 +886,7 @@ impl Entropy for Cavlc<'_> {
                 for blk in 0..4u8 {
                     let nc = Self::chroma_nc(&self.counts, state, addr, comp, blk);
                     let total = decode_block(&mut self.bits, nc, 15, |position, level| {
-                        scale.put(quarter, usize::from(blk), 1 + position, level);
+                        scale.put(quarter, usize::from(blk), 1 + position, level as i16);
                     })?;
                     self.counts[addr][16 + comp * 4 + blk as usize] = total;
                     if total > 0 {
@@ -814,6 +897,16 @@ impl Entropy for Cavlc<'_> {
             }
         }
         Ok(())
+    }
+
+    fn wide_residual<const INTERLACED: bool>(
+        &mut self,
+        around: &Around<'_, INTERLACED>,
+        info: &mut MbInfo,
+        coefficients: Coefficients<'_>,
+    ) -> Result<(), Error> {
+        self.clear_counts(around.addr);
+        coefficients.read_cavlc(self, around, info)
     }
 
     fn slice_ends(&mut self) -> Result<bool, Error> {
@@ -856,11 +949,31 @@ impl Entropy for Cavlc<'_> {
         self.counts[addr] = [16; 24];
         Ok(raw)
     }
+
+    fn raw_samples(&mut self, addr: MbAddr, out: [(&mut [u16], u8); 2]) -> Result<(), Error> {
+        self.bits.align_to_byte();
+        let bits: usize = out.iter().map(|(part, bits)| part.len() * usize::from(*bits)).sum();
+        if self.bits.bytes_left() < bits.div_ceil(8) {
+            return Err(Error::Decode("a CAVLC I_PCM block is cut off".into()));
+        }
+        for (samples, bits) in out {
+            for sample in samples {
+                *sample = self.bits.u(bits.into())? as u16;
+            }
+        }
+        self.counts[addr] = [16; 24];
+        self.fill_chroma_counts(addr, 16);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counts(macroblocks: usize) -> Counts {
+        Counts { common: vec![[0; 24]; macroblocks], chroma: Vec::new() }
+    }
 
     fn sum_space(codes: &[Code]) -> u64 {
         codes
@@ -988,7 +1101,7 @@ mod tests {
         let data = bits_of(text);
         let mut bits = Bits::new(&data, 0)?;
         let mut out = vec![0; max];
-        let total = decode_block(&mut bits, nc, max, |position, level| out[position] = i32::from(level))?;
+        let total = decode_block(&mut bits, nc, max, |position, level| out[position] = level)?;
         Ok((out, total))
     }
 
@@ -1032,7 +1145,7 @@ mod tests {
                 writer.put(u32::from(code), len as usize);
                 let data = writer.bytes();
                 let mut bits = Bits::new(&data, 0).unwrap();
-                let got = bits.total_zeros((row + 1) as u8, false).unwrap();
+                let got = bits.total_zeros((row + 1) as u8, 0).unwrap();
                 assert_eq!(got as usize, zeros, "total_zeros row {row}");
                 assert_eq!(bits.position(), len as usize, "total_zeros length");
             }
@@ -1046,7 +1159,7 @@ mod tests {
                 writer.put(u32::from(code), len as usize);
                 let data = writer.bytes();
                 let mut bits = Bits::new(&data, 0).unwrap();
-                let got = bits.total_zeros((row + 1) as u8, true).unwrap();
+                let got = bits.total_zeros((row + 1) as u8, CHROMA_DC).unwrap();
                 assert_eq!(got as usize, zeros, "chroma total_zeros row {row}");
                 assert_eq!(
                     bits.position(),
@@ -1089,7 +1202,7 @@ mod tests {
         // total_zeros row 0 leaves 000000000 unused.
         let data = [0u8, 0, 0, 0x01];
         let mut bits = Bits::new(&data, 0).unwrap();
-        assert!(bits.total_zeros(1, false).is_err());
+        assert!(bits.total_zeros(1, 0).is_err());
         // run_before row 6 leaves 00000000000 unused.
         let data = [0u8, 0, 0, 0x01];
         let mut bits = Bits::new(&data, 0).unwrap();
@@ -1165,7 +1278,7 @@ mod tests {
         // One DC coefficient of level 2, no zeros, nC 0.
         let data = bits_of("00010111");
         let bits = Bits::new(&data, 0).unwrap();
-        let mut cavlc = Cavlc::new(bits, vec![[0u8; 24]; 4]);
+        let mut cavlc = Cavlc::new(bits, counts(4));
         let mut out = Residual::default();
         cavlc
             .residual(&Around::new(&state, 0), &mut info, &ReconParams::default(), &mut out)
@@ -1173,7 +1286,7 @@ mod tests {
         assert!(info.cbf_luma_dc);
         assert_eq!(out.luma_dc[0], 2);
         let counts = cavlc.into_counts();
-        assert_eq!(counts[0], [0; 24]);
+        assert_eq!(counts.common[0], [0; 24]);
     }
 
     /// A coded block pattern bit only says that four coefficient blocks
@@ -1188,7 +1301,7 @@ mod tests {
         // Four empty blocks, then one coefficient of level 2 and three empty
         // blocks, whose nC is 0 or 1 and so use the same table.
         let data = bits_of("1111000101111111");
-        let mut cavlc = Cavlc::new(Bits::new(&data, 0).unwrap(), vec![[0u8; 24]; 4]);
+        let mut cavlc = Cavlc::new(Bits::new(&data, 0).unwrap(), counts(4));
         let mut out = Residual::default();
         cavlc
             .residual(&Around::new(&state, 0), &mut info, &ReconParams::default(), &mut out)
@@ -1206,7 +1319,7 @@ mod tests {
     /// noticed by position.
     #[test]
     fn running_past_the_stop_bit_is_an_error() {
-        let new = |data| Cavlc::new(Bits::new(data, 0).unwrap(), vec![[0u8; 24]; 1]);
+        let new = |data| Cavlc::new(Bits::new(data, 0).unwrap(), counts(1));
         // Seven bits of data, then the stop bit.
         let mut cavlc = new(&[0x01]);
         cavlc.bits.skip(7);
@@ -1418,7 +1531,7 @@ mod tests {
             let mut bits = Bits::new(&data, 0).unwrap();
             let mut out = vec![0; max];
             let got_total =
-                decode_block(&mut bits, nc, max, |position, level| out[position] = i32::from(level)).unwrap();
+                decode_block(&mut bits, nc, max, |position, level| out[position] = level).unwrap();
             assert_eq!(got_total, total, "round {round} nc {nc} max {max}");
 
             let mut expected = vec![0i32; max];

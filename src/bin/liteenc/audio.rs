@@ -29,6 +29,9 @@ use lite_encoder::codec::opus::encoder::{
     OpusComplexity, OpusEncoder, OpusFrame, OpusMode, OpusPacket, OpusSettings,
 };
 use lite_encoder::codec::opus::OpusDecoder;
+use lite_encoder::codec::vorbis::encoder::{
+    self as vorbis_encoder, VorbisEncoder, VorbisPacket, VorbisRate, VorbisSettings,
+};
 use lite_encoder::codec::vorbis::{self, VorbisDecoder};
 use lite_encoder::demux::ogg::is_setup;
 use lite_encoder::demux::{flac, Audible, Demuxer};
@@ -146,10 +149,15 @@ pub fn target_codec(
     }
     if let Some(flag) = args.sound_rate() {
         let (takes_it, what) = match args.audio_quality {
-            Some(_) => (matches!(codec, Codec::Aac | Codec::Mp3), "AAC and MP3"),
+            Some(_) => {
+                (matches!(codec, Codec::Aac | Codec::Mp3 | Codec::Vorbis), "AAC, MP3 and Vorbis")
+            }
             None => (
-                matches!(codec, Codec::Aac | Codec::Mp3 | Codec::Opus | Codec::Ac3),
-                "AAC, MP3, Opus and AC-3",
+                matches!(
+                    codec,
+                    Codec::Aac | Codec::Mp3 | Codec::Opus | Codec::Vorbis | Codec::Ac3
+                ),
+                "AAC, MP3, Opus, Vorbis and AC-3",
             ),
         };
         if !takes_it {
@@ -172,6 +180,7 @@ pub fn target_codec(
         Codec::Mp3 => Mp3Packets::check(args)?,
         Codec::Opus => OpusPackets::check(args)?,
         Codec::Ac3 => Ac3Packets::check(args)?,
+        Codec::Vorbis => VorbisPackets::check(args)?,
         _ => {}
     }
     Ok(Some(codec))
@@ -537,6 +546,7 @@ pub enum SoundEncoder {
     Alac(Box<AlacPackets>),
     Opus(Box<OpusPackets>),
     Ac3(Box<Ac3Packets>),
+    Vorbis(Box<VorbisPackets>),
     Pcm {
         codec: Codec,
         layout: ChannelLayout,
@@ -550,6 +560,7 @@ impl SoundEncoder {
         Codec::Aac,
         Codec::Mp3,
         Codec::Opus,
+        Codec::Vorbis,
         Codec::Ac3,
         Codec::Flac,
         Codec::Alac,
@@ -577,6 +588,9 @@ impl SoundEncoder {
             Codec::Mp3 => SoundEncoder::Mp3(Box::new(Mp3Packets::new(layout, rate, args)?)),
             Codec::Opus => SoundEncoder::Opus(Box::new(OpusPackets::new(layout, args)?)),
             Codec::Ac3 => SoundEncoder::Ac3(Box::new(Ac3Packets::new(layout, rate, args)?)),
+            Codec::Vorbis => {
+                SoundEncoder::Vorbis(Box::new(VorbisPackets::new(layout, rate, args)?))
+            }
             Codec::Pcm(_) | Codec::Pcma | Codec::Pcmu => {
                 // G.711 is made out of 16-bit samples.
                 let format = if let Codec::Pcm(format) = codec { format } else { SampleFormat::S16 };
@@ -608,6 +622,7 @@ impl SoundEncoder {
             SoundEncoder::Flac(encoder) => encoder.setup_data(),
             SoundEncoder::Alac(encoder) => encoder.encoder.setup().to_bytes().to_vec(),
             SoundEncoder::Opus(encoder) => encoder.encoder.head().to_bytes(),
+            SoundEncoder::Vorbis(encoder) => vorbis::join_headers(encoder.encoder.headers()),
             SoundEncoder::Pcm { layout, .. } => layout.mask().to_le_bytes().to_vec(),
         }
     }
@@ -621,6 +636,7 @@ impl SoundEncoder {
             SoundEncoder::Mp3(encoder) => encoder.trim(),
             SoundEncoder::Opus(encoder) => encoder.trim(),
             SoundEncoder::Ac3(encoder) => encoder.trim(),
+            SoundEncoder::Vorbis(encoder) => encoder.trim(),
             SoundEncoder::Flac(_) | SoundEncoder::Alac(_) | SoundEncoder::Pcm { .. } => {
                 Trim::default()
             }
@@ -636,6 +652,7 @@ impl SoundEncoder {
             SoundEncoder::Alac(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Opus(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Ac3(encoder) => encoder.encode(samples, packets),
+            SoundEncoder::Vorbis(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Pcm { codec, layout, writer } => {
                 if !samples.is_empty() {
                     let mut data = Vec::new();
@@ -663,6 +680,7 @@ impl SoundEncoder {
             SoundEncoder::Alac(encoder) => encoder.finish(packets),
             SoundEncoder::Opus(encoder) => encoder.finish(packets),
             SoundEncoder::Ac3(encoder) => encoder.finish(packets),
+            SoundEncoder::Vorbis(encoder) => encoder.finish(packets),
             SoundEncoder::Pcm { .. } => Ok(()),
         }
     }
@@ -675,6 +693,7 @@ impl SoundEncoder {
             SoundEncoder::Alac(_) => Codec::Alac,
             SoundEncoder::Opus(_) => Codec::Opus,
             SoundEncoder::Ac3(_) => Codec::Ac3,
+            SoundEncoder::Vorbis(_) => Codec::Vorbis,
             SoundEncoder::Pcm { codec, .. } => *codec,
         }
     }
@@ -687,6 +706,7 @@ impl SoundEncoder {
             SoundEncoder::Alac(encoder) => encoder.layout,
             SoundEncoder::Opus(encoder) => encoder.layout,
             SoundEncoder::Ac3(encoder) => encoder.layout,
+            SoundEncoder::Vorbis(encoder) => encoder.layout,
             SoundEncoder::Pcm { layout, .. } => *layout,
         }
     }
@@ -713,7 +733,7 @@ impl AacPackets {
     /// Refuse a sample rate or channel count that was asked for and that AAC
     /// doesn't have.
     fn check(args: &TranscodeArgs) -> Result<(), Failure> {
-        if let Some(quality) = args.audio_quality.filter(|&quality| quality > 1.0) {
+        if let Some(quality) = args.audio_quality.filter(|q| !(0.0..=1.0).contains(q)) {
             return Err(Failure::usage(format!(
                 "`-q:a` goes from 0 (smallest) to 1 (best) for AAC, not {quality}"
             )));
@@ -823,6 +843,11 @@ impl Mp3Packets {
     /// Refuse a sample rate or channel count that was asked for and that MP3
     /// doesn't have.
     fn check(args: &TranscodeArgs) -> Result<(), Failure> {
+        if let Some(quality) = args.audio_quality.filter(|q| !(0.0..=9.0).contains(q)) {
+            return Err(Failure::usage(format!(
+                "`-q:a` goes from 0 (best) to 9 (smallest) for MP3, not {quality}"
+            )));
+        }
         if let Some(rate) = args.sample_rate.filter(|rate| !mp3::SAMPLE_RATES.contains(rate)) {
             return Err(Failure::unsupported(format!(
                 "MP3 has no sample rate of {rate} Hz; the nearest is {} Hz",
@@ -1082,6 +1107,80 @@ impl OpusPackets {
 }
 
 fn add_opus(made: Vec<OpusPacket>, packets: &mut Vec<Encoded>) {
+    packets.extend(made.into_iter().map(|packet| Encoded {
+        data: packet.data,
+        samples: packet.samples.into(),
+    }));
+}
+
+/// Makes Vorbis packets.
+pub struct VorbisPackets {
+    layout: ChannelLayout,
+    encoder: VorbisEncoder,
+}
+
+impl VorbisPackets {
+    /// The quality when neither it nor a bit rate is asked for, the same as from
+    /// ffmpeg: about 112 kb/s for stereo.
+    const USUAL_QUALITY: f32 = 3.0;
+
+    /// Refuse a sample rate that was asked for and that the encoder doesn't have.
+    fn check(args: &TranscodeArgs) -> Result<(), Failure> {
+        match args.sample_rate.filter(|&rate| rate != Self::rate_for(rate)) {
+            Some(rate) => Err(Failure::unsupported(format!(
+                "the Vorbis encoder has no sample rate of {rate} Hz; the nearest is {} Hz",
+                Self::rate_for(rate)
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn rate_for(rate: u32) -> u32 {
+        let rates = vorbis_encoder::SAMPLE_RATES;
+        rate.clamp(*rates.start(), *rates.end())
+    }
+
+    /// The speakers for sound of `layout`: the same as [for Opus](OpusPackets::layout_for),
+    /// which has the same eight.
+    fn layout_for(layout: ChannelLayout, exact: bool) -> ChannelLayout {
+        OpusPackets::layout_for(layout, exact)
+    }
+
+    fn new(layout: ChannelLayout, rate: u32, args: &TranscodeArgs) -> Result<Self, Failure> {
+        let settings = VorbisSettings {
+            sample_rate: rate,
+            layout,
+            rate: match (args.audio_bitrate, args.audio_quality) {
+                (Some(bits), _) => VorbisRate::Average(bits),
+                (_, quality) => VorbisRate::Quality(quality.unwrap_or(Self::USUAL_QUALITY)),
+            },
+        };
+        let encoder = VorbisEncoder::new(settings).map_err(|error| match error {
+            Error::Spec(reason) | Error::Encode(reason) => Failure::unsupported(reason),
+            other => other.into(),
+        })?;
+        Ok(VorbisPackets { layout, encoder })
+    }
+
+    fn trim(&self) -> Trim {
+        Trim {
+            start: self.encoder.delay(),
+            end: self.encoder.padding(),
+        }
+    }
+
+    fn encode(&mut self, samples: &[f32], packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        add_vorbis(self.encoder.encode(samples)?, packets);
+        Ok(())
+    }
+
+    fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        add_vorbis(self.encoder.finish()?, packets);
+        Ok(())
+    }
+}
+
+fn add_vorbis(made: Vec<VorbisPacket>, packets: &mut Vec<Encoded>) {
     packets.extend(made.into_iter().map(|packet| Encoded {
         data: packet.data,
         samples: packet.samples.into(),
@@ -1404,6 +1503,12 @@ impl SoundStage {
                 target = SourceFormat {
                     layout: OpusPackets::layout_for(target.layout, args.channels.is_some()),
                     rate: OPUS_RATE,
+                };
+            }
+            Codec::Vorbis => {
+                target = SourceFormat {
+                    layout: VorbisPackets::layout_for(target.layout, args.channels.is_some()),
+                    rate: VorbisPackets::rate_for(target.rate),
                 };
             }
             Codec::Ac3 => {
@@ -1791,6 +1896,20 @@ mod tests {
                 assert!(made.channels() >= layout.channels());
                 assert!(!exact || made.channels() == layout.channels());
                 assert!(OpusPackets::new(made, &args(&[])).is_ok(), "{layout:?} as {made:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vorbis_gets_a_rate_and_speakers_that_it_has() {
+        for (rate, expected) in [(4_000, 8_000), (44_100, 44_100), (384_000, 192_000)] {
+            assert_eq!(VorbisPackets::rate_for(rate), expected);
+        }
+        for layout in ChannelLayout::ALL {
+            for exact in [false, true] {
+                let made = VorbisPackets::layout_for(layout, exact);
+                assert!(!exact || made.channels() == layout.channels());
+                assert!(VorbisPackets::new(made, 48_000, &args(&[])).is_ok(), "{layout:?} as {made:?}");
             }
         }
     }

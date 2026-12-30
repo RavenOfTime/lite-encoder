@@ -37,9 +37,9 @@ impl<const SIZE: usize> Codes<SIZE> {
     /// The value and the length of the code at the front of `bits`, which has
     /// [`Self::BITS`] bits. `None` if no code begins like that.
     #[inline(always)]
-    pub fn find(&self, bits: u32) -> Option<(u8, u32)> {
+    pub const fn find(&self, bits: u32) -> Option<(u8, u32)> {
         let entry = self.entries[bits as usize & (SIZE - 1)];
-        (entry != 0).then_some(((entry >> 4) as u8, u32::from(entry & 15)))
+        if entry == 0 { None } else { Some(((entry >> 4) as u8, (entry & 15) as u32)) }
     }
 }
 

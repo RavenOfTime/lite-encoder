@@ -320,6 +320,11 @@ pub(super) struct Listed {
 }
 
 impl Listed {
+    pub(super) fn info(&self) -> PacketInfo {
+        let &Listed { track, pts, keyframe, ref bytes } = self;
+        PacketInfo { track, pts, keyframe, size: bytes.end - bytes.start }
+    }
+
     pub(super) fn read(self, source: &Source) -> Result<Packet, Error> {
         self.read_if(source, &mut |_| true)
     }
@@ -331,10 +336,10 @@ impl Listed {
         source: &Source,
         wants: &mut dyn FnMut(&PacketInfo) -> bool,
     ) -> Result<Packet, Error> {
+        let info = self.info();
         let Listed { track, pts, keyframe, bytes } = self;
         source.check(&bytes)?;
-        let size = bytes.end - bytes.start;
-        let is_wanted = wants(&PacketInfo { track, pts, keyframe, size });
+        let is_wanted = wants(&info);
         let data = if is_wanted { source.read(bytes)? } else { Bytes::new() };
         Ok(Packet { track, pts, keyframe, data })
     }

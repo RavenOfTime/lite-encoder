@@ -29,7 +29,7 @@ pub(super) fn read(text: &str) -> Option<(String, Vec<Cue>)> {
         }
         // A cue can have a name on a line of its own before the times.
         let second = lines.peek().copied().unwrap_or_default();
-        let (name, times) = match (times::read_range(first), times::read_range(second)) {
+        let (name, times) = match (times::read_exact_range(first), times::read_exact_range(second)) {
             (Some(times), _) => ("", Some(times)),
             (None, Some(times)) if !first.starts_with(SIGNATURE) => {
                 lines.next();
@@ -38,7 +38,7 @@ pub(super) fn read(text: &str) -> Option<(String, Vec<Cue>)> {
             _ => ("", None),
         };
         // The next cue can come without an empty line before it.
-        let is_text = |line: &&str| !line.trim().is_empty() && times::read_range(line).is_none();
+        let is_text = |line: &&str| !line.trim().is_empty() && times::read_exact_range(line).is_none();
         let mut words = String::new();
         while let Some(line) = lines.next_if(is_text) {
             words.push('\n');
@@ -322,7 +322,7 @@ pub(super) fn data(text: &Text) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subtitle::Look;
+    use crate::subtitle::{Format, Look, SubtitleTrack};
 
     const FILE: &str = "WEBVTT - a title
 
@@ -376,6 +376,35 @@ five
         assert_eq!(header, "");
         let all: Vec<_> = cues.iter().map(|cue| (cue.start.as_secs(), &cue.data[..])).collect();
         assert_eq!(all, [(1, &b"\n\nb"[..]), (3, b"\n\na")]);
+    }
+
+    #[test]
+    fn only_a_whole_line_with_times_starts_a_cue() {
+        let read = |file: &[u8]| {
+            let track = SubtitleTrack::read(Format::WebVtt, file).unwrap();
+            let words = |cue: &Cue| super::text(std::str::from_utf8(&cue.data).unwrap()).plain();
+            track.cues.iter().map(words).collect::<Vec<_>>()
+        };
+        // Other arrows are for SRT files. Here one can be in a style, or the name of a cue.
+        let style = "STYLE\n::cue { color: red } /*\n00:00.000 -- > 00:01.000\n*/\n\n";
+        let cues = "-- >\n00:00.000 --> 00:01.000\na\n\n00:00.000 -> 00:01.000\nb\n";
+        assert_eq!(read(format!("WEBVTT\n\n{style}{cues}").as_bytes()), ["a"]);
+        // A zero in a time is damage. It is none in the text, and none behind a time.
+        for (times, is_cue) in [
+            ("00:00.000 --> 00:01.000", true),
+            ("00:00.000 --> 00:01.000\0align:end", true),
+            ("00:00.000 --> 00:01.000 \0", true),
+            ("00:00.000 --> 00:01", true),
+            ("00:00.000 --> 00:01\0.000", false),
+            ("00:00.000 --> 00:01.0\x0000", false),
+            ("00:0\x000.000 --> 00:01.000", false),
+            ("00:00.000\0 --> 00:01.000", false),
+            ("00:00.000 -\0-> 00:01.000", false),
+        ] {
+            let file = format!("WEBVTT\n\n00:00.000 --> 00:01.000\n1\n\n{times}\n2\x003\n");
+            let expected: &[&str] = if is_cue { &["1", "2\u{fffd}3"] } else { &["1"] };
+            assert_eq!(read(file.as_bytes()), expected, "{times:?}");
+        }
     }
 
     #[test]

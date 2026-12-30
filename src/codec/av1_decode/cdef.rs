@@ -347,24 +347,27 @@ fn find_direction<S: Sample>(
 ) -> (usize, i32) {
     let samples = &luma.samples[REACH * luma.stride + BORDER + x..];
     let cost = avx2::run(Costs { samples, stride: luma.stride, shift, room });
-    let (mut best, mut direction) = (0, 0);
+    // The highest one, and the first of those. With the number of the direction
+    // below the cost it takes no branch, which nothing could predict.
+    let mut best = 0;
     for (i, &cost) in cost.iter().enumerate() {
-        if cost > best {
-            (best, direction) = (cost, i);
-        }
+        best = best.max(u64::from(cost) << 3 | (7 - i as u64));
     }
-    (direction, ((best - cost[(direction + 4) & 7]) >> 10) as i32)
+    let direction = 7 - (best & 7) as usize;
+    (direction, ((cost[direction] - cost[(direction + 4) & 7]) >> 10) as i32)
 }
 
-/// A row of eight samples between zeros, so that the row can be read moved to
-/// the right by up to eight places.
+/// A row of eight values between zeros, so that the row can be read moved to the
+/// right by up to eight places.
 type Padded = [i16; 24];
 
-/// A block for `Costs`: its rows, and its columns.
+/// A block for `Costs`.
 #[derive(Debug, Default)]
 struct Room {
     rows: [Padded; 8],
-    columns: [Padded; 8],
+    /// The sums of two rows each, and of two columns.
+    row_pairs: [Padded; 4],
+    column_pairs: [Padded; 4],
 }
 
 /// `cost` for each direction, but for one thing: the process takes 128 from
@@ -379,80 +382,105 @@ struct Costs<'a, S> {
     room: &'a mut Room,
 }
 
-/// `Div_Table` (7.15.2) for each line of each direction. There are 15 lines in
-/// a diagonal direction, 11 in one between a diagonal and an axis and 8 along
-/// an axis.
-static WEIGHTS: [[u32; 16]; 8] = {
-    const DIAGONAL: [u32; 16] =
-        [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0];
-    const BETWEEN: [u32; 16] =
-        [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0];
-    const STRAIGHT: [u32; 16] =
-        [105, 105, 105, 105, 105, 105, 105, 105, 0, 0, 0, 0, 0, 0, 0, 0];
+/// The 15 lines of a diagonal direction, those with the same weight next to each
+/// other, and `Div_Table` (7.15.2) for each pair.
+const DIAGONAL: [usize; 16] = [0, 14, 1, 13, 2, 12, 3, 11, 4, 10, 5, 9, 6, 8, 7, 15];
+/// The same for the 11 lines in a direction between a diagonal and an axis, and
+/// for the 8 along an axis.
+const BETWEEN: [usize; 16] = [0, 10, 1, 9, 2, 8, 3, 7, 4, 6, 5, 11, 12, 13, 14, 15];
+const STRAIGHT: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+static WEIGHTS: [[u32; 8]; 8] = {
+    const DIAGONAL: [u32; 8] = [840, 420, 280, 210, 168, 140, 120, 105];
+    const BETWEEN: [u32; 8] = [420, 210, 140, 105, 105, 105, 0, 0];
+    const STRAIGHT: [u32; 8] = [105; 8];
     [DIAGONAL, BETWEEN, STRAIGHT, BETWEEN, DIAGONAL, BETWEEN, STRAIGHT, BETWEEN]
 };
 
 impl<S: Sample> Kernel for Costs<'_, S> {
     type Output = [u32; 8];
 
-    /// `black_box` keeps three steps apart that the compiler would otherwise
-    /// join. It then follows every sample on its own from the first step to
-    /// the last, which takes three times as long.
+    /// `black_box` keeps steps apart that the compiler would otherwise join. It
+    /// then follows every sample on its own from the first step to the last,
+    /// which takes three times as long.
     #[inline(always)]
     fn run(self) -> [u32; 8] {
         let mut block = [0i16; 64];
         for (i, to) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             row_by_row();
-            let from: &[S; 8] =
-                self.samples[i * self.stride..].first_chunk().expect("the band has eight rows");
-            for (to, sample) in to.iter_mut().zip(from) {
-                *to = (sample.to_u16() >> (self.shift & 15)) as i16;
+            // With as many samples behind the block. The compiler makes no
+            // vector of eight bytes.
+            let from: &[S; 16] =
+                self.samples[i * self.stride..].first_chunk().expect("a band has more columns");
+            let mut row = [0; 16];
+            for k in 0..16 {
+                row[k] = (from[k].to_u16() >> (self.shift & 15)) as i16;
             }
+            *to = *row.first_chunk().expect("there are 16");
         }
-        fill(&mut self.room.rows, &block);
+        for (to, from) in self.room.rows.iter_mut().zip(block.as_chunks::<8>().0) {
+            to[8..16].copy_from_slice(from);
+        }
+        add_pairs(&mut self.room.row_pairs, &block);
         transpose(&mut block);
-        fill(&mut self.room.columns, &block);
+        add_pairs(&mut self.room.column_pairs, &block);
 
         // Every row is moved by some samples against the one above it, after
         // which the samples of a line are below each other.
-        let Room { rows, columns } = &*black_box(self.room);
+        let Room { rows, row_pairs, column_pairs } = &*black_box(self.room);
         let lines = [
-            lines(rows, [0, 1, 2, 3, 4, 5, 6, 7]),
-            lines(columns, [0, 0, 1, 1, 2, 2, 3, 3]),
-            lines(columns, [0; 8]),
-            lines(columns, [3, 3, 2, 2, 1, 1, 0, 0]),
-            lines(rows, [7, 6, 5, 4, 3, 2, 1, 0]),
-            lines(rows, [3, 3, 2, 2, 1, 1, 0, 0]),
-            lines(rows, [0; 8]),
-            lines(rows, [0, 0, 1, 1, 2, 2, 3, 3]),
+            lines(rows, [0, 1, 2, 3, 4, 5, 6, 7], DIAGONAL),
+            lines(column_pairs, [0, 1, 2, 3], BETWEEN),
+            lines(column_pairs, [0; 4], STRAIGHT),
+            lines(column_pairs, [3, 2, 1, 0], BETWEEN),
+            lines(rows, [7, 6, 5, 4, 3, 2, 1, 0], DIAGONAL),
+            lines(row_pairs, [3, 2, 1, 0], BETWEEN),
+            lines(row_pairs, [0; 4], STRAIGHT),
+            lines(row_pairs, [0, 1, 2, 3], BETWEEN),
         ];
 
-        let mut costs = [0u32; 8];
+        let mut squares = [[0u32; 8]; 8];
         let lines = black_box(&lines).iter().zip(black_box(&WEIGHTS));
-        for (cost, (lines, weights)) in costs.iter_mut().zip(lines) {
-            // At most 64 * 255 * 255 * 840, which fits.
-            let mut sum = 0u32;
-            for k in 0..16 {
-                let line = i32::from(lines[k]);
-                sum = sum.wrapping_add((line * line) as u32 * weights[k]);
+        for (squares, (lines, weights)) in squares.iter_mut().zip(lines) {
+            row_by_row();
+            let mut products = [0; 16];
+            for i in 0..16 {
+                products[i] = i32::from(lines[i]) * i32::from(lines[i]);
             }
-            *cost = sum;
+            // At most 64 * 255 * 255 * 840 for all together, which fits.
+            for i in 0..8 {
+                squares[i] = (products[2 * i] + products[2 * i + 1]) as u32 * weights[i];
+            }
         }
-        costs
+        let squares = black_box(&squares).as_flattened().first_chunk().expect("8 times 8");
+        halve::<8, 16>(&halve::<16, 32>(&halve::<32, 64>(squares)))
     }
 }
 
-/// Puts the rows of a block between their zeros.
+/// Adds two neighbours each.
 #[inline(always)]
-fn fill(rows: &mut [Padded; 8], block: &[i16; 64]) {
-    for (to, from) in rows.iter_mut().zip(block.as_chunks::<8>().0) {
-        to[8..16].copy_from_slice(from);
+fn halve<const N: usize, const TWICE: usize>(values: &[u32; TWICE]) -> [u32; N] {
+    let mut sums = [0; N];
+    for i in 0..N {
+        sums[i] = values[2 * i].wrapping_add(values[2 * i + 1]);
+    }
+    sums
+}
+
+/// Puts the sums of two rows of a block each between their zeros.
+#[inline(always)]
+fn add_pairs(pairs: &mut [Padded; 4], block: &[i16; 64]) {
+    for (to, from) in pairs.iter_mut().zip(block.as_chunks::<16>().0) {
+        row_by_row();
+        for i in 0..8 {
+            to[8 + i] = from[i] + from[8 + i];
+        }
     }
 }
 
-/// The sums of the columns after row `i` was moved to the right by `moves[i]`.
+/// The sums of the columns after row `i` was moved to the right by `moves[i]`, in
+/// a certain order.
 #[inline(always)]
-fn lines(rows: &[Padded; 8], moves: [usize; 8]) -> [i16; 16] {
+fn lines<const R: usize>(rows: &[Padded; R], moves: [usize; R], order: [usize; 16]) -> [i16; 16] {
     let mut lines = [0i16; 16];
     for (row, by) in rows.iter().zip(moves) {
         let row: &[i16; 16] = row[8 - by..].first_chunk().expect("rows of 24");
@@ -462,7 +490,11 @@ fn lines(rows: &[Padded; 8], moves: [usize; 8]) -> [i16; 16] {
             lines[k] = lines[k].saturating_add(row[k]);
         }
     }
-    lines
+    let mut ordered = [0; 16];
+    for k in 0..16 {
+        ordered[k] = lines[order[k]];
+    }
+    ordered
 }
 
 /// The parameters of the CDEF filter process (7.15.3).

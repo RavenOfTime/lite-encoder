@@ -71,7 +71,7 @@ pub enum ContextVariant {
 }
 
 impl ContextVariant {
-    fn column(self) -> usize {
+    pub(super) fn column(self) -> usize {
         match self {
             ContextVariant::Intra => 0,
             // `cabac_init_idc` is constrained to 0..=2 by the spec; the slice
@@ -102,6 +102,24 @@ pub struct Context {
 /// takes less work with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packed(u8);
+
+impl Packed {
+    /// What a context with these `m` and `n` starts a slice with, spec
+    /// 9.3.1.1. `slice_qp` is from 0 to 51.
+    #[inline(always)]
+    pub(super) fn initial((m, n): (i8, i8), slice_qp: i32) -> Self {
+        // Spec equations 9-5 through 9-7. The clip to 1..=126 is what
+        // keeps `pStateIdx` inside 0..=62; state 63 is reserved for the
+        // terminate context and is never produced by initialisation.
+        let pre = (((i32::from(m) * slice_qp) >> 4) + i32::from(n)).clamp(1, 126) as u8;
+        let context = if pre <= 63 {
+            Context { state: 63 - pre, mps: 0 }
+        } else {
+            Context { state: pre - 64, mps: 1 }
+        };
+        context.pack()
+    }
+}
 
 /// A probability model a decision can use, in either form.
 pub trait Model: Copy {
@@ -153,17 +171,7 @@ impl ContextState {
 
         let mut contexts = [Packed(0); NUM_CONTEXTS];
         for (ctx_idx, slot) in contexts.iter_mut().enumerate() {
-            let (m, n) = CONTEXT_INIT[ctx_idx][column];
-            // Spec equations 9-5 through 9-7. The clip to 1..=126 is what
-            // keeps `pStateIdx` inside 0..=62; state 63 is reserved for the
-            // terminate context and is never produced by initialisation.
-            let pre = (((m as i32 * qp) >> 4) + n as i32).clamp(1, 126) as u8;
-            let context = if pre <= 63 {
-                Context { state: 63 - pre, mps: 0 }
-            } else {
-                Context { state: pre - 64, mps: 1 }
-            };
-            *slot = context.pack();
+            *slot = Packed::initial(CONTEXT_INIT[ctx_idx][column], qp);
         }
         ContextState { contexts }
     }
@@ -444,10 +452,11 @@ impl<'a> ArithDecoder<'a> {
         while self.decode_bypass() == 1 {
             value += 1 << k;
             k += 1;
-            // Levels of 8-bit video and vector differences in quarter samples
-            // stay within 2^15 (clauses 7.4.5.1 and 7.4.5.3.3), for which `k`
-            // ends at 14 or less. Past 16 the data is damaged.
-            if k > 16 {
+            // Levels of 14-bit video stay within 2^21, those of 8-bit video and
+            // vector differences in quarter samples within 2^15 (clauses 7.4.5.1
+            // and 7.4.5.3.3). `k` ends at 20 or less for those. Past 22 the data
+            // is damaged.
+            if k > 22 {
                 return value;
             }
         }
@@ -477,6 +486,23 @@ impl<'a> ArithDecoder<'a> {
         raw.copy_from_slice(&self.data[start..end]);
         let next = Self::new_at_bit(self.data, end * 8)?;
         Some((raw, next))
+    }
+
+    /// The same for samples of other formats, with as many bits as are beside
+    /// each part of `out`. Returns the engine that goes on behind them.
+    pub fn raw_samples(&self, out: [(&mut [u16], u8); 2]) -> Option<ArithDecoder<'a>> {
+        let mut at = self.bits_read().next_multiple_of(8);
+        for (samples, bits) in out {
+            for sample in samples {
+                // At most 14 bits from any bit of a byte lie within three.
+                let bytes = self.data.get(at / 8..)?.first_chunk::<3>()?;
+                let window = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]);
+                *sample = (window >> (24 - at % 8 - usize::from(bits)) & ((1 << bits) - 1)) as u16;
+                at += usize::from(bits);
+            }
+        }
+        // A whole number of bytes: there are at least 256 samples of a kind.
+        Self::new_at_bit(self.data, at)
     }
 }
 

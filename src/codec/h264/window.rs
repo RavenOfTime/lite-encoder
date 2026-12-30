@@ -46,17 +46,19 @@
 
 use std::time::Duration;
 
+use super::format::{Common, Format};
 use super::neighbour::Neighbourhood;
-use super::picture::{ColocatedMb, Cropping, PictureWriter, MB_LINES};
+use super::picture::{ColocatedMb, Cropping, PictureWriter};
 use crate::media::Frame;
 
-/// Macroblock rows of a picture in the making, in 4:2:0 planar 8-bit.
+/// Macroblock rows of a picture in the making, plane by plane.
 #[derive(Debug, Clone)]
-pub struct Window<const INTERLACED: bool = false> {
+pub struct Window<const INTERLACED: bool = false, F: Format = Common> {
+    pub format: F,
     width_mbs: usize,
     height_mbs: usize,
     /// The lines above the first row, then the rows held.
-    pub planes: [Vec<u8>; 3],
+    pub planes: [Vec<F::Sample>; 3],
     pub strides: [usize; 3],
     /// The first macroblock row held.
     first_row: usize,
@@ -66,9 +68,9 @@ pub struct Window<const INTERLACED: bool = false> {
     step: usize,
     /// The filtered version of the lines above the first row that intra
     /// prediction reads, while the unfiltered ones are in their place.
-    filtered: [Vec<u8>; 3],
+    filtered: [Vec<F::Sample>; 3],
     /// The unfiltered last lines of the first row, while that row is filtered.
-    unfiltered: [Vec<u8>; 3],
+    unfiltered: [Vec<F::Sample>; 3],
 }
 
 #[cfg(test)]
@@ -82,6 +84,18 @@ impl Window {
 }
 
 impl<const INTERLACED: bool> Window<INTERLACED> {
+    /// A window on the first macroblock row.
+    pub fn sliding(width_mbs: usize, height_mbs: usize) -> Self {
+        Self::with_step(Common, width_mbs, height_mbs, 1)
+    }
+
+    /// The same for a frame of macroblock pairs, on the first row of those.
+    pub fn sliding_in_pairs(width_mbs: usize, height_mbs: usize) -> Self {
+        Self::with_step(Common, width_mbs, height_mbs, 2)
+    }
+}
+
+impl<const INTERLACED: bool, F: Format> Window<INTERLACED, F> {
     /// Lines kept above the first row: as many as the filter loads across a
     /// macroblock edge. (For chroma it loads more than it needs.)
     const ABOVE: usize = if INTERLACED { 8 } else { 4 };
@@ -90,27 +104,24 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     const PREDICTED_FROM: usize = if INTERLACED { 2 } else { 1 };
 
     /// The last lines of a row that filtering the next row can still change.
-    const UNSETTLED: [usize; 3] = if INTERLACED { [6, 2, 2] } else { [3, 1, 1] };
-
-    /// A window on the first macroblock row.
-    pub fn sliding(width_mbs: usize, height_mbs: usize) -> Self {
-        Self::with_step(width_mbs, height_mbs, 1)
+    #[inline(always)]
+    fn unsettled(format: F) -> [usize; 3] {
+        format.unsettled().map(|lines| if INTERLACED { 2 * lines } else { lines })
     }
 
-    /// The same for a frame of macroblock pairs, on the first row of those.
-    pub fn sliding_in_pairs(width_mbs: usize, height_mbs: usize) -> Self {
-        Self::with_step(width_mbs, height_mbs, 2)
-    }
-
-    fn with_step(width_mbs: usize, height_mbs: usize, step: usize) -> Self {
-        let strides = MB_LINES.map(|lines| width_mbs * lines);
+    /// A window that holds the first `step` rows: 1, or 2 for a frame of
+    /// macroblock pairs.
+    pub fn with_step(format: F, width_mbs: usize, height_mbs: usize, step: usize) -> Self {
+        let sizes = format.mb_sizes();
+        let strides = sizes.map(|(columns, _)| width_mbs * columns);
         let planes = |lines: [usize; 3]| {
-            std::array::from_fn(|plane| vec![128; lines[plane] * strides[plane]])
+            std::array::from_fn(|plane| vec![format.grey(plane); lines[plane] * strides[plane]])
         };
         Self {
+            format,
             width_mbs,
             height_mbs,
-            planes: planes(MB_LINES.map(|lines| Self::ABOVE + step * lines)),
+            planes: planes(sizes.map(|(_, lines)| Self::ABOVE + step * lines)),
             strides,
             first_row: 0,
             rows: step.min(height_mbs),
@@ -147,10 +158,11 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     /// picture.
     pub fn grow(&mut self) {
         self.rows = self.height_mbs - self.first_row;
+        let sizes = self.format.mb_sizes();
         for (plane, samples) in self.planes.iter_mut().enumerate() {
-            let lines = Self::ABOVE + self.rows * MB_LINES[plane];
+            let lines = Self::ABOVE + self.rows * sizes[plane].1;
             if samples.len() < lines * self.strides[plane] {
-                samples.resize(lines * self.strides[plane], 128);
+                samples.resize(lines * self.strides[plane], self.format.grey(plane));
             }
         }
     }
@@ -158,7 +170,7 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     /// The line of the window that holds line `y` of the picture.
     #[inline(always)]
     pub fn line(&self, plane: usize, y: usize) -> usize {
-        y + Self::ABOVE - self.first_row * MB_LINES[plane]
+        y + Self::ABOVE - self.first_row * self.format.mb_sizes()[plane].1
     }
 
     /// The index of sample `(x, y)` of the picture in its plane.
@@ -170,8 +182,11 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     /// Keeps the unfiltered last lines of the first row, which the next row
     /// predicts from. Call before that row is filtered.
     pub fn keep_unfiltered(&mut self) {
-        for (plane, size) in MB_LINES.into_iter().enumerate() {
-            let end = (self.first_row + self.step()) * size;
+        for (plane, (_, lines)) in self.format.mb_sizes().into_iter().enumerate() {
+            if lines == 0 {
+                continue;
+            }
+            let end = (self.first_row + self.step()) * lines;
             let at = self.at(plane, 0, end - Self::PREDICTED_FROM);
             let kept = &mut self.unfiltered[plane];
             let len = kept.len();
@@ -193,9 +208,10 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     /// the very last ones in their place.
     pub fn slide(&mut self) {
         let step = self.step();
+        let sizes = self.format.mb_sizes();
         for (plane, samples) in self.planes.iter_mut().enumerate() {
             let stride = self.strides[plane];
-            let first = step * MB_LINES[plane];
+            let first = step * sizes[plane].1;
             samples.copy_within(first * stride..(first + Self::ABOVE) * stride, 0);
             let (filtered, unfiltered) = (&mut self.filtered[plane], &self.unfiltered[plane]);
             let last = &mut samples[(Self::ABOVE - Self::PREDICTED_FROM) * stride..];
@@ -216,10 +232,10 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
                 continue;
             }
             concealed += 1;
-            for (plane, size) in MB_LINES.into_iter().enumerate() {
-                for line in 0..size {
-                    let at = self.at(plane, x * size, row * size + line);
-                    self.planes[plane][at..][..size].fill(128);
+            for (plane, (columns, lines)) in self.format.mb_sizes().into_iter().enumerate() {
+                for line in 0..lines {
+                    let at = self.at(plane, x * columns, row * lines + line);
+                    self.planes[plane][at..][..columns].fill(self.format.grey(plane));
                 }
             }
         }
@@ -227,16 +243,17 @@ impl<const INTERLACED: bool> Window<INTERLACED> {
     }
 
     /// Whole lines `lines` of the picture.
-    fn lines(&self, plane: usize, lines: std::ops::Range<usize>) -> &[u8] {
+    fn lines(&self, plane: usize, lines: std::ops::Range<usize>) -> &[F::Sample] {
         &self.planes[plane][self.at(plane, 0, lines.start)..self.at(plane, 0, lines.end)]
     }
 }
 
 /// Where the final samples of a picture go: into the frame that is shown, and
 /// for a reference picture into the bands that others predict from.
-pub struct Finished {
+pub struct Finished<F: Format = Common> {
+    format: F,
     reference: Option<PictureWriter>,
-    frame: FrameWriter,
+    frame: FrameWriter<F::Sample>,
     height_mbs: usize,
 }
 
@@ -247,9 +264,34 @@ impl Finished {
         crop: Cropping,
         reference: Option<PictureWriter>,
     ) -> Self {
+        Self::of(Common, (width_mbs, height_mbs), crop, reference)
+    }
+
+    pub fn into_frame(self, pts: Duration, concealed_macroblocks: u32) -> Frame {
+        let ([width, ..], [height, ..], planes) = (self.frame.width, self.frame.height, self.frame.planes);
+        Frame {
+            pts,
+            width: width as u32,
+            height: height as u32,
+            planes,
+            strides: self.frame.width,
+            concealed_macroblocks,
+        }
+    }
+}
+
+impl<F: Format> Finished<F> {
+    /// For a picture of a format that has `size` macroblocks.
+    pub fn of(
+        format: F,
+        (width_mbs, height_mbs): (usize, usize),
+        crop: Cropping,
+        reference: Option<PictureWriter>,
+    ) -> Self {
         Self {
+            format,
             reference,
-            frame: FrameWriter::new(width_mbs, height_mbs, crop),
+            frame: FrameWriter::new(format, width_mbs, height_mbs, crop),
             height_mbs,
         }
     }
@@ -260,15 +302,16 @@ impl Finished {
     /// they are field macroblocks, if there are any pairs.
     pub fn take_row<const INTERLACED: bool>(
         &mut self,
-        window: &Window<INTERLACED>,
+        window: &Window<INTERLACED, F>,
         row: usize,
         motion: impl Iterator<Item = ColocatedMb>,
         field_pairs: impl Iterator<Item = bool>,
     ) {
-        let unsettled = Window::<INTERLACED>::UNSETTLED;
+        let unsettled = Window::<INTERLACED, F>::unsettled(self.format);
+        let sizes = self.format.mb_sizes();
         if row > 0 {
             self.lines(window, |plane| {
-                let end = row * MB_LINES[plane];
+                let end = row * sizes[plane].1;
                 end - unsettled[plane]..end
             });
             self.end_row();
@@ -280,13 +323,13 @@ impl Finished {
             }
         }
         self.lines(window, |plane| {
-            let start = row * MB_LINES[plane];
-            start..start + MB_LINES[plane] - unsettled[plane]
+            let start = row * sizes[plane].1;
+            start..start + sizes[plane].1 - unsettled[plane]
         });
         // Nothing comes below the last row to change it any more.
         if row + 1 == self.height_mbs {
             self.lines(window, |plane| {
-                let end = (row + 1) * MB_LINES[plane];
+                let end = (row + 1) * sizes[plane].1;
                 end - unsettled[plane]..end
             });
             self.end_row();
@@ -295,14 +338,17 @@ impl Finished {
 
     fn lines<const INTERLACED: bool>(
         &mut self,
-        window: &Window<INTERLACED>,
+        window: &Window<INTERLACED, F>,
         range: impl Fn(usize) -> std::ops::Range<usize>,
     ) {
-        for plane in 0..3 {
+        for (plane, (columns, _)) in self.format.mb_sizes().into_iter().enumerate() {
+            if columns == 0 {
+                continue;
+            }
             let range = range(plane);
             let lines = window.lines(plane, range.clone());
             if let Some(reference) = &mut self.reference {
-                reference.lines(plane, lines);
+                self.format.publish(reference, plane, lines);
             }
             self.frame.lines(plane, range.start, lines);
         }
@@ -314,13 +360,15 @@ impl Finished {
         }
     }
 
-    pub fn into_frame(self, pts: Duration, concealed_macroblocks: u32) -> Frame {
-        self.frame.into_frame(pts, concealed_macroblocks)
+    /// The display rectangle: its width, its height, and the samples of each
+    /// plane without anything between the lines.
+    pub fn into_planes(self) -> (usize, usize, [Vec<F::Sample>; 3]) {
+        (self.frame.width[0], self.frame.height[0], self.frame.planes)
     }
 }
 
 /// Collects the display rectangle of a picture, line by line.
-struct FrameWriter {
+struct FrameWriter<S> {
     /// First column and line of the rectangle, and its size, per plane.
     left: [usize; 3],
     top: [usize; 3],
@@ -328,27 +376,33 @@ struct FrameWriter {
     height: [usize; 3],
     /// Samples per line of the coded picture.
     coded_width: [usize; 3],
-    planes: [Vec<u8>; 3],
+    planes: [Vec<S>; 3],
 }
 
-impl FrameWriter {
-    fn new(width_mbs: usize, height_mbs: usize, crop: Cropping) -> Self {
+impl<S: Copy> FrameWriter<S> {
+    fn new(
+        format: impl Format<Sample = S>,
+        width_mbs: usize,
+        height_mbs: usize,
+        crop: Cropping,
+    ) -> Self {
+        let sizes = format.mb_sizes();
         let (width, height) = crop.display_size(width_mbs * 16, height_mbs * 16);
-        let chroma = |luma: usize| [luma, luma.div_ceil(2), luma.div_ceil(2)];
-        let (width, height) = (chroma(width), chroma(height));
+        let width = sizes.map(|(columns, _)| (width * columns).div_ceil(16));
+        let height = sizes.map(|(_, lines)| (height * lines).div_ceil(16));
         Self {
-            left: [crop.left, crop.left / 2, crop.left / 2],
-            top: [crop.top, crop.top / 2, crop.top / 2],
+            left: sizes.map(|(columns, _)| crop.left * columns / 16),
+            top: sizes.map(|(_, lines)| crop.top * lines / 16),
             width,
             height,
-            coded_width: MB_LINES.map(|lines| width_mbs * lines),
+            coded_width: sizes.map(|(columns, _)| width_mbs * columns),
             planes: std::array::from_fn(|plane| Vec::with_capacity(width[plane] * height[plane])),
         }
     }
 
     /// Takes the whole coded lines `samples` of a plane, the first of which is
     /// line `first` of the picture.
-    fn lines(&mut self, plane: usize, first: usize, samples: &[u8]) {
+    fn lines(&mut self, plane: usize, first: usize, samples: &[S]) {
         let (left, width, coded) = (self.left[plane], self.width[plane], self.coded_width[plane]);
         let (top, end) = (self.top[plane], first + samples.len() / coded);
         let shown = first.max(top)..end.min(top + self.height[plane]);
@@ -365,21 +419,12 @@ impl FrameWriter {
             out.extend_from_slice(&line[left..left + width]);
         }
     }
-
-    fn into_frame(self, pts: Duration, concealed_macroblocks: u32) -> Frame {
-        Frame {
-            pts,
-            width: self.width[0] as u32,
-            height: self.height[0] as u32,
-            planes: self.planes,
-            strides: self.width,
-            concealed_macroblocks,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::format::SampleFormat;
+    use super::super::picture::MB_LINES;
     use super::*;
     use crate::codec::h264::picture::{Picture, RefPicture, Structure};
 
@@ -409,7 +454,7 @@ mod tests {
 
     fn filter<const INTERLACED: bool>(window: &mut Window<INTERLACED>, row: usize) {
         for (plane, size) in MB_LINES.into_iter().enumerate() {
-            let reach = Window::<INTERLACED>::UNSETTLED[plane];
+            let reach = Window::<INTERLACED, Common>::unsettled(Common)[plane];
             let top = if row == 0 { 0 } else { row * size - reach };
             for y in top..(row + window.step()) * size {
                 for x in 0..window.strides[plane] {
@@ -431,7 +476,7 @@ mod tests {
         let row = y / size / step * step;
         let next = row + step;
         let own = touch(raw(plane, x, y), row);
-        let reach = Window::<INTERLACED>::UNSETTLED[plane];
+        let reach = Window::<INTERLACED, Common>::unsettled(Common)[plane];
         if next < window.height_mbs && y >= next * size - reach {
             touch(own, next)
         } else {
@@ -586,7 +631,7 @@ mod tests {
             let at = window.at(plane, x, y);
             window.planes[plane][at] = 200;
         }
-        let crop = Cropping::from_sps_offsets(2, 0, 3, 0, false);
+        let crop = Cropping::from_sps_offsets(SampleFormat::COMMON, 2, 0, 3, 0, false);
         let mut finished = Finished::new(2, 2, crop, None);
         for row in 0..2 {
             finished.take_row(&window, row, motion(row), field_pairs(row, 1));
@@ -612,7 +657,7 @@ mod tests {
             reconstruct(&mut window, row);
         }
         for left in [0, 1] {
-            let crop = Cropping::from_sps_offsets(left, 0, 9, 1, false);
+            let crop = Cropping::from_sps_offsets(SampleFormat::COMMON, left, 0, 9, 1, false);
             let mut finished = Finished::new(1, 3, crop, None);
             for row in 0..3 {
                 finished.take_row(&window, row, motion(row), field_pairs(row, 1));

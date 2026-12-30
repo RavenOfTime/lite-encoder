@@ -11,6 +11,7 @@ use lite_encoder::demux::{
 };
 use lite_encoder::media::{Metadata, Packet, Track, TrackId, TrackInfo, TrackKind};
 use lite_encoder::probe::Container;
+use lite_encoder::subtitle::SubtitleTrack;
 use lite_encoder::Error;
 
 use crate::args::{scaled, InputArgs, Part, TranscodeArgs, STDIN};
@@ -51,9 +52,11 @@ struct File<'a> {
     pictures: Option<u64>,
     /// How much later everything is among the other files than in this one.
     shift: Duration,
-    /// The streams that can be read, and then the others.
+    /// The streams that can be read, then `subtitles`, and then the others.
     kinds: Vec<Kind>,
     readable: usize,
+    /// Without what they show.
+    subtitles: Vec<SubtitleTrack>,
     /// What it says about itself.
     about: Metadata,
     /// Whether somebody has heard of the damage in it.
@@ -77,6 +80,7 @@ impl<'a> Inputs<'a> {
         }
         let mut inputs = Inputs { files, joined: None, graph: None };
         let demuxer = match &mut inputs.files[..] {
+            [] => Box::new(Nothing),
             [file] if !has_graph => {
                 if file.is_endless() {
                     return Err(endless(file.args));
@@ -215,6 +219,11 @@ impl<'a> Inputs<'a> {
         self.files[file].demuxer()
     }
 
+    /// Whether what reads them is nothing but the demuxer of the only file.
+    pub fn is_lone(&self) -> bool {
+        self.files.len() == 1 && self.joined.is_none() && self.graph.is_none()
+    }
+
     pub fn args_of(&self, file: usize) -> &InputArgs {
         self.files[file].args
     }
@@ -255,16 +264,38 @@ impl<'a> Inputs<'a> {
         self.files.iter().map(|file| &file.kinds[..]).collect()
     }
 
+    /// The subtitles of a file, without what they show.
+    pub fn subtitles(&self, file: usize) -> &[SubtitleTrack] {
+        &self.files[file].subtitles
+    }
+
+    /// How many streams of a file can be read. Behind them come its subtitles.
+    pub fn tracks_of(&self, file: usize) -> usize {
+        self.files[file].readable
+    }
+
+    /// What a file says about its stream `number`.
+    pub fn stream_info(&self, file: usize, number: usize) -> Option<&TrackInfo> {
+        let File { readable, subtitles, about, .. } = &self.files[file];
+        match number.checked_sub(*readable) {
+            Some(n) if n < subtitles.len() => Some(&subtitles[n].info),
+            Some(_) => about.tracks.get(number - subtitles.len()),
+            None => about.tracks.get(number),
+        }
+    }
+
     /// The number of stream `number` of a file when those of all files are
-    /// counted: first all that can be read, then the others.
+    /// counted: first all that can be read, then the others. Subtitles are not
+    /// among them.
     pub fn number(&self, file: usize, number: usize) -> usize {
         let (before, from) = self.files.split_at(file);
         let readable = |files: &[File]| files.iter().map(|file| file.readable).sum::<usize>();
         if number < from[0].readable {
             return readable(before) + number;
         }
-        let others = before.iter().map(|file| file.kinds.len() - file.readable).sum::<usize>();
-        readable(&self.files) + others + number - from[0].readable
+        let first = |file: &File| file.readable + file.subtitles.len();
+        let others = before.iter().map(|file| file.kinds.len() - first(file)).sum::<usize>();
+        readable(&self.files) + others + number - first(&from[0])
     }
 
     /// From which file a track that can be read is. What a graph makes counts as
@@ -354,7 +385,8 @@ impl<'a> Inputs<'a> {
     /// How `-map` calls a stream.
     pub fn name(&self, stream: usize) -> String {
         for (file, kinds) in self.kinds().iter().enumerate() {
-            if let Some(n) = (0..kinds.len()).find(|&n| self.number(file, n) == stream) {
+            let mut numbers = (0..kinds.len()).filter(|&n| kinds[n] != Kind::Subtitle);
+            if let Some(n) = numbers.find(|&n| self.number(file, n) == stream) {
                 return format!("{file}:{n}");
             }
         }
@@ -421,6 +453,11 @@ impl<'a> File<'a> {
             return Ok(Self::chained(input, args, source, chain));
         }
         let container = input_container(&source, &input.path, input.format)?;
+        if container.subtitles().is_some() {
+            return Err(Failure::usage(format!(
+                "subtitles that come through a pipe need `-f {container}` in front of their -i"
+            )));
+        }
         let Start { source, pipe, is_start } = start.reaching(input, container, args)?;
         if container != Container::Image {
             let wrong = [
@@ -469,6 +506,7 @@ impl<'a> File<'a> {
             shift: Duration::ZERO,
             kinds: Vec::new(),
             readable: 0,
+            subtitles: Vec::new(),
             about: Metadata::default(),
         })
     }
@@ -492,6 +530,7 @@ impl<'a> File<'a> {
             shift: Duration::ZERO,
             kinds: Vec::new(),
             readable: 0,
+            subtitles: Vec::new(),
             about: Metadata::default(),
             chain: Some(chain),
             made: None,
@@ -527,6 +566,7 @@ impl<'a> File<'a> {
             shift: Duration::ZERO,
             kinds: Vec::new(),
             readable: 0,
+            subtitles: Vec::new(),
             about: Metadata::default(),
             chain: None,
             is_damage_told: Arc::default(),
@@ -578,6 +618,7 @@ impl<'a> File<'a> {
         self.about = demuxer.metadata().unwrap_or_default();
         self.kinds = maps::kinds(demuxer);
         self.readable = demuxer.tracks().len();
+        self.subtitles = demuxer.subtitle_tracks().to_vec();
     }
 }
 
@@ -638,7 +679,11 @@ impl Start {
         let can_go_on = is_bare
             || matches!(
                 container,
-                Container::MpegTs | Container::Flv | Container::Matroska | Container::WebM
+                Container::MpegTs
+                    | Container::MpegPs
+                    | Container::Flv
+                    | Container::Matroska
+                    | Container::WebM
             );
         let is_alone = args.inputs.len() == 1 && input.repeats == 0 && !graph::is_needed(args);
         let cut = args.cut();
@@ -686,6 +731,19 @@ impl Start {
             }
         }
         self.whole(input)
+    }
+}
+
+/// What there is to read next to files that are nothing but subtitles.
+struct Nothing;
+
+impl Demuxer for Nothing {
+    fn tracks(&self) -> &[Track] {
+        &[]
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
+        Ok(None)
     }
 }
 
@@ -845,8 +903,20 @@ impl Demuxer for TellingDemuxer {
         packet
     }
 
+    fn upcoming(&self, count: usize) -> Option<Vec<PacketInfo>> {
+        self.demuxer.upcoming(count)
+    }
+
     fn skipped(&self) -> &[SkippedTrack] {
         self.demuxer.skipped()
+    }
+
+    fn subtitle_tracks(&self) -> &[SubtitleTrack] {
+        self.demuxer.subtitle_tracks()
+    }
+
+    fn read_subtitles(&mut self, id: u32) -> Result<SubtitleTrack, Error> {
+        self.demuxer.read_subtitles(id)
     }
 
     fn damage(&self) -> Option<&str> {

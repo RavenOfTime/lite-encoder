@@ -49,19 +49,32 @@ pub fn put_blocks<const IS_INTRA: bool>(
 
 /// Sets a block to one value or adds it, for a transform of which only that is
 /// left.
+#[inline]
 pub fn put_flat(samples: &mut [u8], step: usize, value: i32, is_intra: bool) {
     // Adding or subtracting, whichever of the two is 0, is one instruction for
     // a whole line.
     let more = value.clamp(0, 255) as u8;
     let less = (-value).clamp(0, 255) as u8;
-    for line in samples.chunks_mut(step).take(8) {
-        let Some(line) = line.first_chunk_mut::<8>() else { return };
+    for y in 0..8 {
+        let line = line_of(samples, y, step);
         if is_intra {
-            *line = [more; 8];
+            line.fill(more);
         } else {
-            *line = line.map(|old| old.saturating_add(more).saturating_sub(less));
+            for sample in line {
+                *sample = sample.saturating_add(more).saturating_sub(less);
+            }
         }
     }
+}
+
+/// Line `y` of a block of eight by eight.
+///
+/// Small numbers cannot overflow when they are added as large ones. So there is
+/// only one check left to make for a line.
+#[inline(always)]
+fn line_of(samples: &mut [u8], y: usize, step: usize) -> &mut [u8; 8] {
+    let at = (y as u32 * step as u32) as usize;
+    samples[at..at + 8].as_mut_array().expect("it was cut to this length")
 }
 
 struct PutBlocks<'a, 'b, const IS_INTRA: bool> {
@@ -80,14 +93,18 @@ impl<const IS_INTRA: bool> Kernel for PutBlocks<'_, '_, IS_INTRA> {
             let result = inverse(block);
             *block = [0; 64];
             let to = &mut self.planes[place.plane][place.at..];
-            for (line, new) in to.chunks_mut(place.step).zip(result.as_chunks::<8>().0) {
-                let Some(line) = line.first_chunk_mut::<8>() else { return };
-                for (sample, &new) in line.iter_mut().zip(new) {
-                    let old = if IS_INTRA { 0 } else { i32::from(*sample) };
-                    *sample = (old + new).clamp(0, 255) as u8;
-                }
+            for (y, new) in result.as_chunks::<8>().0.iter().enumerate() {
+                put_line::<IS_INTRA>(line_of(to, y, place.step), new);
             }
         }
+    }
+}
+
+#[inline(always)]
+fn put_line<const IS_INTRA: bool>(line: &mut [u8; 8], new: &[i16; 8]) {
+    for (sample, &new) in line.iter_mut().zip(new) {
+        let old = if IS_INTRA { 0 } else { i16::from(*sample) };
+        *sample = (old + new).clamp(0, 255) as u8;
     }
 }
 
@@ -147,23 +164,23 @@ fn pass(input: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
     out
 }
 
-/// The samples of a block, line by line.
+/// The samples of a block, line by line. They fit 16 bits: the eight factors of
+/// one direction add up to less than 3.9, and coefficients have 12 bits.
 #[inline(always)]
-fn inverse(coefficients: &Coefficients) -> [i32; 64] {
-    let mut input = [[0.0; 8]; 8];
-    for (out, values) in input.iter_mut().zip(coefficients.as_chunks::<8>().0) {
-        for (out, &value) in out.iter_mut().zip(values) {
-            *out = f32::from(value);
-        }
+fn inverse(coefficients: &Coefficients) -> [i16; 64] {
+    // All 64 in one loop. The compiler takes a loop over eight apart, and then
+    // converts them one by one.
+    let mut input = [0.0; 64];
+    for (out, &value) in input.iter_mut().zip(coefficients) {
+        *out = f32::from(value);
     }
+    let input = input.as_chunks::<8>().0.as_array().expect("8 times 8 is 64");
     // The first pass goes across: `input[u]` has all coefficients of the
     // horizontal frequency `u`, one for each vertical frequency.
-    let result = pass(&turned(&pass(&input)));
+    let result = pass(&turned(&pass(input)));
     let mut samples = [0; 64];
-    for (out, values) in samples.as_chunks_mut::<8>().0.iter_mut().zip(&result) {
-        for (out, &value) in out.iter_mut().zip(values) {
-            *out = nearest(value * 0.125);
-        }
+    for (out, &value) in samples.iter_mut().zip(result.as_flattened()) {
+        *out = nearest(value * 0.125) as i16;
     }
     samples
 }
@@ -285,7 +302,7 @@ mod tests {
                 for (i, &old) in before.iter().enumerate() {
                     let (x, y) = ((i + 19) % 40, (i + 19) / 40);
                     let expected = if i >= 21 && x < 8 && y - 1 < 8 {
-                        let old = if is_intra { 0 } else { i32::from(old) };
+                        let old = if is_intra { 0 } else { i16::from(old) };
                         (old + new[8 * (y - 1) + x]).clamp(0, 255) as u8
                     } else {
                         old

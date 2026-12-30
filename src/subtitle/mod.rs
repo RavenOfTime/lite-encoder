@@ -137,7 +137,10 @@ fn push_lines(words: &str, out: &mut String) {
 impl SubtitleTrack {
     /// Reads a text file, whichever way its letters are stored.
     pub fn read(format: Format, file: &[u8]) -> Result<Self, Error> {
-        let text = encoding::decode(file);
+        // WebVTT says that a zero is a letter that can't be shown. So a time with one in it
+        // is none.
+        let zero = if format == Format::WebVtt { "\u{fffd}" } else { "" };
+        let text = encoding::decode_with(file, zero);
         let (header, cues) = match format {
             Format::Srt => (String::new(), srt::read(&text)),
             Format::Ass => ass::read(&text).map(|(header, cues)| (header, Some(cues))).unwrap_or_default(),

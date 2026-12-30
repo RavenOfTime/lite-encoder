@@ -4,6 +4,7 @@
 
 use super::cdf::Fours;
 use super::header::TxMode;
+use super::lanes::fill_few;
 use super::qm_tables;
 use super::quant_tables::{AC_QLOOKUP, DC_QLOOKUP};
 use super::records::{Coefficient, Transform};
@@ -66,15 +67,15 @@ impl TileDecoder<'_> {
         b.tx_size = self.read_tx_size(b, !b.skip || !b.is_inter);
         self.store_tx_size(b.row, b.col, (b.w4, b.h4), b.tx_size);
         for row in &mut self.work.inter_tx[b.row % SB..][..b.h4] {
-            row[b.col % SB..][..b.w4].fill(b.tx_size as u8);
+            fill_few(&mut row[b.col % SB..][..b.w4], b.tx_size as u8);
         }
     }
 
     /// Keeps a transform size for the contexts of what follows below and to
     /// the right.
     fn store_tx_size(&mut self, row: usize, col: usize, (w4, h4): (usize, usize), tx: usize) {
-        self.work.above_tx[col..col + w4].fill(tx as u8);
-        self.work.left_tx[row % SB..][..h4].fill(tx as u8);
+        fill_few(&mut self.work.above_tx[col..col + w4], tx as u8);
+        fill_few(&mut self.work.left_tx[row % SB..][..h4], tx as u8);
     }
 
     /// `read_tx_size()` (5.11.15).
@@ -167,7 +168,7 @@ impl TileDecoder<'_> {
             }
         } else {
             for line in &mut self.work.inter_tx[row % SB..][..h4] {
-                line[col % SB..][..w4].fill(tx as u8);
+                fill_few(&mut line[col % SB..][..w4], tx as u8);
             }
             self.store_tx_size(row, col, (w4, h4), tx);
             b.tx_size = tx;
@@ -291,7 +292,7 @@ impl TileDecoder<'_> {
         let cols = x4..(x4 + step_x).min(max_x4);
         for row in y4..(y4 + step_y).min(max_y4) {
             let row = row * max_x4;
-            self.frame.tx_sizes[plane][row + cols.start..row + cols.end].fill(tx as u8);
+            fill_few(&mut self.frame.tx_sizes[plane][row + cols.start..row + cols.end], tx as u8);
         }
         let bits = ((1u64 << step_x) - 1) << (sub_x4 + 1);
         for row in &mut self.work.decoded[plane][sub_y4 + 1..][..step_y] {
@@ -434,7 +435,7 @@ impl TileDecoder<'_> {
             }
             let (w4, h4) = tx_size4(tx);
             for row in &mut self.work.tx_types[y4 % SB..][..h4] {
-                row[x4 % SB..][..w4].fill(tx_type);
+                fill_few(&mut row[x4 % SB..][..w4], tx_type);
             }
         }
         if all_zero {
@@ -651,8 +652,8 @@ impl TileDecoder<'_> {
         let (sx, sy) = self.frame.subsampling(plane);
         let fill = |values: &mut [u8], inside: usize, value: u8| {
             let inside = inside.min(values.len());
-            values[..inside].fill(value);
-            values[inside..].fill(0);
+            fill_few(&mut values[..inside], value);
+            fill_few(&mut values[inside..], 0);
         };
         let inside = (self.frame.mi_cols >> sx) - x4;
         fill(&mut self.work.above_level[plane][x4..x4 + w4], inside, cul_level);

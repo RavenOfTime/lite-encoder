@@ -2,7 +2,7 @@
 //! 7.5.2 and 7.5.9.1, and quarter samples.
 
 use super::header::QuarterChroma;
-use super::picture::{Lines, Room, LARGEST};
+use super::picture::{Found, Lines, Room, LARGEST};
 use crate::avx2::{self, Kernel};
 
 /// Steps of half or quarter samples, to the right and down.
@@ -32,23 +32,49 @@ pub struct Way {
     pub is_second: bool,
 }
 
-/// Predicts one block of one plane from a place in half samples.
+/// A block of another picture at a place in half samples. It is the same for Cb
+/// and Cr.
+pub struct HalfBlock<'a> {
+    source: Lines<'a>,
+    place: Found,
+    from: (i32, i32),
+    /// With the samples that are needed beyond the block.
+    size: (usize, usize),
+    half_x: bool,
+    half_y: bool,
+}
+
+impl<'a> HalfBlock<'a> {
+    /// The block of `size` that is `vector` away from `at`.
+    #[inline(always)]
+    pub fn new(
+        source: Lines<'a>,
+        plane: usize,
+        at: (usize, usize),
+        size: (usize, usize),
+        vector: [i32; 2],
+    ) -> Self {
+        let (half_x, half_y) = (vector[0] & 1 != 0, vector[1] & 1 != 0);
+        let from = (at.0 as i32 + (vector[0] >> 1), at.1 as i32 + (vector[1] >> 1));
+        let size = (size.0 + usize::from(half_x), size.1 + usize::from(half_y));
+        Self { source, place: source.find(plane, from, size), from, size, half_x, half_y }
+    }
+
+    /// Predicts `target` from it.
+    #[inline(always)]
+    pub fn predict(&self, target: Target, plane: usize, way: Way, room: &mut Room) {
+        let (from, step) = self.source.block(plane, self.place, self.from, self.size, room);
+        put_halves(target, from, step, [self.half_x, self.half_y], way);
+    }
+}
+
+/// Predicts `target` from the block at the start of `from`, or from half a
+/// sample to the right or below that.
 #[inline(always)]
-pub fn predict_half(
-    target: Target,
-    source: Lines,
-    plane: usize,
-    at: (usize, usize),
-    vector: [i32; 2],
-    way: Way,
-    room: &mut Room,
-) {
+pub fn put_halves(target: Target, from: &[u8], step: usize, half: [bool; 2], way: Way) {
     let (width, height) = target.size;
-    let (half_x, half_y) = (vector[0] & 1 != 0, vector[1] & 1 != 0);
-    let from = (at.0 as i32 + (vector[0] >> 1), at.1 as i32 + (vector[1] >> 1));
-    let size = (width + usize::from(half_x), height + usize::from(half_y));
-    let (from, step) = source.block(plane, from, size, room);
     let halves = Halves { to: target.samples, to_step: target.stride, from, step, height };
+    let [half_x, half_y] = half;
     match (width, way.is_second, way.rounds_down) {
         (16, false, false) => halves.put::<16, false, false>(half_x, half_y),
         (16, false, true) => halves.put::<16, false, true>(half_x, half_y),
@@ -69,55 +95,159 @@ struct Halves<'a> {
 
 impl Halves<'_> {
     /// `DOWN` only comes without `SECOND`: B pictures always round up.
+    #[inline(always)]
     fn put<const WIDTH: usize, const SECOND: bool, const DOWN: bool>(
         self,
         half_x: bool,
         half_y: bool,
     ) {
-        let Self { to, to_step, from, step, height } = self;
-        // The last line can end before its step does.
-        let lines = to.chunks_mut(to_step).take(height);
-        let row = |line: usize, dx: usize| -> &[u8; WIDTH] {
-            from[line * step + dx..].first_chunk().expect("the block is as large as was asked for")
-        };
         match (half_x, half_y) {
-            (false, false) => put_lines::<WIDTH, SECOND>(lines, |y| *row(y, 0)),
-            (true, false) => {
-                put_lines::<WIDTH, SECOND>(lines, |y| mean::<WIDTH, DOWN>(row(y, 0), row(y, 1)));
-            }
-            (false, true) => {
-                put_lines::<WIDTH, SECOND>(lines, |y| mean::<WIDTH, DOWN>(row(y, 0), row(y + 1, 0)));
-            }
-            (true, true) => put_lines::<WIDTH, SECOND>(lines, |y| {
-                let (a, b, c, d) = (row(y, 0), row(y, 1), row(y + 1, 0), row(y + 1, 1));
-                let half = 2 - u16::from(DOWN);
-                std::array::from_fn(|x| {
-                    let sum = u16::from(a[x]) + u16::from(b[x]) + u16::from(c[x]) + u16::from(d[x]);
-                    ((sum + half) >> 2) as u8
-                })
-            }),
+            (false, false) => avx2::run(Whole::<WIDTH, SECOND>(self)),
+            (true, false) => avx2::run(Between::<WIDTH, SECOND, DOWN, false>(self)),
+            (false, true) => avx2::run(Between::<WIDTH, SECOND, DOWN, true>(self)),
+            (true, true) => avx2::run(Middle::<WIDTH, SECOND, DOWN>(self)),
         }
     }
 }
 
-/// Fills each line with what `samples` gives for its number.
-#[inline(always)]
-fn put_lines<'a, const WIDTH: usize, const SECOND: bool>(
-    lines: impl Iterator<Item = &'a mut [u8]>,
-    samples: impl Fn(usize) -> [u8; WIDTH],
-) {
-    for (y, line) in lines.enumerate() {
-        let Some(line) = line.first_chunk_mut::<WIDTH>() else { return };
-        let new = samples(y);
-        *line = if SECOND { mean::<WIDTH, false>(line, &new) } else { new };
+struct Whole<'a, const WIDTH: usize, const SECOND: bool>(Halves<'a>);
+
+impl<const WIDTH: usize, const SECOND: bool> Kernel for Whole<'_, WIDTH, SECOND> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Halves { to, to_step, from, step, height } = self.0;
+        for y in 0..height {
+            put_line::<WIDTH, SECOND>(line_of_mut(to, y, to_step), line_of(from, y, step, 0));
+        }
     }
 }
 
-/// The mean of each pair, a half rounded up or `DOWN`.
+/// Between two samples beside each other or one `BELOW` the other.
+struct Between<'a, const WIDTH: usize, const SECOND: bool, const DOWN: bool, const BELOW: bool>(
+    Halves<'a>,
+);
+
+impl<const WIDTH: usize, const SECOND: bool, const DOWN: bool, const BELOW: bool> Kernel
+    for Between<'_, WIDTH, SECOND, DOWN, BELOW>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Halves { to, to_step, from, step, height } = self.0;
+        let next = if BELOW { step } else { next_sample() };
+        for y in 0..height {
+            let (a, b) = (line_of(from, y, step, 0), line_of(from, y, step, next));
+            put_mean::<WIDTH, SECOND, DOWN>(line_of_mut(to, y, to_step), a, b);
+        }
+    }
+}
+
+/// In the middle of four samples.
+struct Middle<'a, const WIDTH: usize, const SECOND: bool, const DOWN: bool>(Halves<'a>);
+
+impl<const WIDTH: usize, const SECOND: bool, const DOWN: bool> Kernel
+    for Middle<'_, WIDTH, SECOND, DOWN>
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Halves { to, to_step, from, step, height } = self.0;
+        let next = next_sample();
+        let pairs = |y: usize| [line_of(from, y, step, 0), line_of(from, y, step, next)];
+        // The sums of a line are needed twice.
+        let mut above = [0; WIDTH];
+        add::<WIDTH>(pairs(0), &mut above);
+        for y in 0..height {
+            let mut below = [0; WIDTH];
+            add::<WIDTH>(pairs(y + 1), &mut below);
+            put_quarter::<WIDTH, SECOND, DOWN>(line_of_mut(to, y, to_step), &above, &below);
+            above = below;
+        }
+    }
+}
+
+/// 1, but the compiler does not know. It would make one line out of another that
+/// begins a sample later, which takes longer than reading both.
 #[inline(always)]
-fn mean<const WIDTH: usize, const DOWN: bool>(a: &[u8; WIDTH], b: &[u8; WIDTH]) -> [u8; WIDTH] {
-    let half = u16::from(!DOWN);
-    std::array::from_fn(|x| ((u16::from(a[x]) + u16::from(b[x]) + half) >> 1) as u8)
+fn next_sample() -> usize {
+    std::hint::black_box(1) & 1
+}
+
+/// Line `y` of a block that begins at `more`.
+///
+/// Small numbers cannot overflow when they are added as large ones. So there is
+/// only one check left to make for a line.
+#[inline(always)]
+pub fn line_of<const WIDTH: usize>(from: &[u8], y: usize, step: usize, more: usize) -> &[u8; WIDTH] {
+    let at = (y as u32 * step as u32) as usize + more as u32 as usize;
+    from[at..at + WIDTH].as_array().expect("it was cut to this length")
+}
+
+#[inline(always)]
+fn line_of_mut<const WIDTH: usize>(to: &mut [u8], y: usize, step: usize) -> &mut [u8; WIDTH] {
+    let at = (y as u32 * step as u32) as usize;
+    to[at..at + WIDTH].as_mut_array().expect("it was cut to this length")
+}
+
+// Lines are functions of their own because the compiler only takes arguments for
+// certain not to overlap. Without that it goes sample by sample.
+
+/// Sets a line, or makes it the mean of what is there and `new`.
+#[inline(always)]
+fn put_line<const WIDTH: usize, const SECOND: bool>(to: &mut [u8; WIDTH], new: &[u8; WIDTH]) {
+    for x in 0..WIDTH {
+        to[x] = if SECOND { mean::<false>(to[x], new[x]) } else { new[x] };
+    }
+}
+
+/// The same with the mean of two lines.
+#[inline(always)]
+fn put_mean<const WIDTH: usize, const SECOND: bool, const DOWN: bool>(
+    to: &mut [u8; WIDTH],
+    a: &[u8; WIDTH],
+    b: &[u8; WIDTH],
+) {
+    for x in 0..WIDTH {
+        let new = mean::<DOWN>(a[x], b[x]);
+        to[x] = if SECOND { mean::<false>(to[x], new) } else { new };
+    }
+}
+
+#[inline(always)]
+fn add<const WIDTH: usize>([a, b]: [&[u8; WIDTH]; 2], sums: &mut [u16; WIDTH]) {
+    for x in 0..WIDTH {
+        sums[x] = u16::from(a[x]) + u16::from(b[x]);
+    }
+}
+
+/// The same with a quarter of two lines of sums.
+#[inline(always)]
+fn put_quarter<const WIDTH: usize, const SECOND: bool, const DOWN: bool>(
+    to: &mut [u8; WIDTH],
+    above: &[u16; WIDTH],
+    below: &[u16; WIDTH],
+) {
+    let half = 2 - u16::from(DOWN);
+    for x in 0..WIDTH {
+        let new = ((above[x] + below[x] + half) >> 2) as u8;
+        to[x] = if SECOND { mean::<false>(to[x], new) } else { new };
+    }
+}
+
+/// The mean of two samples, a half rounded up or `DOWN`.
+#[inline(always)]
+fn mean<const DOWN: bool>(a: u8, b: u8) -> u8 {
+    if DOWN {
+        // Processors have an instruction that rounds up, but none for this.
+        !mean::<false>(!a, !b)
+    } else {
+        // Half of `a + b + 1`, without a step to 16 bits.
+        (a | b) - ((a ^ b) >> 1)
+    }
 }
 
 /// Predicts a block of luma from a place in quarter samples.
@@ -133,12 +263,21 @@ pub fn predict_quarter(
     let (parts_x, parts_y) = ((vector[0] & 3) as usize, (vector[1] & 3) as usize);
     if parts_x | parts_y == 0 {
         let whole = [vector[0] >> 1, vector[1] >> 1];
-        return predict_half(target, source, 0, at, whole, way, room);
+        return HalfBlock::new(source, 0, at, target.size, whole).predict(target, 0, way, room);
     }
     let (width, height) = target.size;
     let from = (at.0 as i32 + (vector[0] >> 2), at.1 as i32 + (vector[1] >> 2));
     let size = (width + usize::from(parts_x > 0), height + usize::from(parts_y > 0));
-    let (from, step) = source.block(0, from, size, room);
+    let (from, step) = source.block(0, source.find(0, from, size), from, size, room);
+    put_quarters(target, from, step, [parts_x, parts_y], way);
+}
+
+/// Predicts a block of luma from the samples behind each other in memory, `parts`
+/// quarters of a sample to the right and down. Not both of those are 0.
+#[inline(always)]
+pub fn put_quarters(target: Target, from: &[u8], step: usize, parts: [usize; 2], way: Way) {
+    let [parts_x, parts_y] = parts;
+    let (width, height) = target.size;
     let (to, to_step) = (target.samples, target.stride);
     let quarters = Quarters { to, to_step, from, step, height, parts_x, parts_y };
     match (width, way.is_second, way.rounds_down) {
@@ -164,6 +303,16 @@ struct Quarters<'a> {
 
 struct Filter<'a, const WIDTH: usize, const SECOND: bool, const DOWN: bool>(Quarters<'a>);
 
+/// How many samples or lines the filter wants before and after a block, which
+/// are those inside of it mirrored.
+const BEYOND: usize = 3;
+/// The largest block with those, and one more to have an even number.
+const WITH_BEYOND: usize = LARGEST + 2 * BEYOND + 1;
+
+/// Samples of a line, with 16 bits from the beginning to the end: the compiler
+/// takes eight single bytes apart.
+type Line<const WIDTH: usize> = [i16; WIDTH];
+
 impl<const WIDTH: usize, const SECOND: bool, const DOWN: bool> Kernel
     for Filter<'_, WIDTH, SECOND, DOWN>
 {
@@ -172,90 +321,91 @@ impl<const WIDTH: usize, const SECOND: bool, const DOWN: bool> Kernel
     #[inline(always)]
     fn run(self) {
         let Quarters { to, to_step, from, step, height, parts_x, parts_y } = self.0;
-        let lines = height + usize::from(parts_y > 0);
-        let mut across = [[0; WIDTH]; LARGEST];
-        for (y, out) in across.iter_mut().enumerate().take(lines) {
-            let line = &from[y * step..];
-            *out = if parts_x == 0 {
-                *line.first_chunk().expect("the block is as large as was asked for")
-            } else {
-                filter_across::<WIDTH, DOWN>(line, parts_x)
-            };
-        }
-        let lines = to.chunks_mut(to_step).take(height);
-        if parts_y == 0 {
-            return put_lines::<WIDTH, SECOND>(lines, |y| across[y]);
-        }
-        put_lines::<WIDTH, SECOND>(lines, |y| {
-            // Beyond its edges the block is mirrored.
-            let row = |line: usize| &across[mirrored(line, height)];
-            let half = filter::<WIDTH, DOWN>([
-                row(y),
-                row(y + 1),
-                row(y + 2),
-                row(y + 3),
-                row(y + 4),
-                row(y + 5),
-                row(y + 6),
-                row(y + 7),
-            ]);
-            match parts_y {
-                1 => mean::<WIDTH, DOWN>(&across[y], &half),
-                2 => half,
-                _ => mean::<WIDTH, DOWN>(&across[y + 1], &half),
+        let count = height + usize::from(parts_y > 0);
+        let mut across = [[0; WIDTH]; WITH_BEYOND];
+        let lines = &mut across[BEYOND..][..count];
+        if parts_x == 0 {
+            for (y, out) in lines.iter_mut().enumerate() {
+                widen(line_of(from, y, step, 0), out);
             }
-        });
+        } else {
+            // All lines first and then the filter: reading what has just been
+            // written in parts takes long.
+            let mut wide = [[0; WITH_BEYOND]; LARGEST];
+            for (y, wide) in wide.iter_mut().enumerate().take(count) {
+                let out = wide[BEYOND..].first_chunk_mut::<WIDTH>().expect("there is room");
+                widen(line_of(from, y, step, 0), out);
+                wide[BEYOND + WIDTH] = i16::from(line_of::<1>(from, y, step, WIDTH)[0]);
+                for i in 0..BEYOND {
+                    wide[i] = wide[2 * BEYOND - 1 - i];
+                    wide[BEYOND + WIDTH + 1 + i] = wide[BEYOND + WIDTH - i];
+                }
+            }
+            let next = next_sample();
+            for (wide, out) in wide.iter().zip(lines) {
+                let from = |i: usize| -> &Line<WIDTH> {
+                    wide[i * next..].first_chunk().expect("it has seven samples more")
+                };
+                let all = [from(0), from(1), from(2), from(3), from(4), from(5), from(6), from(7)];
+                filter::<WIDTH, DOWN>(all, out);
+                if parts_x != 2 {
+                    mix::<WIDTH, DOWN>(out, from(if parts_x == 1 { 3 } else { 4 }));
+                }
+            }
+        }
+        if parts_y == 0 {
+            for (y, new) in across[BEYOND..].iter().enumerate().take(height) {
+                put_wide::<WIDTH, SECOND>(line_of_mut(to, y, to_step), new);
+            }
+            return;
+        }
+        for i in 0..BEYOND {
+            across[i] = across[2 * BEYOND - 1 - i];
+            across[BEYOND + height + 1 + i] = across[BEYOND + height - i];
+        }
+        for (y, from) in across.array_windows::<8>().enumerate().take(height) {
+            let mut new = [0; WIDTH];
+            filter::<WIDTH, DOWN>(from.each_ref(), &mut new);
+            if parts_y != 2 {
+                mix::<WIDTH, DOWN>(&mut new, &from[if parts_y == 1 { 3 } else { 4 }]);
+            }
+            put_wide::<WIDTH, SECOND>(line_of_mut(to, y, to_step), &new);
+        }
     }
 }
 
-/// Which of the samples 0 to `size` stands for number `index` - 3.
 #[inline(always)]
-fn mirrored(index: usize, size: usize) -> usize {
-    if index < 3 {
-        2 - index
-    } else if index > size + 3 {
-        2 * size + 4 - index
-    } else {
-        index - 3
-    }
-}
-
-/// One line at `parts` quarters of a sample to the right.
-#[inline(always)]
-fn filter_across<const WIDTH: usize, const DOWN: bool>(line: &[u8], parts: usize) -> [u8; WIDTH] {
-    let mut wide = [0; LARGEST + 6];
-    wide[3..4 + WIDTH].copy_from_slice(&line[..=WIDTH]);
-    for i in 0..3 {
-        wide[i] = line[2 - i];
-        wide[4 + WIDTH + i] = line[WIDTH - i];
-    }
-    let from = |i: usize| -> &[u8; WIDTH] { wide[i..].first_chunk().expect("it has 23 samples") };
-    let half = filter::<WIDTH, DOWN>([
-        from(0),
-        from(1),
-        from(2),
-        from(3),
-        from(4),
-        from(5),
-        from(6),
-        from(7),
-    ]);
-    match parts {
-        1 => mean::<WIDTH, DOWN>(from(3), &half),
-        2 => half,
-        _ => mean::<WIDTH, DOWN>(from(4), &half),
+fn widen<const WIDTH: usize>(from: &[u8; WIDTH], out: &mut Line<WIDTH>) {
+    for x in 0..WIDTH {
+        out[x] = i16::from(from[x]);
     }
 }
 
 /// The samples in the middle between those of the fourth and the fifth line.
 #[inline(always)]
-fn filter<const WIDTH: usize, const DOWN: bool>(from: [&[u8; WIDTH]; 8]) -> [u8; WIDTH] {
+fn filter<const WIDTH: usize, const DOWN: bool>(from: [&Line<WIDTH>; 8], out: &mut Line<WIDTH>) {
     let half = 16 - i16::from(DOWN);
-    std::array::from_fn(|x| {
-        let pair = |i: usize| i16::from(from[i][x]) + i16::from(from[7 - i][x]);
-        let sum = 20 * pair(3) - 6 * pair(2) + 3 * pair(1) - pair(0);
-        ((sum + half) >> 5).clamp(0, 255) as u8
-    })
+    let [a, b, c, d, e, f, g, h] = from;
+    for x in 0..WIDTH {
+        let sum = 20 * (d[x] + e[x]) - 6 * (c[x] + f[x]) + 3 * (b[x] + g[x]) - (a[x] + h[x]);
+        out[x] = ((sum + half) >> 5).clamp(0, 255);
+    }
+}
+
+/// Makes `samples` the mean of what they are and `other`.
+#[inline(always)]
+fn mix<const WIDTH: usize, const DOWN: bool>(samples: &mut Line<WIDTH>, other: &Line<WIDTH>) {
+    for x in 0..WIDTH {
+        samples[x] = (samples[x] + other[x] + i16::from(!DOWN)) >> 1;
+    }
+}
+
+/// Sets a line, or makes it the mean of what is there and `new`.
+#[inline(always)]
+fn put_wide<const WIDTH: usize, const SECOND: bool>(to: &mut [u8; WIDTH], new: &Line<WIDTH>) {
+    for x in 0..WIDTH {
+        to[x] = if SECOND { (i16::from(to[x]) + new[x] + 1) >> 1 } else { new[x] } as u8;
+    }
 }
 
 impl Way {

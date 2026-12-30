@@ -104,16 +104,10 @@ fn search(shape: &[f32], total: usize, pulses: &mut [i32]) {
         }
         left = left.saturating_sub(taken as usize);
     }
-    let mut scores = [0.0f32; MAX_BAND];
-    let scores = &mut scores[..size];
     for _ in 0..left {
         // One more pulse in a bin changes the energy by 1 + 2 * placed.
         let base = energy + 1.0;
-        for ((score, &size), &placed) in scores.iter_mut().zip(sizes.iter()).zip(placed.iter()) {
-            let with = product + size;
-            *score = with * with / (base + 2.0 * placed);
-        }
-        let best = largest(scores);
+        let best = nearest(sizes, placed, product, base);
         product += sizes[best];
         energy = base + 2.0 * placed[best];
         placed[best] += 1.0;
@@ -121,6 +115,43 @@ fn search(shape: &[f32], total: usize, pulses: &mut [i32]) {
     for ((pulse, &placed), &value) in pulses.iter_mut().zip(placed.iter()).zip(shape) {
         *pulse = if value < 0.0 { -(placed as i32) } else { placed as i32 };
     }
+}
+
+/// Where one more pulse brings the pulses nearest to a shape of these `sizes`: the
+/// first such place, if there are several.
+#[inline(always)]
+fn nearest(sizes: &[f32], placed: &[f32], product: f32, base: f32) -> usize {
+    const LANES: usize = 4;
+    let score = |size: f32, placed: f32| {
+        let with = product + size;
+        with * with / (base + 2.0 * placed)
+    };
+    // The best of every fourth bin, and in which group of four it is.
+    let mut tops = [-1.0f32; LANES];
+    let mut groups = [0i32; LANES];
+    let (size_groups, last_sizes) = sizes.as_chunks::<LANES>();
+    let (placed_groups, last_placed) = placed.as_chunks::<LANES>();
+    for (group, (sizes, placed)) in size_groups.iter().zip(placed_groups).enumerate() {
+        let scores: [f32; LANES] = std::array::from_fn(|i| score(sizes[i], placed[i]));
+        let better: [bool; LANES] = std::array::from_fn(|i| scores[i] > tops[i]);
+        groups = std::array::from_fn(|i| if better[i] { group as i32 } else { groups[i] });
+        tops = std::array::from_fn(|i| if better[i] { scores[i] } else { tops[i] });
+    }
+    let (mut top, mut best) = (-1.0, 0);
+    for (lane, (&score, group)) in tops.iter().zip(groups).enumerate() {
+        let place = group as usize * LANES + lane;
+        if score > top || (score == top && place < best) {
+            (top, best) = (score, place);
+        }
+    }
+    let first = size_groups.len() * LANES;
+    for (i, (&size, &placed)) in last_sizes.iter().zip(last_placed).enumerate() {
+        let score = score(size, placed);
+        if score > top {
+            (top, best) = (score, first + i);
+        }
+    }
+    best
 }
 
 /// The place of the largest of `scores`, the first one if there are several.
@@ -198,6 +229,32 @@ mod tests {
                     last = match_;
                 }
                 assert!(last > 0.6 || bins > 16, "{bins} {blocks} {spread:?}: {last}");
+            }
+        }
+    }
+
+    /// The best place is the one that a plain look at every bin finds.
+    #[test]
+    fn the_nearest_place_is_found() {
+        let mut seed = 5u32;
+        let mut next = |count: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % count
+        };
+        for size in (1..40).chain([96, 176]) {
+            for round in 0..20 {
+                // Few different numbers, so that there are many bins alike.
+                let sizes: Vec<f32> = (0..size).map(|_| next(5) as f32 / 4.0).collect();
+                let placed: Vec<f32> = (0..size).map(|_| next(1 + round % 3) as f32).collect();
+                let (product, base) = (next(9) as f32, 1.0 + next(50) as f32);
+                let mut expected = (0.0, 0);
+                for (i, (size, placed)) in sizes.iter().zip(&placed).enumerate() {
+                    let score = (product + size) * (product + size) / (base + 2.0 * placed);
+                    if score > expected.0 {
+                        expected = (score, i);
+                    }
+                }
+                assert_eq!(nearest(&sizes, &placed, product, base), expected.1, "{size} {round}");
             }
         }
     }

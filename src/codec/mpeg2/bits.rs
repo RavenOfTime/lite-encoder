@@ -87,6 +87,11 @@ impl<'a> Bits<'a> {
         self.next * 8 - self.count as usize
     }
 
+    /// How many bits there are still.
+    pub fn left(&self) -> usize {
+        (self.data.len() * 8).saturating_sub(self.position())
+    }
+
     /// Whether more bits were taken than there are.
     pub fn is_overrun(&self) -> bool {
         self.next * 8 > self.data.len() * 8 + self.count as usize

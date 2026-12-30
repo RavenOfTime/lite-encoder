@@ -4,6 +4,7 @@
 //! (4.6.8.1), perceptual noise substitution (4.6.13), intensity stereo
 //! (4.6.8.2) and temporal noise shaping (4.6.9).
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use super::huffman::MAX_ESCAPE;
@@ -12,24 +13,35 @@ use super::ics::{
 };
 use crate::Error;
 
-/// `|x|^(4/3)` for every magnitude the escape codebook can send.
-fn power_table() -> &'static [f32] {
-    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        (0..=MAX_ESCAPE)
-            .map(|x| f64::from(x).powf(4.0 / 3.0) as f32)
-            .collect()
-    })
+/// `sign(x) * |x|^(4/3)` for every `x` the escape codebook can send, at the low
+/// 14 bits of `x`.
+struct Powers(Box<[f32; 2 * (MAX_ESCAPE as usize + 1)]>);
+
+impl Powers {
+    fn get() -> &'static Powers {
+        static TABLE: OnceLock<Powers> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let mut table = Box::new([0.0; 2 * (MAX_ESCAPE as usize + 1)]);
+            for x in 1..=MAX_ESCAPE as usize {
+                let power = (x as f64).powf(4.0 / 3.0) as f32;
+                let negative = table.len() - x;
+                table[x] = power;
+                table[negative] = -power;
+            }
+            Powers(table)
+        })
+    }
+
+    #[inline(always)]
+    fn of(&self, x: i32) -> f32 {
+        self.0[x as usize % self.0.len()]
+    }
 }
 
 /// `sign(x) * |x|^(4/3)`. `x` is at most 8191 in magnitude.
+#[cfg(test)]
 pub(crate) fn inverse_quantise(x: i32) -> f32 {
-    let magnitude = power_table()[x.unsigned_abs() as usize];
-    if x < 0 {
-        -magnitude
-    } else {
-        magnitude
-    }
+    Powers::get().of(x)
 }
 
 /// `2^(0.25 * (sf - 100))` for a scale factor of 0 to 255.
@@ -52,8 +64,9 @@ fn is_spectrum(band_type: u8) -> bool {
 /// scale factors. Noise and intensity bands stay zero for their own tools.
 pub(crate) fn dequantise(stream: &ChannelStream) -> Result<Vec<f32>, Error> {
     let info = &stream.info;
-    let mut quantised = stream.quantised.clone();
+    let mut quantised = Cow::from(&stream.quantised);
     if let Some(pulses) = &stream.pulses {
+        let quantised = quantised.to_mut();
         // Only long windows carry pulses, so the one window group is group 0.
         for &(line, amplitude) in &pulses.pulses {
             let band = info.swb_offset.partition_point(|&o| usize::from(o) <= line) - 1;
@@ -69,25 +82,15 @@ pub(crate) fn dequantise(stream: &ChannelStream) -> Result<Vec<f32>, Error> {
     }
 
     let mut spectrum = vec![0f32; 1024];
-    let window_length = info.window_length();
-    let mut first_window = 0;
-    for (group, &windows) in info.group_lengths.iter().enumerate() {
-        for band in 0..info.max_sfb {
-            if !is_spectrum(stream.band_types[group][band]) {
-                continue;
-            }
+    let powers = Powers::get();
+    for_each_band(stream, |group, band, lines| {
+        if is_spectrum(stream.band_types[group][band]) {
             let gain = scale_factor_gain(stream.scales[group][band]);
-            let start = usize::from(info.swb_offset[band]);
-            let end = usize::from(info.swb_offset[band + 1]);
-            for window in first_window..first_window + windows {
-                let base = window * window_length;
-                for line in base + start..base + end {
-                    spectrum[line] = inverse_quantise(quantised[line]) * gain;
-                }
+            for (out, &value) in spectrum[lines.clone()].iter_mut().zip(&quantised[lines]) {
+                *out = powers.of(value) * gain;
             }
         }
-        first_window += windows;
-    }
+    });
     Ok(spectrum)
 }
 
@@ -149,11 +152,8 @@ pub(crate) fn mid_side(
         {
             return;
         }
-        for line in lines {
-            let mid = left[line];
-            let side = right[line];
-            left[line] = mid + side;
-            right[line] = mid - side;
+        for (left, right) in left[lines.clone()].iter_mut().zip(&mut right[lines]) {
+            (*left, *right) = (*left + *right, *left - *right);
         }
     });
 }

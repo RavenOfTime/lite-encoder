@@ -3,6 +3,8 @@
 //! The names and the rules are those of ffmpeg's expressions. A text is read
 //! once, and then [`Expression::of`] can be asked for every picture.
 
+mod rows;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Whatever has to be computed before the function is called.
@@ -139,7 +141,21 @@ enum Term {
     Special(Special, Vec<Term>),
     /// All are computed, and the last one is the value.
     Row(Vec<Term>),
+    /// What a picture has somewhere: the place of the function among those that
+    /// look at one, and where it looks.
+    Look(usize, Box<[Term; 2]>),
 }
+
+/// What an expression sees when its value is wanted.
+#[derive(Clone, Copy)]
+struct Sight<'a> {
+    values: &'a [f64],
+    places: &'a Places,
+    look: &'a Look<'a>,
+}
+
+/// Gives what function number so and so has at a place.
+pub type Look<'a> = dyn Fn(usize, f64, f64) -> f64 + 'a;
 
 /// An expression that was found to be in order.
 #[derive(Debug, Clone)]
@@ -161,7 +177,12 @@ impl PartialEq for Expression {
 impl Expression {
     /// `names` are the variables that [`Expression::value`] will be given.
     pub fn new(text: &str, names: &[&str]) -> Result<Self, String> {
-        let mut parser = Parser { rest: text, names, depth: 0 };
+        Self::of_pictures(text, names, &[])
+    }
+
+    /// The same with functions such as `p(X,Y)`, which look at a picture.
+    pub fn of_pictures(text: &str, names: &[&str], looks: &[&str]) -> Result<Self, String> {
+        let mut parser = Parser { rest: text, names, looks, depth: 0 };
         let root = parser.row()?;
         match parser.peek() {
             None => {}
@@ -182,7 +203,27 @@ impl Expression {
 
     /// The same with the variables in the order of the names.
     pub fn of(&self, values: &[f64]) -> f64 {
-        self.root.value(values, &self.places)
+        self.at(values, &|_, _, _| f64::NAN)
+    }
+
+    /// The same for an expression that looks at pictures.
+    pub fn at(&self, values: &[f64], look: &Look) -> f64 {
+        self.root.value(Sight { values, places: &self.places, look })
+    }
+
+    /// Whether it looks at a picture with this function.
+    pub fn looks(&self, function: usize) -> bool {
+        self.root.any(&|term| matches!(term, Term::Look(own, _) if *own == function))
+    }
+
+    /// Let `random` go on from other numbers than before.
+    pub fn stir(&self, seed: u64) {
+        (0..=PLACES).for_each(|at| self.places.set(at, (seed * 16 + at as u64) as f64));
+    }
+
+    /// Whether it has `st` or `ld` in it.
+    pub fn keeps(&self) -> bool {
+        self.root.any(&|term| matches!(term, Term::Special(Special::Store | Special::Load, _)))
     }
 
     /// Whether the value can be another one while all variables but these stay the
@@ -205,8 +246,9 @@ impl Expression {
 }
 
 impl Term {
-    fn value(&self, values: &[f64], places: &Places) -> f64 {
-        let of = |term: &Term| term.value(values, places);
+    fn value(&self, sight: Sight) -> f64 {
+        let Sight { values, places, look } = sight;
+        let of = |term: &Term| term.value(sight);
         match self {
             Term::Number(number) => *number,
             Term::Variable(place) => values.get(*place).copied().unwrap_or(f64::NAN),
@@ -224,7 +266,8 @@ impl Term {
                 }
                 (FUNCTIONS[*place].3)(&arguments[..terms.len()])
             }
-            Term::Row(terms) => terms.iter().map(of).last().unwrap_or(f64::NAN),
+            Term::Row(terms) => terms.iter().fold(f64::NAN, |_, term| of(term)),
+            Term::Look(function, place) => look(*function, of(&place[0]), of(&place[1])),
             Term::Special(special, terms) => match special {
                 Special::If | Special::IfNot => {
                     let is_true = (of(&terms[0]) != 0.0) == (*special == Special::If);
@@ -253,7 +296,9 @@ impl Term {
                 Term::Sum(terms) | Term::Product(terms) => {
                     terms.iter().any(|(_, term)| term.any(is_wanted))
                 }
-                Term::Power(both) => both.iter().any(|term| term.any(is_wanted)),
+                Term::Power(both) | Term::Look(_, both) => {
+                    both.iter().any(|term| term.any(is_wanted))
+                }
                 Term::Call(_, terms) | Term::Special(_, terms) | Term::Row(terms) => {
                     terms.iter().any(|term| term.any(is_wanted))
                 }
@@ -279,6 +324,7 @@ fn place(number: f64) -> usize {
 struct Parser<'a> {
     rest: &'a str,
     names: &'a [&'a str],
+    looks: &'a [&'a str],
     depth: usize,
 }
 
@@ -441,15 +487,18 @@ impl Parser<'_> {
         }
         let function = FUNCTIONS.iter().position(|function| function.0 == name);
         let special = SPECIAL.iter().find(|special| special.0 == name);
-        let (least, most) = match (function, special) {
-            (Some(place), _) => (FUNCTIONS[place].1, FUNCTIONS[place].2),
-            (None, Some(special)) => (special.1, special.2),
-            (None, None) => {
+        let look = self.looks.iter().position(|known| *known == name);
+        let (least, most) = match (look, function, special) {
+            (Some(_), ..) => (2, 2),
+            (_, Some(place), _) => (FUNCTIONS[place].1, FUNCTIONS[place].2),
+            (_, None, Some(special)) => (special.1, special.2),
+            (None, None, None) => {
                 if let Some((_, value)) = CONSTANTS.iter().find(|(known, _)| *known == name) {
                     return Ok(Term::Number(*value));
                 }
                 let functions = FUNCTIONS.iter().map(|f| f.0).chain(SPECIAL.iter().map(|f| f.0));
-                let known: Vec<&str> = self.names.iter().copied().chain(functions).collect();
+                let own = self.names.iter().chain(self.looks).copied();
+                let known: Vec<&str> = own.chain(functions).collect();
                 return Err(format!("`{name}` is not known; there are {}", known.join(", ")));
             }
         };
@@ -465,6 +514,10 @@ impl Parser<'_> {
         }
         if !(least..=most).contains(&terms.len()) {
             return Err(format!("`{name}` takes {least} values, not {}", terms.len()));
+        }
+        if let Some(look) = look {
+            let place = <[Term; 2]>::try_from(terms).map_err(|_| "two places are needed")?;
+            return Ok(Term::Look(look, Box::new(place)));
         }
         Ok(match (function, special) {
             (Some(place), _) => Term::Call(place, terms),

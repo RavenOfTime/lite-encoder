@@ -7,9 +7,11 @@
 //! pictures there are in [`timing`].
 
 mod between;
+mod channels;
 mod colouring;
 mod colours;
 mod finders;
+mod formulas;
 mod legend;
 mod likeness;
 mod mixing;
@@ -161,6 +163,18 @@ const FILTERS: &[(&str, &[Names])] = &[
         ],
     ),
     (
+        "drawgrid",
+        &[
+            &["x"],
+            &["y"],
+            &["width", "w"],
+            &["height", "h"],
+            &["color", "c"],
+            &["thickness", "t"],
+            &["replace"],
+        ],
+    ),
+    (
         "drawtext",
         &[
             &["fontfile"], &["text"], &["textfile"], &["fontcolor"], &["fontcolor_expr"],
@@ -203,7 +217,7 @@ const FILTERS: &[(&str, &[Names])] = &[
 /// Those that can be switched on and off with `enable`, as in ffmpeg.
 const WITH_ENABLE: &[&str] = &[
     "hflip", "vflip", "fade", "eq", "hue", "yadif", "bwdif", "boxblur", "gblur", "unsharp", "negate",
-    "hqdn3d", "drawbox", "drawtext", "rotate", "colorchannelmixer", "overlay",
+    "hqdn3d", "drawbox", "drawgrid", "drawtext", "rotate", "colorchannelmixer", "overlay",
 ];
 
 
@@ -596,7 +610,8 @@ impl Filter {
             "unsharp" => Filter::Look(Look::unsharp(options)?),
             "negate" => Filter::Look(Look::negate(options)?),
             "hqdn3d" => Filter::Look(Look::denoise(options)?),
-            "drawbox" => Filter::Look(Look::draw_box(options)?),
+            "drawbox" => Filter::Look(Look::draw_box(options, false)?),
+            "drawgrid" => Filter::Look(Look::draw_box(options, true)?),
             "drawtext" => Filter::Look(Look::Text(Box::new(Words::new(options)?))),
             "rotate" => Filter::Look(Look::rotate(options)?),
             "colorchannelmixer" => Filter::Look(Look::channels(options)?),

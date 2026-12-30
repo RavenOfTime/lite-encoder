@@ -7,7 +7,7 @@
 //! stream it changes, [`encode`] and [`audio`], and the output file in
 //! [`output`]. [`cut`] leaves out what is before `-ss` and
 //! behind `-t`. Pictures are decoded in [`video`], and [`raw`] writes them as
-//! they are. What it says on the way goes through [`say`].
+//! they are. [`subtitles`] are read as a whole and go beside the packets. What it says on the way goes through [`say`].
 //!
 //! Exit codes are part of the interface; see [`args::USAGE`].
 
@@ -40,6 +40,7 @@ mod several;
 mod sources;
 mod sound_filters;
 mod stills;
+mod subtitles;
 mod video;
 
 fn main() {

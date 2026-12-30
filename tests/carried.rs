@@ -25,14 +25,14 @@ impl Write for Shared {
     }
 }
 
-fn video(codec: Carried, extra_data: &[u8]) -> Track {
+fn video(codec: Codec, extra_data: &[u8]) -> Track {
     let kind = TrackKind::Video { width: 320, height: 240, display: Display::default() };
-    Track { id: TrackId(1), codec: Codec::Carried(codec), kind, extra_data: extra_data.to_vec() }
+    Track { id: TrackId(1), codec, kind, extra_data: extra_data.to_vec() }
 }
 
 /// Of this one there is a decoder too.
 fn mpeg4(extra_data: &[u8]) -> Track {
-    Track { codec: Codec::Mpeg4, ..video(Carried::Mpeg2Video, extra_data) }
+    Track { codec: Codec::Mpeg4, ..video(Codec::Mpeg2Video, extra_data) }
 }
 
 fn sound(codec: Carried, extra_data: &[u8]) -> Track {
@@ -95,11 +95,11 @@ fn check(demuxer: &mut dyn Demuxer, tracks: &[Track], sent: &[Packet]) {
 #[test]
 fn matroska_takes_all_of_them() {
     for (video, sound, data) in [
-        (video(Carried::Mpeg1Video, &[1]), sound(Carried::Dts, &[]), &DTS[..]),
-        (video(Carried::Mpeg2Video, &[2; 30]), sound(Carried::TrueHd, &[]), &[0; 60]),
+        (video(Codec::Mpeg1Video, &[1]), sound(Carried::Dts, &[]), &DTS[..]),
+        (video(Codec::Mpeg2Video, &[2; 30]), sound(Carried::TrueHd, &[]), &[0; 60]),
         (mpeg4(&[3; 30]), alac(), &[0; 60]),
-        (video(Carried::Theora, &[4; 30]), sound(Carried::Dts, &[]), &DTS),
-        (video(Carried::Ffv1, &[5; 30]), sound(Carried::Dts, &[]), &DTS),
+        (video(Codec::Carried(Carried::Theora), &[4; 30]), sound(Carried::Dts, &[]), &DTS),
+        (video(Codec::Carried(Carried::Ffv1), &[5; 30]), sound(Carried::Dts, &[]), &DTS),
     ] {
         let sent = packets(&sound, data);
         let tracks = [video, sound];
@@ -116,8 +116,8 @@ fn matroska_takes_all_of_them() {
 #[test]
 fn mp4_takes_those_that_have_a_name_there() {
     for (video, sound, data) in [
-        (video(Carried::Mpeg1Video, &[]), sound(Carried::Dts, &[]), &DTS[..]),
-        (video(Carried::Mpeg2Video, &[2; 30]), alac(), &[0; 60]),
+        (video(Codec::Mpeg1Video, &[]), sound(Carried::Dts, &[]), &DTS[..]),
+        (video(Codec::Mpeg2Video, &[2; 30]), alac(), &[0; 60]),
         (mpeg4(&[3; 200]), alac(), &[0; 60]),
     ] {
         let sent = packets(&sound, data);
@@ -137,7 +137,7 @@ fn mp4_takes_those_that_have_a_name_there() {
             check(&mut Mp4Demuxer::new(&bytes).unwrap(), &tracks, &sent);
         }
     }
-    for track in [video(Carried::Theora, &[4]), sound(Carried::TrueHd, &[])] {
+    for track in [video(Codec::Carried(Carried::Theora), &[4]), sound(Carried::TrueHd, &[])] {
         assert!(Mp4Muxer::new(Vec::new(), vec![track]).is_err());
     }
 }

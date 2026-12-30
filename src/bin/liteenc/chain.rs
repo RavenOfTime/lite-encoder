@@ -9,6 +9,7 @@ use lite_encoder::codec::h264::{annexb, avcc};
 use lite_encoder::demux::{Audible, Demuxer, PacketInfo, SkippedTrack, Source};
 use lite_encoder::media::{Codec, Metadata, Packet, Track, TrackId, TrackKind};
 use lite_encoder::probe::Container;
+use lite_encoder::subtitle::SubtitleTrack;
 use lite_encoder::Error;
 
 use crate::args::InputArgs;
@@ -151,6 +152,43 @@ impl Chain {
         self.links[0].extent.start.saturating_add(self.round().saturating_mul(rounds))
     }
 
+    /// The subtitles number `n` of all files, one behind the other as the packets are.
+    fn subtitles(&self, n: usize) -> Result<SubtitleTrack, Error> {
+        // Nobody reads that many, and without an end they would need all of the memory.
+        const MOST: usize = 4_000_000;
+        let failed = |failure: Failure| Error::Demux(failure.message);
+        let mut parts = Vec::with_capacity(self.links.len());
+        for (place, link) in self.links.iter().enumerate() {
+            let mut demuxer = link.open().map_err(failed)?;
+            let id = demuxer.subtitle_tracks().get(n).map(|track| track.id);
+            // A file without them has nothing to show.
+            let track = id.map(|id| demuxer.read_subtitles(id)).transpose()?;
+            if let (0, None) = (place, &track) {
+                return Err(Error::Demux(format!("there are no subtitles number {n}")));
+            }
+            parts.push(track);
+        }
+        let mut all = parts[0].clone().map(|track| SubtitleTrack { cues: Vec::new(), ..track });
+        let all = all.as_mut().expect("the first file has them");
+        let mut shift = Duration::ZERO;
+        for (place, (link, part)) in (0..self.rounds).flat_map(|_| self.links.iter().zip(&parts)).enumerate() {
+            let is_first = place == 0;
+            let start = if is_first { Duration::ZERO } else { link.extent.start };
+            let end = link.extent.start + link.length;
+            if let Some(part) = part {
+                let mut part = part.convert(&all.format)?;
+                part.cut(start, Some(end));
+                part.delay(shift);
+                all.cues.append(&mut part.cues);
+            }
+            if all.cues.len() > MOST {
+                return Err(Error::Demux("there are too many subtitles".into()));
+            }
+            shift += end - start;
+        }
+        Ok(all.clone())
+    }
+
     /// How long one round of it is.
     fn round(&self) -> Duration {
         self.links.iter().map(|link| link.length).sum()
@@ -167,6 +205,7 @@ impl Chain {
         Ok(Box::new(ChainDemuxer {
             tracks: first.tracks().to_vec(),
             skipped: first.skipped().to_vec(),
+            subtitles: first.subtitle_tracks().to_vec(),
             audible: first.tracks().iter().map(|track| first.audible(track.id)).collect(),
             current: Current::first(first),
             chain: self.clone(),
@@ -197,6 +236,7 @@ struct ChainDemuxer {
     /// Those of the first file. The others have to be like them.
     tracks: Vec<Track>,
     skipped: Vec<SkippedTrack>,
+    subtitles: Vec<SubtitleTrack>,
     audible: Vec<Audible>,
     current: Current,
     chain: Chain,
@@ -357,6 +397,17 @@ impl Demuxer for ChainDemuxer {
 
     fn skipped(&self) -> &[SkippedTrack] {
         &self.skipped
+    }
+
+    fn subtitle_tracks(&self) -> &[SubtitleTrack] {
+        &self.subtitles
+    }
+
+    fn read_subtitles(&mut self, id: u32) -> Result<SubtitleTrack, Error> {
+        let place = self.subtitles.iter().position(|track| track.id == id);
+        let place = place
+            .ok_or_else(|| Error::Demux(format!("there are no subtitles with the number {id}")))?;
+        self.chain.subtitles(place)
     }
 
     /// Of a list only the tracks: the title and the chapters of its first file

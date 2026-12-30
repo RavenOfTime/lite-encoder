@@ -323,6 +323,7 @@ impl Joint {
             }
             (AnyLink::Sound(link), AnyLink::Sound(like)) => AnyLink::Sound(match self {
                 Joint::Merge(_) => SoundLink { rate: like.rate, ..link },
+                Joint::More(joint) if joint.has_own_layouts => SoundLink { rate: like.rate, ..link },
                 _ => like,
             }),
             _ => *link,
@@ -439,7 +440,8 @@ impl Joint {
                 let layout =
                     layout.ok_or_else(|| format!("no speakers are known for {channels} channels"))?;
                 let link = SoundLink { layout, ..sounds[0] };
-                (Box::new(Merge { lanes: Lanes::new(&sounds) }), vec![(AnyLink::Sound(link), all)])
+                let merge = Merge { lanes: Lanes::new(&sounds), places: None };
+                (Box::new(merge), vec![(AnyLink::Sound(link), all)])
             }
         })
     }
@@ -980,7 +982,7 @@ impl Concat {
 }
 
 /// The samples that wait at each input of a filter, all from the same time on.
-struct Lanes {
+pub struct Lanes {
     waiting: Vec<VecDeque<f32>>,
     channels: Vec<usize>,
     has_ended: Vec<bool>,
@@ -989,7 +991,7 @@ struct Lanes {
 }
 
 impl Lanes {
-    fn new(links: &[SoundLink]) -> Self {
+    pub fn new(links: &[SoundLink]) -> Self {
         Lanes {
             waiting: links.iter().map(|_| VecDeque::new()).collect(),
             channels: links.iter().map(SoundLink::channels).collect(),
@@ -1106,8 +1108,11 @@ impl Worker for Mix {
 }
 
 /// The channels of all inputs next to each other.
-struct Merge {
-    lanes: Lanes,
+/// Puts the channels of all inputs side by side.
+pub struct Merge {
+    pub lanes: Lanes,
+    /// Which of them go out, if not all do.
+    pub places: Option<Vec<usize>>,
 }
 
 impl Worker for Merge {
@@ -1131,6 +1136,10 @@ impl Worker for Merge {
             for (waiting, &channels) in lanes.waiting.iter_mut().zip(&lanes.channels) {
                 samples.extend(waiting.drain(..channels));
             }
+        }
+        if let Some(places) = &self.places {
+            let whole = samples.chunks_exact(lanes.channels.iter().sum());
+            samples = whole.flat_map(|frame| places.iter().map(|&place| frame[place])).collect();
         }
         ports.output(0).push(Sound { samples, start: lanes.at });
         lanes.at += count as i64;

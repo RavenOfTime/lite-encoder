@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use super::format::{Chroma, SampleFormat};
 use super::inter::{Tiles, TILE};
 use super::state::NO_REF;
 use super::turns;
@@ -88,6 +89,9 @@ pub struct Band {
     /// Half a tile of Cb and beside it the same place in Cr: they are always
     /// read together.
     chroma: Vec<[u8; TILE]>,
+    /// The planes of a picture in any but the common format, line by line. The
+    /// two above are empty then.
+    wide: [Vec<u16>; 3],
     /// How many lines of each plane are there.
     written: [usize; 3],
     /// One entry per macroblock.
@@ -100,11 +104,17 @@ pub struct Band {
 impl Band {
     /// An empty band with room for `width_mbs` macroblocks, in a used buffer if
     /// there is one. Samples it held before stay until others replace them.
-    fn empty(spare: Option<Band>, width_mbs: usize) -> Self {
+    fn empty(spare: Option<Band>, format: SampleFormat, width_mbs: usize) -> Self {
         let mut band = spare.unwrap_or_default();
-        let tiles = (width_mbs * MB_LINES[0]).div_ceil(TILE);
-        band.luma.resize(tiles * MB_LINES[0], [128; TILE]);
-        band.chroma.resize(tiles * MB_LINES[1], [128; TILE]);
+        if format.is_common() {
+            let tiles = (width_mbs * MB_LINES[0]).div_ceil(TILE);
+            band.luma.resize(tiles * MB_LINES[0], [128; TILE]);
+            band.chroma.resize(tiles * MB_LINES[1], [128; TILE]);
+        } else {
+            for (plane, (columns, lines)) in format.mb_sizes().into_iter().enumerate() {
+                band.wide[plane].resize(width_mbs * columns * lines, format.grey(plane));
+            }
+        }
         band.written = [0; 3];
         band.motion.clear();
         band.motion.reserve_exact(width_mbs);
@@ -116,10 +126,13 @@ impl Band {
     ///
     /// Mid-grey rather than black: a picture that is somehow displayed without
     /// being decoded is then visibly wrong rather than plausibly dark.
-    fn grey(spare: Option<Band>, width_mbs: usize) -> Self {
-        let mut band = Self::empty(spare, width_mbs);
+    fn grey(spare: Option<Band>, format: SampleFormat, width_mbs: usize) -> Self {
+        let mut band = Self::empty(spare, format, width_mbs);
         band.luma.fill([128; TILE]);
         band.chroma.fill([128; TILE]);
+        for (plane, samples) in band.wide.iter_mut().enumerate() {
+            samples.fill(format.grey(plane));
+        }
         band.motion.resize(width_mbs, ColocatedMb::EMPTY);
         band
     }
@@ -135,6 +148,13 @@ impl Band {
                 put_lines::<CHROMA_PART>(&mut self.chroma, MB_LINES[1], (from, side), width, samples);
             }
         }
+    }
+
+    /// The same in any but the common format.
+    fn put_wide(&mut self, plane: usize, width: usize, samples: &[u16]) {
+        let from = self.written[plane];
+        self.written[plane] += samples.len() / width;
+        self.wide[plane][from * width..][..samples.len()].copy_from_slice(samples);
     }
 
     /// Both chroma planes if the band has `LINES` lines of them, or luma.
@@ -198,6 +218,10 @@ pub struct Picture {
     bands: Arc<Bands<Band>>,
     /// Those of the bottom field, if it was decoded as two fields.
     bottom: Option<Arc<Bands<Band>>>,
+    format: SampleFormat,
+    /// Cb and Cr, if the planes are coded like three grey pictures. This one is
+    /// luma then.
+    others: Option<Box<[Picture; 2]>>,
 }
 
 impl Picture {
@@ -207,34 +231,41 @@ impl Picture {
         height_mbs: usize,
         stash: &Arc<Stash<Band>>,
     ) -> (Self, PictureWriter) {
-        let (bands, writer) = new_bands(width_mbs, height_mbs, stash);
-        let picture = Self {
-            id: 0,
-            width_mbs,
-            height_mbs,
-            bands,
-            bottom: None,
-        };
+        Self::of(SampleFormat::COMMON, width_mbs, height_mbs, stash)
+    }
+
+    /// The same in another format.
+    pub fn of(
+        format: SampleFormat,
+        width_mbs: usize,
+        height_mbs: usize,
+        stash: &Arc<Stash<Band>>,
+    ) -> (Self, PictureWriter) {
+        let (picture, [writer]) = by_planes(format, |format| {
+            let (bands, writer) = new_bands(format, width_mbs, height_mbs, stash);
+            let picture =
+                Self { id: 0, width_mbs, height_mbs, bands, bottom: None, format, others: None };
+            (picture, [writer])
+        });
         (picture, writer)
     }
 
     /// A frame that is decoded as two fields, and what publishes the rows of
     /// the top and of the bottom one. `height_mbs` is that of the frame.
     pub fn in_fields(
+        format: SampleFormat,
         width_mbs: usize,
         height_mbs: usize,
         stash: &Arc<Stash<Band>>,
     ) -> (Self, [PictureWriter; 2]) {
-        let (top, top_writer) = new_bands(width_mbs, height_mbs / 2, stash);
-        let (bottom, bottom_writer) = new_bands(width_mbs, height_mbs / 2, stash);
-        let picture = Self {
-            id: 0,
-            width_mbs,
-            height_mbs,
-            bands: top,
-            bottom: Some(bottom),
-        };
-        (picture, [top_writer, bottom_writer])
+        by_planes(format, |format| {
+            let (bands, top_writer) = new_bands(format, width_mbs, height_mbs / 2, stash);
+            let (bottom, bottom_writer) = new_bands(format, width_mbs, height_mbs / 2, stash);
+            let bottom = Some(bottom);
+            let picture =
+                Self { id: 0, width_mbs, height_mbs, bands, bottom, format, others: None };
+            (picture, [top_writer, bottom_writer])
+        })
     }
 
     /// A picture that is all there, with these samples `(plane, x, y)` and no
@@ -289,6 +320,21 @@ impl Picture {
         }
     }
 
+    /// Gives it the number that direct prediction knows it by.
+    pub fn set_id(&mut self, id: u32) {
+        self.id = id;
+        self.others.iter_mut().flat_map(|others| others.iter_mut()).for_each(|other| other.id = id);
+    }
+
+    /// The picture that has colour plane `plane`, if the planes are coded apart,
+    /// or this one.
+    pub fn colour_plane(&self, plane: usize) -> &Picture {
+        match &self.others {
+            Some(others) if plane > 0 => &others[plane - 1],
+            _ => self,
+        }
+    }
+
     /// The motion of the macroblock at column `x` of row `y`, for direct
     /// prediction. Waits until that row is there.
     pub fn motion(&self, x: usize, y: usize) -> &ColocatedMb {
@@ -319,21 +365,36 @@ impl Picture {
     }
 }
 
+/// What `make` makes for a picture of this format, or for each of its planes
+/// if they are coded apart.
+fn by_planes<const PARTS: usize>(
+    format: SampleFormat,
+    make: impl Fn(SampleFormat) -> (Picture, [PictureWriter; PARTS]),
+) -> (Picture, [PictureWriter; PARTS]) {
+    if !format.separate {
+        return make(format);
+    }
+    let grey = SampleFormat { chroma: Chroma::Absent, separate: false, ..format };
+    let [(mut picture, mut writers), (cb, for_cb), (cr, for_cr)] = [(); 3].map(|()| make(grey));
+    for (writer, others) in writers.iter_mut().zip(for_cb.into_iter().zip(for_cr)) {
+        writer.others = Some(Box::new(others.into()));
+    }
+    picture.others = Some(Box::new([cb, cr]));
+    (picture, writers)
+}
+
 /// Bands for `rows` macroblock rows and what publishes them.
 fn new_bands(
+    format: SampleFormat,
     width_mbs: usize,
     rows: usize,
     stash: &Arc<Stash<Band>>,
 ) -> (Arc<Bands<Band>>, PictureWriter) {
     let (bands, writer) = Bands::new(rows, Arc::clone(stash), {
         let stash = Arc::clone(stash);
-        move |_| Band::grey(stash.take(), width_mbs)
+        move |_| Band::grey(stash.take(), format, width_mbs)
     });
-    let writer = PictureWriter {
-        writer,
-        open: None,
-        width_mbs,
-    };
+    let writer = PictureWriter { writer, open: None, width_mbs, format, others: None };
     (bands, writer)
 }
 
@@ -365,6 +426,30 @@ impl<'a> RefPicture<'a> {
     /// Both chroma planes.
     pub fn chroma(&self) -> PartPlane<'a, 8> {
         self.plane()
+    }
+
+    /// A plane of a picture that is not in the common format.
+    pub fn wide(&self, plane: usize) -> WidePlane<'a> {
+        let picture = self.picture;
+        let (columns, lines) = picture.format.mb_sizes()[plane];
+        let of_frame = self.part == Structure::Frame;
+        let (step, first) = match (of_frame, picture.is_in_fields()) {
+            (false, false) => (2, self.part.parity()),
+            _ => (1, 0),
+        };
+        WidePlane {
+            bands: match of_frame {
+                true => &picture.bands,
+                false => picture.field_bands(self.part.parity()),
+            },
+            woven_with: picture.bottom.as_deref().filter(|_| of_frame),
+            plane,
+            width: picture.width_mbs * columns,
+            height: picture.height_mbs * lines / if of_frame { 1 } else { 2 },
+            band_shift: lines.trailing_zeros(),
+            step,
+            first,
+        }
     }
 
     fn plane<const LINES: usize>(&self) -> PartPlane<'a, LINES> {
@@ -519,6 +604,62 @@ impl<const LINES: usize> Tiles for BandedPlane<'_, LINES> {
     }
 }
 
+/// A plane of a picture that is not in the common format, or of one of its
+/// fields. Its lines are read one by one; each waits until its band is
+/// published.
+#[derive(Debug, Clone, Copy)]
+pub struct WidePlane<'a> {
+    bands: &'a Bands<Band>,
+    /// As in [`PartPlane`].
+    woven_with: Option<&'a Bands<Band>>,
+    plane: usize,
+    pub width: usize,
+    pub height: usize,
+    /// The number of lines in a band, as a power of two.
+    band_shift: u32,
+    step: usize,
+    first: usize,
+}
+
+impl<'a> WidePlane<'a> {
+    #[inline(always)]
+    pub fn line(&self, y: usize) -> &'a [u16] {
+        let (bands, y) = match self.woven_with {
+            Some(bottom) => (if y.is_multiple_of(2) { self.bands } else { bottom }, y / 2),
+            None => (self.bands, y * self.step + self.first),
+        };
+        let samples = &row(bands, y >> self.band_shift).wide[self.plane];
+        &samples[(y & ((1 << self.band_shift) - 1)) * self.width..][..self.width]
+    }
+
+    /// `columns` samples of each line of a block that is inside the picture, its
+    /// first sample at `(x, y)`.
+    #[inline(always)]
+    pub fn block(&self, (x, y): (usize, usize), columns: usize, rows: &mut [&'a [u16]]) {
+        if self.woven_with.is_some() {
+            for (row, y) in rows.iter_mut().zip(y..) {
+                *row = &self.line(y)[x..][..columns];
+            }
+            return;
+        }
+        let mut y = y * self.step + self.first;
+        let mut rest = rows;
+        // Band by band, because finding one takes longer than finding a line.
+        while !rest.is_empty() {
+            let samples = &row(self.bands, y >> self.band_shift).wide[self.plane];
+            let from = y & ((1 << self.band_shift) - 1);
+            let here = ((1usize << self.band_shift) - from).div_ceil(self.step).min(rest.len());
+            let (now, later) = rest.split_at_mut(here);
+            let first = from * self.width + x;
+            for (row, at) in now.iter_mut().zip((first..).step_by(self.step * self.width)) {
+                *row = &samples[at..][..columns];
+            }
+            rest = later;
+            y += here * self.step;
+        }
+    }
+}
+
 /// Fills a reference picture from the top down and publishes each macroblock
 /// row as soon as it is complete, its motion together with its samples.
 #[derive(Debug)]
@@ -528,12 +669,28 @@ pub struct PictureWriter {
     /// come, so a picture that waits for its thread holds no memory.
     open: Option<Band>,
     width_mbs: usize,
+    format: SampleFormat,
+    /// For Cb and Cr, if the planes are coded apart.
+    others: Option<Box<[PictureWriter; 2]>>,
 }
 
 impl PictureWriter {
+    /// What publishes each plane, if they are coded apart.
+    pub fn into_planes(mut self) -> [Option<PictureWriter>; 3] {
+        let [cb, cr] = self.others.take().map_or([None, None], |others| others.map(Some));
+        [Some(self), cb, cr]
+    }
+
     fn open(&mut self) -> &mut Band {
         self.open
-            .get_or_insert_with(|| Band::empty(self.writer.spare(), self.width_mbs))
+            .get_or_insert_with(|| Band::empty(self.writer.spare(), self.format, self.width_mbs))
+    }
+
+    /// Appends whole lines to a plane of a picture that is not in the common
+    /// format.
+    pub fn wide_lines(&mut self, plane: usize, lines: &[u16]) {
+        let width = self.width_mbs * self.format.mb_sizes()[plane].0;
+        self.open().put_wide(plane, width, lines);
     }
 
     /// Appends whole lines to a plane.
@@ -558,7 +715,7 @@ impl PictureWriter {
             // A buffer that was used before would show old samples there. Some
             // tests hand over motion and no samples at all.
             debug_assert!(
-                [MB_LINES, [0; 3]].contains(&band.written),
+                [self.format.mb_sizes().map(|(_, lines)| lines), [0; 3]].contains(&band.written),
                 "a part of the row is missing"
             );
             self.writer.publish(band);
@@ -581,21 +738,23 @@ impl Cropping {
     /// The offsets are in chroma samples for 4:2:0, so each is worth two luma
     /// samples. That factor is why a stream can only crop an even number of
     /// columns, and why 1088-to-1080 works but an odd inset could not be
-    /// expressed at all.
+    /// expressed at all. `format` has the factors.
     ///
     /// In an `interlaced` sequence both fields lose the same lines, so the
     /// offsets from the top and bottom count twice as much.
     pub fn from_sps_offsets(
+        format: SampleFormat,
         left: u32,
         right: u32,
         top: u32,
         bottom: u32,
         interlaced: bool,
     ) -> Self {
-        let lines = if interlaced { 4 } else { 2 };
+        let (columns, lines) = format.crop_units();
+        let lines = if interlaced { 2 * lines } else { lines };
         Self {
-            left: left as usize * 2,
-            right: right as usize * 2,
+            left: left as usize * columns,
+            right: right as usize * columns,
             top: top as usize * lines,
             bottom: bottom as usize * lines,
         }
@@ -672,7 +831,7 @@ mod tests {
         let sample = |plane: usize, x: usize, y: usize| (plane * 90 + y * 5 + x) as u8;
         // Five macroblocks, so that there are two tiles.
         let whole = Picture::ready(5, 4, sample);
-        let (halves, writers) = Picture::in_fields(5, 4, &Arc::default());
+        let (halves, writers) = Picture::in_fields(SampleFormat::COMMON, 5, 4, &Arc::default());
         for (parity, mut writer) in writers.into_iter().enumerate() {
             for row in 0..2 {
                 for (plane, size) in MB_LINES.into_iter().enumerate() {
@@ -712,7 +871,7 @@ mod tests {
     /// for ever for one that never comes.
     #[test]
     fn each_field_of_a_frame_is_published_on_its_own() {
-        let (picture, [mut top, bottom]) = Picture::in_fields(1, 2, &Arc::default());
+        let (picture, [mut top, bottom]) = Picture::in_fields(SampleFormat::COMMON, 1, 2, &Arc::default());
         for (plane, size) in MB_LINES.into_iter().enumerate() {
             top.lines(plane, &vec![9; size * size]);
         }
@@ -741,7 +900,7 @@ mod tests {
     /// picture is coded as 1088 lines and eight are cropped away.
     #[test]
     fn cropping_removes_the_padding_rows_of_a_1080_picture() {
-        let crop = Cropping::from_sps_offsets(0, 0, 0, 4, false);
+        let crop = Cropping::from_sps_offsets(SampleFormat::COMMON, 0, 0, 0, 4, false);
         assert_eq!(crop.bottom, 8);
         assert_eq!(crop.display_size(1920, 1088), (1920, 1080));
     }

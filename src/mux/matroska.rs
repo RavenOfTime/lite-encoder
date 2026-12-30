@@ -142,6 +142,10 @@ impl<W: Write> MatroskaMuxer<W> {
         Ok(())
     }
 
+    pub(super) fn end_subtitles(&mut self) {
+        self.subtitles.end();
+    }
+
     fn renew_head(&mut self) {
         let (tracks, about) = (&self.tracks, self.about.as_ref());
         // All tracks were accepted before.

@@ -74,7 +74,7 @@ impl Thresholds {
 
     /// `tC0` for a given boundary strength. Only defined for `bs` 1..=3.
     #[inline]
-    fn tc0(&self, bs: u8) -> i32 {
+    pub(super) fn tc0(&self, bs: u8) -> i32 {
         debug_assert!((1..=3).contains(&bs));
         i32::from(self.tc0[usize::from(bs)])
     }

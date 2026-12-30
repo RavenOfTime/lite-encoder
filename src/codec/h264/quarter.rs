@@ -327,6 +327,7 @@ mod tests {
             weight_8x8: std::array::from_fn(|list| {
                 std::array::from_fn(|i| (11 + 3 * i + 7 * list) as u8)
             }),
+            ..ScalingLists::default()
         }
     }
 
@@ -504,7 +505,7 @@ mod tests {
     /// (tests are built with overflow checks).
     #[test]
     fn impossible_levels_do_not_overflow() {
-        let lists = ScalingLists { weight_4x4: [[255; 16]; 6], weight_8x8: [[255; 64]; 2] };
+        let lists = ScalingLists { weight_4x4: [[255; 16]; 6], weight_8x8: [[255; 64]; 2], ..Default::default() };
         let scales = LevelScales::new(&lists, false);
         for level in [i16::MIN, -(1 << 14) - 1, 1 << 14, i16::MAX] {
             for qp in 0..=51 {

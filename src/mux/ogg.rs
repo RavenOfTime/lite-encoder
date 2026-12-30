@@ -57,8 +57,8 @@ struct Part {
     page_start: i64,
     /// Samples behind the end of what is heard.
     padding: u32,
-    /// The first page has to say that less is heard at the start than is usual,
-    /// which it can't if it is also the last. So it ends early.
+    /// Players tell from the first page how much is not heard at the start, and
+    /// ffmpeg gets it wrong if that is also the last. So it ends early.
     needs_first_page: bool,
 }
 
@@ -127,7 +127,7 @@ impl<W: Write> OggMuxer<W> {
         let gap = before.map_or(0, |before| count.saturating_sub(before + u64::from(length)));
         let is_full = self.pages.body.len() >= PAGE_BYTES
             || part.position - part.page_start >= i64::from(decoded_rate(&self.track));
-        let says_start = part.needs_first_page && part.position > part.uncounted.into();
+        let says_start = part.needs_first_page && part.position >= part.uncounted.into();
         if (is_full || says_start || gap > 0) && !self.pages.sizes.is_empty() {
             self.pages.end(0)?;
             part.page_start = part.position;
@@ -160,9 +160,8 @@ impl<W: Write> OggMuxer<W> {
         if self.track.codec == Codec::Vorbis {
             uncounted = lengths.next(packet).unwrap_or(0);
             lengths.note_gap();
-            let start = self.start.unwrap_or(0);
-            needs_first_page = start > uncounted;
-            uncounted = uncounted.max(start);
+            needs_first_page = true;
+            uncounted = uncounted.max(self.start.unwrap_or(0));
         }
         // Chapters count from what is heard first.
         let hidden = match self.track.codec {

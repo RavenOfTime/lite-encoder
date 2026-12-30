@@ -59,6 +59,21 @@ pub struct Complex {
     pub exits: Vec<Exit>,
 }
 
+impl Complex {
+    /// Gives the inputs of the program other numbers, if that works out for each.
+    pub fn renumber(
+        &mut self,
+        place: &dyn Fn(usize) -> Result<usize, usize>,
+    ) -> Result<(), usize> {
+        for origin in self.steps.iter_mut().flat_map(|step| &mut step.inputs) {
+            if let Origin::Stream(map) = origin {
+                map.renumber(place)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A filter as it is written: the names in front of it and behind it.
 #[derive(Debug, Default)]
 struct Written {

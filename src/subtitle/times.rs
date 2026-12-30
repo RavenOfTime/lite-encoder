@@ -77,6 +77,22 @@ pub(super) fn read_range(line: &str) -> Option<(Duration, Option<Duration>, &str
     Some((start, end.checked_sub(start), rest))
 }
 
+/// The same for WebVTT, where only `-->` is an arrow. A line with another one is text there,
+/// or the name of a cue.
+pub(super) fn read_exact_range(line: &str) -> Option<(Duration, Option<Duration>, &str)> {
+    if !line.contains("-->") {
+        return None;
+    }
+    let (start, rest) = read(line, Fraction::Thousandths)?;
+    let behind = rest.trim_start().strip_prefix("-->")?;
+    let (end, rest) = read(behind, Fraction::Thousandths)?;
+    // Something that is stuck to the time is damage, unless the time is complete.
+    let time = &behind[..behind.len() - rest.len()];
+    let is_complete = || time.rsplit_once(['.', ',']).is_some_and(|(_, digits)| digits.len() == 3);
+    let is_apart = rest.is_empty() || rest.starts_with(char::is_whitespace);
+    (is_apart || is_complete()).then(|| (start, end.checked_sub(start), rest))
+}
+
 /// Hours, minutes, seconds and the fraction, which counts `per_second`, rounded.
 fn split(time: Duration, per_second: u128) -> [u128; 4] {
     let units = (time.as_nanos() * per_second + 500_000_000) / 1_000_000_000;

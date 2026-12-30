@@ -3,20 +3,22 @@
 use std::sync::Arc;
 
 use super::header::{Layer, PictureHeader, PictureKind, Quirks};
+use super::intra::{Around, Rules};
 use super::macroblock::{Macroblock, Reader, Times};
-use super::motion::{predict_half, predict_quarter, Target, Way};
+use super::motion::{predict_quarter, HalfBlock, Target, Way};
 use super::packets::{packets, Packet};
 use super::picture::{size_in, Band, Layout, Lines, Mode, Motion, Room, Stored, LARGEST};
-use super::tables::{self, dc_scale, REVERSIBLE_INTRA, REVERSIBLE_OTHER};
+use super::tables::{self, REVERSIBLE_INTRA, REVERSIBLE_OTHER};
 use super::texture::{
-    read_dc_difference, read_other, Around, Damaged, Edge, IntraBlock, LevelCodes, Parsed,
-    ShortCodes, Weights,
+    read_dc_difference, read_levels, read_other, Damaged, LevelCodes, Parsed, ShortCodes, Weights,
 };
 use super::warp::Warp;
 use crate::codec::frame_threads::{BandWriter, Stop};
 use crate::codec::mpeg2::bits::Bits;
 use crate::codec::mpeg2::dct::{self, Coefficients, Place};
 use crate::Error;
+
+mod conceal;
 
 /// Everything that decoding one picture needs.
 pub struct PictureJob {
@@ -49,16 +51,17 @@ impl PictureJob {
             &tables::SCANS.zigzag
         };
         let has_warp = header.kind == PictureKind::Sprite;
-        let blank = Kept { number: usize::MAX, scale: 0, below: [Edge::NONE; 4], right: [Edge::NONE; 4] };
+        let weights = layer.matrices.as_ref().map(|matrices| Weights::new(matrices, scan));
         let mut picture = Picture {
             header: &header,
             layer: &layer,
             quirks,
             layout,
-            weights: layer.matrices.as_ref().map(|matrices| Weights::new(matrices, scan)),
+            weights: weights.as_ref(),
             scan,
             warp: has_warp.then(|| Warp::new(&layer, &header, quirks)),
             sides: &sides,
+            times,
             canvas: Canvas {
                 band: Band::any(&layout, target.rows_in(0), writer.spare()),
                 first_row: 0,
@@ -70,33 +73,24 @@ impl PictureJob {
             row: 0,
             is_done: vec![false; count],
             motion: vec![Motion::default(); count],
-            kept: std::array::from_fn(|_| vec![blank; layout.across]),
+            around: Around::new(layout.across),
             coefficients: Box::new([[0; 64]; 6]),
+            waiting: [Place::default(); 6],
             missing: 0,
+            has_packets: false,
         };
         let packets = packets(data, &header, &layer, quirks, count);
+        picture.has_packets = packets.len() > 1;
         let ends = packets[1..].iter().map(|packet| packet.first).chain([count]);
         for (packet, end) in packets.iter().zip(ends) {
             stop.check()?;
             picture.finish_rows(packet.first / layout.across);
             // Whatever is wrong in a packet, the next one starts afresh.
-            let _ = picture.packet(packet, end, times, data);
+            let _ = picture.packet(packet, end, data);
         }
         picture.finish_rows(layout.rows);
         Ok(picture.missing)
     }
-}
-
-/// What an intra macroblock leaves behind for others.
-#[derive(Clone, Copy)]
-struct Kept {
-    /// Its number, or `usize::MAX` for one that is not intra.
-    number: usize,
-    scale: i32,
-    /// The first rows of its lower luma blocks and of Cb and Cr.
-    below: [Edge; 4],
-    /// The first columns of its right luma blocks and of Cb and Cr.
-    right: [Edge; 4],
 }
 
 /// A picture while it is decoded.
@@ -106,11 +100,12 @@ struct Picture<'a> {
     quirks: Quirks,
     layout: Layout,
     /// For the first way of quantisation.
-    weights: Option<Weights>,
+    weights: Option<&'a Weights>,
     /// The order of levels in blocks that are not intra.
     scan: &'static [u8; 64],
     warp: Option<Warp>,
     sides: &'a [Option<Stored>; 2],
+    times: Times,
     target: &'a Stored,
     canvas: Canvas,
     writer: &'a mut BandWriter<Band>,
@@ -118,9 +113,13 @@ struct Picture<'a> {
     row: usize,
     is_done: Vec<bool>,
     motion: Vec<Motion>,
-    /// Of the last two rows: the even and the odd one.
-    kept: [Vec<Kept>; 2],
+    /// The intra macroblocks around the current one.
+    around: Around,
+    /// Whether there are several packets, so that damage has an end.
+    has_packets: bool,
     coefficients: Box<[Coefficients; 6]>,
+    /// Where the blocks go that are still to be transformed.
+    waiting: [Place; 6],
     missing: u32,
 }
 
@@ -154,73 +153,93 @@ impl Canvas {
             Mode::Skipped | Mode::One => {
                 let vector = motion.vectors[0].map(i32::from);
                 let all = Lines::all(source);
-                self.predict(all, place, Part::ALL, 0, vector, way);
-                let vector = way.chroma(vector);
-                self.predict(all, place, Part::ALL, 1, vector, way);
-                self.predict(all, place, Part::ALL, 2, vector, way);
+                self.predict_luma(all, place, Part::ALL, vector, way);
+                self.predict_chroma(all, place, None, way.chroma(vector), way);
             }
             Mode::Four => {
                 let all = Lines::all(source);
                 for (block, vector) in motion.vectors.iter().enumerate() {
                     let vector = vector.map(i32::from);
                     let part = Part { across: 8 * (block % 2), down: 8 * (block / 2), ..Part::EIGHT };
-                    self.predict(all, place, part, 0, vector, way);
+                    self.predict_luma(all, place, part, vector, way);
                 }
                 let vector = way.chroma_of_four(&motion.vectors);
-                self.predict(all, place, Part::ALL, 1, vector, way);
-                self.predict(all, place, Part::ALL, 2, vector, way);
+                self.predict_chroma(all, place, None, vector, way);
             }
             Mode::Fields(parities) => {
                 for (field, &is_bottom) in parities.iter().enumerate() {
                     let lines = Lines::field(source, is_bottom);
-                    let part = Part { field: Some(field), ..Part::ALL };
                     let vector = motion.fields[field].map(i32::from);
                     if way.is_quarter {
                         // The filter sees no more than eight samples of a line.
                         for across in [0, 8] {
                             let part = Part { across, field: Some(field), ..Part::EIGHT };
-                            self.predict(lines, place, part, 0, vector, way);
+                            self.predict_luma(lines, place, part, vector, way);
                         }
                     } else {
-                        self.predict(lines, place, part, 0, vector, way);
+                        let part = Part { field: Some(field), ..Part::ALL };
+                        self.predict_luma(lines, place, part, vector, way);
                     }
                     let vector = way.chroma_of_field(vector);
-                    self.predict(lines, place, part, 1, vector, way);
-                    self.predict(lines, place, part, 2, vector, way);
+                    self.predict_chroma(lines, place, Some(field), vector, way);
                 }
             }
         }
     }
 
-    /// Predicts a part of a macroblock in one plane.
+    /// Predicts a part of the luma of a macroblock.
     #[inline(always)]
-    fn predict(
+    fn predict_luma(
         &mut self,
         lines: Lines,
         place: (usize, usize),
         part: Part,
-        plane: usize,
         vector: [i32; 2],
         way: Way,
     ) {
-        let stride = self.layout.stride(plane);
-        let size = if plane == 0 { part.size } else { 8 };
-        let at = self.at(plane, place);
-        let from = (place.0 * size_in(plane) + part.across, place.1 * size_in(plane) + part.down);
-        let at = at + part.down * stride + part.across;
+        let stride = self.layout.stride(0);
+        let at = self.at(0, place) + part.down * stride + part.across;
+        let from = (16 * place.0 + part.across, 16 * place.1 + part.down);
         let (at, step, height, from) = match part.field {
-            None => (at, 1, size, from),
-            Some(field) => (at + field * stride, 2, size_in(plane) / 2, (from.0, from.1 / 2)),
+            None => (at, 1, part.size, from),
+            Some(field) => (at + field * stride, 2, 8, (from.0, from.1 / 2)),
         };
         let target = Target {
-            samples: &mut self.band.planes[plane][at..],
+            samples: &mut self.band.planes[0][at..],
             stride: step * stride,
-            size: (size, height),
+            size: (part.size, height),
         };
-        if plane == 0 && way.is_quarter {
+        if way.is_quarter {
             predict_quarter(target, lines, from, vector, way, &mut self.room);
         } else {
-            predict_half(target, lines, plane, from, vector, way, &mut self.room);
+            let block = HalfBlock::new(lines, 0, from, target.size, vector);
+            block.predict(target, 0, way, &mut self.room);
+        }
+    }
+
+    /// Predicts Cb and Cr of a macroblock, or one field of them.
+    #[inline(always)]
+    fn predict_chroma(
+        &mut self,
+        lines: Lines,
+        place: (usize, usize),
+        field: Option<usize>,
+        vector: [i32; 2],
+        way: Way,
+    ) {
+        let stride = self.layout.stride(1);
+        let at = self.at(1, place);
+        let from = (8 * place.0, 8 * place.1);
+        let (at, step, height, from) = match field {
+            None => (at, 1, 8, from),
+            Some(field) => (at + field * stride, 2, 4, (from.0, from.1 / 2)),
+        };
+        let size = (8, height);
+        let block = HalfBlock::new(lines, 1, from, size, vector);
+        for plane in 1..3 {
+            let samples = &mut self.band.planes[plane][at..];
+            let target = Target { samples, stride: step * stride, size };
+            block.predict(target, plane, way, &mut self.room);
         }
     }
 }
@@ -246,13 +265,17 @@ impl Picture<'_> {
         let across = self.layout.across;
         while self.row < row {
             let numbers = self.row * across..(self.row + 1) * across;
-            if self.is_done[numbers.clone()].contains(&false) {
+            let has_before = self.sides[0].is_some();
+            if has_before && self.is_done[numbers.clone()].contains(&false) {
                 self.conceal();
             }
             let at = (self.row - self.canvas.first_row) * across;
             self.canvas.band.motion[at..at + across].copy_from_slice(&self.motion[numbers]);
             self.row += 1;
             let is_last = self.row == self.layout.rows;
+            if is_last && !has_before {
+                self.conceal_from_sides();
+            }
             if is_last || self.row == self.canvas.first_row + self.target.rows_per_band() {
                 let next = if is_last {
                     Band::any(&self.layout, 0, None)
@@ -266,34 +289,8 @@ impl Picture<'_> {
         }
     }
 
-    /// Fills in the macroblocks that this row has not got.
-    #[cold]
-    fn conceal(&mut self) {
-        for x in 0..self.layout.across {
-            let number = self.row * self.layout.across + x;
-            if self.is_done[number] {
-                continue;
-            }
-            self.missing += 1;
-            self.motion[number] = Motion::default();
-            if let Some(source) = &self.sides[0] {
-                let way = Way::default();
-                self.canvas.compensate(source, (x, self.row), &Motion::default(), way);
-                continue;
-            }
-            for plane in 0..3 {
-                let at = self.canvas.at(plane, (x, self.row));
-                let stride = self.layout.stride(plane);
-                let lines = self.canvas.band.planes[plane][at..].chunks_mut(stride);
-                for line in lines.take(size_in(plane)) {
-                    line[..size_in(plane)].fill(128);
-                }
-            }
-        }
-    }
-
     /// Decodes the macroblocks of a packet, up to the one with number `end`.
-    fn packet(&mut self, packet: &Packet, end: usize, times: Times, data: &[u8]) -> Parsed<()> {
+    fn packet(&mut self, packet: &Packet, end: usize, data: &[u8]) -> Parsed<()> {
         // Only what comes before the next packet.
         let data = &data[packet.start / 8..packet.end.div_ceil(8)];
         let bits = &mut Bits::new(data);
@@ -303,45 +300,57 @@ impl Picture<'_> {
         let mut reader = Reader {
             header: self.header,
             layer: self.layer,
-            times,
+            times: self.times,
             warp: self.warp,
             scale: packet.scale,
             first: packet.first,
             predictors: Default::default(),
         };
         let numbers = packet.first..end;
-        if self.header.kind == PictureKind::Bidirectional {
-            return self.bidirectional(&mut reader, bits, numbers);
-        }
-        if self.layer.is_partitioned {
+        let is_b = self.header.kind == PictureKind::Bidirectional;
+        if self.layer.is_partitioned && !is_b {
             return self.partitions(&mut reader, bits, numbers);
         }
+        let numbers = if self.has_packets {
+            packet.first..self.end_of(reader.clone(), *bits, numbers)?
+        } else {
+            numbers
+        };
+        if is_b {
+            return self.bidirectional(&mut reader, bits, numbers);
+        }
         let across = self.layout.across;
+        let mut place = self.place(numbers.start);
         for number in numbers {
-            let place = self.place(number);
+            self.wrap(&mut place);
             let new = reader.read(bits, &mut self.motion, place, across)?;
             match (self.layer.is_short, new.is_intra) {
-                (true, _) => self.rebuild(bits, &ShortCodes, &new, place, packet.first)?,
-                (_, true) => self.rebuild(bits, &tables::INTRA, &new, place, packet.first)?,
-                _ => self.rebuild(bits, &tables::OTHER, &new, place, packet.first)?,
+                (true, _) => self.put(bits, &ShortCodes, &new, place, packet.first)?,
+                (_, true) => self.put(bits, &tables::INTRA, &new, place, packet.first)?,
+                _ => self.put(bits, &tables::OTHER, &new, place, packet.first)?,
             }
             if bits.is_overrun() {
                 return Err(Damaged);
             }
             self.is_done[number] = true;
+            place.0 += 1;
         }
         Ok(())
     }
 
-    /// Where the macroblock with this number is. No row before it changes any
-    /// more.
+    /// The column and the row of the macroblock with this number.
+    fn place(&self, number: usize) -> (usize, usize) {
+        (number % self.layout.across, number / self.layout.across)
+    }
+
+    /// Goes to the next row if `place` is behind the end of one. No row before it
+    /// changes any more.
     #[inline(always)]
-    fn place(&mut self, number: usize) -> (usize, usize) {
-        let place = (number % self.layout.across, number / self.layout.across);
-        if place.1 > self.row {
+    fn wrap(&mut self, place: &mut (usize, usize)) {
+        if place.0 == self.layout.across {
+            *place = (0, place.1 + 1);
             self.finish_rows(place.1);
         }
-        place
     }
 
     fn bidirectional(
@@ -353,17 +362,21 @@ impl Picture<'_> {
         let sides = self.sides;
         let other = sides[1].as_ref().ok_or(Damaged)?;
         let first = reader.first;
+        let mut place = self.place(numbers.start);
+        let mut others = other.motion(place.1);
         for number in numbers {
-            let place = self.place(number);
+            self.wrap(&mut place);
             if place.0 == 0 {
                 reader.predictors = Default::default();
+                others = other.motion(place.1);
             }
-            let new = reader.read_bidirectional(bits, &other.motion(place.1)[place.0])?;
-            self.rebuild(bits, &tables::OTHER, &new, place, first)?;
+            let new = reader.read_bidirectional(bits, &others[place.0])?;
+            self.put(bits, &tables::OTHER, &new, place, first)?;
             if bits.is_overrun() {
                 return Err(Damaged);
             }
             self.is_done[number] = true;
+            place.0 += 1;
         }
         Ok(())
     }
@@ -396,32 +409,51 @@ impl Picture<'_> {
         if bits.read(size) != marker {
             return Err(Damaged);
         }
-        // From here on the vectors are known to be right.
+        // From here on the vectors are known to be right, and in an intra picture
+        // the DCs. So a macroblock whose levels are lost still has those.
+        let mut is_right = true;
+        let mut known = 0;
         for (new, kind_code) in &mut parsed {
-            reader.read_second(bits, new, *kind_code)?;
-        }
-        if bits.is_overrun() {
-            return Err(Damaged);
-        }
-        for (number, (new, _)) in numbers.zip(&parsed) {
-            let place = self.place(number);
-            match (self.layer.has_reversible_codes, new.is_intra) {
-                (true, true) => self.rebuild(bits, &*REVERSIBLE_INTRA, new, place, reader.first)?,
-                (true, false) => self.rebuild(bits, &*REVERSIBLE_OTHER, new, place, reader.first)?,
-                (_, true) => self.rebuild(bits, &tables::INTRA, new, place, reader.first)?,
-                _ => self.rebuild(bits, &tables::OTHER, new, place, reader.first)?,
+            if reader.read_second(bits, new, *kind_code).is_err() || bits.is_overrun() {
+                is_right = false;
+                break;
             }
-            if bits.is_overrun() {
-                return Err(Damaged);
+            known += 1;
+        }
+        is_right = is_right && !(self.has_packets && self.has_broken_levels(*bits, &parsed));
+        let is_intra = self.header.kind == PictureKind::Intra;
+        let mut place = self.place(numbers.start);
+        for (i, (number, (new, _))) in numbers.zip(&mut parsed).enumerate() {
+            self.wrap(&mut place);
+            if is_right {
+                let result = match (self.layer.has_reversible_codes, new.is_intra) {
+                    (true, true) => {
+                        self.put(bits, &*REVERSIBLE_INTRA, new, place, reader.first)
+                    }
+                    (true, false) => {
+                        self.put(bits, &*REVERSIBLE_OTHER, new, place, reader.first)
+                    }
+                    (_, true) => self.put(bits, &tables::INTRA, new, place, reader.first),
+                    _ => self.put(bits, &tables::OTHER, new, place, reader.first),
+                };
+                is_right = result.is_ok() && !bits.is_overrun();
             }
-            self.is_done[number] = true;
+            if is_right {
+                self.is_done[number] = true;
+            } else if !new.is_intra || new.has_dc_codes && (is_intra || i < known) {
+                (new.pattern, new.has_prediction) = (0, false);
+                self.put(bits, &tables::INTRA, new, place, reader.first)?;
+                self.is_done[number] = true;
+                self.missing += 1;
+            }
+            place.0 += 1;
         }
         Ok(())
     }
 
     /// Predicts a macroblock and adds its blocks, which are read from `bits`.
     #[inline(always)]
-    fn rebuild(
+    fn put(
         &mut self,
         bits: &mut Bits,
         codes: &impl LevelCodes,
@@ -432,27 +464,27 @@ impl Picture<'_> {
         if new.is_intra {
             return self.intra(bits, codes, new, place, first);
         }
-        self.kept[place.1 % 2][place.0].number = usize::MAX;
         self.compensate(new, place);
         if new.pattern == 0 {
             return Ok(());
         }
-        let mut places = Places::default();
+        let spots = Spots::new(&self.canvas, place, new.has_field_blocks);
+        let mut count = 0;
         for block in 0..6 {
             if new.pattern >> (5 - block) & 1 == 0 {
                 continue;
             }
             let out = &mut self.coefficients[block];
-            let is_flat = read_other(bits, codes, self.scan, self.weights.as_ref(), new.scale, out);
+            let is_flat = read_other(0, bits, codes, self.scan, self.weights, new.scale, out);
             match is_flat {
-                Ok(is_flat) => self.place_block(new, place, block, is_flat, &mut places),
+                Ok(is_flat) => self.put_or_wait::<false>(spots.of(block), is_flat, &mut count),
                 Err(Damaged) => {
                     self.coefficients.fill([0; 64]);
                     return Err(Damaged);
                 }
             }
         }
-        self.put::<false>(&places);
+        self.put_waiting::<false>(count);
         Ok(())
     }
 
@@ -471,17 +503,22 @@ impl Picture<'_> {
             }
             return;
         }
-        let mut way = Way {
-            is_quarter: self.layer.has_quarter_samples,
-            chroma: self.quirks.chroma,
-            rounds_down: self.header.rounds_down,
-            is_second: false,
-        };
+        let mut way = self.way();
         for (source, motion) in self.sides.iter().zip(&new.motion) {
             if let (Some(source), Some(motion)) = (source, motion) {
                 self.canvas.compensate(source, place, motion, way);
                 way.is_second = true;
             }
+        }
+    }
+
+    /// How the pictures around this one are used, for a first prediction.
+    fn way(&self) -> Way {
+        Way {
+            is_quarter: self.layer.has_quarter_samples,
+            chroma: self.quirks.chroma,
+            rounds_down: self.header.rounds_down,
+            is_second: false,
         }
     }
 
@@ -495,157 +532,130 @@ impl Picture<'_> {
         (x, row): (usize, usize),
         first: usize,
     ) -> Parsed<()> {
-        const NONE: (Edge, i32) = (Edge::NONE, 1);
-        let across = self.layout.across;
-        let number = row * across + x;
+        let number = row * self.layout.across + x;
         let is_short = self.layer.is_short;
-        let dc_scales = if is_short { [8; 2] } else { dc_scale(new.scale) };
-        // Those that are intra and in the same packet.
-        let near = |is_inside: bool, back: usize| {
-            let is_inside = is_inside && number >= first + back && !is_short;
-            let near = &self.kept[(number.wrapping_sub(back) / across) % 2];
-            is_inside
-                .then(|| &near[(number - back) % across])
-                .filter(|near| near.number == number - back)
-        };
-        let left = near(x > 0, 1);
-        let above = near(true, across);
-        let corner = near(x > 0, across + 1);
-        let left_edge = |i: usize| left.map_or(NONE, |near| (near.right[i], near.scale));
-        let above_edge = |i: usize| above.map_or(NONE, |near| (near.below[i], near.scale));
-        let corner_dc = |i: usize| corner.map_or(Edge::NONE.dc, |near| near.below[i].dc);
-
-        let mut places = Places::default();
-        // The first column and the first row of each block.
-        let mut own = [[Edge::NONE; 2]; 6];
+        let spots = Spots::new(&self.canvas, (x, row), new.has_field_blocks);
+        let rules = Rules::new(
+            self.weights,
+            new.scale,
+            new.has_prediction,
+            self.header.has_alternate_scan,
+        );
+        if !is_short {
+            self.around.start(number, x, first);
+        }
+        let mut count = 0;
         for block in 0..6 {
-            let own_edge = |block: usize, side: usize| (own[block][side], new.scale);
-            let around = match block {
-                0 => Around { left: left_edge(0), above: above_edge(0), corner: corner_dc(1) },
-                1 => Around {
-                    left: own_edge(0, 0),
-                    above: above_edge(1),
-                    corner: above_edge(0).0.dc,
-                },
-                2 => Around {
-                    left: left_edge(1),
-                    above: own_edge(0, 1),
-                    corner: left_edge(0).0.dc,
-                },
-                3 => Around {
-                    left: own_edge(2, 0),
-                    above: own_edge(1, 1),
-                    corner: own[0][0].dc,
-                },
-                _ => Around {
-                    left: left_edge(block - 2),
-                    above: above_edge(block - 2),
-                    corner: corner_dc(block - 2),
-                },
-            };
-            let is_chroma = block > 3;
-            let result = (|| {
-                let dc = if is_short {
-                    // 255 stands for 128, which would look like a start code.
-                    match bits.read(8) as i32 {
-                        0 | 128 => return Err(Damaged),
-                        255 => Some(0),
-                        dc => Some(dc - 128),
-                    }
-                } else if !new.has_dc_codes {
-                    None
+            let codes = (new.pattern >> (5 - block) & 1 != 0).then_some(codes);
+            let result = if is_short {
+                self.read_short_block(bits, codes, new.scale, block)
+            } else {
+                let dc = if !new.has_dc_codes {
+                    Ok(None)
                 } else if self.layer.is_partitioned {
-                    Some(i32::from(new.dc[block]))
+                    Ok(Some(i32::from(new.dc[block])))
                 } else {
-                    Some(read_dc_difference(bits, is_chroma)?)
+                    read_dc_difference(bits, block > 3).map(Some)
                 };
-                let block_rules = IntraBlock {
-                    weights: self.weights.as_ref(),
-                    scale: new.scale,
-                    dc_scale: dc_scales[usize::from(is_chroma)],
-                    dc,
-                    is_coded: new.pattern >> (5 - block) & 1 != 0,
-                    has_prediction: new.has_prediction,
-                    has_alternate_scan: self.header.has_alternate_scan,
-                };
-                block_rules.read(bits, codes, &around, &mut self.coefficients[block])
-            })();
+                let out = &mut self.coefficients[block];
+                dc.and_then(|dc| rules.read(bits, codes, &mut self.around, block, dc, out))
+            };
             match result {
-                Ok((is_flat, edges)) => {
-                    if !is_short {
-                        own[block] = edges;
-                    }
-                    self.place_block(new, (x, row), block, is_flat, &mut places);
-                }
+                Ok(is_flat) => self.put_or_wait::<true>(spots.of(block), is_flat, &mut count),
                 Err(Damaged) => {
                     self.coefficients.fill([0; 64]);
                     return Err(Damaged);
                 }
             }
         }
-        self.put::<true>(&places);
-        self.kept[row % 2][x] = Kept {
-            number,
-            scale: new.scale,
-            below: [own[2][1], own[3][1], own[4][1], own[5][1]],
-            right: [own[1][0], own[3][0], own[4][0], own[5][0]],
-        };
+        self.put_waiting::<true>(count);
+        if !is_short {
+            self.around.finish(number, new.scale);
+        }
         Ok(())
     }
 
-    /// Notes where a block goes.
-    #[inline(always)]
-    fn place_block(
-        &self,
-        new: &Macroblock,
-        place: (usize, usize),
+    /// Reads an intra block of video with a short header, which is predicted
+    /// from nothing. Without `codes` it has only a DC.
+    fn read_short_block(
+        &mut self,
+        bits: &mut Bits,
+        codes: Option<&impl LevelCodes>,
+        scale: i32,
         block: usize,
-        is_flat: bool,
-        places: &mut Places,
-    ) {
-        let plane = block.saturating_sub(3);
-        let stride = self.layout.stride(plane);
-        let at = self.canvas.at(plane, place);
-        let (at, step) = match (plane, new.has_field_blocks) {
-            (0, true) => (at + block / 2 * stride + block % 2 * 8, 2 * stride),
-            (0, false) => (at + block / 2 * 8 * stride + block % 2 * 8, stride),
-            _ => (at, stride),
+    ) -> Parsed<bool> {
+        let dc = match bits.read(8) as i16 {
+            0 | 128 => return Err(Damaged),
+            // 255 stands for 128, which would look like a start code.
+            255 => 128,
+            dc => dc,
         };
-        let place = Place { block, plane, at, step };
-        if is_flat {
-            places.flat[places.flat_count] = place;
-            places.flat_count += 1;
-        } else {
-            places.other[places.count] = place;
-            places.count += 1;
+        let out = &mut self.coefficients[block];
+        let mut is_flat = true;
+        if let Some(codes) = codes {
+            is_flat = read_other(1, bits, codes, self.scan, None, scale, out)?;
         }
+        out[0] = 8 * dc;
+        Ok(is_flat)
     }
 
-    /// Transforms the blocks that were read.
+    /// Puts a block with one value for all samples, or notes where another one
+    /// goes.
     #[inline(always)]
-    fn put<const IS_INTRA: bool>(&mut self, places: &Places) {
-        for place in &places.flat[..places.flat_count] {
-            let block = &mut self.coefficients[place.block];
-            let dc = i32::from(std::mem::take(&mut block[0]));
-            block[63] = 0;
-            let samples = &mut self.canvas.band.planes[place.plane][place.at..];
-            dct::put_flat(samples, place.step, (dc + 4) >> 3, IS_INTRA);
+    fn put_or_wait<const IS_INTRA: bool>(&mut self, place: Place, is_flat: bool, count: &mut usize) {
+        if !is_flat {
+            self.waiting[*count] = place;
+            *count += 1;
+            return;
         }
-        if places.count > 0 {
+        let block = &mut self.coefficients[place.block];
+        let dc = i32::from(std::mem::take(&mut block[0]));
+        block[63] = 0;
+        let samples = &mut self.canvas.band.planes[place.plane][place.at..];
+        dct::put_flat(samples, place.step, (dc + 4) >> 3, IS_INTRA);
+    }
+
+    /// Transforms the blocks whose places were noted.
+    #[inline(always)]
+    fn put_waiting<const IS_INTRA: bool>(&mut self, count: usize) {
+        if count > 0 {
             let [y, cb, cr] = &mut self.canvas.band.planes;
             let planes = &mut [&mut y[..], &mut cb[..], &mut cr[..]];
-            let places = &places.other[..places.count];
+            let places = &self.waiting[..count];
             dct::put_blocks::<IS_INTRA>(&mut self.coefficients[..], places, planes);
         }
     }
 }
 
-/// Where the blocks of a macroblock go: those with one value for all samples,
-/// and the others.
-#[derive(Default)]
-struct Places {
-    flat: [Place; 6],
-    flat_count: usize,
-    other: [Place; 6],
-    count: usize,
+/// Where the blocks of a macroblock go.
+struct Spots {
+    /// The first sample of each luma block, and how far it is to the next line.
+    luma: [usize; 4],
+    luma_step: usize,
+    chroma: usize,
+    chroma_step: usize,
+}
+
+impl Spots {
+    #[inline(always)]
+    fn new(canvas: &Canvas, place: (usize, usize), has_field_blocks: bool) -> Self {
+        let stride = canvas.layout.stride(0);
+        let first = canvas.at(0, place);
+        let (lower, luma_step) =
+            if has_field_blocks { (stride, 2 * stride) } else { (8 * stride, stride) };
+        Self {
+            luma: [first, first + 8, first + lower, first + lower + 8],
+            luma_step,
+            chroma: canvas.at(1, place),
+            chroma_step: canvas.layout.stride(1),
+        }
+    }
+
+    #[inline(always)]
+    fn of(&self, block: usize) -> Place {
+        match self.luma.get(block) {
+            Some(&at) => Place { block, plane: 0, at, step: self.luma_step },
+            None => Place { block, plane: block - 3, at: self.chroma, step: self.chroma_step },
+        }
+    }
 }

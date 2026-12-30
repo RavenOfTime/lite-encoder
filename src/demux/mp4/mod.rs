@@ -459,6 +459,10 @@ impl Demuxer for Mp4Demuxer {
         Ok(packet.map(|packet| self.changed(packet)))
     }
 
+    fn upcoming(&self, count: usize) -> Option<Vec<PacketInfo>> {
+        Some(self.packets.as_slice().iter().take(count).map(Listed::info).collect())
+    }
+
     fn skipped(&self) -> &[SkippedTrack] {
         &self.skipped
     }
@@ -1069,8 +1073,8 @@ fn parse_mjpeg(
             Esds::NotAac(object_type, setup) => {
                 codec = match object_type {
                     0x20 => Codec::Mpeg4,
-                    0x60..=0x65 => Codec::Carried(Carried::Mpeg2Video),
-                    0x6a => Codec::Carried(Carried::Mpeg1Video),
+                    0x60..=0x65 => Codec::Mpeg2Video,
+                    0x6a => Codec::Mpeg1Video,
                     0x6c => Codec::Mjpeg,
                     _ => return Ok(Err(object_type)),
                 };

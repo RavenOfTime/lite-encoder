@@ -332,6 +332,65 @@ fn sound(folder: &Folder, graph: &str) -> Vec<i16> {
     file[start..].chunks(2).map(|two| i16::from_le_bytes([two[0], two[1]])).collect()
 }
 
+/// Filters can make a film from nothing, without any `-i`.
+#[test]
+fn a_graph_needs_no_input() {
+    let folder = Folder::new("nothing");
+    let film = Film::new(&folder.make(&["-lavfi", "color=red:s=32x16:d=0.4", "out.y4m"]));
+    assert_eq!((film.width, film.height, film.pictures.len()), (32, 16, 10));
+    assert_eq!((film.pictures[9][0], film.pictures[9][32 * 16]), (81, 90));
+    let both = "testsrc=s=64x48[v];sine[a]";
+    let made = folder.make(&["-filter_complex", both, "-map", "[v]", "-map", "[a]", "-t", "0.5", "out.mkv"]);
+    assert!(made.len() > 1000);
+    let (_, probe) = folder.run(&["-i", "out.mkv", "-f", "null", "-"]);
+    assert!(!probe.contains("panicked"), "{probe}");
+    for (args, word) in [
+        (&["-lavfi", "null", "out.mp4"][..], "no stream"),
+        (&["-lavfi", "sine=d=1[a]", "-map", "0:v", "out.mp4"], "there is none"),
+        (&["-lavfi", "sine=d=1", "-map_metadata", "1", "out.wav"], "there is no input"),
+        (&["-lavfi", "sine=d=1", "-map_chapters", "2", "out.wav"], "there is no input"),
+        (&["out.mp4"], "no input given"),
+    ] {
+        let (is_good, message) = folder.run(args);
+        assert!(!is_good && message.contains(word), "{args:?}: {message}");
+    }
+}
+
+/// Six channels with a level of their own each, from 0.1 to 0.6.
+const SIX: &str = "aevalsrc=0.1|0.2|0.3|0.4|0.5|0.6:c=5.1:s=8000:d=0.1";
+
+#[test]
+fn channels_go_where_they_should() {
+    let folder = Folder::new("channels");
+    for (graph, channels, expected) in [
+        ("channelsplit=5.1:channels=LFE", 1, &[0.4][..]),
+        ("channelsplit=5.1:BL+FC[a][b];[b][a]join", 2, &[0.3, 0.5]),
+        ("asplit[a][b];[b]channelmap=FC[c];[a][c]join=channel_layout=3.0", 3, &[0.1, 0.2, 0.3]),
+        ("asplit[a][b];[a][b]join=map=0.BL-FR|1.3-FL", 2, &[0.4, 0.5]),
+        ("channelmap=map=FC-FR|FL-FL", 2, &[0.1, 0.3]),
+        ("channelmap=5|0|1|LFE:channel_layout=quad", 4, &[0.6, 0.1, 0.2, 0.4]),
+        ("channelmap=channel_layout=stereo", 2, &[0.1, 0.2]),
+    ] {
+        let made = sound(&folder, &format!("{SIX},{graph}"));
+        assert_eq!(made.len(), 800 * channels, "{graph}");
+        for (made, wanted) in made[400 * channels..].iter().zip(expected) {
+            assert!((f64::from(*made) - wanted * 32768.0).abs() < 2.0, "{graph}: {made}, not {wanted}");
+        }
+    }
+    for (graph, word) in [
+        ("channelsplit=channels=SL", "SL"),
+        ("channelsplit=nothing", "nothing"),
+        ("join=inputs=1:channel_layout=7.1", "SL"),
+        ("asplit[a][b];[a][b]join=map=2.0-FL", "2.0-FL"),
+        ("channelmap=7", "channel 7"),
+        ("channelmap=FL-FL|FR-FL:channel_layout=stereo", "twice"),
+    ] {
+        let graph = format!("{SIX},{graph}");
+        let (is_good, message) = folder.run(&["-lavfi", &graph, "out.wav"]);
+        assert!(!is_good && message.contains(word), "{graph}: {message}");
+    }
+}
+
 #[test]
 fn one_sound_fades_into_the_next() {
     let folder = Folder::new("fade");
@@ -462,6 +521,11 @@ fn what_is_not_done_is_named() {
         ("minterpolate=mi_mode=other", "mi_mode"),
         ("zoompan=z=nothing", "zoom"),
         ("delogo=x=90:y=0:w=20:h=10", "box"),
+        ("geq=cb=128", "luma"),
+        ("geq=lum=p(X)", "lum"),
+        ("geq=lum=X:r=Y", "either"),
+        ("drawgrid=c=nothing", "nothing"),
+        ("mpdecimate=frac=2", "frac"),
         ("split[a][b];[a][b]xfade=transition=custom", "transition"),
         ("split[a][b];[a][b]psnr=output_max=1", "output_max"),
         ("split[a][b];[a][b]psnr=ts_sync_mode=nearest", "ts_sync_mode"),

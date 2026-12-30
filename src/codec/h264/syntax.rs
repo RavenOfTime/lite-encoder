@@ -43,12 +43,14 @@ pub struct MbContext<'a, const INTERLACED: bool = false> {
 /// The context is how many of the two neighbours were *not* skipped, so a
 /// macroblock surrounded by skips costs almost nothing to skip itself. In
 /// surveillance footage that is most of the picture.
+#[inline(always)]
 pub fn decode_mb_skip_flag<const INTERLACED: bool>(d: &mut ArithDecoder<'_>, cx: &mut ContextState, c: &MbContext<'_, INTERLACED>) -> bool {
     let inc = not_skipped_neighbours(c);
     d.decode_decision(&mut cx[11 + inc]) == 1
 }
 
 /// `mb_skip_flag` in a B slice, spec 9.3.3.1.1.1: contexts 24..26.
+#[inline(always)]
 pub fn decode_b_mb_skip_flag<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -74,6 +76,7 @@ pub fn decode_mb_field_decoding_flag(
 }
 
 /// The B-slice skip tree over a bin source.
+#[inline(always)]
 fn b_mb_skip_flag_bins<F: FnMut(usize) -> u32>(mut bin: F, inc: usize) -> bool {
     bin(24 + inc) == 1
 }
@@ -91,6 +94,7 @@ fn decode_bin(d: &mut ArithDecoder<'_>, cx: &mut ContextState, ctx: usize) -> u3
 
 /// `mb_type` in an I or P slice: the bin strings of 9.3.2.5 with the contexts
 /// of tables 9-39 and 9-41.
+#[inline(always)]
 pub fn decode_mb_type<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -363,6 +367,7 @@ fn b_sub_mb_type_bins<F: FnMut(usize) -> u32>(mut bin: F) -> u32 {
 }
 
 /// `transform_size_8x8_flag`, spec 9.3.3.1.1.10. Contexts 399..401.
+#[inline(always)]
 pub fn decode_transform_size_8x8<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -374,6 +379,7 @@ pub fn decode_transform_size_8x8<const INTERLACED: bool>(
 }
 
 /// `intra_chroma_pred_mode`, spec 9.3.3.1.1.8. Contexts 64..67.
+#[inline(always)]
 pub fn decode_intra_chroma_pred_mode<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -453,11 +459,15 @@ fn coded_to_the_left<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>) -> u
 
 /// `coded_block_pattern`, spec 9.3.3.1.1.4. Contexts 73..76 and 77..84.
 ///
-/// Returns `(CodedBlockPatternLuma, CodedBlockPatternChroma)`.
+/// Returns `(CodedBlockPatternLuma, CodedBlockPatternChroma)`. The second is
+/// not coded, and 0, unless `has_chroma` says that there are chroma planes that
+/// are smaller than luma.
+#[inline(always)]
 pub fn decode_coded_block_pattern<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
     c: &MbContext<'_, INTERLACED>,
+    has_chroma: bool,
 ) -> (u8, u8) {
     let above = coded_8x8(c.around.above());
     let left = match c.around.state.neighbours.in_pairs() {
@@ -473,6 +483,10 @@ pub fn decode_coded_block_pattern<const INTERLACED: bool>(
         let on_top = if blk < 2 { above >> (blk + 2) } else { luma >> (blk - 2) };
         let inc = usize::from(!to_the_left & 1) + 2 * usize::from(!on_top & 1);
         luma |= d.decode_decision(&mut cx[73 + inc]) << blk;
+    }
+
+    if !has_chroma {
+        return (luma, 0);
     }
 
     // Chroma is two bins: "any coefficients at all", then "AC as well as DC".
@@ -499,20 +513,23 @@ pub fn decode_coded_block_pattern<const INTERLACED: bool>(
 ///
 /// `previous_was_nonzero` is the `ctxIdxInc` of the first bin: whether the
 /// macroblock before this one in the slice had an `mb_qp_delta` other than 0.
+/// `below_zero` is how far the quantiser can go below 0, `QpBdOffsetY`.
 pub fn decode_mb_qp_delta(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
     previous_was_nonzero: bool,
+    below_zero: u8,
 ) -> i32 {
-    mb_qp_delta_bins(|ctx| decode_bin(d, cx, ctx), 60 + usize::from(previous_was_nonzero))
+    let first = 60 + usize::from(previous_was_nonzero);
+    mb_qp_delta_bins(|ctx| decode_bin(d, cx, ctx), first, below_zero)
 }
 
 /// The U binarization (9.3.2.1) of the value table 9-3 maps `mb_qp_delta` to.
 /// `first` is the context of bin 0.
-fn mb_qp_delta_bins<F: FnMut(usize) -> u32>(bin: F, first: usize) -> i32 {
-    /// 7.4.5 allows -26 to 25 for 8-bit video, and -26 is mapped to 52.
-    const LARGEST: u32 = 52;
-    signed_from_mapped(unary_bins(bin, LARGEST, [first, 62, 63]))
+fn mb_qp_delta_bins<F: FnMut(usize) -> u32>(bin: F, first: usize, below_zero: u8) -> i32 {
+    // 7.4.5 allows -26 to 25 for 8-bit video, and -26 is mapped to 52.
+    let largest = 52 + u32::from(below_zero);
+    signed_from_mapped(unary_bins(bin, largest, [first, 62, 63]))
 }
 
 /// The U binarization, 9.3.2.1: as many ones as the value says, then a zero.
@@ -540,6 +557,7 @@ fn signed_from_mapped(mapped: u32) -> i32 {
 }
 
 /// `ref_idx`, spec 9.3.3.1.1.6. Contexts 54..59 for either list.
+#[inline(always)]
 pub fn decode_ref_idx<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -579,6 +597,7 @@ fn ref_idx_ctx_inc<const INTERLACED: bool>(c: &MbContext<'_, INTERLACED>, list: 
 
 /// `mvd`, spec 9.3.2.3 and 9.3.3.1.1.7. Contexts 40..46 for the horizontal
 /// component and 47..53 for the vertical one.
+#[inline(always)]
 pub fn decode_mvd<const INTERLACED: bool>(
     d: &mut ArithDecoder<'_>,
     cx: &mut ContextState,
@@ -682,21 +701,31 @@ pub fn coded_block_flag_ctx_inc<const INTERLACED: bool>(c: &MbContext<'_, INTERL
             (c.around.chroma_left(c.cur, blk), c.around.chroma_above(c.cur, blk))
         }
     };
+    flag_ctx_inc(c.cur, [left, above], |info, blk| match block {
+        CbfBlock::LumaDc => info.cbf_luma_dc,
+        CbfBlock::Luma(_) => info.luma_cbf(blk),
+        CbfBlock::ChromaDc(comp) => info.cbf_chroma_dc[comp],
+        CbfBlock::ChromaAc(comp, _) => info.chroma_cbf(comp, blk),
+    })
+}
+
+/// The same for any block of macroblock `cur` with these neighbours to the left
+/// and above, by what `coded` says of each.
+#[inline(always)]
+pub(super) fn flag_ctx_inc(
+    cur: &MbInfo,
+    [left, above]: [Option<(&MbInfo, u8)>; 2],
+    coded: impl Fn(&MbInfo, u8) -> bool,
+) -> usize {
     let coded = |neighbour: Option<(&MbInfo, u8)>| {
         let Some((info, blk)) = neighbour else {
             // Unavailable: intra macroblocks assume a coded neighbour, inter
             // ones assume an empty one.
-            return c.cur.is_intra();
+            return cur.is_intra();
         };
         // I_PCM is every coefficient at once, so it always counts as coded. A
         // skipped macroblock has none of the flags set.
-        info.mb_type == MbType::IPcm
-            || match block {
-                CbfBlock::LumaDc => info.cbf_luma_dc,
-                CbfBlock::Luma(_) => info.luma_cbf(blk),
-                CbfBlock::ChromaDc(comp) => info.cbf_chroma_dc[comp],
-                CbfBlock::ChromaAc(comp, _) => info.chroma_cbf(comp, blk),
-            }
+        info.mb_type == MbType::IPcm || coded(info, blk)
     };
     usize::from(coded(left)) + 2 * usize::from(coded(above))
 }
@@ -958,9 +987,9 @@ mod tests {
             assert!(chroma <= 3);
             let mode = decode_intra_pred_mode(&mut d, &mut cx, 4);
             assert!(mode < 9, "intra mode {mode} is out of range");
-            let (luma, chroma) = decode_coded_block_pattern(&mut d, &mut cx, &c);
+            let (luma, chroma) = decode_coded_block_pattern(&mut d, &mut cx, &c, true);
             assert!(luma <= 15 && chroma <= 2);
-            let delta = decode_mb_qp_delta(&mut d, &mut cx, false);
+            let delta = decode_mb_qp_delta(&mut d, &mut cx, false, 0);
             assert!(delta.abs() <= 52, "quantiser delta {delta} is out of range");
             assert!(decode_ref_idx(&mut d, &mut cx, &c, 0, 0) <= 32);
             let [mvd, _] = decode_mvd(&mut d, &mut cx, &c, 0, 0);
@@ -1213,7 +1242,7 @@ mod tests {
         let mut seen = Vec::new();
         for mapped in in_table_9_3_order {
             for first in [60, 61] {
-                let delta = check(mapped, first, [62, 63], |bin| mb_qp_delta_bins(bin, first));
+                let delta = check(mapped, first, [62, 63], |bin| mb_qp_delta_bins(bin, first, 0));
                 assert_eq!(delta.unsigned_abs() as usize, mapped.div_ceil(2));
                 assert_eq!(delta > 0, mapped % 2 == 1);
                 seen.push(delta);
@@ -1231,7 +1260,7 @@ mod tests {
         }
         // A stream of ones ends as well, at a value that is refused later.
         assert_eq!(ref_idx_bins(|_| 1, 54), 32);
-        assert!(mb_qp_delta_bins(|_| 1, 60).abs() <= 27);
+        assert!(mb_qp_delta_bins(|_| 1, 60, 0).abs() <= 27);
     }
 
     /// 9.3.3.1.1.3 for `ctxIdxOffset` 3: `I_NxN` and missing neighbours do not

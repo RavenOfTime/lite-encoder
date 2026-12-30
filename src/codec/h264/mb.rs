@@ -355,7 +355,16 @@ pub fn sub_mb_type(value: u32) -> Option<SubMbType> {
 /// at the other. Encoders rely on it to code a large quantiser change in few
 /// bits, so clamping instead would decode real streams incorrectly.
 pub fn next_qp(prev: u8, delta: i32) -> u8 {
-    ((prev as i32 + delta + 52) % 52) as u8
+    next_deep_qp(prev, delta, 0)
+}
+
+/// The same with more than 8 bits a sample, where the quantiser goes
+/// `below_zero` too. It and the result are counted from the lowest one, and
+/// there are as many more to go round.
+#[inline]
+pub fn next_deep_qp(prev: u8, delta: i32, below_zero: u8) -> u8 {
+    let steps = 52 + i32::from(below_zero);
+    ((i32::from(prev) + delta + steps) % steps) as u8
 }
 
 /// Spec table 8-15: the chroma quantiser for a given luma quantiser.
@@ -365,16 +374,22 @@ pub fn next_qp(prev: u8, delta: i32) -> u8 {
 /// luma quantiser costs chroma much less quality than it costs luma. That
 /// flattening is why the table exists rather than the identity.
 pub fn chroma_qp(qp_y: u8, offset: i32) -> u8 {
+    deep_chroma_qp(qp_y.into(), offset, 0) as u8
+}
+
+/// The same with more than 8 bits a sample, where both quantisers can be below
+/// 0 and that of chroma goes down to `lowest`.
+#[inline]
+pub fn deep_chroma_qp(qp_y: i32, offset: i32, lowest: i32) -> i32 {
     /// `QPC` for `qPI` values 30..=51; below 30 the mapping is the identity.
     const MAPPED: [u8; 22] = [
         29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
     ];
 
-    let qpi = (qp_y as i32 + offset).clamp(0, 51) as u8;
-    if qpi < 30 {
-        qpi
-    } else {
-        MAPPED[qpi as usize - 30]
+    let qpi = (qp_y + offset).clamp(lowest, 51);
+    match usize::try_from(qpi - 30) {
+        Ok(above) => MAPPED[above].into(),
+        Err(_) => qpi,
     }
 }
 

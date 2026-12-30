@@ -14,11 +14,12 @@ use bytes::Bytes;
 
 use lite_encoder::codec::av1_decode::sequence::SequenceHeader;
 use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, ChromaFormat, HeaderWalker, Planes};
-use lite_encoder::codec::h264::{annexb, avcc, decoder};
+use lite_encoder::codec::h264::{annexb, avcc, decoder, info as h264_info};
 use lite_encoder::codec::h265::frontend::{self, AnyFrame};
 use lite_encoder::codec::h265::nal::NalHeader;
 use lite_encoder::codec::h265::{hvcc, info as hevc_info};
 use lite_encoder::codec::jpeg::{MjpegDecoder, YuvKind};
+use lite_encoder::codec::mpeg2::{self, header::Sequence};
 use lite_encoder::codec::{ffv1, mpeg4, prores, vp8, vp9};
 use lite_encoder::demux::images::{StillImage, FRAME_COLOUR};
 use lite_encoder::filter::{self, Picture, PixelFormat, ScaleJob, Scaler};
@@ -41,6 +42,8 @@ pub enum VideoDecoder {
     Vp8(Box<Vp8>),
     Vp9(Box<vp9::frontend::Frontend>),
     Mpeg4(Box<mpeg4::decoder::Frontend>),
+    /// MPEG-1 too.
+    Mpeg2(Box<mpeg2::decoder::Frontend>),
     Av1(Box<Av1Decoder>),
     Ffv1(Box<ffv1::Frontend>),
     ProRes(Box<prores::Frontend>),
@@ -148,6 +151,8 @@ impl VideoDecoder {
         Codec::H265,
         Codec::Vp8,
         Codec::Vp9,
+        Codec::Mpeg1Video,
+        Codec::Mpeg2Video,
         Codec::Mpeg4,
         Codec::Av1,
         Codec::FFV1,
@@ -164,6 +169,7 @@ impl VideoDecoder {
     pub fn check(track: &Track) -> Result<(), Failure> {
         match track.codec {
             Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::ProRes | Codec::RawVideo(_) => Ok(()),
+            Codec::Mpeg1Video | Codec::Mpeg2Video => Ok(()),
             // Before version 3 the first packet has the setup record.
             Codec::FFV1 if track.extra_data.is_empty() => Ok(()),
             Codec::FFV1 => match ffv1::Config::from_record(&track.extra_data) {
@@ -196,8 +202,8 @@ impl VideoDecoder {
                 Failure::unsupported(format!("cannot decode hevc{format}: {reason}"))
             }),
             other => Err(Failure::unsupported(format!(
-                "cannot decode {}; this build decodes h264, h265, vp8, vp9, mpeg4, av1 and mjpeg, and \
-                 ffv1 and prores",
+                "cannot decode {}; this build decodes h264, h265, vp8, vp9, av1, mpeg1video, \
+                 mpeg2video, mpeg4, mjpeg, ffv1 and prores",
                 other.name()
             ))),
         }
@@ -216,6 +222,11 @@ impl VideoDecoder {
             Codec::Vp8 => VideoDecoder::Vp8(Box::new(Vp8::new(threads))),
             Codec::Vp9 => {
                 VideoDecoder::Vp9(Box::new(vp9::frontend::Frontend::with_threads(threads)))
+            }
+            Codec::Mpeg1Video | Codec::Mpeg2Video => {
+                let mut decoder = mpeg2::decoder::Frontend::with_threads(threads);
+                decoder.configure(extra_data);
+                VideoDecoder::Mpeg2(Box::new(decoder))
             }
             Codec::Mpeg4 => {
                 let mut decoder = mpeg4::decoder::Frontend::with_threads(threads);
@@ -260,10 +271,14 @@ impl VideoDecoder {
                 };
                 VideoDecoder::Raw(format, (width, height), scaler)
             }
-            _ => VideoDecoder::H264(
-                Box::new(decoder::Frontend::with_threads(threads)),
-                SourceFraming::h264(extra_data)?,
-            ),
+            _ => {
+                let TrackKind::Video { height, .. } = track.kind else {
+                    unreachable!("only video tracks have pictures")
+                };
+                let mut decoder = decoder::Frontend::with_threads(threads);
+                decoder.set_form(ffv1::Form::Eight, YuvKind::of_video(Self::colour(track), height));
+                VideoDecoder::H264(Box::new(decoder), SourceFraming::h264(extra_data)?)
+            }
         })
     }
 
@@ -280,6 +295,7 @@ impl VideoDecoder {
             }
             VideoDecoder::Vp8(decoder) => decoder.decode(pkt),
             VideoDecoder::Vp9(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
+            VideoDecoder::Mpeg2(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
             VideoDecoder::Mpeg4(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
             VideoDecoder::Ffv1(decoder) => Decoder::decode(&mut **decoder, pkt)?,
             VideoDecoder::ProRes(decoder) => Decoder::decode(&mut **decoder, pkt)?,
@@ -310,7 +326,7 @@ impl VideoDecoder {
     pub fn colour(track: &Track) -> Colour {
         match track.kind {
             _ if matches!(track.codec, Codec::RawVideo(format) if !is_yuv(format)) => FRAME_COLOUR,
-            TrackKind::Video { display, .. } if is_rgb_ffv1(track, display.colour) => FRAME_COLOUR,
+            TrackKind::Video { display, .. } if is_rgb(track, display.colour) => FRAME_COLOUR,
             TrackKind::Video { display, .. } if !track.codec.is_picture() => {
                 display.colour.or(Stated::of(track).colour.unwrap_or_default())
             }
@@ -329,6 +345,7 @@ impl VideoDecoder {
             }
             VideoDecoder::Vp8(decoder) => decoder.flush()?,
             VideoDecoder::Vp9(frontend) => frontend.flush()?,
+            VideoDecoder::Mpeg2(frontend) => frontend.flush()?,
             VideoDecoder::Mpeg4(frontend) => frontend.flush()?,
             VideoDecoder::Ffv1(decoder) => Decoder::flush(&mut **decoder)?,
             VideoDecoder::ProRes(decoder) => Decoder::flush(&mut **decoder)?,
@@ -341,11 +358,16 @@ impl VideoDecoder {
     }
 }
 
-/// Whether an FFV1 track has RGB. The first versions only say so in the first
-/// packet, but the file often does as well: 0 is the matrix of RGB.
-fn is_rgb_ffv1(track: &Track, colour: Colour) -> bool {
+/// Whether a track of a codec that can have RGB as well as YUV has RGB.
+fn is_rgb(track: &Track, colour: Colour) -> bool {
     let is_rgb = |record| ffv1::Config::from_record(record).is_ok_and(|c| c.layout.colours == ffv1::Colours::Rgb);
-    track.codec == Codec::FFV1 && (colour.matrix == 0 || is_rgb(&track.extra_data))
+    match track.codec {
+        // The first versions only say so in the first packet, but the file often
+        // does as well: 0 is the matrix of RGB.
+        Codec::FFV1 => colour.matrix == 0 || is_rgb(&track.extra_data),
+        Codec::H264 => h264_info::from_extra_data(&track.extra_data).is_some_and(|info| info.format.rgb),
+        _ => false,
+    }
 }
 
 /// Whether samples are those of YUV, not of RGB or grey.
@@ -810,6 +832,14 @@ impl Stated {
                     colour: None,
                 }
             }
+            Codec::Mpeg1Video | Codec::Mpeg2Video => match Sequence::find(extra_data) {
+                Some(sequence) => Stated {
+                    frame_rate: sequence.frame_rate(),
+                    pixel_aspect: Some(sequence.pixel_aspect()),
+                    colour: Some(sequence.colour),
+                },
+                None => Stated::default(),
+            },
             _ => Stated::default(),
         }
     }

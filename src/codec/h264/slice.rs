@@ -8,7 +8,7 @@
 
 use h264_reader::nal::pps::{PicParameterSet, PicScalingMatrix};
 use h264_reader::nal::sps::{
-    FrameMbsFlags, ScalingList, SeqParamSetId, SeqParameterSet, SeqScalingMatrix,
+    ChromaFormat, FrameMbsFlags, ScalingList, SeqParamSetId, SeqParameterSet, SeqScalingMatrix,
 };
 use h264_reader::nal::{Nal, NalHeader, RefNal, UnitType};
 use h264_reader::rbsp::{self, BitRead, BitReaderError, Numeric, Primitive};
@@ -17,6 +17,7 @@ use h264_reader::Context;
 use crate::Error;
 
 use super::dpb::{MmcoOp, RefListMod, RefMarking};
+use super::format::{Chroma, SampleFormat};
 use super::header::SliceHeader;
 use super::inter::WeightTable;
 use super::output::{output_delay, OutputDelay};
@@ -30,6 +31,9 @@ pub struct SliceInfo {
     /// The address of its first macroblock, as [`super::neighbour`] numbers
     /// them.
     pub first_mb: usize,
+    /// Which plane this is of, if they are coded apart: 0 for luma, 1 for Cb
+    /// and 2 for Cr.
+    pub colour_plane: usize,
     pub frame_num: u16,
     /// Whether its picture is a frame or a field.
     pub structure: Structure,
@@ -38,6 +42,8 @@ pub struct SliceInfo {
     /// NAL header `nal_ref_idc`. Zero marks a disposable picture that must
     /// be displayed but must not enter the decoded picture buffer.
     pub nal_ref_idc: u8,
+    /// The luma quantiser of the slice, counted from the finest one there is:
+    /// see [`SampleFormat::qp_offset`].
     pub slice_qp: u8,
     /// `cabac_init_idc` for P slices. I slices always use table 0.
     pub cabac_init_idc: u8,
@@ -99,6 +105,7 @@ impl Deblocking {
 /// SPS/PPS values fixed for every macroblock of this picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PictureConfig {
+    pub format: SampleFormat,
     pub width_mbs: usize,
     /// Of the frame, also when it is coded as two fields.
     pub height_mbs: usize,
@@ -175,12 +182,7 @@ pub fn parse(ctx: &Context, nal: &[u8]) -> Result<Slice, Error> {
         return Err(decode("SP/SI slices are outside decoder scope"));
     }
     let interlaced = !matches!(sps.frame_mbs_flags, FrameMbsFlags::Frames);
-    if sps.chroma_info.separate_colour_plane_flag
-        || sps.chroma_info.bit_depth_luma_minus8 != 0
-        || sps.chroma_info.bit_depth_chroma_minus8 != 0
-    {
-        return Err(decode("only 8-bit 4:2:0 pictures are supported"));
-    }
+    let format = sample_format(sps)?;
     let order = order_info(&slice, sps, header);
     let header_end = bits.bits_read();
     let data_start = if pps.entropy_coding_mode_flag {
@@ -193,6 +195,7 @@ pub fn parse(ctx: &Context, nal: &[u8]) -> Result<Slice, Error> {
         .as_ref()
         .map_or(Cropping::default(), |crop| {
             Cropping::from_sps_offsets(
+                format,
                 crop.left_offset,
                 crop.right_offset,
                 crop.top_offset,
@@ -221,6 +224,7 @@ pub fn parse(ctx: &Context, nal: &[u8]) -> Result<Slice, Error> {
         sps_id: pps.seq_parameter_set_id,
         info: SliceInfo {
             first_mb,
+            colour_plane: slice.colour_plane,
             frame_num: slice.frame_num,
             structure: slice.structure,
             kind: slice.kind,
@@ -229,6 +233,7 @@ pub fn parse(ctx: &Context, nal: &[u8]) -> Result<Slice, Error> {
             slice_qp: slice.slice_qp,
             cabac_init_idc: slice.cabac_init_idc,
             picture: PictureConfig {
+                format,
                 width_mbs,
                 height_mbs: frame_height_mbs(sps) as usize,
                 interlaced,
@@ -304,6 +309,40 @@ pub fn frame_height_mbs(sps: &SeqParameterSet) -> u32 {
 
 /// Whether the frames of a sequence choose between field and frame coding for
 /// every pair of macroblocks (MBAFF).
+/// What the samples of a sequence are.
+pub fn sample_format(sps: &SeqParameterSet) -> Result<SampleFormat, Error> {
+    let info = &sps.chroma_info;
+    let chroma = match info.chroma_format {
+        ChromaFormat::Monochrome => Chroma::Absent,
+        ChromaFormat::YUV420 => Chroma::Quarter,
+        ChromaFormat::YUV422 => Chroma::Half,
+        ChromaFormat::YUV444 => Chroma::Full,
+        ChromaFormat::Invalid(other) => return Err(decode(format!("chroma_format_idc {other}"))),
+    };
+    let luma = info.bit_depth_luma_minus8 + 8;
+    // Where there is no other chroma, what is said about it does not matter.
+    let depths = match chroma == Chroma::Absent || info.separate_colour_plane_flag {
+        true => [luma; 2],
+        false => [luma, info.bit_depth_chroma_minus8 + 8],
+    };
+    if let Some(bits) = depths.into_iter().find(|bits| !(8..=14).contains(bits)) {
+        return Err(decode(format!("samples of {bits} bits")));
+    }
+    let matrix = sps
+        .vui_parameters
+        .as_ref()
+        .and_then(|vui| vui.video_signal_type.as_ref())
+        .and_then(|signal| signal.colour_description.as_ref())
+        .map(|colours| colours.matrix_coefficients);
+    Ok(SampleFormat {
+        chroma,
+        depths,
+        lossless: info.qpprime_y_zero_transform_bypass_flag,
+        separate: info.separate_colour_plane_flag,
+        rgb: matrix == Some(0) && chroma == Chroma::Full,
+    })
+}
+
 fn has_pairs(sps: &SeqParameterSet) -> bool {
     matches!(
         sps.frame_mbs_flags,
@@ -332,10 +371,10 @@ fn scaling_lists(sps: &SeqParameterSet, pps: &PicParameterSet) -> ScalingLists {
 
 fn seq_scaling_syntax(
     matrix: &SeqScalingMatrix,
-) -> ([ScalingListSyntax<16>; 6], [ScalingListSyntax<64>; 2]) {
+) -> ([ScalingListSyntax<16>; 6], [ScalingListSyntax<64>; 6]) {
     (
         take_six_4x4(&matrix.scaling_list4x4),
-        take_two_8x8(&matrix.scaling_list8x8),
+        take_six_8x8(&matrix.scaling_list8x8),
     )
 }
 
@@ -343,14 +382,14 @@ fn pic_scaling_syntax(
     matrix: &PicScalingMatrix,
 ) -> (
     [ScalingListSyntax<16>; 6],
-    Option<[ScalingListSyntax<64>; 2]>,
+    Option<[ScalingListSyntax<64>; 6]>,
 ) {
     (
         take_six_4x4(&matrix.scaling_list4x4),
         matrix
             .scaling_list8x8
             .as_ref()
-            .map(|lists| take_two_8x8(lists)),
+            .map(|lists| take_six_8x8(lists)),
     )
 }
 
@@ -362,8 +401,8 @@ fn take_six_4x4(lists: &[ScalingList<16>]) -> [ScalingListSyntax<16>; 6] {
     out
 }
 
-fn take_two_8x8(lists: &[ScalingList<64>]) -> [ScalingListSyntax<64>; 2] {
-    let mut out = [ScalingListSyntax::NotPresent; 2];
+fn take_six_8x8(lists: &[ScalingList<64>]) -> [ScalingListSyntax<64>; 6] {
+    let mut out = [ScalingListSyntax::NotPresent; 6];
     for (dst, src) in out.iter_mut().zip(lists.iter()) {
         *dst = convert_list(src);
     }

@@ -16,6 +16,17 @@ use crate::inputs::Inputs;
 use crate::maps::{self, Kind};
 use crate::run::{format_size, format_timestamp, Failure};
 
+/// What goes into an output, in the order of its streams.
+pub struct Contents<'a> {
+    pub tracks: &'a [Track],
+    /// The numbers of `tracks` among the tracks of all inputs.
+    pub places: &'a [usize],
+    /// They come behind the tracks.
+    pub subtitles: &'a [TrackInfo],
+    /// They stand between the tracks.
+    pub covers: Vec<Placed>,
+}
+
 /// The options.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AboutArgs {
@@ -108,7 +119,8 @@ impl Streams {
         let kind = fields.peek().and_then(|field| match *field {
             "v" | "V" => Some(Kind::Video),
             "a" => Some(Kind::Audio),
-            "s" | "d" | "t" => Some(Kind::Other),
+            "s" => Some(Kind::Subtitle),
+            "d" | "t" => Some(Kind::Other),
             _ => None,
         });
         if kind.is_some() {
@@ -234,6 +246,20 @@ impl AboutArgs {
         Ok(())
     }
 
+    /// Gives the inputs other numbers, if that works out for each.
+    pub fn renumber(
+        &mut self,
+        place: &dyn Fn(usize) -> Result<usize, usize>,
+    ) -> Result<(), usize> {
+        if let Some(From::Input(input) | From::Stream(input, _)) = &mut self.tags_from {
+            *input = place(*input)?;
+        }
+        if let Some(Some(input)) = &mut self.chapters_from {
+            *input = place(*input)?;
+        }
+        Ok(())
+    }
+
     /// Whether `-disposition` makes stream `n` of `kinds` a cover.
     pub fn is_cover(&self, kinds: &[Kind], n: usize) -> bool {
         let of_stream = self.flags.iter().filter(|(streams, _)| streams.has(kinds, n));
@@ -241,24 +267,25 @@ impl AboutArgs {
         changes.rfind(|(flag, _)| *flag == Flag::Cover).is_some_and(|&(_, is_on)| is_on)
     }
 
-    /// What the output says about itself. `tracks` are its streams, `places` their
-    /// numbers among the tracks of all inputs, and `covers` stand between them.
+    /// What the output says about itself.
     ///
     /// The times of chapters are those of the packets that `inputs` gives.
     pub fn settle(
         &self,
         inputs: &Inputs,
-        places: &[usize],
-        tracks: &[Track],
+        contents: Contents,
         args: &TranscodeArgs,
         container: Container,
-        covers: Vec<Placed>,
     ) -> Result<Metadata, Failure> {
-        let last = args.inputs.len() - 1;
-        let input = |option: &str, number: usize| {
-            inputs.about(number).ok_or_else(|| {
+        let Contents { tracks, places, subtitles, covers } = contents;
+        // Filters can make all of a film themselves.
+        let nothing = Metadata::default();
+        let input = |option: &str, number: usize| match args.inputs.len().checked_sub(1) {
+            None if number == 0 => Ok(&nothing),
+            None => Err(Failure::usage(format!("`{option} {number}`: there is no input"))),
+            Some(last) => inputs.about(number).ok_or_else(|| {
                 Failure::usage(format!("`{option} {number}`: the last input is input {last}"))
-            })
+            }),
         };
         let mut converts_sound = false;
         let mut kinds = Vec::with_capacity(tracks.len());
@@ -267,25 +294,28 @@ impl AboutArgs {
             converts_sound |= is_sound && target_codec(args, container, track)?.is_some();
             kinds.push(if is_sound { Kind::Audio } else { Kind::Video });
         }
+        kinds.extend(subtitles.iter().map(|_| Kind::Subtitle));
         let mut about = Metadata::default();
 
         match self.tags_from {
             None => {
-                about.tags = input("-map_metadata", 0)?.tags.clone();
+                // Files with subtitles alone have none.
+                about.tags = inputs.about(0).map(|about| about.tags.clone()).unwrap_or_default();
                 about.tags.retain(|name| !is_one_of(&OF_THE_MAKER, name));
             }
             Some(From::Nowhere) => {}
             Some(From::Input(number)) => about.tags = input("-map_metadata", number)?.tags.clone(),
             Some(From::Stream(number, streams)) => {
                 let file = input("-map_metadata", number)?;
-                let kinds = inputs.kinds()[number];
+                let kinds = inputs.kinds();
+                let kinds = kinds.get(number).copied().unwrap_or_default();
                 let stream = (0..kinds.len()).find(|&n| streams.has(kinds, n));
                 let stream = stream.ok_or_else(|| {
                     Failure::usage("`-map_metadata`: the input has no such stream".to_string())
                 })?;
                 if inputs.container(number) == Container::Ogg {
                     about.tags = file.tags.clone();
-                } else if let Some(info) = file.tracks.get(stream) {
+                } else if let Some(info) = inputs.stream_info(number, stream) {
                     about.tags.set("title", info.title.as_deref().unwrap_or(""));
                     about.tags.set("language", info.language.as_deref().unwrap_or(""));
                 }
@@ -301,7 +331,7 @@ impl AboutArgs {
             Some(From::Input(number)) => number,
             _ => 0,
         };
-        if maps::takes_covers(&args.maps, number) {
+        if maps::takes_covers(&args.maps, number) && !args.inputs.is_empty() {
             about.covers = input("-map_metadata", number)?.covers.clone();
         }
 
@@ -309,16 +339,16 @@ impl AboutArgs {
             |&number: &usize| inputs.about(number).is_some_and(|about| !about.chapters.is_empty());
         let number = match self.chapters_from {
             Some(from) => from,
-            None => (0..=last).find(has_chapters),
+            None => (0..args.inputs.len()).find(has_chapters),
         };
-        if let Some(number) = number {
+        if let Some(number) = number.filter(|&number| number > 0 || !args.inputs.is_empty()) {
             let chapters = input("-map_chapters", number)?.chapters.clone();
             // On the timeline of all inputs together.
             about.chapters = cut(chapters, Duration::ZERO..Duration::MAX, inputs.shift(number));
         }
 
         let info = |&track: &usize| inputs.track_info(track).cloned().unwrap_or_default();
-        about.tracks = places.iter().map(info).collect();
+        about.tracks = places.iter().map(info).chain(subtitles.iter().cloned()).collect();
         let is_bare = matches!(self.tags_from, Some(From::Nowhere | From::Stream(..)));
         if is_bare {
             for info in &mut about.tracks {

@@ -12,6 +12,7 @@ use super::stage::{Sound, SoundLink, Stage};
 use super::{Names, Options};
 use crate::expression::Expression;
 use crate::run::Failure;
+use super::channels::Map;
 use crate::sound_filters::{SoundFilters, SPEAKERS};
 
 const WIDTH: Names = &["width_type", "t"];
@@ -56,6 +57,7 @@ const FILTERS: &[(&str, &[Names])] = &[
         "aformat",
         &[&["sample_fmts", "f"], &["sample_rates", "r"], &["channel_layouts", "cl"]],
     ),
+    ("channelmap", Map::OPTIONS),
     ("aecho", &[&["in_gain"], &["out_gain"], &["delays"], &["decays"]]),
     ("highpass", &[&["frequency", "f"], WIDTH, &["width", "w"], &["poles", "p"], &["mix", "m"], CHANNELS]),
     ("lowpass", &[&["frequency", "f"], WIDTH, &["width", "w"], &["poles", "p"], &["mix", "m"], CHANNELS]),
@@ -135,6 +137,8 @@ pub enum SoundFilter {
         /// In seconds, and how much of the sound comes back then.
         echoes: Vec<(f64, f64)>,
     },
+    /// Channels in other places.
+    Map(Map),
     /// Volume, mixing or another sample rate, one of them.
     Simple(Box<SoundFilters>),
     Tempo(f64),
@@ -319,6 +323,7 @@ impl SoundFilter {
                     list("channel_layouts").map(layout).collect::<Result<_, _>>()?,
                 )
             }
+            "channelmap" => SoundFilter::Map(Map::new(options)?),
             "aecho" => {
                 let list = |name: &str, usual: &'static str, most: f64| {
                     let text = options.get(name).unwrap_or(usual);
@@ -461,6 +466,10 @@ impl SoundFilter {
                 let past = VecDeque::from(vec![0.0; most]);
                 let echo = Echo { gains: gains.map(|gain| gain as f32), echoes, past };
                 (Streamed::stage(echo, link, 1.0), link)
+            }
+            SoundFilter::Map(map) => {
+                let (stream, to) = map.stream(link)?;
+                (Streamed::stage(stream, to, 1.0), to)
             }
             SoundFilter::Same => (Box::new(Changed(|_: &mut [f32], _| ())), link),
             SoundFilter::Simple(filters) => {

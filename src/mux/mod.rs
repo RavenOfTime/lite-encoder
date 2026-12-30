@@ -95,6 +95,9 @@ pub trait Muxer {
         Err(Error::Mux(format!("this format has no place for {} subtitles", track.format.name())))
     }
 
+    /// Leaves out the subtitles that aren't in the file yet: it ends before their time.
+    fn end_subtitles(&mut self) {}
+
     /// Whether the format has a place for this picture.
     fn takes_cover(&self, _cover: &Cover) -> bool {
         false
@@ -122,6 +125,10 @@ impl<W: std::io::Write> Muxer for WebmMuxer<W> {
         WebmMuxer::add_subtitles(self, track)
     }
 
+    fn end_subtitles(&mut self) {
+        WebmMuxer::end_subtitles(self);
+    }
+
     fn takes_cover(&self, cover: &Cover) -> bool {
         WebmMuxer::takes_cover(self, cover)
     }
@@ -146,6 +153,10 @@ impl<W: std::io::Write> Muxer for MkvMuxer<W> {
 
     fn add_subtitles(&mut self, track: SubtitleTrack) -> Result<(), Error> {
         MkvMuxer::add_subtitles(self, track)
+    }
+
+    fn end_subtitles(&mut self) {
+        MkvMuxer::end_subtitles(self);
     }
 
     fn takes_cover(&self, cover: &Cover) -> bool {
@@ -178,6 +189,10 @@ impl<W: std::io::Write> Muxer for Mp4Muxer<W> {
 
     fn add_subtitles(&mut self, track: SubtitleTrack) -> Result<(), Error> {
         Mp4Muxer::add_subtitles(self, track)
+    }
+
+    fn end_subtitles(&mut self) {
+        Mp4Muxer::end_subtitles(self);
     }
 
     fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {

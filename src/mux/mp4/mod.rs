@@ -315,6 +315,11 @@ impl<W: Write> Mp4Muxer<W> {
         Ok(())
     }
 
+    /// Leaves out the subtitles that aren't in the file yet: it ends before their time.
+    pub fn end_subtitles(&mut self) {
+        self.texts.iter_mut().for_each(TextTrack::end);
+    }
+
     /// Store a sample: in `out` after [`Self::new_seekable`], else in memory
     /// until [`Self::finalize`].
     pub fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
@@ -359,8 +364,13 @@ impl<W: Write> Mp4Muxer<W> {
 
     /// The subtitles that are shown before `time`, or all of them.
     fn write_texts(&mut self, time: Option<Duration>) -> Result<(), Error> {
+        let has_begun = self.tracks.iter().any(|track| track.start.is_some());
+        if time.is_some() && !has_begun {
+            return Ok(());
+        }
+        let first = self.start();
         for n in 0..self.texts.len() {
-            while let Some(data) = self.texts[n].next_before(time) {
+            while let Some(data) = self.texts[n].next_before(time, first) {
                 let empty =
                     Sample { offset: 0, size: 0, pts_ticks: 0, length: 0, keyframe: true };
                 let sample = self.store(data, empty)?;

@@ -14,6 +14,7 @@ use lite_encoder::demux::{Audible, Demuxer, PacketInfo};
 use lite_encoder::media::{Codec, Metadata, Packet, PixelAspect, Track, TrackId, TrackKind};
 use lite_encoder::mux::Trim;
 use lite_encoder::probe::Container;
+use lite_encoder::subtitle::SubtitleTrack;
 use lite_encoder::Error;
 
 use crate::about::cut;
@@ -170,6 +171,8 @@ pub struct Target {
     pub container: Container,
     /// What it says about itself.
     pub about: Metadata,
+    /// These come behind the tracks, as they are to be stored.
+    pub subtitles: Vec<SubtitleTrack>,
 }
 
 /// Read the input's packets and write every track of `target`, copied or
@@ -190,7 +193,7 @@ pub fn convert(
     args: &TranscodeArgs,
     window: &Window,
 ) -> Result<(), Failure> {
-    let Target { tracks, container, mut about } = target;
+    let Target { tracks, container, mut about, mut subtitles } = target;
     let plans = plan(tracks, container, args)?;
     let converts_sound = plans.iter().any(|plan| matches!(plan, Plan::Sound(..)));
     let has_pictures = plans.iter().any(|plan| match plan {
@@ -300,6 +303,8 @@ pub fn convert(
         about,
         frame_rate,
     )?;
+    subtitles.iter_mut().for_each(|track| track.delay(room));
+    output.add_subtitles(subtitles)?;
     for input in &routes {
         if let Some(time) = window.hidden_until(input.id) {
             output.hide_before(input.id, room + time)?;

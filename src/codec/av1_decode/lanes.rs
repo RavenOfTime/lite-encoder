@@ -33,6 +33,31 @@ pub fn lines_mut<T, const N: usize>(
     })
 }
 
+/// `values.fill(value)` for the entries of the few 4x4 blocks that a block has
+/// next to each other. `fill` calls the C library, which takes longer than
+/// writing them.
+#[inline(always)]
+pub fn fill_few<V: Copy>(values: &mut [V], value: V) {
+    /// Fills `N` to `2 * N` values: the first ones and the last ones.
+    #[inline(always)]
+    fn ends<V: Copy, const N: usize>(values: &mut [V], value: V) {
+        if let Some(first) = values.first_chunk_mut::<N>() {
+            *first = [value; N];
+        }
+        if let Some(last) = values.last_chunk_mut::<N>() {
+            *last = [value; N];
+        }
+    }
+    match values.len() {
+        0..=2 => ends::<V, 1>(values, value),
+        3..=4 => ends::<V, 2>(values, value),
+        5..=8 => ends::<V, 4>(values, value),
+        9..=16 => ends::<V, 8>(values, value),
+        17..=32 => ends::<V, 16>(values, value),
+        _ => values.fill(value),
+    }
+}
+
 /// Belongs into a loop over rows whose bodies are to become vector
 /// instructions. Without it the compiler may make vectors out of one value of
 /// each of several rows, which it has to collect one by one. This costs no
@@ -139,4 +164,20 @@ pub fn weighted_sum(values: &[i16; 8], weights: &[i16; 8]) -> i32 {
         sum += i32::from(values[i]) * i32::from(weights[i]);
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_few_values_are_filled_and_no_others() {
+        for len in 0..40 {
+            let mut values = [1u8; 48];
+            fill_few(&mut values[4..4 + len], 7);
+            for (i, &value) in values.iter().enumerate() {
+                assert_eq!(value, if (4..4 + len).contains(&i) { 7 } else { 1 }, "{len} {i}");
+            }
+        }
+    }
 }

@@ -7,11 +7,12 @@ use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::aac::AudioSpecificConfig;
 use crate::codec::ac3::{FrameHeader as Ac3Header, PacketInfo};
 use crate::codec::mp3::{FrameHeader, Layer};
-use crate::media::Codec;
+use crate::media::{Carried, Codec};
 use crate::mux::mp4::opus::packet_duration;
 use crate::mux::ts::opus::Control;
 use crate::mux::ts::timing::CLOCK;
 
+use super::dts::DtsHeader;
 use super::pes::Pes;
 
 /// A time in ticks, and samples from there on.
@@ -23,7 +24,7 @@ pub(in crate::demux) struct Time {
 
 impl Time {
     /// To the nearest tick.
-    pub(super) fn to_ticks(self, rate: u32) -> i64 {
+    pub(in crate::demux) fn to_ticks(self, rate: u32) -> i64 {
         let rate = i128::from(rate.max(1));
         let ticks = (i128::from(self.samples) * i128::from(CLOCK) * 2 + rate).div_euclid(rate * 2);
         self.ticks + ticks as i64
@@ -45,6 +46,8 @@ pub(in crate::demux) enum Kind {
     Mpeg,
     /// AC-3 or E-AC-3, of which several frames can be one packet.
     Ac3,
+    /// DTS, of which only the core is looked at.
+    Dts,
 }
 
 impl Kind {
@@ -53,6 +56,7 @@ impl Kind {
         match self {
             Kind::Adts | Kind::Mpeg => 7,
             Kind::Ac3 => 8,
+            Kind::Dts => DtsHeader::SIZE,
         }
     }
 }
@@ -63,6 +67,7 @@ pub(in crate::demux) enum Header {
     Adts(AdtsHeader),
     Mpeg(FrameHeader),
     Ac3(Ac3Header),
+    Dts(DtsHeader),
 }
 
 impl Header {
@@ -82,13 +87,17 @@ impl Header {
                 let header = Ac3Header::parse(data)?;
                 Some((Header::Ac3(header), header.length))
             }
+            Kind::Dts => {
+                let header = DtsHeader::parse(data)?;
+                Some((Header::Dts(header), header.length))
+            }
         }
     }
 
     /// Whether a packet can start with this frame.
     fn starts_packet(&self) -> bool {
         match self {
-            Header::Adts(_) | Header::Mpeg(_) => true,
+            Header::Adts(_) | Header::Mpeg(_) | Header::Dts(_) => true,
             Header::Ac3(header) => header.starts_packet(),
         }
     }
@@ -110,6 +119,9 @@ impl Header {
             (Header::Ac3(a), Header::Ac3(b)) => {
                 a.sample_rate == b.sample_rate && (!b.starts_packet() || a.enhanced == b.enhanced)
             }
+            (Header::Dts(a), Header::Dts(b)) => {
+                (a.sample_rate, a.channels) == (b.sample_rate, b.channels)
+            }
             _ => false,
         }
     }
@@ -118,6 +130,7 @@ impl Header {
         match self {
             Header::Adts(header) => 1024 * u32::from(header.raw_data_blocks),
             Header::Mpeg(header) => header.samples,
+            Header::Dts(header) => header.samples,
             // The others are played at the same time as the one before.
             Header::Ac3(header) => if header.starts_packet() { header.samples() } else { 0 },
         }
@@ -159,6 +172,12 @@ impl Header {
                 codec: Codec::ac3(header.enhanced),
                 sample_rate: header.sample_rate,
                 channels: header.channels(),
+                extra_data: Vec::new(),
+            }),
+            Header::Dts(header) => Ok(Description {
+                codec: Codec::Carried(Carried::Dts),
+                sample_rate: header.sample_rate,
+                channels: header.channels,
                 extra_data: Vec::new(),
             }),
         }
@@ -437,7 +456,7 @@ impl Frames {
         }
         let data = match header {
             Header::Adts(header) => data.slice(header.header_length()..),
-            Header::Mpeg(_) | Header::Ac3(_) => data,
+            Header::Mpeg(_) | Header::Ac3(_) | Header::Dts(_) => data,
         };
         self.line.push(data, header.samples(), rate, out);
     }
@@ -445,7 +464,7 @@ impl Frames {
 
 /// Whether `data` from some PES packets holds frames of sound, for streams
 /// whose tables don't say.
-pub(super) fn recognise(data: &[u8]) -> Option<Kind> {
+pub(in crate::demux) fn recognise(data: &[u8]) -> Option<Kind> {
     // This many in a row are no accident.
     const COUNT: usize = 3;
     [Kind::Adts, Kind::Mpeg, Kind::Ac3].into_iter().find(|&kind| {
@@ -461,7 +480,7 @@ pub(super) fn recognise(data: &[u8]) -> Option<Kind> {
 
 /// Opus packets behind control headers.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Opus {
+pub(in crate::demux) struct Opus {
     line: Line,
     has_started: bool,
     /// Samples at the start and the end that are not meant to be heard.
