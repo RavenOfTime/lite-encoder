@@ -10,7 +10,7 @@
 //! While only the times are wanted, no picture is decoded or made, unless the
 //! times depend on what is in them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,29 +18,33 @@ use bytes::Bytes;
 
 use lite_encoder::audio::format::SampleFormat;
 use lite_encoder::codec::jpeg::YuvKind;
+use lite_encoder::demux::images::ImageFormat;
 use lite_encoder::demux::{Audible, Demuxer, PacketInfo, SkippedTrack};
-use lite_encoder::filter::PixelFormat;
+use lite_encoder::filter::{pack, to_yuv, PixelFormat};
 use lite_encoder::media::{
     Codec, Display, Metadata, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
 };
+use lite_encoder::probe::Container;
 use lite_encoder::Error;
 
 use crate::args::{Part, TranscodeArgs};
 use crate::audio::SourceFormat;
 use crate::complex::{Complex, Origin, Piece};
 use crate::cut::{CutDemuxer, Limits, Use, Wanted, Window};
+use crate::filters::crew::Hands;
 use crate::filters::flow::{Flow, Node, Worker};
 use crate::filters::inlet::{sound_packet, Inlet, PictureInlet, SoundInlet};
-use crate::filters::joints::{Joint, Rekind};
+use crate::filters::joints::Joint;
+use crate::filters::more::{self, Want};
 use crate::filters::sounds::{converter, SoundFilter};
-use crate::filters::stage::{Line, Link, Shot, Sound, SoundLink, SECOND};
+use crate::filters::stage::{Layer, Line, Link, Samples, Shot, Sound, SoundLink, Spot, SECOND};
 use crate::filters::Filter;
 use crate::frame_rate::Times;
 use crate::inputs::Inputs;
 use crate::maps::Kind;
-use crate::run::Failure;
+use crate::run::{output_container, Failure};
 use crate::sources::Made as MadeUp;
-use crate::video::{Pictures, Stated};
+use crate::video::{is_yuv, Pictures, Stated};
 
 /// The numbers of the tracks that graphs make start behind these, by the option
 /// that asked for them. No file has as many tracks.
@@ -81,6 +85,8 @@ struct Element {
     inputs: Vec<usize>,
     outputs: Vec<usize>,
     name: String,
+    /// Which one it is among those that were asked for.
+    number: usize,
 }
 
 enum What {
@@ -128,6 +134,12 @@ pub struct Graph {
     record: Rc<RefCell<Option<Rc<Vec<Noted>>>>>,
     /// A demuxer cannot say with which code to exit.
     failure: Rc<RefCell<Option<Failure>>>,
+    /// Whether the output can have pictures in RGB as they are.
+    keeps_rgb: bool,
+    /// Whether it has no others.
+    is_rgb: bool,
+    /// Whether filters have said what they found: they do so once.
+    has_spoken: Cell<bool>,
 }
 
 /// A packet without its bytes.
@@ -171,12 +183,17 @@ impl Graph {
                 channels: None,
                 sample_size: None,
                 output_frame_rate: None,
+                has_even_pictures: None,
                 output_part: Part::default(),
                 pictures: Default::default(),
                 ..args.clone()
             },
             record: Rc::default(),
             failure: Rc::default(),
+            keeps_rgb: keeps_rgb(args),
+            is_rgb: is_for_pictures(args)
+                && ImageFormat::from_path(&args.output) != Some(ImageFormat::Jpeg),
+            has_spoken: Cell::new(false),
         }
     }
 
@@ -208,20 +225,20 @@ impl Graph {
             };
             let place = all.iter().position(|t| t.id == track.id).expect("it is one of them");
             let mut edge = graph.source(inputs, place)?;
-            for filter in filters {
+            for (number, filter) in filters.into_iter().enumerate() {
                 let flag = if track.codec.is_video() { "-vf" } else { "-af" };
-                edge = graph.part(filter, vec![edge], 1, flag)[0];
+                edge = graph.part(filter, vec![edge], 1, flag, number)[0];
             }
             chains.push((edge, place, track));
         }
-        let links = graph.links(inputs)?;
+        let links = graph.whole_links(inputs, chains.iter_mut().map(|(edge, ..)| edge))?;
         for (number, (edge, place, track)) in chains.into_iter().enumerate() {
             let first = MADE[usize::from(track.codec.is_video())].0;
             let (link, is_endless) = links[edge];
             let id = TrackId(first + number as u32);
             graph.outlets.push(Outlet {
                 edge,
-                track: made(id, link),
+                track: graph.made(id, link),
                 origin: Some(place),
                 label: None,
                 is_endless,
@@ -241,15 +258,10 @@ impl Graph {
     ) -> Result<Self, Failure> {
         let zero = inputs.joined().map(|joined| joined.start).unwrap_or_default();
         let mut graph = Graph::new(args, zero);
-        // The streams with a name, by their numbers among all.
+        // The streams that have been given out, by their numbers among all. An input
+        // without a name takes the first other one, and as in ffmpeg those that are
+        // named further on still count as free.
         let mut used = Vec::new();
-        for origin in complex.steps.iter().flat_map(|step| &step.inputs) {
-            if let Origin::Stream(map) = origin {
-                let (file, number) = map.first(&inputs.kinds())?;
-                used.push(inputs.number(file, number));
-            }
-        }
-        let mut named = used.clone().into_iter();
         let mut made: Vec<Vec<usize>> = Vec::with_capacity(complex.steps.len());
         for step in &complex.steps {
             let mut edges = Vec::with_capacity(step.inputs.len());
@@ -259,17 +271,19 @@ impl Graph {
                         edges.push(made[step][output]);
                         continue;
                     }
-                    Origin::Stream(_) => named.next(),
+                    Origin::Stream(map) => {
+                        let (file, number) = map.first(&inputs.kinds())?;
+                        Some(inputs.number(file, number))
+                    }
                     Origin::Unused(kind) => {
                         let is_it = |place: &usize| {
                             all[*place].codec.is_video() == (*kind == Kind::Video)
                                 && !used.contains(place)
                         };
-                        let place = (0..all.len()).find(is_it);
-                        used.extend(place);
-                        place
+                        (0..all.len()).find(is_it)
                     }
                 };
+                used.extend(place);
                 let place = place.filter(|place| *place < all.len()).ok_or_else(|| {
                     Failure::usage(format!(
                         "`-filter_complex`: `{}` has an input for which there is no stream that \
@@ -279,16 +293,19 @@ impl Graph {
                 })?;
                 edges.push(graph.source(inputs, place)?);
             }
+            let number = step.number;
             made.push(match &step.piece {
-                Piece::Pictures(filter) => graph.part(What::Filter(filter.clone()), edges, 1, &step.name),
+                Piece::Pictures(filter) => {
+                    graph.part(What::Filter(filter.clone()), edges, 1, &step.name, number)
+                }
                 Piece::Joint(joint) => {
                     let outputs = joint.outputs().len();
-                    graph.part(What::Joint(joint.clone()), edges, outputs, &step.name)
+                    graph.part(What::Joint(joint.clone()), edges, outputs, &step.name, number)
                 }
                 Piece::Sound(filters) => {
                     for filter in filters {
                         let filter = What::Sound(Box::new(filter.clone()));
-                        edges = graph.part(filter, edges, 1, &step.name);
+                        edges = graph.part(filter, edges, 1, &step.name, number);
                     }
                     edges
                 }
@@ -296,17 +313,18 @@ impl Graph {
                     let demuxer = made.demuxer();
                     let open = || Ok(made.demuxer());
                     let link = graph.first_link(&open, &demuxer.tracks()[0], &Window::default())?;
-                    graph.part(What::MadeUp(made.clone(), link), edges, 1, &step.name)
+                    graph.part(What::MadeUp(made.clone(), link), edges, 1, &step.name, number)
                 }
             });
         }
-        let links = graph.links(inputs)?;
-        for (number, exit) in complex.exits.iter().enumerate() {
-            let edge = made[exit.step][exit.output];
+        let mut edges: Vec<usize> =
+            complex.exits.iter().map(|exit| made[exit.step][exit.output]).collect();
+        let links = graph.whole_links(inputs, edges.iter_mut())?;
+        for ((number, exit), edge) in complex.exits.iter().enumerate().zip(edges) {
             let (link, is_endless) = links[edge];
             graph.outlets.push(Outlet {
                 edge,
-                track: self::made(TrackId(MADE[2].0 + number as u32), link),
+                track: graph.made(TrackId(MADE[2].0 + number as u32), link),
                 origin: None,
                 label: exit.label.clone(),
                 is_endless,
@@ -315,10 +333,49 @@ impl Graph {
         Ok(graph)
     }
 
-    fn part(&mut self, what: What, inputs: Vec<usize>, outputs: usize, name: &str) -> Vec<usize> {
+    /// What is on all edges. Where an output holds RGB, or can hold transparent
+    /// pictures, its edge is moved behind a filter that makes RGB of them. The
+    /// filters before it know that, and one that scales does both in one step,
+    /// with all the colours there are.
+    fn whole_links<'a>(
+        &mut self,
+        inputs: &Inputs,
+        outputs: impl Iterator<Item = &'a mut usize>,
+    ) -> Result<Vec<(AnyLink, bool)>, Failure> {
+        let links = self.links(inputs)?;
+        let parts = self.parts.len();
+        // Films stay in YUV as long as they can.
+        let has_film = self.parts.iter().any(|part| match &part.what {
+            What::Source(source) => {
+                matches!(source.link, AnyLink::Pictures(_)) && !PictureInlet::has_rgb(&source.track)
+            }
+            _ => false,
+        });
+        for edge in outputs {
+            let AnyLink::Pictures(link) = links[*edge].0 else {
+                continue;
+            };
+            let wants_rgb = self.is_rgb || self.keeps_rgb && (link.has_alpha || !has_film);
+            if wants_rgb && link.samples == Samples::Yuv {
+                let number = self.parts.len();
+                *edge = self.part(What::Filter(Box::new(Filter::Rgb)), vec![*edge], 1, "format", number)[0];
+            }
+        }
+        if self.parts.len() == parts { Ok(links) } else { self.links(inputs) }
+    }
+
+    fn part(
+        &mut self,
+        what: What,
+        inputs: Vec<usize>,
+        outputs: usize,
+        name: &str,
+        number: usize,
+    ) -> Vec<usize> {
         let outputs: Vec<usize> = (self.edges..self.edges + outputs).collect();
         self.edges += outputs.len();
-        self.parts.push(Element { what, inputs, outputs: outputs.clone(), name: name.into() });
+        let name = name.to_string();
+        self.parts.push(Element { what, inputs, outputs: outputs.clone(), name, number });
         outputs
     }
 
@@ -352,7 +409,7 @@ impl Graph {
         let from = if inputs.is_endless(file) { input.part.range().start } else { Duration::ZERO };
         let source = Source { file, track, window: Rc::new(window), link, shift, from };
         let name = input.path.display().to_string();
-        Ok(self.part(What::Source(Box::new(source)), Vec::new(), 1, &name)[0])
+        Ok(self.part(What::Source(Box::new(source)), Vec::new(), 1, &name, 0)[0])
     }
 
     /// What a stream is like when it is decoded. `open` reads it from the start.
@@ -372,22 +429,61 @@ impl Graph {
             return Err(Failure::unsupported("the input does not say how large its pictures are"));
         }
         let colour = pictures.colour();
+        let rate = match pictures.known_rate() {
+            Some(rate) => rate,
+            None => first_rate(track, &mut *open()?)?,
+        };
+        // Files of raw pictures and single ones count pictures.
+        let counts = matches!(
+            track.codec,
+            Codec::RawVideo(_) | Codec::Png | Codec::Bmp | Codec::Mjpeg | Codec::Gif | Codec::Webp
+        );
+        let tick = if counts { f64::from(rate.1) / f64::from(rate.0) } else { 1e-6 };
         Ok(AnyLink::Pictures(Link {
             shape,
             colour,
             kind: YuvKind::of_video(colour, shape.size.1),
-            rate: Some(match pictures.known_rate() {
-                Some(rate) => rate,
-                None => first_rate(track, &mut *open()?)?,
-            }),
+            samples: Samples::Yuv,
+            has_alpha: matches!(track.codec, Codec::Png | Codec::Bmp | Codec::Gif | Codec::Webp),
+            rate: Some(rate),
             unit: 1e-6,
+            tick,
             origin: 0,
         }))
     }
 
+    /// For each edge whether pictures of it are used as RGB.
+    fn uses_of_rgb(&self) -> Vec<bool> {
+        let mut uses = vec![false; self.edges];
+        for part in self.parts.iter().rev() {
+            for (place, &input) in part.inputs.iter().enumerate() {
+                let wants = match &part.what {
+                    What::Filter(filter) => filter.wants(),
+                    What::Joint(joint) => joint.wants(place),
+                    _ => continue,
+                };
+                uses[input] = match wants {
+                    Want::Rgb | Want::RgbLater => true,
+                    Want::Yuv => false,
+                    // It hands them on.
+                    Want::Any | Want::Planes => part.outputs.iter().all(|&output| uses[output]),
+                };
+            }
+        }
+        uses
+    }
+
     /// Everything at work from the start, and what is on each edge. With
-    /// `is_real` pictures are decoded and made.
-    fn start(&self, inputs: &Inputs, is_real: bool) -> Result<(Flow, Vec<(AnyLink, bool)>), Failure> {
+    /// `is_real` pictures are decoded and made, and with `speaks` filters say
+    /// what they find in them.
+    fn start(
+        &self,
+        inputs: &Inputs,
+        is_real: bool,
+        speaks: bool,
+    ) -> Result<(Flow, Vec<(AnyLink, bool)>), Failure> {
+        let uses_of_rgb = self.uses_of_rgb();
+        let hands = Hands::new(self.plain.threads);
         let mut links: Vec<Option<(AnyLink, bool)>> = vec![None; self.edges];
         let mut nodes = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
@@ -395,16 +491,25 @@ impl Graph {
             let given: Vec<(AnyLink, bool)> =
                 part.inputs.iter().map(|&edge| links[edge].expect("made before")).collect();
             let wrong = |reason: String| Failure::usage(format!("`{}`: {reason}", part.name));
+            let gives_rgb = part.outputs.first().is_some_and(|&output| uses_of_rgb[output]);
+            let spot = Spot { number: part.number, speaks, is_real, gives_rgb };
             let (worker, made): (Box<dyn Worker>, Vec<(AnyLink, bool)>) = match &part.what {
                 What::Source(source) => {
-                    let worker = self.inlet(inputs, source, is_real)?;
-                    (worker, vec![(source.link, inputs.is_endless(source.file))])
+                    let mut link = source.link;
+                    if let (AnyLink::Pictures(link), true) = (&mut link, gives_rgb) {
+                        if PictureInlet::has_rgb(&source.track) {
+                            link.samples = Samples::Rgb;
+                        }
+                    }
+                    let worker = self.inlet(inputs, source, &link, is_real)?;
+                    (worker, vec![(link, inputs.is_endless(source.file))])
                 }
                 What::Filter(filter) => {
                     let (AnyLink::Pictures(link), is_endless) = given[0] else {
                         return Err(wrong("this is for pictures, and it gets sound".into()));
                     };
-                    let (stages, link) = filter.stage(link).map_err(wrong)?;
+                    let (mut stages, link) = filter.stage(link, &spot).map_err(wrong)?;
+                    hands.lend(&mut stages);
                     let is_endless = filter.is_endless(is_endless).map_err(wrong)?;
                     let line: Line<Shot> = Line::new(stages);
                     (Box::new(line), vec![(AnyLink::Pictures(link), is_endless)])
@@ -438,13 +543,13 @@ impl Graph {
                     let mut alike = joint.alike(&before);
                     for ((from, to), edge) in before.iter().zip(&mut alike).zip(&mut edges) {
                         let worker: Box<dyn Worker> = match (from, &mut *to) {
-                            (AnyLink::Pictures(from), AnyLink::Pictures(to))
-                                if (from.kind.matrix, from.kind.range)
-                                    != (to.kind.matrix, to.kind.range) =>
-                            {
-                                let line: Line<Shot> =
-                                    Line::new(vec![Box::new(Rekind::new(from.kind, to.kind))]);
-                                Box::new(line)
+                            (AnyLink::Pictures(from), AnyLink::Pictures(to)) => {
+                                let mut stages = more::between(from, to);
+                                hands.lend(&mut stages);
+                                if stages.is_empty() {
+                                    continue;
+                                }
+                                Box::new(Line::<Shot>::new(stages))
                             }
                             (AnyLink::Sound(from), AnyLink::Sound(to)) if from != to => {
                                 let stage = converter(*from, *to).map_err(wrong)?;
@@ -459,7 +564,7 @@ impl Graph {
                     }
                     let alike: Vec<(AnyLink, bool)> =
                         alike.into_iter().zip(&given).map(|(link, (_, is))| (link, *is)).collect();
-                    joint.worker(&alike).map_err(wrong)?
+                    joint.worker(&alike, &spot).map_err(wrong)?
                 }
             };
             for (&edge, link) in part.outputs.iter().zip(made) {
@@ -484,16 +589,17 @@ impl Graph {
     }
 
     fn links(&self, inputs: &Inputs) -> Result<Vec<(AnyLink, bool)>, Failure> {
-        Ok(self.start(inputs, false)?.1)
+        Ok(self.start(inputs, false, false)?.1)
     }
 
     fn inlet(
         &self,
         inputs: &Inputs,
         source: &Source,
+        link: &AnyLink,
         is_real: bool,
     ) -> Result<Box<dyn Worker>, Failure> {
-        let Source { file, track, window, link, shift, from } = source;
+        let Source { file, track, window, shift, from, .. } = source;
         let mut demuxer = inputs.open_alone(*file)?;
         if window.is_cut() {
             demuxer = Box::new(CutDemuxer::new(demuxer, window));
@@ -516,7 +622,7 @@ impl Graph {
                     true => Some(Pictures::new(&inlet.track, &self.plain, window)?),
                     false => None,
                 };
-                Box::new(PictureInlet::new(inlet, pictures, link.shape.size, window))
+                Box::new(PictureInlet::new(inlet, pictures, link, window))
             }
             AnyLink::Sound(link) => {
                 Box::new(SoundInlet::new(inlet, SourceFormat::from(*link), &self.plain)?)
@@ -555,9 +661,10 @@ impl Graph {
         let made = match self.record.borrow().as_ref().filter(|_| !is_real) {
             Some(record) => Made::Record(record.clone(), 0),
             None => {
-                let (mut flow, mut links) = self.start(inputs, is_real)?;
+                let speaks = is_real && !self.has_spoken.replace(true);
+                let (mut flow, mut links) = self.start(inputs, is_real, speaks)?;
                 if !is_real && flow.looks_at_pictures() {
-                    (flow, links) = self.start(inputs, true)?;
+                    (flow, links) = self.start(inputs, true, false)?;
                 }
                 let lane = |outlet: &Outlet| Lane {
                     edge: outlet.edge,
@@ -586,6 +693,36 @@ impl Graph {
             record: self.record.clone(),
             failure: self.failure.clone(),
         }))
+    }
+
+    /// The track for what comes out of a graph.
+    fn made(&self, id: TrackId, link: AnyLink) -> Track {
+        match link {
+            AnyLink::Pictures(link) => {
+                let (width, height) = link.shape.size;
+                let display = Display {
+                    rotation: Rotation::None,
+                    colour: link.colour,
+                    pixel_aspect: link.shape.pixels.unwrap_or(PixelAspect::SQUARE),
+                };
+                let is_rgb = self.keeps_rgb && link.samples != Samples::Yuv;
+                let format = if is_rgb { PixelFormat::Rgba } else { PixelFormat::Yuv420p };
+                let kind = TrackKind::Video { width, height, display };
+                // Each picture has its palette behind it.
+                let has_palette = is_rgb && link.samples == Samples::Indexed;
+                let extra_data = vec![1; usize::from(has_palette)];
+                Track { id, codec: Codec::RawVideo(format), kind, extra_data }
+            }
+            AnyLink::Sound(link) => Track {
+                id,
+                codec: Codec::Pcm(SampleFormat::F32),
+                kind: TrackKind::Audio {
+                    sample_rate: link.rate,
+                    channels: link.channels() as u8,
+                },
+                extra_data: link.layout.mask().to_le_bytes().to_vec(),
+            },
+        }
     }
 
     /// Why a demuxer of this graph failed, if one did.
@@ -618,32 +755,6 @@ fn first_rate(track: &Track, demuxer: &mut dyn Demuxer) -> Result<(u32, u32), Fa
     let mut times = Times::default();
     all.into_iter().for_each(|time| times.add(time));
     Ok(times.frame_rate(Stated::of(track).frame_rate))
-}
-
-/// The track for what comes out of a graph.
-fn made(id: TrackId, link: AnyLink) -> Track {
-    match link {
-        AnyLink::Pictures(link) => {
-            let (width, height) = link.shape.size;
-            let display = Display {
-                rotation: Rotation::None,
-                colour: link.colour,
-                pixel_aspect: link.shape.pixels.unwrap_or(PixelAspect::SQUARE),
-            };
-            let codec = Codec::RawVideo(PixelFormat::Yuv420p);
-            let kind = TrackKind::Video { width, height, display };
-            Track { id, codec, kind, extra_data: Vec::new() }
-        }
-        AnyLink::Sound(link) => Track {
-            id,
-            codec: Codec::Pcm(SampleFormat::F32),
-            kind: TrackKind::Audio {
-                sample_rate: link.rate,
-                channels: link.channels() as u8,
-            },
-            extra_data: link.layout.mask().to_le_bytes().to_vec(),
-        },
-    }
 }
 
 /// How far an output has been read.
@@ -682,6 +793,21 @@ struct GraphDemuxer {
 enum Fresh {
     Shot(Shot),
     Sound(Sound),
+}
+
+/// The bytes of a picture for the output: yuv420p, or rgba and the colours of
+/// its palette.
+fn raw(layer: &Layer, link: &Link, is_rgb: bool) -> Result<Vec<u8>, Error> {
+    if is_rgb {
+        let mut raw = pack(&layer.picture, layer.alpha.as_ref())?.to_raw()?;
+        let palette = layer.palette.iter().flat_map(|palette| palette.colours());
+        raw.extend(palette.flatten());
+        return Ok(raw);
+    }
+    match link.samples {
+        Samples::Yuv => layer.picture.to_raw(),
+        _ => to_yuv(&layer.picture, link.kind.matrix, link.kind.range)?.to_raw(),
+    }
 }
 
 impl GraphDemuxer {
@@ -799,7 +925,11 @@ impl GraphDemuxer {
                     let layer = shot.layer.ok_or_else(|| {
                         Error::Decode("a filter gave a time without a picture".into())
                     })?;
-                    let data = layer.picture.to_raw()?.into();
+                    let AnyLink::Pictures(link) = lane.link else { continue };
+                    let is_rgb = self.tracks.iter().any(|track| {
+                        track.id == lane.track && track.codec == Codec::RawVideo(PixelFormat::Rgba)
+                    });
+                    let data = raw(&layer, &link, is_rgb)?.into();
                     Packet { track: lane.track, pts, keyframe: is_key, data }
                 }
             }));
@@ -869,6 +999,16 @@ impl Demuxer for GraphDemuxer {
     }
 }
 
+/// Whether the output can have pictures in RGB as they are.
+fn keeps_rgb(args: &TranscodeArgs) -> bool {
+    let is_raw = || output_container(args).is_ok_and(|container| container == Container::RawVideo);
+    is_for_pictures(args) || !is_yuv(args.pixel_format) && is_raw()
+}
+
+fn is_for_pictures(args: &TranscodeArgs) -> bool {
+    output_container(args).is_ok_and(|container| container.is_for_pictures())
+}
+
 /// Whether the filters of these options need a graph.
 pub fn is_needed(args: &TranscodeArgs) -> bool {
     let starts_late = !args.output_part.range().start.is_zero();
@@ -877,7 +1017,11 @@ pub fn is_needed(args: &TranscodeArgs) -> bool {
     {
         return true;
     }
-    args.filters.iter().any(|filter| filter.is_timing() || starts_late && filter.counts())
+    // Only a graph has pictures in RGB, and transparent ones.
+    if !args.filters.is_empty() && !args.no_video && keeps_rgb(args) {
+        return true;
+    }
+    args.filters.iter().any(|filter| filter.needs_graph() || starts_late && filter.counts())
 }
 
 /// The options of an input that a graph reads: how long the output is says

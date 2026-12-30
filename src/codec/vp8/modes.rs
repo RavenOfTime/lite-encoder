@@ -55,7 +55,7 @@ impl BlockMode {
 
     /// What the blocks of a macroblock with one mode count as for the blocks
     /// around it (11.3).
-    fn of_whole(mode: WholeMode) -> Self {
+    pub fn of_whole(mode: WholeMode) -> Self {
         match mode {
             WholeMode::Mean => BlockMode::Mean,
             WholeMode::Vertical => BlockMode::Vertical,

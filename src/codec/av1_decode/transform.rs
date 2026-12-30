@@ -14,7 +14,8 @@
 
 use std::sync::OnceLock;
 
-use super::lanes::transpose;
+use super::lanes::{in_pairs, interleave, lines_mut, row_by_row, sums_of_two};
+use super::sample::{Depth, Sample};
 use super::tables::*;
 use crate::avx2::{self, Kernel};
 
@@ -55,8 +56,24 @@ const COS_45: i32 = 2896;
 /// Values that go through the same steps, 8 or 16 of them.
 type Lane<V, const W: usize> = [V; W];
 
-/// The array `T` of a transform.
-type Lanes<V, const W: usize> = [Lane<V, W>; 64];
+/// The array `T` of a transform. Each of its 64 lanes has room for 16 values,
+/// even where only 8 are in use.
+type Lanes<V> = [V; 1024];
+
+/// Where a lane begins in [`Lanes`]: 16 times its number.
+type Place = u16;
+
+/// The first values of a lane. There is no check left of this: no place that
+/// remains is close to the end.
+#[inline(always)]
+fn lane<V, const W: usize>(t: &Lanes<V>, place: Place) -> &Lane<V, W> {
+    t[usize::from(place & 0x3F0)..].first_chunk().expect("a lane has room for 16")
+}
+
+#[inline(always)]
+fn lane_mut<V, const W: usize>(t: &mut Lanes<V>, place: Place) -> &mut Lane<V, W> {
+    t[usize::from(place & 0x3F0)..].first_chunk_mut().expect("a lane has room for 16")
+}
 
 /// Room for the pairs of values of eight rotations.
 type Pairs<const W: usize> = [Lane<[i16; 2], W>; 8];
@@ -70,10 +87,13 @@ trait Value: Copy + Default {
 
     /// `B()` (7.13.2.1), several times for different lanes.
     fn rotate<const W: usize>(
-        t: &mut Lanes<Self, W>,
+        t: &mut Lanes<Self>,
         rotations: &[Rotation],
         pairs: &mut Pairs<W>,
     );
+
+    /// `B()` where one of the two values is always 0.
+    fn rotate_one<const W: usize>(t: &mut Lanes<Self>, rotation: &HalfRotation);
 
     /// The sum and the difference, no larger than `max` and no smaller than
     /// one below its negative.
@@ -87,7 +107,7 @@ trait Value: Copy + Default {
     fn times_cos_45(self) -> Self;
 
     /// The inverse ADST4 process (7.13.2.6).
-    fn adst4<const W: usize>(t: &mut [Lane<Self, W>; 4]);
+    fn adst4<const W: usize>(t: &mut [Lane<Self, 16>; 4], factors: &Adst4Factors);
 
     /// The inverse identity transform processes (7.13.2.11 to 14).
     fn identity(self, log2: u8) -> Self;
@@ -115,22 +135,29 @@ impl Value for i32 {
 
     #[inline(always)]
     fn rotate<const W: usize>(
-        t: &mut Lanes<i32, W>,
+        t: &mut Lanes<i32>,
         rotations: &[Rotation],
         _: &mut Pairs<W>,
     ) {
         for rotation in rotations {
-            let [a, b] = rotation.from.map(|i| t[lane(i)]);
-            let angle = rotation.angle;
-            let (cos, sin) =
-                (COS128[usize::from(angle)], COS128[usize::from(angle.wrapping_sub(64))]);
+            let [a, b] = rotation.from.map(|place| *lane::<_, W>(t, place));
+            let [cos, minus_sin] = rotation.factors[0][0].map(i32::from);
             let (mut x, mut y) = ([0; W], [0; W]);
             for l in 0..W {
-                x[l] = round12(a[l].wrapping_mul(cos).wrapping_sub(b[l].wrapping_mul(sin)));
-                y[l] = round12(a[l].wrapping_mul(sin).wrapping_add(b[l].wrapping_mul(cos)));
+                x[l] = round12(a[l].wrapping_mul(cos).wrapping_add(b[l].wrapping_mul(minus_sin)));
+                y[l] = round12(b[l].wrapping_mul(cos).wrapping_sub(a[l].wrapping_mul(minus_sin)));
             }
-            t[lane(rotation.to[0])] = x;
-            t[lane(rotation.to[1])] = y;
+            *lane_mut(t, rotation.to[0]) = x;
+            *lane_mut(t, rotation.to[1]) = y;
+        }
+    }
+
+    #[inline(always)]
+    fn rotate_one<const W: usize>(t: &mut Lanes<i32>, rotation: &HalfRotation) {
+        // One of the results may take the place of the value.
+        let from: Lane<i32, W> = *lane(t, rotation.from);
+        for (&to, &factor) in rotation.to.iter().zip(&rotation.factors) {
+            *lane_mut(t, to) = each(&from, |v| round12(v.wrapping_mul(factor)));
         }
     }
 
@@ -151,8 +178,8 @@ impl Value for i32 {
     }
 
     #[inline(always)]
-    fn adst4<const W: usize>(t: &mut [Lane<i32, W>; 4]) {
-        each_four(t, |[a, b, c, d]| {
+    fn adst4<const W: usize>(t: &mut [Lane<i32, 16>; 4], _: &Adst4Factors) {
+        each_four::<_, W>(t, |[a, b, c, d]| {
             let times = |a: i32, i: usize| a.wrapping_mul(SINPI[i - 1]);
             let b7 = a.wrapping_sub(c).wrapping_add(d);
             let s0 = times(a, 1).wrapping_add(times(c, 4)).wrapping_add(times(d, 2));
@@ -199,26 +226,41 @@ impl Value for i16 {
     /// each value on its own.
     #[inline(always)]
     fn rotate<const W: usize>(
-        t: &mut Lanes<i16, W>,
+        t: &mut Lanes<i16>,
         rotations: &[Rotation],
         pairs: &mut Pairs<W>,
     ) {
         for rotations in rotations.chunks(8) {
             for (rotation, pairs) in rotations.iter().zip(&mut *pairs) {
-                let [a, b] = rotation.from.map(|i| t[lane(i)]);
-                *pairs = in_pairs(&a, &b);
+                *pairs = in_pairs(lane(t, rotation.from[0]), lane(t, rotation.from[1]));
             }
             for (rotation, pairs) in rotations.iter().zip(&*pairs) {
-                for result in 0..2 {
-                    let factors = &ROTATIONS[usize::from(rotation.angle)][result];
+                for (&to, factors) in rotation.to.iter().zip(rotation.factors) {
                     let sums = sums_of_two(pairs, factors);
-                    let to = &mut t[lane(rotation.to[result])];
+                    let mut out = [0; W];
                     for l in 0..W {
-                        to[l] = i16::from_wide((sums[l] + (1 << 11)) >> 12);
+                        out[l] = i16::from_wide((sums[l] + (1 << 11)) >> 12);
                     }
+                    *lane_mut(t, to) = out;
                 }
             }
         }
+    }
+
+    #[inline(always)]
+    fn rotate_one<const W: usize>(t: &mut Lanes<i16>, rotation: &HalfRotation) {
+        row_by_row();
+        // One of the results may take the place of the value.
+        let from: &Lane<i16, W> = lane(t, rotation.from);
+        let (mut x, mut y) = ([0; W], [0; W]);
+        for l in 0..W {
+            x[l] = rotation.times_16[0].apply(from[l], l);
+        }
+        for l in 0..W {
+            y[l] = rotation.times_16[1].apply(from[l], l);
+        }
+        *lane_mut(t, rotation.to[0]) = x;
+        *lane_mut(t, rotation.to[1]) = y;
     }
 
     /// Here the range is always that of 16 bits.
@@ -239,17 +281,12 @@ impl Value for i16 {
 
     /// The process, taken apart into what each input adds to each output.
     #[inline(always)]
-    fn adst4<const W: usize>(t: &mut [Lane<i16, W>; 4]) {
-        const S: [i16; 4] = [1321, 2482, 3344, 3803];
-        // SINPI_1_9 + SINPI_2_9 is SINPI_4_9.
-        static FACTORS: [[Lane<[i16; 2], 16>; 2]; 4] = [
-            [[[S[0], S[2]]; 16], [[S[3], S[1]]; 16]],
-            [[[S[1], S[2]]; 16], [[-S[0], -S[3]]; 16]],
-            [[[S[2], 0]; 16], [[-S[2], S[2]]; 16]],
-            [[[S[3], -S[2]]; 16], [[S[3] - S[0], S[1] - S[3]]; 16]],
-        ];
-        let pairs = [in_pairs(&t[0], &t[1]), in_pairs(&t[2], &t[3])];
-        for (t, factors) in t.iter_mut().zip(&FACTORS) {
+    fn adst4<const W: usize>(t: &mut [Lane<i16, 16>; 4], factors: &Adst4Factors) {
+        let pairs: [Lane<[i16; 2], W>; 2] = {
+            let [a, b, c, d] = t.each_ref().map(|t| t.first_chunk().expect("W is up to 16"));
+            [in_pairs(a, b), in_pairs(c, d)]
+        };
+        for (t, factors) in t.iter_mut().zip(factors) {
             let first = sums_of_two(&pairs[0], &factors[0]);
             let second = sums_of_two(&pairs[1], &factors[1]);
             for l in 0..W {
@@ -271,11 +308,12 @@ impl Value for i16 {
         }
     }
 
-    /// `Round2()` without a sum that may not fit.
+    /// `Round2()` without a sum that may not fit: half of what a shift by one
+    /// bit less gives, rounded up. Without a shift there is nothing to round.
     #[inline(always)]
     fn close_row<R: Value>(self, shift: u32, _: i32) -> R {
-        let last = if shift > 0 { self >> ((shift - 1) & 15) & 1 } else { 0 };
-        R::from_wide(i32::from((self >> (shift & 15)) + last))
+        let (before, last) = (shift.max(1) - 1, i16::from(shift > 0));
+        R::from_wide(i32::from((self >> (shift & 15)) + (self >> (before & 15) & last)))
     }
 
     #[inline(always)]
@@ -284,11 +322,54 @@ impl Value for i16 {
     }
 }
 
-/// `Round2( v * factor, 15 )`, in the form that there is an instruction for.
+/// `Round2( v * factor, 15 )` from the two halves of the product, which don't
+/// need more than 16 bits. The factor is not -32768.
 #[inline(always)]
 fn times(v: i16, factor: i16) -> i16 {
-    ((((i32::from(v) * i32::from(factor)) >> 14) + 1) >> 1) as i16
+    let high = ((i32::from(v) * i32::from(factor)) >> 16) as i16;
+    let low = v.wrapping_mul(factor) as u16;
+    high.wrapping_add(high).wrapping_add((((low >> 14) + 1) >> 1) as i16)
 }
+
+/// A factor of up to 1, times 65536, once for every value of a lane: as a whole
+/// number and what is left of it, which may be negative.
+#[derive(Debug)]
+struct Factor {
+    whole: Lane<i16, 16>,
+    part: Lane<i16, 16>,
+}
+
+impl Factor {
+    /// For a factor that is given times 4096.
+    fn new(factor: i32) -> Factor {
+        let part = (factor << 4) as i16;
+        let whole = ((factor << 4) - i32::from(part)) >> 16;
+        Factor { whole: [whole as i16; 16], part: [part; 16] }
+    }
+
+    /// `Round2( v * factor, 12 )` for value `l` of a lane, from the two halves
+    /// of the product. All of it fits 16 bits.
+    #[inline(always)]
+    fn apply(&self, v: i16, l: usize) -> i16 {
+        let high = ((i32::from(v) * i32::from(self.part[l])) >> 16) as i16;
+        let low = v.wrapping_mul(self.part[l]) as u16;
+        high.wrapping_add(v.wrapping_mul(self.whole[l])).wrapping_add((low >> 15) as i16)
+    }
+}
+
+/// What each two inputs of the inverse ADST4 process add to each output.
+type Adst4Factors = [[Lane<[i16; 2], 16>; 2]; 4];
+
+static ADST4: Adst4Factors = {
+    const S: [i16; 4] = [1321, 2482, 3344, 3803];
+    // SINPI_1_9 + SINPI_2_9 is SINPI_4_9.
+    [
+        [[[S[0], S[2]]; 16], [[S[3], S[1]]; 16]],
+        [[[S[1], S[2]]; 16], [[-S[0], -S[3]]; 16]],
+        [[[S[2], 0]; 16], [[-S[2], S[2]]; 16]],
+        [[[S[3], -S[2]]; 16], [[S[3] - S[0], S[1] - S[3]]; 16]],
+    ]
+};
 
 /// The factors of a rotation by each angle, for its two results: cosine and
 /// negative sine, then sine and cosine.
@@ -303,35 +384,6 @@ static ROTATIONS: [[Lane<[i16; 2], 16>; 2]; 256] = {
     }
     out
 };
-
-/// The values of two lanes side by side.
-#[inline(always)]
-fn in_pairs<const W: usize>(a: &Lane<i16, W>, b: &Lane<i16, W>) -> Lane<[i16; 2], W> {
-    let mut pairs = [[0; 2]; W];
-    for i in 0..W {
-        pairs[i] = [a[i], b[i]];
-    }
-    pairs
-}
-
-/// `a * x + b * y` for each pair of values and of factors. In this form the
-/// compiler finds the instruction for sums of two products.
-#[inline(always)]
-fn sums_of_two<const W: usize>(
-    pairs: &Lane<[i16; 2], W>,
-    factors: &Lane<[i16; 2], 16>,
-) -> Lane<i32, W> {
-    let mut products = [[0; 2]; W];
-    for i in 0..W {
-        products[i][0] = i32::from(pairs[i][0]) * i32::from(factors[i][0]);
-        products[i][1] = i32::from(pairs[i][1]) * i32::from(factors[i][1]);
-    }
-    let mut sums = [0; W];
-    for i in 0..W {
-        sums[i] = products[i][1] + products[i][0];
-    }
-    sums
-}
 
 /// The same step for each value of a lane. The compiler doesn't make vectors of
 /// the `map()` of an array.
@@ -350,11 +402,11 @@ fn each<V: Copy, R: Copy + Default, const W: usize>(
 /// Applies a transform of four values to each place in the lanes.
 #[inline(always)]
 fn each_four<V: Value, const W: usize>(
-    t: &mut [Lane<V, W>; 4],
+    t: &mut [Lane<V, 16>; 4],
     f: impl Fn([i32; 4]) -> [i32; 4],
 ) {
     let [a, b, c, d] = t;
-    for (((a, b), c), d) in a.iter_mut().zip(b).zip(c).zip(d) {
+    for (((a, b), c), d) in a[..W].iter_mut().zip(b).zip(c).zip(d) {
         let four = f([a.wide(), b.wide(), c.wide(), d.wide()]);
         [*a, *b, *c, *d] = four.map(V::from_wide);
     }
@@ -380,17 +432,33 @@ const fn brev(bits: u32, x: usize) -> usize {
 /// `B( a, b, angle, flip )` (7.13.2.1): a rotation of two lanes.
 #[derive(Debug, Clone, Copy)]
 struct Rotation {
-    from: [u8; 2],
-    to: [u8; 2],
-    angle: u8,
+    from: [Place; 2],
+    to: [Place; 2],
+    /// See [`ROTATIONS`].
+    factors: &'static [Lane<[i16; 2], 16>; 2],
+}
+
+/// A rotation of a lane with one that is always 0.
+#[derive(Debug)]
+#[repr(align(32))]
+struct HalfRotation {
+    /// The same as `factors`.
+    times_16: [Factor; 2],
+    /// What the lane is multiplied with for the two results, times 4096.
+    factors: [i32; 2],
+    from: Place,
+    to: [Place; 2],
 }
 
 /// Rotations of different lanes, and the sums and differences after them, each
 /// of the first lane given and the second.
 #[derive(Debug, Default)]
 struct Stage {
+    half_rotations: Vec<HalfRotation>,
     rotations: Vec<Rotation>,
-    sums: Vec<[u8; 2]>,
+    /// Sums whose second lane is 0, which come before the others.
+    copies: Vec<[Place; 2]>,
+    sums: Vec<[Place; 2]>,
 }
 
 /// A transform of `1 << log2` values with its steps in order.
@@ -398,36 +466,45 @@ struct Stage {
 struct Plan {
     kind: Kind,
     log2: u8,
+    /// How many of the first values may be other than 0.
+    count: usize,
     /// Which lane each value goes to.
-    input: Vec<u8>,
+    input: Vec<Place>,
     /// Empty for the transforms that don't rotate.
     stages: Vec<Stage>,
     /// Which lane has each result in the end.
-    output: Vec<u8>,
+    output: Vec<Place>,
+    /// Lanes that no value goes to although a step reads them.
+    zeros: Vec<Place>,
+    /// Kept here so that the compiler takes it for any factors. It would take
+    /// known ones apart, which costs more than the transform.
+    adst4: &'static Adst4Factors,
     /// Which lanes are not 0 after the steps so far, and before which step all
     /// that has changed them is done. Step `2 * i` are the rotations of stage
     /// `i`, step `2 * i + 1` its sums.
     lanes: [Option<usize>; 64],
 }
 
-/// The index of a lane, which is below 64 anyway.
-#[inline(always)]
-fn lane(i: u8) -> usize {
-    usize::from(i & 63)
+/// Where lane `i` begins.
+fn place(i: usize) -> Place {
+    16 * i as Place
 }
 
 impl Plan {
     /// For a transform where only the first `count` values may be other than 0.
     fn new(kind: Kind, log2: u8, count: usize) -> Plan {
-        let in_order: Vec<u8> = (0..1 << log2).collect();
+        let in_order: Vec<Place> = (0..1 << log2).map(place).collect();
         let (input, output) = (in_order.clone(), in_order);
         let lanes = [None; 64];
-        let mut plan = Plan { kind, log2, input, stages: Vec::new(), output, lanes };
+        let (stages, zeros) = (Vec::new(), Vec::new());
+        let count = count.min(1 << log2);
+        let mut plan =
+            Plan { kind, log2, count, input, stages, output, zeros, adst4: &ADST4, lanes };
         match (kind, log2) {
             (Kind::Dct, _) => plan.dct(count),
             (Kind::Adst, 3) => plan.adst8(count),
             (Kind::Adst, 4) => plan.adst16(count),
-            _ => {}
+            _ => plan.zeros = plan.input[count..].to_vec(),
         }
         plan
     }
@@ -442,7 +519,7 @@ impl Plan {
             let mut plans = Vec::new();
             for kind in KINDS {
                 for log2 in 2..7 {
-                    plans.extend([8, 16, 32].map(|count| Plan::new(kind, log2, count)));
+                    plans.extend([4, 8, 16, 32].map(|count| Plan::new(kind, log2, count)));
                 }
             }
             plans
@@ -454,8 +531,16 @@ impl Plan {
             Kind::Wht(2) => 3,
             Kind::Wht(_) => 4,
         };
-        let count = usize::from(count > 8) + usize::from(count > 16);
-        &plans[(kind * 5 + usize::from(log2) - 2) * 3 + count]
+        let count = [4, 8, 16].iter().filter(|&&limit| count > limit).count();
+        &plans[(kind * 5 + usize::from(log2) - 2) * 4 + count]
+    }
+
+    /// Clears the lanes that steps read and nothing has been put into.
+    #[inline(always)]
+    fn fill_zeros<V: Value, const W: usize>(&self, t: &mut Lanes<V>) {
+        for &zero in &self.zeros {
+            *lane_mut(t, zero) = [V::default(); W];
+        }
     }
 
     /// Runs the transform, with sums no larger than `max` and no smaller than
@@ -463,17 +548,20 @@ impl Plan {
     #[inline(always)]
     fn run<V: Value, const W: usize>(
         &self,
-        t: &mut Lanes<V, W>,
+        t: &mut Lanes<V>,
         max: i32,
         pairs: &mut Pairs<W>,
     ) {
+        self.fill_zeros::<V, W>(t);
         if self.stages.is_empty() {
-            let four = t.first_chunk_mut().expect("there are 64");
+            let lanes = t.as_chunks_mut::<16>().0;
+            let four = lanes.first_chunk_mut().expect("there are 64");
             match self.kind {
-                Kind::Wht(shift) => each_four(four, |v| wht(v, shift)),
-                Kind::Adst => V::adst4(four),
+                Kind::Wht(shift) => each_four::<_, W>(four, |v| wht(v, shift)),
+                Kind::Adst => V::adst4::<W>(four, self.adst4),
                 _ => {
-                    for lane in &mut t[..self.input.len()] {
+                    for &place in &self.input {
+                        let lane = lane_mut::<_, W>(t, place);
                         *lane = each(lane, |v| v.identity(self.log2));
                     }
                 }
@@ -481,29 +569,37 @@ impl Plan {
             return;
         }
         for stage in &self.stages {
+            for rotation in &stage.half_rotations {
+                V::rotate_one::<W>(t, rotation);
+            }
             V::rotate(t, &stage.rotations, pairs);
-            for lanes in &stage.sums {
-                let [a, b] = lanes.map(lane);
-                let (first, second) = (t[a], t[b]);
+            for &[a, b] in &stage.copies {
+                let lane = each(lane::<_, W>(t, a), |v| v.sum_and_difference(V::default(), max).0);
+                *lane_mut(t, a) = lane;
+                *lane_mut(t, b) = lane;
+            }
+            for &[a, b] in &stage.sums {
+                let (first, second) = (lane::<_, W>(t, a), lane::<_, W>(t, b));
                 let (mut sum, mut difference) = ([V::default(); W], [V::default(); W]);
                 for l in 0..W {
                     (sum[l], difference[l]) = first[l].sum_and_difference(second[l], max);
                 }
-                t[a] = sum;
-                t[b] = difference;
+                *lane_mut(t, a) = sum;
+                *lane_mut(t, b) = difference;
             }
         }
         if self.kind == Kind::Adst {
             for &[_, odd] in self.output.as_chunks::<2>().0 {
-                t[lane(odd)] = each(&t[lane(odd)], V::negative);
+                let lane = lane_mut::<_, W>(t, odd);
+                *lane = each(lane, V::negative);
             }
         }
     }
 
     /// The first `count` values are not 0.
     fn begin(&mut self, count: usize) {
-        for &lane in self.input.iter().take(count) {
-            self.lanes[usize::from(lane)] = Some(0);
+        for &place in self.input.iter().take(count) {
+            self.lanes[usize::from(place / 16)] = Some(0);
         }
     }
 
@@ -525,26 +621,47 @@ impl Plan {
     /// `B( a, b, angle, flip )`: a rotation, and with `flip` an exchange of
     /// the two after it.
     fn b(&mut self, a: usize, b: usize, angle: usize, flip: bool) {
-        let from = [a as u8, b as u8];
+        let from = [place(a), place(b)];
         let to = if flip { [from[1], from[0]] } else { from };
-        if let Some(stage) = self.step(a, b, 0) {
-            stage.rotations.push(Rotation { from, to, angle: (angle & 255) as u8 });
-        }
+        let is_zero = [a, b].map(|lane| self.lanes[lane].is_none());
+        let Some(stage) = self.step(a, b, 0) else { return };
+        let angle = angle & 255;
+        debug_assert!(!angle.is_multiple_of(64));
+        let (cos, sin) = (COS128[angle], COS128[(angle + 192) & 255]);
+        let (from, factors) = match is_zero {
+            [_, true] => (from[0], [cos, sin]),
+            [true, _] => (from[1], [-sin, cos]),
+            _ => {
+                stage.rotations.push(Rotation { from, to, factors: &ROTATIONS[angle] });
+                return;
+            }
+        };
+        let times_16 = factors.map(Factor::new);
+        stage.half_rotations.push(HalfRotation { times_16, factors, from, to });
     }
 
     /// `H( a, b, flip )`: sum and difference, kept inside `r` bits.
     fn h(&mut self, a: usize, b: usize, flip: bool) {
-        let lanes = if flip { [b as u8, a as u8] } else { [a as u8, b as u8] };
-        if let Some(stage) = self.step(a, b, 1) {
-            stage.sums.push(lanes);
+        let (a, b) = if flip { (b, a) } else { (a, b) };
+        let is_zero = [a, b].map(|lane| self.lanes[lane].is_none());
+        let lanes = [place(a), place(b)];
+        let Some(stage) = self.step(a, b, 1) else { return };
+        // A copy can't take the place of a sum that needs another one first.
+        let is_first = !stage.sums.as_flattened().iter().any(|lane| lanes.contains(lane));
+        if is_zero[1] && is_first {
+            stage.copies.push(lanes);
+            return;
         }
+        stage.sums.push(lanes);
+        let zeros = lanes.iter().zip(is_zero).filter(|(_, is_zero)| *is_zero);
+        self.zeros.extend(zeros.map(|(lane, _)| lane));
     }
 
     /// The inverse DCT process (7.13.2.3) with its steps in order.
     fn dct(&mut self, count: usize) {
         let n = u32::from(self.log2);
         // The reverse of the reverse is where a value comes from, too.
-        self.input = (0..1 << n).map(|i| brev(n, i) as u8).collect();
+        self.input = (0..1 << n).map(|i| place(brev(n, i))).collect();
         self.begin(count);
         if n == 6 {
             (0..16).for_each(|i| self.b(32 + i, 63 - i, 63 - 4 * brev(4, i), false));
@@ -666,12 +783,12 @@ impl Plan {
         let n = self.log2;
         for i in 0..1 << n {
             let source = if i & 1 == 1 { i - 1 } else { (1 << n) - i - 1 };
-            self.input[source] = i as u8;
+            self.input[source] = place(i);
             let a = i >> 3 & 1;
             let b = (i >> 2 ^ i >> 3) & 1;
             let c = (i >> 1 ^ i >> 2) & 1;
             let d = (i ^ i >> 1) & 1;
-            self.output[i] = ((d << 3 | c << 2 | b << 1 | a) >> (4 - n)) as u8;
+            self.output[i] = place((d << 3 | c << 2 | b << 1 | a) >> (4 - n));
         }
         self.begin(count);
     }
@@ -774,31 +891,29 @@ pub struct Residual {
     wide: Box<Room<i32>>,
 }
 
+/// The lanes begin at multiples of their size, since the memory is slower
+/// where one crosses the end of a cache line.
+#[repr(C, align(64))]
 struct Room<V> {
-    /// `Residual` between the rows and the columns, in rows of at least eight
-    /// values.
-    residual: [V; 4096],
-    /// The lanes of a transform, 64 with up to 16 values.
-    t: [V; 1024],
+    t: Lanes<V>,
     pairs: [[i16; 2]; 128],
+    /// `Residual` between the rows and the columns. First come 32 rows of the
+    /// first 16 columns, then those of the next 16. A block less wide than that
+    /// has rows of eight values.
+    residual: [V; 2048],
 }
 
 impl<V: Value> Default for Room<V> {
     fn default() -> Self {
         let zero = V::default();
-        Room { residual: [zero; 4096], t: [zero; 1024], pairs: [[0; 2]; 128] }
+        Room { t: [zero; 1024], pairs: [[0; 2]; 128], residual: [zero; 2048] }
     }
 }
 
-/// The room as lanes of `W` values.
+/// The room for pairs as lanes of `W` values.
 #[inline(always)]
-fn lanes_of<'a, V, const W: usize>(
-    t: &'a mut [V; 1024],
-    pairs: &'a mut [[i16; 2]; 128],
-) -> (&'a mut Lanes<V, W>, &'a mut Pairs<W>) {
-    let t = t.as_chunks_mut().0.first_chunk_mut();
-    let pairs = pairs.as_chunks_mut().0.first_chunk_mut();
-    t.zip(pairs).expect("there is room for 16")
+fn pairs_of<const W: usize>(pairs: &mut [[i16; 2]; 128]) -> &mut Pairs<W> {
+    pairs.as_chunks_mut().0.first_chunk_mut().expect("there is room for 16")
 }
 
 /// A transform block as its coefficients describe it.
@@ -809,11 +924,19 @@ pub struct Shape {
     pub tx_type: u8,
     pub lossless: bool,
     pub bit_depth: u8,
-    /// Every coefficient that isn't 0 is in this many first rows.
+    /// Every coefficient that isn't 0 is in this many first rows and columns.
     pub rows: usize,
+    pub cols: usize,
     /// Only the very first coefficient isn't 0.
     pub only_dc: bool,
+    /// The magnitudes of all coefficients together.
+    pub sum: u32,
 }
+
+/// With coefficients that amount to no more than this, every value of the row
+/// transforms fits 16 bits: none is more than twice the sum of what goes in, or
+/// four times that for the identity.
+const SMALL_SUM: u32 = 8000;
 
 impl Shape {
     /// The width and the height as logarithms.
@@ -829,34 +952,35 @@ impl Shape {
 
 /// The 2D inverse transform process (7.13.3), and step 3 of the
 /// reconstruction (7.12.3): adds the result to the samples from `out` on.
-/// `coeffs` has rows of `Min( 32, w )` and is all 0 afterwards.
-pub fn add_inverse(
+/// `coeffs` has one column of `Min( 32, h )` after the other, and is all 0
+/// afterwards.
+pub fn add_inverse<S: Sample>(
     coeffs: &mut [i32; 1024],
     shape: &Shape,
     residual: &mut Residual,
-    out: &mut [u16],
+    out: &mut [S],
     stride: usize,
 ) {
     if shape.only_dc && shape.tx_type == DCT_DCT && !shape.lossless {
         let value = dc_only(coeffs[0], shape) as i16;
         coeffs[0] = 0;
         match shape.log2().0 {
-            2 => avx2::run(AddSame::<4> { value, shape, out, stride }),
-            3 => avx2::run(AddSame::<8> { value, shape, out, stride }),
-            _ => avx2::run(AddSame::<16> { value, shape, out, stride }),
+            2 => avx2::run(AddSame::<S, 4> { value, shape, out, stride }),
+            3 => avx2::run(AddSame::<S, 8> { value, shape, out, stride }),
+            _ => avx2::run(AddSame::<S, 16> { value, shape, out, stride }),
         }
         return;
     }
     let Residual { narrow, wide } = residual;
     // Lossless blocks have no limit of 16 bits.
     if shape.bit_depth > 10 || shape.lossless {
-        let Room { residual, t, pairs } = &mut **wide;
+        let Room { t, pairs, residual } = &mut **wide;
         rows(coeffs, shape, t, pairs, residual);
         columns(shape, wide, out, stride);
         return;
     }
-    let Room { residual, t, pairs } = &mut **narrow;
-    if shape.bit_depth > 8 {
+    let Room { t, pairs, residual } = &mut **narrow;
+    if shape.bit_depth > 8 && shape.sum > SMALL_SUM {
         rows(coeffs, shape, &mut wide.t, pairs, residual);
     } else {
         rows(coeffs, shape, t, pairs, residual);
@@ -866,14 +990,14 @@ pub fn add_inverse(
 
 /// Adds the same to every sample of a block, which is `W` samples wide, or a
 /// multiple of 16 with `W` 16.
-struct AddSame<'a, const W: usize> {
+struct AddSame<'a, S, const W: usize> {
     value: i16,
     shape: &'a Shape,
-    out: &'a mut [u16],
+    out: &'a mut [S],
     stride: usize,
 }
 
-impl<const W: usize> Kernel for AddSame<'_, W> {
+impl<S: Sample, const W: usize> Kernel for AddSame<'_, S, W> {
     type Output = ();
 
     #[inline(always)]
@@ -881,9 +1005,10 @@ impl<const W: usize> Kernel for AddSame<'_, W> {
         let Self { value, shape, out, stride } = self;
         let (log2_w, log2_h) = shape.log2();
         let w = if W < 16 { W } else { 1 << log2_w };
+        let depth = Depth::new(shape.bit_depth);
         for y in 0..1 << log2_h {
             for samples in out[y * stride..][..w].as_chunks_mut::<W>().0 {
-                add(samples, &[value; W], shape.bit_depth);
+                add(samples, &[value; W], depth);
             }
         }
     }
@@ -891,14 +1016,13 @@ impl<const W: usize> Kernel for AddSame<'_, W> {
 
 /// Adds a lane to a row of samples.
 #[inline(always)]
-fn add<const W: usize>(samples: &mut [u16; W], lane: &Lane<i16, W>, bit_depth: u8) {
-    let max = ((1u32 << bit_depth) - 1) as i16;
+fn add<S: Sample, const W: usize>(samples: &mut [S; W], lane: &Lane<i16, W>, depth: Depth<S>) {
     // What is added has no more than 14 bits, the samples have 12.
-    let mut out = [0; W];
+    let mut sums = [0; W];
     for l in 0..W {
-        out[l] = (samples[l] as i16).wrapping_add(lane[l]).max(0).min(max) as u16;
+        sums[l] = samples[l].to_i16().wrapping_add(lane[l]);
     }
-    *samples = out;
+    *samples = depth.clip_short(&sums);
 }
 
 /// What every sample of a block gets when only the first coefficient of a
@@ -920,173 +1044,215 @@ fn rows<V: Value, R: Value>(
     shape: &Shape,
     t: &mut [V; 1024],
     pairs: &mut [[i16; 2]; 128],
-    residual: &mut [R; 4096],
+    residual: &mut [R; 2048],
 ) {
     let kind = if shape.lossless { Kind::Wht(2) } else { kinds(shape.tx_type).1 };
-    let plan = Plan::of(kind, shape.log2().0, 32);
-    if shape.rows > 8 {
-        avx2::run(Rows::<V, R, 16> { plan, coeffs, shape, t, pairs, residual });
-    } else {
-        avx2::run(Rows::<V, R, 8> { plan, coeffs, shape, t, pairs, residual });
+    let plan = Plan::of(kind, shape.log2().0, shape.cols);
+    match (shape.rows > 8, shape.log2().0 > 3) {
+        (false, false) => {
+            avx2::run(Rows::<V, R, 8, 8, 64> { plan, coeffs, shape, t, pairs, residual })
+        }
+        (false, true) => {
+            avx2::run(Rows::<V, R, 8, 16, 128> { plan, coeffs, shape, t, pairs, residual })
+        }
+        (true, false) => {
+            avx2::run(Rows::<V, R, 16, 8, 128> { plan, coeffs, shape, t, pairs, residual })
+        }
+        (true, true) => {
+            avx2::run(Rows::<V, R, 16, 16, 256> { plan, coeffs, shape, t, pairs, residual })
+        }
     }
 }
 
-/// See [`rows`]. Does `W` rows at once.
-struct Rows<'a, V, R, const W: usize> {
+/// See [`rows`]. Does `W` rows at once, and gives `COLUMNS` columns together,
+/// which are `AREA` values.
+struct Rows<'a, V, R, const W: usize, const COLUMNS: usize, const AREA: usize> {
     plan: &'static Plan,
     coeffs: &'a mut [i32; 1024],
     shape: &'a Shape,
     t: &'a mut [V; 1024],
     pairs: &'a mut [[i16; 2]; 128],
-    residual: &'a mut [R; 4096],
+    residual: &'a mut [R; 2048],
 }
 
-impl<V: Value, R: Value, const W: usize> Kernel for Rows<'_, V, R, W> {
+impl<V: Value, R: Value, const W: usize, const COLUMNS: usize, const AREA: usize> Kernel
+    for Rows<'_, V, R, W, COLUMNS, AREA>
+{
     type Output = ();
 
     #[inline(always)]
     fn run(self) {
         let Self { plan, coeffs, shape, t, pairs, residual } = self;
-        let (t, pairs) = lanes_of::<V, W>(t, pairs);
+        let pairs = pairs_of::<W>(pairs);
         let (log2_w, log2_h) = shape.log2();
-        let (w, coded_w) = (1usize << log2_w, 1usize << log2_w.min(5));
-        let stride = w.max(8);
+        let coded_h = 1usize << log2_h.min(5);
         let shift = if shape.lossless { 0 } else { TRANSFORM_ROW_SHIFT[shape.tx] };
         let max = shape.column_max();
+        let is_identity = plan.kind == Kind::Identity;
+        let cols = &plan.input[..plan.count];
+        let mut blocks = Turned([[R::default(); AREA]; 2]);
         for from in (0..shape.rows).step_by(W) {
-            for part in (0..W).step_by(8) {
-                for (i, places) in plan.input[..coded_w].chunks(8).enumerate() {
-                    let mut block = [V::default(); 64];
-                    read_rows(coeffs, (from + part) * coded_w + i * 8, coded_w, &mut block);
-                    transpose(&mut block);
-                    for (&place, column) in places.iter().zip(block.as_chunks::<8>().0) {
-                        t[lane(place)][part..part + 8].copy_from_slice(column);
-                    }
-                }
-            }
-            for &place in &plan.input[coded_w..] {
-                t[lane(place)] = [V::default(); W];
+            let mut column = from;
+            for &place in cols {
+                row_by_row();
+                read_column::<V, W>(&mut coeffs[column..], coded_h, lane_mut(t, place));
+                column += coded_h;
             }
             if log2_w.abs_diff(log2_h) == 1 {
-                for &place in &plan.input[..coded_w] {
-                    t[lane(place)] = each(&t[lane(place)], V::times_cos_45);
+                for &place in cols {
+                    row_by_row();
+                    let lane = lane_mut::<_, W>(t, place);
+                    *lane = each(lane, V::times_cos_45);
                 }
             }
-            let is_identity = plan.kind == Kind::Identity;
-            if !is_identity {
+            if is_identity {
+                plan.fill_zeros::<V, W>(t);
+            } else {
                 plan.run(t, (1 << (shape.bit_depth + 7)) - 1, pairs);
             }
-            for part in (0..W).step_by(8) {
-                for (i, places) in plan.output.chunks(8).enumerate() {
-                    let mut block = [R::default(); 64];
-                    for (out, &place) in block.as_chunks_mut::<8>().0.iter_mut().zip(places) {
-                        let lane = t[lane(place)][part..].first_chunk().expect("W is 8 or 16");
-                        // The result of an identity can take more bits than
-                        // the others until it is shifted.
-                        *out = if is_identity {
-                            each(lane, |v| identity(v.wide(), log2_w).close_row(shift, max))
-                        } else {
-                            each(lane, |v| v.close_row(shift, max))
-                        };
+            for (part, places) in plan.output.chunks(COLUMNS).enumerate() {
+                let [block, other] = &mut blocks.0;
+                // A block of four columns leaves the others as they are.
+                let lanes = block.as_chunks_mut::<W>().0.iter_mut().zip(places);
+                if is_identity {
+                    // The result of an identity can take more bits than the
+                    // others until it is shifted.
+                    for (out, &place) in lanes {
+                        row_by_row();
+                        *out = each(lane(t, place), |v| {
+                            identity(v.wide(), log2_w).close_row(shift, max)
+                        });
                     }
-                    transpose(&mut block);
-                    for (l, row) in block.as_chunks::<8>().0.iter().enumerate() {
-                        residual[(from + part + l) * stride + i * 8..][..8].copy_from_slice(row);
+                } else {
+                    for (out, &place) in lanes {
+                        row_by_row();
+                        *out = each(lane(t, place), |v| v.close_row(shift, max));
                     }
+                }
+                interleave(block, other);
+                interleave(other, block);
+                interleave(block, other);
+                let at = (part * 32 + from) * COLUMNS;
+                let out = residual[at..].first_chunk_mut().expect("there are 32 rows");
+                if COLUMNS == 16 {
+                    interleave(other, block);
+                    *out = *block;
+                } else {
+                    *out = *other;
                 }
             }
         }
     }
 }
 
-/// Reads eight rows of up to eight coefficients from `at` on, and leaves
-/// zeros in their place. A block four samples wide or high has only four.
+/// Room for turning rows into columns.
+#[repr(align(64))]
+struct Turned<R, const AREA: usize>([[R; AREA]; 2]);
+
+/// Reads `W` coefficients of a column and leaves zeros in their place. A block
+/// four samples high has only four.
 #[inline(always)]
-fn read_rows<V: Value>(
-    coeffs: &mut [i32; 1024],
-    at: usize,
-    coded_w: usize,
-    block: &mut [V; 64],
+fn read_column<V: Value, const W: usize>(
+    coeffs: &mut [i32],
+    coded_h: usize,
+    out: &mut Lane<V, W>,
 ) {
-    for (l, out) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let row = coeffs.get_mut(at + l * coded_w..).unwrap_or_default();
-        if coded_w >= 8 {
-            if let Some(row) = row.first_chunk_mut::<8>() {
-                *out = each(row, V::from_wide);
-                *row = [0; 8];
-            }
-        } else if let Some(row) = row.first_chunk_mut::<4>() {
-            for l in 0..4 {
-                out[l] = V::from_wide(row[l]);
-                out[l + 4] = V::default();
-            }
-            *row = [0; 4];
+    if coded_h == 4 {
+        let column = coeffs.first_chunk_mut::<4>().expect("the columns are inside");
+        *out = [V::default(); W];
+        for l in 0..4 {
+            out[l] = V::from_wide(column[l]);
         }
+        *column = [0; 4];
+    } else {
+        let column = coeffs.first_chunk_mut::<W>().expect("the columns are inside");
+        *out = each(column, V::from_wide);
+        *column = [0; W];
     }
 }
 
 /// The column transforms, and the addition to the prediction.
-fn columns<V: Value>(shape: &Shape, room: &mut Room<V>, out: &mut [u16], stride: usize) {
+fn columns<V: Value, S: Sample>(
+    shape: &Shape,
+    room: &mut Room<V>,
+    out: &mut [S],
+    stride: usize,
+) {
     let (kind, _, flip_ud, flip_lr) = kinds(shape.tx_type);
     let kind = if shape.lossless { Kind::Wht(0) } else { kind };
     let (log2_w, log2_h) = shape.log2();
     let (plan, flip) = (Plan::of(kind, log2_h, shape.rows), (flip_ud, flip_lr));
     if log2_w > 3 {
-        avx2::run(Columns::<V, 16> { plan, flip, shape, room, out, stride });
+        avx2::run(Columns::<V, S, 16> { plan, flip, shape, room, out, stride });
     } else {
-        avx2::run(Columns::<V, 8> { plan, flip, shape, room, out, stride });
+        avx2::run(Columns::<V, S, 8> { plan, flip, shape, room, out, stride });
     }
 }
 
 /// See [`columns`]. Does `W` columns at once.
-struct Columns<'a, V, const W: usize> {
+struct Columns<'a, V, S, const W: usize> {
     plan: &'static Plan,
     /// Whether the result is upside down, and left to right.
     flip: (bool, bool),
     shape: &'a Shape,
     room: &'a mut Room<V>,
-    out: &'a mut [u16],
+    out: &'a mut [S],
     stride: usize,
 }
 
-impl<V: Value, const W: usize> Kernel for Columns<'_, V, W> {
+impl<V: Value, S: Sample, const W: usize> Kernel for Columns<'_, V, S, W> {
     type Output = ();
 
     #[inline(always)]
     fn run(self) {
         let Self { plan, flip: (flip_ud, flip_lr), shape, room, out, stride } = self;
-        let Room { residual, t, pairs } = room;
-        let (t, pairs) = lanes_of::<V, W>(t, pairs);
-        let (log2_w, log2_h) = shape.log2();
-        let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let coded_h = shape.rows.next_multiple_of(8).min(h);
+        let Room { t, pairs, residual } = room;
+        let pairs = pairs_of::<W>(pairs);
+        let w = 1usize << shape.log2().0;
         // Blocks of four columns use half of each lane.
         let count = w.min(W);
         let shift = if shape.lossless { 0 } else { 4 };
-        for from in (0..w).step_by(W) {
-            for (i, &place) in plan.input[..coded_h].iter().enumerate() {
-                t[lane(place)].copy_from_slice(&residual[i * w.max(8) + from..][..W]);
-            }
-            for &place in &plan.input[coded_h..] {
-                t[lane(place)] = [V::default(); W];
+        let depth = Depth::new(shape.bit_depth);
+        let mut places = [0; 64];
+        let places = &mut places[..plan.output.len()];
+        places.copy_from_slice(&plan.output);
+        if flip_ud {
+            places.reverse();
+        }
+        for (from, residual) in (0..w).step_by(W).zip(residual.as_chunks::<W>().0.chunks(32)) {
+            for (&place, row) in plan.input[..plan.count].iter().zip(residual) {
+                row_by_row();
+                *lane_mut(t, place) = *row;
             }
             plan.run(t, shape.column_max(), pairs);
             let x = if flip_lr { w - count - from } else { from };
-            for (i, &place) in plan.output.iter().enumerate() {
-                let mut lane = each(&t[lane(place)], |v| v.close_column(shift));
-                if flip_lr {
-                    lane[..count].reverse();
-                }
-                let y = if flip_ud { h - 1 - i } else { i };
-                let row = &mut out[y * stride + x..][..count];
-                if let Some(row) = row.first_chunk_mut::<W>() {
-                    add(row, &lane, shape.bit_depth);
-                } else {
-                    let row = row.first_chunk_mut::<4>().expect("the least width is 4");
-                    add(row, lane.first_chunk().expect("a lane is longer"), shape.bit_depth);
-                }
+            if count == 4 {
+                add_rows::<V, S, 4>(t, places, flip_lr, shift, &mut out[x..], stride, depth);
+            } else {
+                add_rows::<V, S, W>(t, places, flip_lr, shift, &mut out[x..], stride, depth);
             }
         }
+    }
+}
+
+/// Adds the first `COUNT` values of the lanes at `places` to rows of samples.
+#[inline(always)]
+fn add_rows<V: Value, S: Sample, const COUNT: usize>(
+    t: &Lanes<V>,
+    places: &[Place],
+    is_reversed: bool,
+    shift: u32,
+    out: &mut [S],
+    stride: usize,
+    depth: Depth<S>,
+) {
+    for (&place, row) in places.iter().zip(lines_mut::<S, COUNT>(out, stride)) {
+        row_by_row();
+        let mut lane = each(lane::<_, COUNT>(t, place), |v| v.close_column(shift));
+        if is_reversed {
+            lane.reverse();
+        }
+        add(row, &lane, depth);
     }
 }
 
@@ -1096,15 +1262,19 @@ mod tests {
     use std::f64::consts::{PI, SQRT_2};
 
     /// Runs one transform with sums kept inside `bits` bits.
-    fn transform<V: Value>(kind: Kind, log2: u8, t: &mut Lanes<V, 8>, bits: u32) {
-        let plan = Plan::new(kind, log2, 64);
-        let mut lanes = [[V::default(); 8]; 64];
-        for (&place, t) in plan.input.iter().zip(&*t) {
-            lanes[lane(place)] = *t;
+    fn transform<V: Value>(kind: Kind, log2: u8, t: &mut [Lane<V, 8>; 64], bits: u32) {
+        run(&Plan::new(kind, log2, 64), t, (1 << (bits - 1)) - 1);
+    }
+
+    /// The same with a plan. What that takes for 0 is something else before.
+    fn run<V: Value>(plan: &Plan, t: &mut [Lane<V, 8>; 64], max: i32) {
+        let mut lanes = [V::from_wide(9999); 1024];
+        for (&place, t) in plan.input[..plan.count].iter().zip(&*t) {
+            *lane_mut(&mut lanes, place) = *t;
         }
-        plan.run(&mut lanes, (1 << (bits - 1)) - 1, &mut [[[0; 2]; 8]; 8]);
+        plan.run(&mut lanes, max, &mut [[[0; 2]; 8]; 8]);
         for (&place, t) in plan.output.iter().zip(t) {
-            *t = lanes[lane(place)];
+            *t = *lane(&lanes, place);
         }
     }
 
@@ -1218,39 +1388,120 @@ mod tests {
         out
     }
 
+    /// The coefficients of a block in the order that `add_inverse` takes.
+    fn by_columns(coeffs: &[i32; 1024], shape: &Shape) -> [i32; 1024] {
+        let (log2_w, log2_h) = shape.log2();
+        let (w, h) = (1usize << log2_w.min(5), 1usize << log2_h.min(5));
+        let mut out = [0; 1024];
+        for (at, out) in out[..w * h].iter_mut().enumerate() {
+            *out = coeffs[at % h * w + at / h];
+        }
+        out
+    }
+
     /// Runs both on the same coefficients and compares.
     fn check(coeffs: &[i32; 1024], shape: Shape) {
         let (w, h) = (1usize << TX_WIDTH_LOG2[shape.tx], 1usize << TX_HEIGHT_LOG2[shape.tx]);
         let coded_w = w.min(32);
         let last = coeffs.iter().rposition(|&c| c != 0).unwrap_or(0);
-        let shape = Shape { rows: last / coded_w + 1, only_dc: last == 0, ..shape };
+        let in_use = |i: &usize| coeffs[*i] != 0;
+        let cols = (0..1024).filter(in_use).map(|i| i % coded_w + 1).max().unwrap_or(1);
+        let sum = coeffs.iter().map(|c| c.unsigned_abs()).sum();
+        let shape =
+            Shape { rows: last / coded_w + 1, cols, only_dc: last == 0, sum, ..shape };
         let middle = 1 << (shape.bit_depth - 1);
         let expected = direct(coeffs, &shape, middle);
-        // Not every place of the residual is written, so it starts dirty.
-        let mut residual = Residual::default();
-        residual.narrow.residual.fill(-7777);
-        residual.narrow.t.fill(-7777);
-        residual.wide.residual.fill(77777);
-        residual.wide.t.fill(77777);
-        let mut coeffs = *coeffs;
-        let stride = w + 5;
-        let mut out = vec![middle as u16; stride * h];
-        add_inverse(&mut coeffs, &shape, &mut residual, &mut out, stride);
-        for (row, expected) in out.chunks(stride).zip(expected.chunks(w)) {
-            assert_eq!(&row[..w], expected, "{shape:?}");
-            assert!(row[w..].iter().all(|&s| i32::from(s) == middle));
+        // Small sums take lanes of 16 bits, which the others must agree with.
+        for shape in [shape, Shape { sum: u32::MAX, ..shape }] {
+            // Not every place of the residual is written, so it starts dirty.
+            let mut residual = Residual::default();
+            residual.narrow.residual.fill(-7777);
+            residual.narrow.t.fill(-7777);
+            residual.wide.residual.fill(77777);
+            residual.wide.t.fill(77777);
+            let mut coeffs = by_columns(coeffs, &shape);
+            let stride = w + 5;
+            let mut out = vec![middle as u16; stride * h];
+            add_inverse(&mut coeffs, &shape, &mut residual, &mut out, stride);
+            for (row, expected) in out.chunks(stride).zip(expected.chunks(w)) {
+                assert_eq!(&row[..w], expected, "{shape:?}");
+                assert!(row[w..].iter().all(|&s| i32::from(s) == middle));
+            }
+            assert!(coeffs.iter().all(|&c| c == 0));
         }
-        assert!(coeffs.iter().all(|&c| c == 0));
+    }
+
+    const EMPTY: Shape = Shape {
+        tx: TX_4X4,
+        tx_type: DCT_DCT,
+        lossless: false,
+        bit_depth: 8,
+        rows: 0,
+        cols: 0,
+        only_dc: false,
+        sum: 0,
+    };
+
+    #[test]
+    fn small_coefficients_stay_inside_16_bits() {
+        // Every value on the way is a sum of the inputs times some factors. If
+        // none goes beyond twice an input that is alone, none goes beyond twice
+        // the sum of several. A rotation of two such values adds half of that.
+        let input = SMALL_SUM as i32;
+        let sizes = [(Kind::Dct, 2), (Kind::Dct, 3), (Kind::Dct, 4), (Kind::Dct, 5)];
+        let sizes = sizes.into_iter().chain([(Kind::Dct, 6), (Kind::Adst, 2)]);
+        for (kind, log2) in sizes.chain([(Kind::Adst, 3), (Kind::Adst, 4)]) {
+            for at in 0..1 << log2 {
+                let mut t = [[0; 8]; 64];
+                t[at][0] = input;
+                let mut limited = t;
+                transform(kind, log2, &mut t, 30);
+                run(&Plan::new(kind, log2, 64), &mut limited, 2 * input);
+                assert_eq!(t[..1 << log2], limited[..1 << log2], "{kind:?} {log2}: {at}");
+                assert!(t.iter().all(|t| t[0].abs() <= 2 * input));
+            }
+        }
+    }
+
+    #[test]
+    fn plans_for_a_few_values_give_the_same() {
+        for (kind, log2) in (2..7).map(|log2| (Kind::Dct, log2)).chain([
+            (Kind::Adst, 2),
+            (Kind::Adst, 3),
+            (Kind::Adst, 4),
+            (Kind::Identity, 3),
+            (Kind::Identity, 5),
+        ]) {
+            for count in [1usize, 4, 8, 16, 32] {
+                let count = count.min(1 << log2);
+                let input: Vec<i32> = (0..count as i32).map(|i| 7000 - 437 * i).collect();
+                let (mut all, mut few, mut narrow) =
+                    ([[0; 8]; 64], [[0; 8]; 64], [[0i16; 8]; 64]);
+                for (i, &v) in input.iter().enumerate() {
+                    (all[i], few[i], narrow[i]) = ([v; 8], [v; 8], [v as i16; 8]);
+                }
+                transform(kind, log2, &mut all, 16);
+                let plan = Plan::of(kind, log2, count);
+                assert!(plan.count >= count);
+                run(plan, &mut few, 32767);
+                run(plan, &mut narrow, 32767);
+                let size = 1 << log2;
+                assert_eq!(few[..size], all[..size], "{kind:?} {log2}: {count}");
+                for (narrow, all) in narrow[..size].iter().zip(&all) {
+                    assert_eq!(narrow.map(i32::from), all.map(|v| v.min(32767)));
+                }
+            }
+        }
     }
 
     #[test]
     fn blocks_match_the_direct_process() {
         for bit_depth in [8, 10, 12] {
+            let shape = Shape { bit_depth, ..EMPTY };
             for tx in 0..TX_SIZES_ALL {
                 let set = TxSet::of(tx, true, false);
                 for tx_type in (0..16).filter(|&t| t == DCT_DCT || set.has(t)) {
-                    let shape =
-                        Shape { tx, tx_type, lossless: false, bit_depth, rows: 0, only_dc: false };
+                    let shape = Shape { tx, tx_type, ..shape };
                     let coded = 1usize
                         << (TX_WIDTH_LOG2[tx].min(5) + TX_HEIGHT_LOG2[tx].min(5));
                     // Only the first coefficient, then only one other.
@@ -1271,14 +1522,7 @@ mod tests {
                     check(&coeffs, shape);
                 }
             }
-            let shape = Shape {
-                tx: TX_4X4,
-                tx_type: DCT_DCT,
-                lossless: true,
-                bit_depth,
-                rows: 0,
-                only_dc: false,
-            };
+            let shape = Shape { lossless: true, ..shape };
             let mut coeffs = [0; 1024];
             coeffs[0] = 400;
             check(&coeffs, shape);
@@ -1305,27 +1549,46 @@ mod tests {
             assert!(a.eq(b.as_flattened().iter().map(|&v| i32::from(v))));
         };
         for angle in 0..=255 {
+            let factors = &ROTATIONS[angle];
             let rotations = [
-                Rotation { from: [0, 1], to: [1, 0], angle },
-                Rotation { from: [2, 3], to: [2, 3], angle },
+                Rotation { from: [0, 16], to: [16, 0], factors },
+                Rotation { from: [32, 48], to: [32, 48], factors },
             ];
-            let (mut a, mut b) = ([[0; 8]; 64], [[0; 8]; 64]);
-            a[..4].copy_from_slice(&wide);
-            b[..4].copy_from_slice(&narrow);
+            let (mut a, mut b) = ([0; 1024], [0; 1024]);
+            for (i, (wide, narrow)) in wide.iter().zip(&narrow).enumerate() {
+                *lane_mut(&mut a, place(i)) = *wide;
+                *lane_mut(&mut b, place(i)) = *narrow;
+            }
+            let (mut c, mut d) = (a, b);
             let mut pairs = [[[0; 2]; 8]; 8];
             i32::rotate(&mut a, &rotations, &mut pairs);
             i16::rotate(&mut b, &rotations, &mut pairs);
-            same(&a, &b);
+            same(a.as_chunks().0, b.as_chunks().0);
+            // No transform rotates by a multiple of 90 degrees, where -32768
+            // could become 32768.
+            if angle.is_multiple_of(64) {
+                continue;
+            }
+            let factors = [COS128[angle], COS128[(angle + 192) & 255]];
+            let times_16 = factors.map(Factor::new);
+            let rotation = HalfRotation { times_16, factors, from: 16, to: [0, 16] };
+            i32::rotate_one::<8>(&mut c, &rotation);
+            i16::rotate_one::<8>(&mut d, &rotation);
+            same(c.as_chunks().0, d.as_chunks().0);
         }
         for l in 0..8 {
             let (a, b) = wide[0][l].sum_and_difference(wide[1][l], MAX);
             let (c, d) = narrow[0][l].sum_and_difference(narrow[1][l], MAX);
             assert_eq!([a, b], [c, d].map(i32::from));
         }
-        let (mut a, mut b) = (wide, narrow);
-        i32::adst4(&mut a);
-        i16::adst4(&mut b);
-        same(&a, &b);
+        let (mut a, mut b) = ([[0; 16]; 4], [[0; 16]; 4]);
+        for (i, (wide, narrow)) in wide.iter().zip(&narrow).enumerate() {
+            a[i][..8].copy_from_slice(wide);
+            b[i][..8].copy_from_slice(narrow);
+        }
+        i32::adst4::<8>(&mut a, &ADST4);
+        i16::adst4::<8>(&mut b, &ADST4);
+        same(a.as_flattened().as_chunks().0, b.as_flattened().as_chunks().0);
         for (&wide, &narrow) in wide.as_flattened().iter().zip(narrow.as_flattened()) {
             for shift in 0..3 {
                 let expected: i16 = wide.close_row(shift, MAX);
@@ -1352,16 +1615,10 @@ mod tests {
         let mut coeffs = [0; 1024];
         coeffs[0] = 131071;
         coeffs[8] = -104857;
-        let shape = Shape {
-            tx: TX_4X4,
-            tx_type: DCT_DCT,
-            lossless: false,
-            bit_depth: 10,
-            rows: 3,
-            only_dc: false,
-        };
+        let shape = Shape { bit_depth: 10, rows: 3, cols: 1, sum: 235928, ..EMPTY };
         check(&coeffs, shape);
-        let mut out = [500; 16];
+        coeffs = by_columns(&coeffs, &shape);
+        let mut out = [500u16; 16];
         add_inverse(&mut coeffs, &shape, &mut Residual::default(), &mut out, 4);
         assert_eq!(out.as_chunks::<4>().0, [[500; 4], [1023; 4], [1023; 4], [500; 4]]);
         // The short way for a lone DC: 92681 becomes 32767, then 23170.

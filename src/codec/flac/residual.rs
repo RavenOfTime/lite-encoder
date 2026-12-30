@@ -6,6 +6,7 @@
 //! since the warm-up samples before it are stored verbatim.
 
 use super::bits::{BitReader, BitWriter};
+use crate::avx2::{self, Kernel};
 use crate::Error;
 
 /// Reads a residual into `out[order..]`, where `out` is the whole block and
@@ -75,33 +76,64 @@ pub fn rice_parameter(sum: u64, count: u64, max: u32) -> (u32, u64) {
     (param, bits)
 }
 
+#[inline(always)]
 fn fold(value: i32) -> u32 {
     ((value << 1) ^ (value >> 31)) as u32
 }
 
-/// The sum of the folded values, and the bits a two's complement field needs
-/// to hold each of them (0 if all are zero). The sum is right as long as it
-/// fits in 32 bits.
-fn measure(values: &[i32]) -> (u32, u32) {
-    let (mut sum, mut used) = (0u32, 0u32);
-    for &value in values {
-        let folded = fold(value);
-        sum = sum.wrapping_add(folded);
-        used |= folded;
-    }
-    // Folding moves the sign into the lowest bit, so a folded value is as
-    // long as the field that holds the value itself.
-    (sum, u32::BITS - used.leading_zeros())
+/// How many bits `value` has without the zeros in front.
+fn length(value: u32) -> u32 {
+    u32::BITS - value.leading_zeros()
 }
 
-/// Sum, count and field width of the values of one partition.
-fn measure_partition(values: &[i32]) -> (u64, u64, u32) {
-    let count = values.len() as u64;
-    let (sum, width) = measure(values);
-    if width + (u64::BITS - count.leading_zeros()) <= u32::BITS {
-        return (u64::from(sum), count, width);
+/// The same for values below 2^31, by way of a float's exponent, since AVX2
+/// has no instruction that counts zeros.
+#[inline(always)]
+fn length_by_float(value: u32) -> u32 {
+    // Without the bit behind the highest one nothing rounds up to the next
+    // power of two. The exponent of 1 is 127, that of 0 is stored as 0.
+    let float = (value & !(value >> 1)) as i32 as f32;
+    (float.to_bits() >> 23).max(126) - 126
+}
+
+/// Measures partitions of `SIZE` values, a multiple of 8: for each the sum of the folded
+/// values, and their bits put together, whose length is what a two's
+/// complement field needs to hold any of them (folding moves the sign into
+/// the lowest bit). A sum is right as long as it fits in 32 bits.
+struct Measure<'a, const SIZE: usize> {
+    values: &'a [i32],
+    sums: &'a mut [u32],
+    bits: &'a mut [u32],
+}
+
+impl<const SIZE: usize> Kernel for Measure<'_, SIZE> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        const LANES: usize = 8;
+        let parts = self.values.as_chunks::<SIZE>().0;
+        for ((values, to_sum), to_bits) in parts.iter().zip(self.sums).zip(self.bits) {
+            let mut sums = [0u32; LANES];
+            let mut bits = [0u32; LANES];
+            for row in values.as_chunks::<LANES>().0 {
+                for ((sum, bits), &value) in sums.iter_mut().zip(&mut bits).zip(row) {
+                    let folded = fold(value);
+                    *sum = sum.wrapping_add(folded);
+                    *bits |= folded;
+                }
+            }
+            *to_sum = sums.iter().fold(0, |all: u32, &sum| all.wrapping_add(sum));
+            *to_bits = bits.iter().fold(0, |all, bits| all | bits);
+        }
     }
-    (values.iter().map(|&value| u64::from(fold(value))).sum(), count, width)
+}
+
+/// The same for one partition of any size.
+fn measure(values: &[i32]) -> (u32, u32) {
+    values.iter().map(|&value| fold(value)).fold((0, 0), |(sum, bits): (u32, u32), folded| {
+        (sum.wrapping_add(folded), bits | folded)
+    })
 }
 
 /// How one partition is coded.
@@ -113,7 +145,7 @@ pub enum PartitionCode {
 }
 
 /// A chosen residual layout and its estimated size.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidualPlan {
     pub partition_order: u32,
     /// 5-bit parameters (coding method 1) rather than 4-bit.
@@ -126,12 +158,132 @@ pub struct ResidualPlan {
 /// The highest partition order to try.
 pub const MAX_PARTITION_ORDER: u32 = 8;
 
+/// Sum of the folded values, count and field width of one partition.
+type Part = (u64, u64, u32);
+
+/// Size of a partition without its parameter, and how to code it.
+fn code(&(sum, count, width): &Part) -> (u64, PartitionCode) {
+    let (param, rice) = rice_parameter(sum, count, 30);
+    let escaped = if width <= 31 { 5 + count * u64::from(width) } else { u64::MAX };
+    if escaped < rice {
+        (escaped, PartitionCode::Escape(width))
+    } else {
+        (rice, PartitionCode::Rice(param))
+    }
+}
+
+/// Adds up what [`code`] says about partitions that each have
+/// `2^count_length` values, for sums that make up to 2^30 together: the bits,
+/// and the highest Rice parameter. Without `ESCAPES` there are only Rice
+/// codes.
+struct AddUp<'a, const ESCAPES: bool> {
+    sums: &'a [u32],
+    bits: &'a [u32],
+    count_length: u32,
+}
+
+impl<const ESCAPES: bool> Kernel for AddUp<'_, ESCAPES> {
+    type Output = (u32, u32);
+
+    #[inline(always)]
+    fn run(self) -> (u32, u32) {
+        let count_length = self.count_length;
+        let count = 1u32 << count_length;
+        let (mut size, mut highest) = (0u32, 0u32);
+        for (&sum, &bits) in self.sums.iter().zip(self.bits) {
+            // As in `rice_parameter`: the least one for which
+            // `count << (param + 1)` reaches `rounded`.
+            let rounded = sum + count / 2;
+            let param = length_by_float(rounded.wrapping_sub(1)).max(count_length + 1) - (count_length + 1);
+            let dropped = ((1 << (param + count_length)) - count) >> 1;
+            let rice = ((param + 1) << count_length) + ((sum.max(dropped) - dropped) >> param);
+            let escaped = if ESCAPES { 5 + (length_by_float(bits) << count_length) } else { u32::MAX };
+            size += rice.min(escaped);
+            highest = highest.max(if escaped < rice { 0 } else { param });
+        }
+        (size, highest)
+    }
+}
+
+/// What [`rice_parameter`] expects of partitions with these sums of folded
+/// values, `count` in each, a power of two up to 4096: the bits of all.
+pub fn rice_bits(sums: &[u64], count: usize) -> u64 {
+    if count.is_power_of_two() && count >= 2 && sums.iter().sum::<u64>() <= 1 << 30 {
+        let mut narrow = [0u32; 1 << MAX_PARTITION_ORDER];
+        if sums.len() <= narrow.len() {
+            for (narrow, &sum) in narrow.iter_mut().zip(sums) {
+                *narrow = sum as u32;
+            }
+            let sums = &narrow[..sums.len()];
+            return avx2::run(AddUp::<false> { sums, bits: sums, count_length: count.trailing_zeros() }).0.into();
+        }
+    }
+    sums.iter().map(|&sum| rice_parameter(sum, count as u64, 30).1).sum()
+}
+
 /// Picks the partition order and per-partition codes for `residual`, the
 /// `block_size - order` values after the warm-up samples.
 pub fn plan(residual: &[i32], order: usize) -> ResidualPlan {
     let block_size = residual.len() + order;
-    // The finest split: a power of two dividing the block, keeping every
-    // partition longer than the warm-up.
+    let top = highest_order(block_size, order);
+    // Sums and bits of the partitions of every split: those of partition
+    // order k from place 2^k on. Two neighbours at 2i and 2i + 1 make the one
+    // at i.
+    let mut sums = [0u32; 2 << MAX_PARTITION_ORDER];
+    let mut bits = [0u32; 2 << MAX_PARTITION_ORDER];
+    let size = block_size >> top;
+    let count = 1usize << top;
+    let (first, rest) = residual.split_at(size - order);
+    (sums[count], bits[count]) = measure(first);
+    let (sums_behind, bits_behind) = (&mut sums[count + 1..2 * count], &mut bits[count + 1..2 * count]);
+    if size == 16 {
+        // Whole blocks of 4096 samples, which is nearly all of them.
+        avx2::run(Measure::<16> { values: rest, sums: sums_behind, bits: bits_behind });
+    } else {
+        for ((values, sum), bits) in rest.chunks_exact(size).zip(sums_behind).zip(bits_behind) {
+            (*sum, *bits) = measure(values);
+        }
+    }
+
+    let widest = length(bits[count..2 * count].iter().fold(0, |all, bits| all | bits));
+    let is_right = widest + length(size as u32) <= u32::BITS;
+    let total: u64 = sums[count..2 * count].iter().map(|&sum| u64::from(sum)).sum();
+    if !is_right || total >= 1 << 30 || !size.is_power_of_two() || size < 2 {
+        return plan_any(residual, order, top);
+    }
+    for at in (1..count).rev() {
+        sums[at] = sums[2 * at] + sums[2 * at + 1];
+        bits[at] = bits[2 * at] | bits[2 * at + 1];
+    }
+
+    let part = |partition_order: u32, at: usize| {
+        let missing = if at == 0 { order } else { 0 };
+        let place = (1 << partition_order) + at;
+        (u64::from(sums[place]), ((block_size >> partition_order) - missing) as u64, length(bits[place]))
+    };
+    let mut best = (u64::MAX, 0, false);
+    for partition_order in (0..=top).rev() {
+        let count = 1usize << partition_order;
+        let (first, code) = code(&part(partition_order, 0));
+        let (others, highest) = avx2::run(AddUp::<true> {
+            sums: &sums[count + 1..2 * count],
+            bits: &bits[count + 1..2 * count],
+            count_length: (block_size >> partition_order).trailing_zeros(),
+        });
+        let wide = highest > 14 || is_wide(&code);
+        let size = first + u64::from(others) + layout_bits(partition_order, wide);
+        if size < best.0 {
+            best = (size, partition_order, wide);
+        }
+    }
+    let (bits, partition_order, wide) = best;
+    let partitions = (0..1 << partition_order).map(|at| code(&part(partition_order, at)).1).collect();
+    ResidualPlan { partition_order, wide, partitions, bits }
+}
+
+/// The partition order of the finest split: a power of two dividing the
+/// block, keeping every partition longer than the warm-up.
+fn highest_order(block_size: usize, order: usize) -> u32 {
     let mut top = 0;
     while top < MAX_PARTITION_ORDER
         && block_size.is_multiple_of(1 << (top + 1))
@@ -139,51 +291,50 @@ pub fn plan(residual: &[i32], order: usize) -> ResidualPlan {
     {
         top += 1;
     }
-    let partition_size = block_size >> top;
-    // Sum, count and width of each partition, first for the finest split.
-    let mut parts = [(0u64, 0u64, 0u32); 1 << MAX_PARTITION_ORDER];
-    let (first, rest) = residual.split_at(partition_size - order);
-    for (part, values) in parts.iter_mut().zip(std::iter::once(first).chain(rest.chunks_exact(partition_size))) {
-        *part = measure_partition(values);
-    }
+    top
+}
 
-    // Size of one partition without its parameter, and how to code it.
-    let code = |&(sum, count, width): &(u64, u64, u32)| {
-        let (param, rice) = rice_parameter(sum, count, 30);
-        let escaped = if width <= 31 { 5 + count * u64::from(width) } else { u64::MAX };
-        if escaped < rice {
-            (escaped, PartitionCode::Escape(width))
-        } else {
-            (rice, PartitionCode::Rice(param))
-        }
-    };
+/// Whether a code needs the longer kind of parameters.
+fn is_wide(code: &PartitionCode) -> bool {
+    matches!(code, PartitionCode::Rice(param) if *param > 14)
+}
+
+/// The bits for the coding method, the partition order and the parameters.
+fn layout_bits(partition_order: u32, wide: bool) -> u64 {
+    2 + 4 + ((if wide { 5 } else { 4 }) << partition_order)
+}
+
+/// The same as [`plan`] for sums and partitions of any size. `top` is the
+/// highest partition order.
+fn plan_any(residual: &[i32], order: usize, top: u32) -> ResidualPlan {
+    let block_size = residual.len() + order;
+    let partition_size = block_size >> top;
+    // The partitions of the finest split.
+    let (first, rest) = residual.split_at(partition_size - order);
+    let mut parts: Vec<Part> = std::iter::once(first)
+        .chain(rest.chunks_exact(partition_size))
+        .map(|values| {
+            let folded = values.iter().map(|&value| fold(value));
+            let bits = folded.clone().fold(0, |all, folded| all | folded);
+            (folded.map(u64::from).sum(), values.len() as u64, length(bits))
+        })
+        .collect();
     let mut best: Option<ResidualPlan> = None;
-    let mut codes = [PartitionCode::Rice(0); 1 << MAX_PARTITION_ORDER];
     for partition_order in (0..=top).rev() {
-        let count = 1usize << partition_order;
-        let mut wide = false;
-        let mut bits = 0u64;
-        for (part, slot) in parts[..count].iter().zip(&mut codes) {
+        let mut bits = 0;
+        let mut partitions = Vec::with_capacity(parts.len());
+        for part in &parts {
             let (size, code) = code(part);
-            wide |= matches!(code, PartitionCode::Rice(param) if param > 14);
             bits += size;
-            *slot = code;
+            partitions.push(code);
         }
-        let param_bits = if wide { 5 } else { 4 };
-        bits += 2 + 4 + param_bits * count as u64;
-        if best.as_ref().is_none_or(|b| bits < b.bits) {
-            best = Some(ResidualPlan {
-                partition_order,
-                wide,
-                partitions: codes[..count].to_vec(),
-                bits,
-            });
+        let wide = partitions.iter().any(is_wide);
+        bits += layout_bits(partition_order, wide);
+        if best.as_ref().is_none_or(|best| bits < best.bits) {
+            best = Some(ResidualPlan { partition_order, wide, partitions, bits });
         }
         // Two neighbours make one partition of the next split.
-        for i in 0..count / 2 {
-            let (a, b) = (parts[2 * i], parts[2 * i + 1]);
-            parts[i] = (a.0 + b.0, a.1 + b.1, a.2.max(b.2));
-        }
+        parts = parts.as_chunks().0.iter().map(|[a, b]| (a.0 + b.0, a.1 + b.1, a.2.max(b.2))).collect();
     }
     best.expect("partition order 0 is always planned")
 }
@@ -202,9 +353,7 @@ pub fn write(writer: &mut BitWriter, plan: &ResidualPlan, residual: &[i32], orde
         match *code {
             PartitionCode::Rice(param) => {
                 writer.write(param, param_bits);
-                for &value in values {
-                    writer.write_rice(value, param);
-                }
+                writer.write_rices(values, param);
             }
             PartitionCode::Escape(width) => {
                 writer.write(escape, param_bits);
@@ -333,13 +482,42 @@ mod tests {
         assert_eq!(w.bit_len(), plan.bits);
     }
 
+    /// The quick way against the one for anything, with values of every size,
+    /// blocks that split in every way and all orders of predictors.
     #[test]
-    fn measured_sums_do_not_overflow() {
+    fn both_plans_are_the_same() {
+        let mut state = 5u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        for block_size in [16, 48, 192, 256, 1000, 1024, 4096] {
+            for bits in 0..=32u32 {
+                let order = random() as usize % 13;
+                // Louder and quieter by turns, with places where all is zero.
+                let residual: Vec<i32> = (order..block_size)
+                    .map(|at| {
+                        let shift = (32 - bits) + [0, 3, 1, 32][at / 24 % 4];
+                        (random() as i32).checked_shr(shift).unwrap_or(0)
+                    })
+                    .collect();
+                let quick = plan(&residual, order);
+                assert_eq!(quick, plan_any(&residual, order, highest_order(block_size, order)));
+            }
+        }
         for value in [i32::MIN, i32::MAX, -1, 0] {
-            let values = [value; 4096];
-            let (sum, count, width) = measure_partition(&values);
-            assert_eq!((sum, count), (4096 * u64::from(fold(value)), 4096));
-            assert_eq!(width, if value == 0 { 0 } else if value == -1 { 1 } else { 32 });
+            let residual = [value; 4096];
+            assert_eq!(plan(&residual, 0), plan_any(&residual, 0, 8), "{value}");
+        }
+    }
+
+    #[test]
+    fn lengths_by_floats_are_right() {
+        for length in 0..=31 {
+            let top = ((1u64 << length) - 1) as u32;
+            for value in [top, top / 2 + 1, top - top / 8] {
+                assert_eq!(length_by_float(value), super::length(value), "{value}");
+            }
         }
     }
 

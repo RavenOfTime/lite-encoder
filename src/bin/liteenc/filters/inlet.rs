@@ -3,18 +3,19 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, BTreeMap, VecDeque};
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 
+use lite_encoder::codec::jpeg::MjpegDecoder;
 use lite_encoder::demux::images::StillImage;
 use lite_encoder::demux::Demuxer;
-use lite_encoder::filter::Picture;
-use lite_encoder::media::{Codec, Frame, Packet, Track, TrackId};
+use lite_encoder::filter::{unpack, Picture};
+use lite_encoder::media::{Codec, Frame, Packet, Rotation, Track, TrackId, TrackKind};
 
 use super::flow::{Ports, Work, Worker};
-use super::stage::{Layer, Pace, Shot, Sound, SoundLink, Stage};
+use super::stage::{Layer, Link, Pace, Samples, Shot, Sound, SoundLink, Stage};
 use super::Resizer;
 use crate::args::TranscodeArgs;
 use crate::audio::{Damage, SoundStage, SourceFormat};
@@ -59,14 +60,20 @@ pub struct PictureInlet {
     inlet: Inlet,
     /// Without it only the times of the pictures are wanted.
     pictures: Option<Pictures>,
+    /// Whether they come as RGB, which only picture files have.
+    is_rgb: bool,
+    /// What decodes these if they are JPEG.
+    motion: Option<MjpegDecoder>,
+    /// The last of these, which is often the same again.
+    drawn: Option<(Bytes, Arc<Layer>)>,
     entry: Box<dyn Stage>,
     /// The part that is wanted, in the times of the packets.
     shown: Range<Duration>,
     held_to: Range<Duration>,
     /// How much of what is below the pictures of files cover, by their times.
-    alphas: BTreeMap<Duration, Option<Rc<Picture>>>,
+    alphas: BTreeMap<Duration, Option<Arc<Picture>>>,
     /// The last file that was asked for that. It is often the same again.
-    file: Option<(Bytes, Option<Rc<Picture>>)>,
+    file: Option<(Bytes, Option<Arc<Picture>>)>,
     /// Those that a later one could still come before.
     held: BinaryHeap<Reverse<(Duration, bool)>>,
     /// Which packets need no others.
@@ -77,21 +84,35 @@ pub struct PictureInlet {
 }
 
 impl PictureInlet {
+    /// Whether the pictures of a track are RGB in the first place.
+    pub fn has_rgb(track: &Track) -> bool {
+        let is_turned = matches!(track.kind,
+            TrackKind::Video { display, .. } if display.rotation != Rotation::None);
+        track.codec.is_picture() && !is_turned
+    }
+
     /// `pictures` is what decodes the track, if anybody looks at them, and
-    /// `size` is what all of them get.
+    /// `link` says what all of them get to be.
     pub fn new(
         inlet: Inlet,
         pictures: Option<Pictures>,
-        size: (u32, u32),
+        link: &Link,
         window: &Window,
     ) -> Self {
         let id = inlet.track.id;
         let Range { start, end } = window.shown(id);
+        let motion = matches!(inlet.track.codec, Codec::Mjpeg).then(|| {
+            let TrackKind::Video { height, .. } = inlet.track.kind else { return MjpegDecoder::new(None) };
+            MjpegDecoder::new((height > 0).then_some(height))
+        });
         PictureInlet {
             shown: start.max(inlet.from)..end,
             inlet,
             pictures,
-            entry: Box::new(Resizer::entry(size)),
+            is_rgb: link.samples != Samples::Yuv,
+            motion,
+            drawn: None,
+            entry: Resizer::entry(link.shape.size),
             held_to: window.held_to(id),
             alphas: BTreeMap::new(),
             file: None,
@@ -103,10 +124,10 @@ impl PictureInlet {
         }
     }
 
-    fn see(&mut self, pts: Duration, layer: Option<Rc<Layer>>, is_key: bool) -> Result<(), Failure> {
+    fn see(&mut self, pts: Duration, layer: Option<Arc<Layer>>, is_key: bool) -> Result<(), Failure> {
         let time = self.inlet.time(pts);
         self.pace.see(time);
-        self.entry.push(Shot { time, layer, is_key }, &mut self.ready)
+        self.entry.push(Shot { time, layer, is_key, tags: None }, &mut self.ready)
     }
 
     /// Take the next packet, or the end.
@@ -127,6 +148,30 @@ impl PictureInlet {
             }
             return Ok(());
         };
+        if self.is_rgb {
+            let Some(packet) = packet else {
+                self.has_ended = true;
+                return Ok(());
+            };
+            if self.shown.contains(&packet.pts) {
+                let known = self.drawn.take().filter(|(data, _)| *data == packet.data);
+                let layer = match known {
+                    Some((_, layer)) => layer,
+                    None => {
+                        // Those of a video can lack their tables.
+                        let picture = match &mut self.motion {
+                            Some(motion) => motion.decode_picture(&packet.data)?.picture.to_rgb()?,
+                            None => StillImage::decode(&packet.data)?.to_rgb()?,
+                        };
+                        let (picture, alpha) = unpack(&picture)?;
+                        Arc::new(Layer::new(picture, alpha))
+                    }
+                };
+                self.drawn = Some((packet.data, Arc::clone(&layer)));
+                self.see(packet.pts, Some(layer), packet.keyframe)?;
+            }
+            return Ok(());
+        }
         let mut frames: Vec<Frame> = Vec::new();
         let mut take = |frame| {
             frames.push(frame);
@@ -142,7 +187,7 @@ impl PictureInlet {
                         None => {
                             let alpha = StillImage::decode(&packet.data).and_then(|i| i.alpha());
                             // What is wrong with it is for the decoder to say.
-                            (packet.data.clone(), alpha.ok().flatten().map(Rc::new))
+                            (packet.data.clone(), alpha.ok().flatten().map(Arc::new))
                         }
                     };
                     self.alphas.insert(packet.pts, alpha.clone());
@@ -165,9 +210,9 @@ impl PictureInlet {
             }
             let is_key = self.keys.get(&pts).copied().unwrap_or(false);
             self.keys = self.keys.split_off(&pts);
-            let alpha = self.alphas.remove(&pts).flatten().map(Rc::unwrap_or_clone);
-            let layer = Layer { picture: Picture::from(frame), alpha };
-            self.see(pts, Some(Rc::new(layer)), is_key)?;
+            let alpha = self.alphas.remove(&pts).flatten().map(Arc::unwrap_or_clone);
+            let layer = Layer::new(Picture::from(frame), alpha);
+            self.see(pts, Some(Arc::new(layer)), is_key)?;
         }
         Ok(())
     }

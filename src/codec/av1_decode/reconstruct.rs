@@ -5,8 +5,9 @@
 use super::frame::Frame;
 use super::inter::{References, Scratch};
 use super::intra::Position;
-use super::picture::{Band, Layout, Picture};
+use super::picture::{Band, Layout, Picture, Stored};
 use super::records::{Records, Transform};
+use super::sample::Depth;
 use super::sequence::SequenceHeader;
 use super::tables::*;
 use super::tile::Block;
@@ -15,18 +16,18 @@ use super::transform::{self, add_inverse, Residual};
 /// The rows of the picture that are being worked on: a row of superblocks,
 /// and room for the rows above it that the filters have not finished yet.
 #[derive(Default)]
-pub struct Window {
-    pub planes: Band,
+pub struct Window<S> {
+    pub planes: Band<S>,
     /// Of each plane the last row above the superblocks, as it was before any
     /// filter: intra prediction uses it like that (7.11.2).
-    above: [Vec<u16>; 3],
+    above: [Vec<S>; 3],
     /// The first row of the superblocks in each plane.
     start: [usize; 3],
 }
 
-impl Window {
+impl<S: Stored> Window<S> {
     /// Starts row `row` of superblocks, which are to be decoded into `planes`.
-    pub fn start(&mut self, layout: &Layout, row: usize, planes: Band) {
+    pub fn start(&mut self, layout: &Layout, row: usize, planes: Band<S>) {
         self.planes = planes;
         layout.prepare(&mut self.planes, row);
         self.start = std::array::from_fn(|plane| layout.sb_start(plane, row));
@@ -43,7 +44,7 @@ impl Window {
 
     /// The row above row `y` of a plane, before the filters. There is none
     /// above the first one.
-    pub fn row_above(&self, plane: usize, y: usize) -> &[u16] {
+    pub fn row_above(&self, plane: usize, y: usize) -> &[S] {
         if y > self.start[plane] {
             self.planes[plane].row(y - 1)
         } else {
@@ -53,16 +54,16 @@ impl Window {
 }
 
 /// The buffers of a [`Reconstructor`].
-pub struct Buffers {
-    /// `Dequant`, rows of at most 32. All 0 between transform blocks.
+pub struct Buffers<S> {
+    /// `Dequant`, columns of at most 32. All 0 between transform blocks.
     coeffs: Box<[i32; 1024]>,
     residual: Residual,
     /// `MaxLumaW` and `MaxLumaH`.
     pub max_luma: (usize, usize),
-    pub inter: Scratch,
+    pub inter: Scratch<S>,
 }
 
-impl Default for Buffers {
+impl<S: Stored> Default for Buffers<S> {
     fn default() -> Self {
         Buffers {
             coeffs: Box::new([0; 1024]),
@@ -74,7 +75,7 @@ impl Default for Buffers {
 }
 
 /// Reconstructs parts of a tile.
-pub struct Reconstructor<'a> {
+pub struct Reconstructor<'a, S> {
     pub seq: &'a SequenceHeader,
     pub frame: &'a Frame,
     pub records: &'a Records,
@@ -82,11 +83,17 @@ pub struct Reconstructor<'a> {
     /// The picture itself, for intra block copy: rows above the window are
     /// published.
     pub picture: &'a Picture,
-    pub window: &'a mut Window,
-    pub work: &'a mut Buffers,
+    pub window: &'a mut Window<S>,
+    pub work: &'a mut Buffers<S>,
 }
 
-impl Reconstructor<'_> {
+impl<S: Stored> Reconstructor<'_, S> {
+    /// The bits of a sample.
+    #[inline(always)]
+    pub fn depth(&self) -> Depth<S> {
+        Depth::new(self.seq.bit_depth)
+    }
+
     /// Reconstructs row `row` of superblocks, counted from the tile's first.
     pub fn superblock_row(&mut self, row: usize) {
         let records = self.records;
@@ -182,16 +189,18 @@ impl Reconstructor<'_> {
     /// The reconstruction process (7.12.3) with the coefficients from `first`
     /// on.
     fn add_residual(&mut self, b: &Block, transform: &Transform, first: usize) {
+        let coeffs = &mut *self.work.coeffs;
+        let sum = self.records.load_coefficients(first, usize::from(transform.count), coeffs);
         let shape = transform::Shape {
             tx: usize::from(transform.tx),
             tx_type: transform.tx_type,
             lossless: b.lossless,
             bit_depth: self.seq.bit_depth,
             rows: usize::from(transform.rows),
+            cols: usize::from(transform.cols),
             only_dc: transform.only_dc,
+            sum,
         };
-        let coeffs = &mut *self.work.coeffs;
-        self.records.load_coefficients(first, usize::from(transform.count), coeffs);
         let target = &mut self.window.planes[usize::from(transform.plane)];
         let at = target.at(usize::from(transform.x4) * 4, usize::from(transform.y4) * 4);
         let stride = target.stride;

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::format::Quantizer;
 use super::ChannelLayout;
+use crate::avx2::{self, Kernel};
 use crate::codec::aac;
 use crate::codec::flac::PcmBlock;
 use crate::demux::wav::{FloatBlock, WavBlock};
@@ -96,7 +97,11 @@ impl AudioBuffer {
     /// writer take.
     pub fn to_pcm(&self, quantizer: &mut Quantizer) -> PcmBlock {
         PcmBlock {
-            samples: self.samples.iter().map(|&s| quantizer.quantize(s)).collect(),
+            samples: {
+                let mut samples = Vec::with_capacity(self.samples.len());
+                quantizer.quantize_all(&self.samples, &mut samples);
+                samples
+            },
             channels: self.layout.channels() as u16,
             sample_rate: self.sample_rate,
             bits_per_sample: quantizer.bits() as u8,
@@ -142,15 +147,34 @@ impl TryFrom<&PcmBlock> for AudioBuffer {
         }
         let full_scale = (1u64 << (bits - 1)) as f64;
         Ok(AudioBuffer {
-            samples: block
-                .samples
-                .iter()
-                .map(|&s| (f64::from(s) / full_scale) as f32)
-                .collect(),
+            samples: {
+                let mut samples = vec![0.0; block.samples.len()];
+                avx2::run(Scale { from: &block.samples, full_scale, to: &mut samples });
+                samples
+            },
             layout,
             sample_rate: block.sample_rate,
             pts: Duration::ZERO,
         })
+    }
+}
+
+struct Scale<'a> {
+    from: &'a [i32],
+    full_scale: f64,
+    to: &'a mut [f32],
+}
+
+impl Kernel for Scale<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        // A power of two, and so the same as dividing.
+        let part = 1.0 / self.full_scale;
+        for (to, &sample) in self.to.iter_mut().zip(self.from) {
+            *to = (f64::from(sample) * part) as f32;
+        }
     }
 }
 

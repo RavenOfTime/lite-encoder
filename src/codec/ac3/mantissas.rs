@@ -65,7 +65,7 @@ static ELEVEN_LEVELS: [[f32; 2]; 128] = pairs();
 static FIFTEEN_LEVELS: [f32; 16] = single(15);
 
 /// Bits of the asymmetric quantizers, 6 to 15 (table 6.18).
-static BITS: [u8; 16] = [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+pub(super) static BITS: [u8; 16] = [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
 
 /// Mantissas that share a code word with others. The rest of a word goes to
 /// the next mantissa of the same kind in the block, whichever channel that is

@@ -3,7 +3,9 @@
 //! 7.11.3.4).
 
 use super::frame::Plane;
+use super::picture::Stored;
 use super::reconstruct::Reconstructor;
+use super::sample::Sample;
 use super::tables::{block_size4, subsampled_size};
 use super::tile::{err, Block, TileDecoder};
 use crate::Error;
@@ -79,7 +81,7 @@ impl TileDecoder<'_> {
 
 }
 
-impl Reconstructor<'_> {
+impl<S: Stored> Reconstructor<'_, S> {
     /// The prediction of a block with intra block copy: 5.11.33, and 7.11.3
     /// for a vector of whole luma samples. Subsampled planes can point
     /// between two samples; the filter takes their average there.
@@ -102,7 +104,7 @@ impl Reconstructor<'_> {
             let last_y = ((self.frame.mi_rows * 4) >> sy) - 1;
             let layout = &self.picture.layout;
             let published =
-                |y: usize| self.picture.band(layout.band_of(plane, y))[plane].row(y);
+                |y: usize| self.picture.band::<S>(layout.band_of(plane, y))[plane].row(y);
             copy_block(
                 &mut self.window.planes[plane],
                 published,
@@ -123,9 +125,9 @@ impl Reconstructor<'_> {
 ///
 /// Frames that use this have no filters, so all rows are as they will be.
 /// `published` gives those above the ones in `plane`.
-fn copy_block<'a>(
-    plane: &mut Plane,
-    published: impl Fn(usize) -> &'a [u16],
+fn copy_block<'a, S: Sample>(
+    plane: &mut Plane<S>,
+    published: impl Fn(usize) -> &'a [S],
     (from_x, from_y): (usize, usize),
     (x, y): (usize, usize),
     (w, h): (usize, usize),
@@ -133,9 +135,9 @@ fn copy_block<'a>(
     (last_x, last_y): (usize, usize),
 ) {
     // Samples and rows of the source, with one more where it is halved.
-    let mut line = [0u16; 129];
-    let mut next = [0u16; 129];
-    let load = |plane: &Plane, row: usize, line: &mut [u16; 129]| {
+    let mut line = [S::default(); 129];
+    let mut next = [S::default(); 129];
+    let load = |plane: &Plane<S>, row: usize, line: &mut [S; 129]| {
         let y = (from_y + row).min(last_y);
         let row = if y < plane.top { published(y) } else { plane.row(y) };
         let inside = (last_x + 1).saturating_sub(from_x).min(w + 1);
@@ -148,21 +150,22 @@ fn copy_block<'a>(
             load(plane, row + 1, &mut next);
         }
         let to = &mut plane.row_mut(y + row)[x..][..w];
+        let two = |pair: &[S]| pair[0].to_u16() + pair[1].to_u16();
         match (half_x, half_y) {
             (false, false) => to.copy_from_slice(&line[..w]),
             (true, false) => {
                 for (to, pair) in to.iter_mut().zip(line.windows(2)) {
-                    *to = (pair[0] + pair[1] + 1) >> 1;
+                    *to = S::from_u16((two(pair) + 1) >> 1);
                 }
             }
             (false, true) => {
-                for (to, (a, b)) in to.iter_mut().zip(line.iter().zip(&next)) {
-                    *to = (a + b + 1) >> 1;
+                for (to, (&a, &b)) in to.iter_mut().zip(line.iter().zip(&next)) {
+                    *to = S::from_u16((two(&[a, b]) + 1) >> 1);
                 }
             }
             (true, true) => {
                 for (to, (a, b)) in to.iter_mut().zip(line.windows(2).zip(next.windows(2))) {
-                    *to = (a[0] + a[1] + b[0] + b[1] + 2) >> 2;
+                    *to = S::from_u16((two(a) + two(b) + 2) >> 2);
                 }
             }
         }

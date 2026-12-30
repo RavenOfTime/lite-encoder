@@ -32,6 +32,7 @@
 use super::colour::{has_matrix, mixes, Matrix, Mix, Range};
 use super::format::{check_size, Picture, PixelFormat, Place};
 use super::taps::{Axis, Kernel, Siting, Taps};
+use crate::avx2;
 use crate::{Error, Result};
 
 /// What to make of a picture.
@@ -113,6 +114,8 @@ struct Resize {
     /// Samples in an input row, and in an output row.
     width: usize,
     out_width: usize,
+    /// How many rows the pass across works on.
+    rows_across: usize,
     /// `None` where every sample keeps its size and place.
     across: Option<Taps>,
     down: Option<Taps>,
@@ -359,12 +362,14 @@ impl Resize {
             true => Ok(None),
             false => Taps::new(axis, kernel).map(Some),
         };
+        let across_first = across_costs_less(&across, &down);
         Ok(Resize {
             width: across.input_len(),
             out_width: across.output_len(),
+            rows_across: if across_first { down.input_len() } else { down.output_len() },
             across: taps(&across)?,
             down: taps(&down)?,
-            across_first: across_costs_less(&across, &down),
+            across_first,
             limit,
         })
     }
@@ -390,6 +395,8 @@ impl Group {
         let top = ((1u32 << output.format.bits()) - 1) as f32;
         // The second resize reads this many mixed rows for one of its own.
         let window = self.after.down.as_ref().map_or(1, |taps| taps.count);
+        // Some more where it takes several at once.
+        let window = window + self.after.across.as_ref().map_or(0, |_| LANES);
         let mut sources: Vec<SourceRows> = self
             .sources
             .iter()
@@ -425,21 +432,40 @@ fn mix_rows<'a>(mix: &Mix, row: impl Fn(usize) -> &'a [f32], out: &mut [f32]) {
     match mix.terms[..] {
         [] => out.fill(add),
         [(a, 1.0)] if add == 0.0 => out.copy_from_slice(row(a)),
-        [(a, by_a)] => {
-            for (out, a) in out.iter_mut().zip(row(a)) {
-                *out = by_a * a + add;
-            }
-        }
+        [(a, by)] => avx2::run(Sum { rows: [row(a)], by: [by], add, out }),
         [(a, by_a), (b, by_b)] => {
-            for ((out, a), b) in out.iter_mut().zip(row(a)).zip(row(b)) {
-                *out = by_a * a + by_b * b + add;
-            }
+            avx2::run(Sum { rows: [row(a), row(b)], by: [by_a, by_b], add, out });
         }
         _ => {
             out.fill(add);
             for &(source, by) in &mix.terms {
                 add_weighted(row(source), by, out);
             }
+        }
+    }
+}
+
+/// One or two rows, each times a number, and a number for all.
+struct Sum<'a, const N: usize> {
+    rows: [&'a [f32]; N],
+    by: [f32; N],
+    add: f32,
+    out: &'a mut [f32],
+}
+
+impl<const N: usize> avx2::Kernel for Sum<'_, N> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Sum { rows, by, add, out } = self;
+        let rows = rows.map(|row| &row[..out.len()]);
+        for (x, out) in out.iter_mut().enumerate() {
+            let mut sum = by[0] * rows[0][x];
+            for n in 1..N {
+                sum += by[n] * rows[n][x];
+            }
+            *out = sum + add;
         }
     }
 }
@@ -453,12 +479,28 @@ fn store(row: &[f32], top: f32, wide: bool, place: &Place, out: &mut [u8]) {
             to[..2].copy_from_slice(&(whole(value, top) as u16).to_le_bytes());
         }
     } else if place.step == 1 {
-        for (to, &value) in out.iter_mut().zip(row) {
-            *to = whole(value, top) as u8;
-        }
+        avx2::run(Store { row, top, out });
     } else {
         for (to, &value) in out.chunks_mut(place.step).zip(row) {
             to[0] = whole(value, top) as u8;
+        }
+    }
+}
+
+/// Samples of 8 bits next to each other.
+struct Store<'a> {
+    row: &'a [f32],
+    top: f32,
+    out: &'a mut [u8],
+}
+
+impl avx2::Kernel for Store<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (to, &value) in self.out.iter_mut().zip(self.row) {
+            *to = whole(value, self.top) as u8;
         }
     }
 }
@@ -470,6 +512,7 @@ fn store(row: &[f32], top: f32, wide: bool, place: &Place, out: &mut [u8]) {
 /// value and leaves the whole number in the low bits, with only additions and
 /// comparisons, which run several samples at a time. A half goes to the even
 /// neighbour then, and the comparison finds the ones that went down.
+#[inline(always)]
 fn whole(value: f32, top: f32) -> u32 {
     const NO_FRACTION: f32 = 8_388_608.0;
     let value = value.clamp(0.0, top);
@@ -546,11 +589,79 @@ impl<'a> SourceRows<'a> {
     }
 }
 
+/// How many rows the pass across makes at once. Next to each other, their samples
+/// fill one register.
+const LANES: usize = 8;
+
+/// The pass across for one plane, some rows ahead.
+struct Across<'a> {
+    taps: &'a Taps,
+    width: usize,
+    out_width: usize,
+    /// How many rows there are.
+    height: usize,
+    limit: Option<f32>,
+    /// The rows that are ready.
+    ready: std::ops::Range<usize>,
+    rows: Vec<f32>,
+    /// The rows before the pass.
+    before: Vec<f32>,
+    /// The samples that all rows have at one place next to each other, before the
+    /// pass and after it.
+    turned: Vec<Lanes>,
+    made: Vec<Lanes>,
+}
+
+/// One sample of each row. The registers read them faster from places like these.
+#[derive(Debug, Clone, Copy)]
+#[repr(align(32))]
+struct Lanes([f32; LANES]);
+
+impl<'a> Across<'a> {
+    /// `limit` is for the rows that come out.
+    fn new(resize: &Resize, taps: &'a Taps, limit: Option<f32>) -> Across<'a> {
+        Across {
+            taps,
+            width: resize.width,
+            out_width: resize.out_width,
+            height: resize.rows_across,
+            limit,
+            ready: 0..0,
+            rows: vec![0.0; resize.out_width * LANES],
+            before: vec![0.0; resize.width * LANES],
+            turned: vec![Lanes([0.0; LANES]); resize.width],
+            made: vec![Lanes([0.0; LANES]); resize.out_width],
+        }
+    }
+
+    /// Row `y` after the pass. `source` makes one before it.
+    fn row(&mut self, y: usize, source: &mut dyn FnMut(usize, &mut [f32])) -> &[f32] {
+        if !self.ready.contains(&y) {
+            self.ready = y..(y + LANES).min(self.height).max(y + 1);
+            let before = self.before.chunks_exact_mut(self.width);
+            self.ready.clone().zip(before).for_each(|(y, row)| source(y, row));
+            let Across { taps, before, turned, made, rows, .. } = self;
+            if self.ready.len() < LANES {
+                let rows = rows.chunks_exact_mut(self.out_width);
+                for (row, out) in before.chunks_exact(self.width).zip(rows).take(self.ready.len()) {
+                    sum_across(taps, row, out);
+                }
+            } else {
+                turn(before, turned);
+                sum_lanes(taps, turned, made);
+                turn_back(made, rows);
+            }
+            limit_to(self.limit, &mut self.rows);
+        }
+        let at = (y - self.ready.start) * self.out_width;
+        &self.rows[at..at + self.out_width]
+    }
+}
+
 /// Makes the rows of one resized plane.
 struct Resizer<'a> {
     resize: &'a Resize,
-    /// One row before the pass across.
-    row: Vec<f32>,
+    across: Option<Across<'a>>,
     /// Rows that the pass down reads: input rows, or rows after the pass
     /// across when that runs first.
     kept: Kept,
@@ -563,42 +674,34 @@ impl<'a> Resizer<'a> {
             true => resize.out_width,
             false => resize.width,
         };
+        // Between two passes the values have the same limit as after them.
+        let across = resize.across.as_ref();
         Resizer {
             resize,
-            row: vec![0.0; resize.width],
+            across: across.map(|taps| Across::new(resize, taps, resize.limit)),
             kept: Kept::new(width, slots),
         }
     }
 
     /// Make output row `y`. `source` makes an input row by number.
     fn row(&mut self, y: usize, source: &mut dyn FnMut(usize, &mut [f32]), out: &mut [f32]) {
-        let Resize {
-            across,
-            down,
-            across_first,
-            limit,
-            ..
-        } = self.resize;
-        match (across, down) {
+        let Resize { down, across_first, limit, .. } = self.resize;
+        let kept = &mut self.kept;
+        match (&mut self.across, down) {
             (None, None) => return source(y, out),
-            (Some(across), None) => {
-                source(y, &mut self.row);
-                sum_across(across, &self.row, out);
-            }
-            (None, Some(down)) => sum_down(down, y, &mut self.kept, source, out),
+            (Some(across), None) => return out.copy_from_slice(across.row(y, source)),
+            (None, Some(down)) => sum_down(down, y, kept, source, out),
             (Some(across), Some(down)) if *across_first => {
-                let row = &mut self.row;
-                let mut resized = |y: usize, out: &mut [f32]| {
-                    source(y, row);
-                    sum_across(across, row, out);
-                    limit_to(*limit, out);
-                };
-                sum_down(down, y, &mut self.kept, &mut resized, out);
+                let mut resized =
+                    |y: usize, out: &mut [f32]| out.copy_from_slice(across.row(y, source));
+                sum_down(down, y, kept, &mut resized, out);
             }
             (Some(across), Some(down)) => {
-                sum_down(down, y, &mut self.kept, source, &mut self.row);
-                limit_to(*limit, &mut self.row);
-                sum_across(across, &self.row, out);
+                let mut summed = |y: usize, out: &mut [f32]| {
+                    sum_down(down, y, kept, source, out);
+                    limit_to(*limit, out);
+                };
+                return out.copy_from_slice(across.row(y, &mut summed));
             }
         }
         limit_to(*limit, out);
@@ -613,12 +716,62 @@ fn sum_down(
     source: &mut dyn FnMut(usize, &mut [f32]),
     out: &mut [f32],
 ) {
-    out.fill(0.0);
-    for (y, weight) in taps.window(y) {
+    if taps.count > MAX_KEPT {
+        // The first rows are gone before the last ones are there.
+        out.fill(0.0);
+        for (y, weight) in taps.window(y) {
+            if let Some(row) = kept.claim(y) {
+                source(y, row);
+            }
+            add_weighted(kept.get(y), weight, out);
+        }
+        return;
+    }
+    for (y, _) in taps.window(y) {
         if let Some(row) = kept.claim(y) {
             source(y, row);
         }
-        add_weighted(kept.get(y), weight, out);
+    }
+    let mut rows = [(&[][..], 0.0); MAX_KEPT];
+    // Those with a weight of 0 are left out.
+    let mut count = 0;
+    for (y, weight) in taps.window(y) {
+        rows[count] = (kept.get(y), weight);
+        count += 1;
+    }
+    avx2::run(SumDown { rows: &rows[..count], out });
+}
+
+/// The sum of rows, each times its weight.
+struct SumDown<'a> {
+    rows: &'a [(&'a [f32], f32)],
+    out: &'a mut [f32],
+}
+
+impl avx2::Kernel for SumDown<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        const PART: usize = 32;
+        let SumDown { rows, out } = self;
+        let width = out.len();
+        let (parts, rest) = out.as_chunks_mut::<PART>();
+        for (n, out) in parts.iter_mut().enumerate() {
+            let at = n * PART;
+            let mut sums = [0.0f32; PART];
+            for &(row, weight) in rows {
+                let row: &[f32; PART] = row[at..at + PART].try_into().expect("a whole part");
+                for (sum, &value) in sums.iter_mut().zip(row) {
+                    *sum += weight * value;
+                }
+            }
+            *out = sums;
+        }
+        let at = width - width % PART;
+        for (x, out) in (at..).zip(rest) {
+            *out = rows.iter().fold(0.0, |sum, &(row, weight)| sum + weight * row[x]);
+        }
     }
 }
 
@@ -630,9 +783,7 @@ fn load(input: &Picture, place: &Place, y: usize, out: &mut [f32]) {
             *out = f32::from(u16::from_le_bytes([sample[0], sample[1]]));
         }
     } else if place.step == 1 {
-        for (out, &sample) in out.iter_mut().zip(row) {
-            *out = f32::from(sample);
-        }
+        avx2::run(Load { row, out });
     } else {
         for (out, sample) in out.iter_mut().zip(row.chunks(place.step)) {
             *out = f32::from(sample[0]);
@@ -640,10 +791,41 @@ fn load(input: &Picture, place: &Place, y: usize, out: &mut [f32]) {
     }
 }
 
+/// Samples of 8 bits next to each other.
+struct Load<'a> {
+    row: &'a [u8],
+    out: &'a mut [f32],
+}
+
+impl avx2::Kernel for Load<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (out, &sample) in self.out.iter_mut().zip(self.row) {
+            *out = f32::from(sample);
+        }
+    }
+}
+
 fn limit_to(top: Option<f32>, row: &mut [f32]) {
     if let Some(top) = top {
-        for value in row {
-            *value = value.clamp(0.0, top);
+        avx2::run(Limit { top, row });
+    }
+}
+
+struct Limit<'a> {
+    top: f32,
+    row: &'a mut [f32],
+}
+
+impl avx2::Kernel for Limit<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for value in self.row {
+            *value = value.clamp(0.0, self.top);
         }
     }
 }
@@ -659,6 +841,84 @@ fn sum_across(taps: &Taps, row: &[f32], out: &mut [f32]) {
     let windows = taps.starts.iter().zip(taps.weights.chunks_exact(taps.count));
     for (out, (&start, weights)) in out.iter_mut().zip(windows) {
         *out = dot(weights, &row[start..start + taps.count]);
+    }
+}
+
+/// Puts the samples of [`LANES`] rows at the same place next to each other. This and
+/// [`turn_back`] only move samples, which registers of 32 bytes make no faster.
+fn turn(rows: &[f32], turned: &mut [Lanes]) {
+    let width = turned.len();
+    let row = |lane: usize| &rows[lane * width..][..width];
+    let (a, b, c, d) = (row(0), row(1), row(2), row(3));
+    let (e, f, g, h) = (row(4), row(5), row(6), row(7));
+    for n in 0..width {
+        turned[n] = Lanes([a[n], b[n], c[n], d[n], e[n], f[n], g[n], h[n]]);
+    }
+}
+
+/// The other way round.
+fn turn_back(turned: &[Lanes], rows: &mut [f32]) {
+    let width = turned.len();
+    let mut rows = rows.chunks_exact_mut(width);
+    let mut row = || rows.next().expect("there are as many as lanes");
+    let (a, b, c, d) = (row(), row(), row(), row());
+    let (e, f, g, h) = (row(), row(), row(), row());
+    for n in 0..width {
+        [a[n], b[n], c[n], d[n], e[n], f[n], g[n], h[n]] = turned[n].0;
+    }
+}
+
+/// Resize what [`turn`] made of [`LANES`] rows.
+fn sum_lanes(taps: &Taps, turned: &[Lanes], made: &mut [Lanes]) {
+    macro_rules! with {
+        ($($count:literal)*) => {
+            match taps.count {
+                $($count => avx2::run(SumLanes::<$count> { taps, turned, made }),)*
+                _ => avx2::run(SumLanes::<0> { taps, turned, made }),
+            }
+        };
+    }
+    with!(1 2 3 4 5 6 7 8 9 10 11 12 16)
+}
+
+/// `N` is how many samples each one is made of, or 0 for any number. When it is
+/// known, the sums stay in registers.
+struct SumLanes<'a, const N: usize> {
+    taps: &'a Taps,
+    turned: &'a [Lanes],
+    made: &'a mut [Lanes],
+}
+
+impl<const N: usize> avx2::Kernel for SumLanes<'_, N> {
+    type Output = ();
+
+    /// What [`dot`] gives for each lane. The products are added up in the same
+    /// order, so that it does not matter which of the two makes a row.
+    #[inline(always)]
+    fn run(self) {
+        let SumLanes { taps, turned, made } = self;
+        let count = if N == 0 { taps.count } else { N };
+        let whole = count / 4 * 4;
+        for (x, made) in made.iter_mut().enumerate() {
+            let weights = &taps.weights[x * count..][..count];
+            let samples = &turned[taps.starts[x]..][..count];
+            let mut sums = [[0.0f32; LANES]; 4];
+            let mut rest = [-0.0f32; LANES];
+            for n in 0..count {
+                let sum = if n < whole { &mut sums[n % 4] } else { &mut rest };
+                // All lanes in one instruction, which an iterator does not always get.
+                #[allow(clippy::needless_range_loop)]
+                for lane in 0..LANES {
+                    sum[lane] += weights[n] * samples[n].0[lane];
+                }
+            }
+            for lane in 0..LANES {
+                made.0[lane] = sums[0][lane]
+                    + sums[1][lane]
+                    + (sums[2][lane] + sums[3][lane])
+                    + rest[lane];
+            }
+        }
     }
 }
 

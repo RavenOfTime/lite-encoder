@@ -57,11 +57,21 @@ pub fn predict_whole<const N: usize>(plane: &mut [u8], stride: usize, at: usize,
 pub fn predict_block(plane: &mut [u8], stride: usize, at: usize, mode: BlockMode) {
     let above: [u8; 9] = *plane[at - stride - 1..].first_chunk().expect("a line of samples");
     let left: [u8; 4] = std::array::from_fn(|y| plane[at + y * stride - 1]);
-    let [p, a, b, c, d, e, f, g, h] = above;
-    let [i, j, k, l] = left;
-    let block = match mode {
+    let block = block_prediction(&above, &left, mode);
+    for (line, row) in plane[at..].chunks_mut(stride).zip(&block) {
+        line[..4].copy_from_slice(row);
+    }
+}
+
+/// The same from the nine samples above, from the corner on, and the four to the
+/// left.
+#[inline(always)]
+pub fn block_prediction(above: &[u8; 9], left: &[u8; 4], mode: BlockMode) -> [[u8; 4]; 4] {
+    let [p, a, b, c, d, e, f, g, h] = *above;
+    let [i, j, k, l] = *left;
+    match mode {
         BlockMode::Mean => {
-            let sum: u32 = above[1..5].iter().chain(&left).map(|&sample| u32::from(sample)).sum();
+            let sum: u32 = above[1..5].iter().chain(left).map(|&sample| u32::from(sample)).sum();
             [[((sum + 4) >> 3) as u8; 4]; 4]
         }
         BlockMode::Gradient => left.map(|left| {
@@ -152,9 +162,6 @@ pub fn predict_block(plane: &mut [u8], stride: usize, at: usize, mode: BlockMode
             ];
             std::array::from_fn(|y| std::array::from_fn(|x| s[2 * y + x]))
         }
-    };
-    for (line, row) in plane[at..].chunks_mut(stride).zip(&block) {
-        line[..4].copy_from_slice(row);
     }
 }
 

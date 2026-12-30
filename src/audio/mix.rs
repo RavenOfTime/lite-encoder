@@ -39,6 +39,9 @@ fn substitutes(
         // way to stereo and back.
         FrontCentre if from.len() == 1 => &[(FrontLeft, 1.0), (FrontRight, 1.0)],
         FrontCentre => &[(FrontLeft, FRAC_1_SQRT_2), (FrontRight, FRAC_1_SQRT_2)],
+        FrontLeftOfCentre if has(FrontLeft) => &[(FrontLeft, 1.0)],
+        FrontRightOfCentre if has(FrontRight) => &[(FrontRight, 1.0)],
+        FrontLeftOfCentre | FrontRightOfCentre => &[(FrontCentre, FRAC_1_SQRT_2)],
         LowFrequency => &[],
         // Side and back pairs stand in for each other.
         BackLeft if has(SideLeft) && !had(SideLeft) => &[(SideLeft, 1.0)],

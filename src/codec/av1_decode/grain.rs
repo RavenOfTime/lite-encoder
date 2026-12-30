@@ -4,6 +4,7 @@
 
 use super::grain_tables::GAUSSIAN_SEQUENCE;
 use super::header::{FilmGrain, GrainPoints};
+use super::sample::{Depth, Sample};
 
 /// `LumaGrain` is 82 samples wide and 73 high; the chroma arrays are as
 /// large or smaller.
@@ -16,15 +17,15 @@ const STRIPE_ROWS: usize = 34;
 const STRIPE_STEP: usize = 32;
 
 /// The picture that gets the grain.
-pub struct Target<'a> {
-    pub planes: &'a mut [Vec<u16>; 3],
+pub struct Target<'a, S> {
+    pub planes: &'a mut [Vec<S>; 3],
     pub strides: [usize; 3],
     pub plane_count: usize,
     pub width: usize,
     pub height: usize,
     pub sub_x: usize,
     pub sub_y: usize,
-    pub bit_depth: u8,
+    pub depth: Depth<S>,
     /// `matrix_coefficients` is `MC_IDENTITY`.
     pub is_identity: bool,
 }
@@ -98,9 +99,10 @@ fn white_noise(seed: u16, shift: u32, (width, height): (usize, usize)) -> Box<Te
 }
 
 /// The generate grain process (7.18.3.3). Planes without grain get none.
-fn generate(grain: &FilmGrain, target: &Target) -> [Option<Box<Template>>; 3] {
-    let shift = 12 - u32::from(target.bit_depth) + grain.grain_scale_shift;
-    let limits = Limits::new(target.bit_depth);
+fn generate<S: Sample>(grain: &FilmGrain, target: &Target<S>) -> [Option<Box<Template>>; 3] {
+    let bit_depth = target.depth.bits();
+    let shift = 12 - u32::from(bit_depth) + grain.grain_scale_shift;
+    let limits = Limits::new(bit_depth);
     let lag = grain.ar_coeff_lag;
     // The coefficients of the samples before the current one, row by row.
     let before = 2 * lag * (lag + 1);
@@ -228,10 +230,11 @@ struct Range {
 }
 
 /// The film grain synthesis process (7.18.3).
-pub fn add_grain(target: Target, grain: &FilmGrain) {
+pub fn add_grain<S: Sample>(target: Target<S>, grain: &FilmGrain) {
     let templates = generate(grain, &target);
-    let limits = Limits::new(target.bit_depth);
-    let high = u32::from(target.bit_depth - 8);
+    let bit_depth = target.depth.bits();
+    let limits = Limits::new(bit_depth);
+    let high = target.depth.above_8();
     let luma_table = scaling_table(grain.y_points.as_slice());
     let tables = [&grain.y_points, &grain.cb_points, &grain.cr_points].map(|points| {
         if grain.chroma_scaling_from_luma { luma_table } else { scaling_table(points.as_slice()) }
@@ -300,15 +303,15 @@ pub fn add_grain(target: Target, grain: &FilmGrain) {
                     }
                 }
                 let table = &tables[plane];
-                let add = |sample: &mut u16, index: u16, noise: i16, range: &Range| {
-                    let scaled = scale(table, index, target.bit_depth) * i32::from(noise);
-                    let value = i32::from(*sample) + round2(scaled, grain.scaling_shift);
-                    *sample = value.clamp(range.min, range.max) as u16;
+                let add = |sample: &mut S, index: u16, noise: i16, range: &Range| {
+                    let scaled = scale(table, index, bit_depth) * i32::from(noise);
+                    let value = sample.to_i32() + round2(scaled, grain.scaling_shift);
+                    *sample = S::from_u16(value.clamp(range.min, range.max) as u16);
                 };
                 if plane == 0 {
                     let row = &mut luma_plane[y * stride..][..width];
                     for (sample, &noise) in row.iter_mut().zip(noise.iter()) {
-                        add(sample, *sample, noise, &luma);
+                        add(sample, sample.to_u16(), noise, &luma);
                     }
                     continue;
                 }
@@ -319,15 +322,15 @@ pub fn add_grain(target: Target, grain: &FilmGrain) {
                 for (x, (sample, &noise)) in row.iter_mut().zip(noise.iter()).enumerate() {
                     let average = if sx == 1 {
                         let next = above[(2 * x + 1).min(target.width - 1)];
-                        (above[2 * x] + next + 1) >> 1
+                        (above[2 * x].to_u16() + next.to_u16() + 1) >> 1
                     } else {
-                        above[x]
+                        above[x].to_u16()
                     };
                     let index = if grain.chroma_scaling_from_luma {
                         average
                     } else {
                         let combined = i32::from(average) * (luma_mult - 128)
-                            + i32::from(*sample) * (mult - 128);
+                            + sample.to_i32() * (mult - 128);
                         ((combined >> 6) + ((offset - 256) << high)).clamp(0, max) as u16
                     };
                     add(sample, index, noise, &chroma);

@@ -13,7 +13,7 @@
 use std::io::Write;
 
 use lite_encoder::codec::av1_decode::header::HeaderOutcome;
-use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, ChromaFormat, HeaderWalker};
+use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, ChromaFormat, HeaderWalker, Planes};
 use lite_encoder::demux::mkv::MkvDemuxer;
 use lite_encoder::demux::mp4::Mp4Demuxer;
 use lite_encoder::demux::Demuxer;
@@ -143,16 +143,22 @@ fn format_name(frame: &Av1Frame) -> String {
 /// The visible samples as bytes: Y, then U, then V.
 fn frame_bytes(frame: &Av1Frame) -> Vec<u8> {
     let mut out = Vec::new();
-    for (plane, samples) in frame.planes.iter().enumerate() {
+    for plane in 0..3 {
         let (width, height) = plane_size(frame, plane);
         if width == 0 {
             continue;
         }
-        for row in samples.chunks(frame.strides[plane]).take(height) {
-            if frame.bit_depth == 8 {
-                out.extend(row[..width].iter().map(|&sample| sample as u8));
-            } else {
-                out.extend(row[..width].iter().flat_map(|sample| sample.to_le_bytes()));
+        let stride = frame.strides[plane];
+        match &frame.planes {
+            Planes::Eight(planes) => {
+                for row in planes[plane].chunks(stride).take(height) {
+                    out.extend_from_slice(&row[..width]);
+                }
+            }
+            Planes::Deep(planes) => {
+                for row in planes[plane].chunks(stride).take(height) {
+                    out.extend(row[..width].iter().flat_map(|sample| sample.to_le_bytes()));
+                }
             }
         }
     }

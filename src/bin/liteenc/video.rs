@@ -13,13 +13,13 @@ use h264_reader::nal::{Nal, RefNal};
 use bytes::Bytes;
 
 use lite_encoder::codec::av1_decode::sequence::SequenceHeader;
-use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, ChromaFormat, HeaderWalker};
+use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, ChromaFormat, HeaderWalker, Planes};
 use lite_encoder::codec::h264::{annexb, avcc, decoder};
 use lite_encoder::codec::h265::frontend::{self, AnyFrame};
 use lite_encoder::codec::h265::nal::NalHeader;
 use lite_encoder::codec::h265::{hvcc, info as hevc_info};
 use lite_encoder::codec::jpeg::{MjpegDecoder, YuvKind};
-use lite_encoder::codec::{mpeg4, vp8, vp9};
+use lite_encoder::codec::{ffv1, mpeg4, prores, vp8, vp9};
 use lite_encoder::demux::images::{StillImage, FRAME_COLOUR};
 use lite_encoder::filter::{self, Picture, PixelFormat, ScaleJob, Scaler};
 use lite_encoder::media::{
@@ -42,6 +42,8 @@ pub enum VideoDecoder {
     Vp9(Box<vp9::frontend::Frontend>),
     Mpeg4(Box<mpeg4::decoder::Frontend>),
     Av1(Box<Av1Decoder>),
+    Ffv1(Box<ffv1::Frontend>),
+    ProRes(Box<prores::Frontend>),
     /// Pictures as they are, and what makes 8-bit 4:2:0 of any others.
     Raw(PixelFormat, (u32, u32), Option<Box<Scaler>>),
     /// Each packet is a picture. There is a decoder for JPEG only, which can
@@ -148,17 +150,26 @@ impl VideoDecoder {
         Codec::Vp9,
         Codec::Mpeg4,
         Codec::Av1,
+        Codec::FFV1,
+        Codec::ProRes,
         Codec::Mjpeg,
         Codec::Png,
         Codec::Gif,
         Codec::Bmp,
+        Codec::Webp,
     ];
 
     /// Refuse a track that cannot be decoded, going by its codec and its
     /// parameter sets.
     pub fn check(track: &Track) -> Result<(), Failure> {
         match track.codec {
-            Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::RawVideo(_) => Ok(()),
+            Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::ProRes | Codec::RawVideo(_) => Ok(()),
+            // Before version 3 the first packet has the setup record.
+            Codec::FFV1 if track.extra_data.is_empty() => Ok(()),
+            Codec::FFV1 => match ffv1::Config::from_record(&track.extra_data) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(Failure::unsupported(format!("cannot decode ffv1: {error}"))),
+            },
             Codec::Mpeg4 => match mpeg4::stream::unsupported(&track.extra_data) {
                 Some(what) => Err(Failure::unsupported(format!("cannot decode mpeg4 with {what}"))),
                 None => Ok(()),
@@ -185,7 +196,8 @@ impl VideoDecoder {
                 Failure::unsupported(format!("cannot decode hevc{format}: {reason}"))
             }),
             other => Err(Failure::unsupported(format!(
-                "cannot decode {}; this build decodes h264, h265, vp8, vp9, mpeg4, av1 and mjpeg",
+                "cannot decode {}; this build decodes h264, h265, vp8, vp9, mpeg4, av1 and mjpeg, and \
+                 ffv1 and prores",
                 other.name()
             ))),
         }
@@ -218,6 +230,18 @@ impl VideoDecoder {
                 }
                 VideoDecoder::Av1(Box::new(decoder))
             }
+            Codec::FFV1 => {
+                let TrackKind::Video { width, height, .. } = track.kind else {
+                    unreachable!("only video tracks have pictures")
+                };
+                let mut decoder = ffv1::Frontend::new((width, height), threads)?;
+                if !extra_data.is_empty() {
+                    decoder.configure(extra_data)?;
+                }
+                decoder.set_form(ffv1::Form::Eight, YuvKind::of_video(Self::colour(track), height));
+                VideoDecoder::Ffv1(Box::new(decoder))
+            }
+            Codec::ProRes => VideoDecoder::ProRes(Box::new(prores::Frontend::new(threads))),
             Codec::Mjpeg => {
                 let height = match track.kind {
                     TrackKind::Video { height, .. } if height > 0 => Some(height),
@@ -257,9 +281,11 @@ impl VideoDecoder {
             VideoDecoder::Vp8(decoder) => decoder.decode(pkt),
             VideoDecoder::Vp9(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
             VideoDecoder::Mpeg4(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
+            VideoDecoder::Ffv1(decoder) => Decoder::decode(&mut **decoder, pkt)?,
+            VideoDecoder::ProRes(decoder) => Decoder::decode(&mut **decoder, pkt)?,
             VideoDecoder::Av1(decoder) => {
                 let frames = decoder.decode_packet(&pkt.data, pkt.pts)?;
-                frames.iter().map(av1_eight_bits).collect::<Result<_, _>>()?
+                frames.into_iter().map(av1_eight_bits).collect::<Result<_, _>>()?
             }
             VideoDecoder::Raw(format, (width, height), scaler) => {
                 let mut picture = Picture::from_raw(*format, *width, *height, &pkt.data)?;
@@ -284,6 +310,7 @@ impl VideoDecoder {
     pub fn colour(track: &Track) -> Colour {
         match track.kind {
             _ if matches!(track.codec, Codec::RawVideo(format) if !is_yuv(format)) => FRAME_COLOUR,
+            TrackKind::Video { display, .. } if is_rgb_ffv1(track, display.colour) => FRAME_COLOUR,
             TrackKind::Video { display, .. } if !track.codec.is_picture() => {
                 display.colour.or(Stated::of(track).colour.unwrap_or_default())
             }
@@ -303,13 +330,22 @@ impl VideoDecoder {
             VideoDecoder::Vp8(decoder) => decoder.flush()?,
             VideoDecoder::Vp9(frontend) => frontend.flush()?,
             VideoDecoder::Mpeg4(frontend) => frontend.flush()?,
+            VideoDecoder::Ffv1(decoder) => Decoder::flush(&mut **decoder)?,
+            VideoDecoder::ProRes(decoder) => Decoder::flush(&mut **decoder)?,
             VideoDecoder::Av1(decoder) => {
-                decoder.flush()?.iter().map(av1_eight_bits).collect::<Result<_, _>>()?
+                decoder.flush()?.into_iter().map(av1_eight_bits).collect::<Result<_, _>>()?
             }
             // Every picture comes out with the packet that shows it.
             VideoDecoder::Raw(..) | VideoDecoder::Still(..) => Vec::new(),
         })
     }
+}
+
+/// Whether an FFV1 track has RGB. The first versions only say so in the first
+/// packet, but the file often does as well: 0 is the matrix of RGB.
+fn is_rgb_ffv1(track: &Track, colour: Colour) -> bool {
+    let is_rgb = |record| ffv1::Config::from_record(record).is_ok_and(|c| c.layout.colours == ffv1::Colours::Rgb);
+    track.codec == Codec::FFV1 && (colour.matrix == 0 || is_rgb(&track.extra_data))
 }
 
 /// Whether samples are those of YUV, not of RGB or grey.
@@ -324,7 +360,8 @@ pub fn is_yuv(format: PixelFormat) -> bool {
         | PixelFormat::Rgb24
         | PixelFormat::Bgr24
         | PixelFormat::Rgba
-        | PixelFormat::Bgra => false,
+        | PixelFormat::Bgra
+        | PixelFormat::Gbrp => false,
     }
 }
 
@@ -352,6 +389,8 @@ fn raw_job(format: PixelFormat, (width, height): (u32, u32), colour: Colour) -> 
 /// showing. Then it gets the next one of them.
 pub struct Pictures {
     decoder: VideoDecoder,
+    /// For the filters, 0 for all cores.
+    threads: usize,
     rotation: Rotation,
     shown: Range<Duration>,
     /// Without filters there is none.
@@ -391,6 +430,7 @@ impl Pictures {
         };
         let mut pictures = Pictures {
             decoder: VideoDecoder::new(track, args.threads)?,
+            threads: args.threads,
             rotation: display.rotation,
             shown: window.shown(track.id),
             chain: None,
@@ -415,7 +455,8 @@ impl Pictures {
         if !self.filters.is_empty() {
             // The filters count from the start of the input, where that is known.
             let times = (self.start, self.start.saturating_sub(self.skipped));
-            let mut chain = Chain::new(&self.filters, shape, colour, self.known_rate, times)?;
+            let mut chain =
+                Chain::new(&self.filters, shape, colour, self.known_rate, times, self.threads)?;
             chain.hold_to(self.held_to.start, self.held_to.end);
             self.chain = Some(chain);
         }
@@ -558,11 +599,25 @@ fn check_av1_format(format: ChromaFormat) -> Result<(), Failure> {
 }
 
 /// The picture as 8-bit 4:2:0, the only kind that is encoded and written.
-fn av1_eight_bits(frame: &Av1Frame) -> Result<Frame, Failure> {
+fn av1_eight_bits(frame: Av1Frame) -> Result<Frame, Failure> {
     check_av1_format(frame.format)?;
-    let depths = [frame.bit_depth; 2];
-    let samples = frame.planes.each_ref().map(Vec::as_slice);
-    Ok(eight_bits(frame.pts, (frame.width, frame.height), depths, samples, frame.strides))
+    let Av1Frame { pts, width, height, bit_depth, mut strides, .. } = frame;
+    let mut planes = match frame.planes {
+        Planes::Eight(planes) => planes,
+        Planes::Deep(planes) => {
+            let samples = planes.each_ref().map(Vec::as_slice);
+            return Ok(eight_bits(pts, (width, height), [bit_depth; 2], samples, strides));
+        }
+    };
+    if frame.format == ChromaFormat::Monochrome {
+        let chroma_width = width.div_ceil(2) as usize;
+        let chroma_height = height.div_ceil(2) as usize;
+        for plane in 1..3 {
+            strides[plane] = chroma_width;
+            planes[plane] = vec![128; chroma_width * chroma_height];
+        }
+    }
+    Ok(Frame { pts, width, height, planes, strides, concealed_macroblocks: 0 })
 }
 
 /// The same for H.265, where luma and chroma can have different depths.

@@ -2,6 +2,8 @@
 //! clearing of their counters (`init_non_coeff_cdfs`, `init_coeff_cdfs`,
 //! `load_cdfs`, 6.8.2).
 
+use std::hint::black_box;
+
 use super::cdf_tables::*;
 
 /// One CDF array: M - 1 rising values that end with 32768, and how often a
@@ -27,10 +29,110 @@ impl<const M: usize> ClearCounters for Cdf<M> {
     }
 }
 
+/// The CDF array of four symbols that the most coefficients are read with, in a
+/// form that is adapted in one go.
+///
+/// The first four values are how much is left to 32768 after each symbol, which
+/// is 0 for the last one. The fifth one stands for the counter: it moves like
+/// the values of the symbols before the one that was read, from
+/// [`Fours::UNUSED`] on, and always by something, so it says how often that
+/// happened. The rest stays 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(align(16))]
+pub struct Fours(pub [u16; 8]);
+
+/// What the values move towards, for each symbol of an array that is new, in use
+/// for a while and for long.
+#[repr(align(64))]
+pub struct Targets([[[i16; 8]; 4]; 3]);
+
+pub static TARGETS: Targets = {
+    let mut all = [[[0; 8]; 4]; 3];
+    let mut i = 0;
+    while i < 3 * 4 * 8 {
+        let (stage, symbol, place) = (i / 32, i / 8 % 4, i % 8);
+        all[stage][symbol][place] = if place < symbol || place == 4 {
+            i16::MIN
+        } else {
+            (1 << (Fours::RATE + stage as u32)) - 1
+        };
+        i += 1;
+    }
+    Targets(all)
+};
+
+impl Fours {
+    /// The fifth value of an array that no symbol was read with.
+    const UNUSED: u16 = 1;
+    /// Its values after the symbols from which on the array changes more slowly.
+    const SLOWER: [u16; 2] = [Fours::counter(16), Fours::counter(32)];
+
+    /// `rate` for an array that is in use only a short time.
+    const RATE: u32 = 5;
+
+    /// The fifth value after `count` symbols.
+    const fn counter(count: usize) -> u16 {
+        let (mut value, mut i) = (Fours::UNUSED, 0);
+        while i < count {
+            let stage = if i < 32 { i as u32 / 16 } else { 2 };
+            value += (32768 - value) >> (Fours::RATE + stage);
+            i += 1;
+        }
+        value
+    }
+
+    fn new(cdf: &Cdf<5>) -> Fours {
+        // None of the others is 0, and they stay above it.
+        debug_assert!(cdf.0[..3].iter().all(|&value| (1..32768).contains(&value)));
+        let [a, b, c, ..] = cdf.0.map(|value| 32768u16.wrapping_sub(value));
+        Fours([a, b, c, 0, Fours::UNUSED, 0, 0, 0])
+    }
+
+    /// The adaptation at the end of `read_symbol()` (8.2.6). The values of the
+    /// symbols before this one move up towards 32768, the others down towards 0,
+    /// each by a part of the way that is rounded down.
+    ///
+    /// Down is `value - (value >> rate)`, which is the same as
+    /// `value + ((target - value) >> rate)` with `(1 << rate) - 1` for a target:
+    /// a shift rounds numbers below 0 away from it. So all values go the same
+    /// way. The differences fit in 16 bits with the sign, since no value that
+    /// moves up is 0.
+    #[inline(always)]
+    pub fn adapt(&mut self, symbol: usize, targets: &Targets) {
+        let values = &mut self.0;
+        let stage = usize::from(values[4] >= Fours::SLOWER[0])
+            + usize::from(values[4] >= Fours::SLOWER[1]);
+        let rate = Fours::RATE + stage as u32;
+        let targets = &targets.0[stage][symbol & 3];
+        // The values were just read one by one. If the compiler could use that,
+        // it would go on one by one instead of taking them all at once.
+        black_box(());
+        let old = *values;
+        let mut new = [0; 8];
+        for i in 0..8 {
+            let way = targets[i].wrapping_sub(old[i] as i16) >> (rate & 15);
+            new[i] = old[i].wrapping_add(way as u16);
+        }
+        *values = new;
+    }
+}
+
+impl ClearCounters for Fours {
+    fn clear_counters(&mut self) {
+        self.0[4] = Fours::UNUSED;
+    }
+}
+
 impl<T: ClearCounters, const N: usize> ClearCounters for [T; N] {
     fn clear_counters(&mut self) {
         self.iter_mut().for_each(T::clear_counters);
     }
+}
+
+fn fours<const A: usize, const B: usize, const C: usize>(
+    table: &[[[Cdf<5>; A]; B]; C],
+) -> [[[Fours; A]; B]; C] {
+    table.each_ref().map(|rows| rows.each_ref().map(|row| row.each_ref().map(Fours::new)))
 }
 
 /// Defines [`Cdfs`] with a value for each field: the default table, or the
@@ -167,8 +269,8 @@ cdfs! {
     eob_extra: [[[Cdf<3>; 9]; 2]; 5] = DEFAULT_EOB_EXTRA_CDF[q],
     dc_sign: [[Cdf<3>; 3]; 2] = DEFAULT_DC_SIGN_CDF[q],
     coeff_base_eob: [[[Cdf<4>; 4]; 2]; 5] = DEFAULT_COEFF_BASE_EOB_CDF[q],
-    coeff_base: [[[Cdf<5>; 42]; 2]; 5] = DEFAULT_COEFF_BASE_CDF[q],
-    coeff_br: [[[Cdf<5>; 21]; 2]; 5] = DEFAULT_COEFF_BR_CDF[q],
+    coeff_base: [[[Fours; 42]; 2]; 5] = fours(&DEFAULT_COEFF_BASE_CDF[q]),
+    coeff_br: [[[Fours; 21]; 2]; 5] = fours(&DEFAULT_COEFF_BR_CDF[q]),
 }
 
 #[cfg(test)]
@@ -181,6 +283,41 @@ mod tests {
         for (q, table) in [(0, 0), (20, 0), (21, 1), (60, 1), (61, 2), (120, 2), (121, 3), (255, 3)]
         {
             assert!(first(q) == DEFAULT_TXB_SKIP_CDF[table], "base_q_idx {q}");
+        }
+    }
+
+    /// Against the adaptation in the words of the specification, for every array
+    /// of the tables and for some that are as extreme as they get.
+    #[test]
+    fn four_symbols_are_adapted_like_any_others() {
+        let mut arrays = vec![Cdf([1, 2, 3, 32768, 0]), Cdf([32765, 32766, 32767, 32768, 0])];
+        arrays.extend(DEFAULT_COEFF_BASE_CDF.as_flattened().as_flattened().as_flattened());
+        arrays.extend(DEFAULT_COEFF_BR_CDF.as_flattened().as_flattened().as_flattened());
+        let mut seed = 1u32;
+        for (i, mut plain) in arrays.into_iter().enumerate() {
+            let mut fours = Fours::new(&plain);
+            for n in 0..100 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                // Some arrays only see the first or the last symbol.
+                let symbol = match i % 4 {
+                    0 => 0,
+                    1 => 3,
+                    _ => (seed >> 16) as usize & 3,
+                };
+                let rate = 5 + usize::from(n > 15) + usize::from(n > 31);
+                for (k, value) in plain.0[..3].iter_mut().enumerate() {
+                    if k < symbol {
+                        *value -= *value >> rate;
+                    } else {
+                        *value += (32768 - *value) >> rate;
+                    }
+                }
+                fours.adapt(symbol, &TARGETS);
+                let left = [0, 1, 2, 3].map(|k| 32768 - plain.0[k]);
+                assert_eq!(fours.0[..4], left, "array {i}, symbol {n}");
+                assert_eq!(fours.0[4], Fours::counter(n + 1));
+                assert_eq!(fours.0[5..], [0; 3]);
+            }
         }
     }
 

@@ -3,14 +3,14 @@
 //! No picture depends on another, so as many as there are threads are encoded
 //! at the same time.
 
-use std::time::Duration;
-
 use lite_encoder::codec::jpeg::{Quality, YuvKind};
 use lite_encoder::demux::images::ImageFormat;
 use lite_encoder::filter::Picture;
 use lite_encoder::media::{Codec, Colour, Encoder, Frame, Packet, PixelAspect, TrackId};
 use lite_encoder::mux::images::{encode_image, ImageOptions};
 use lite_encoder::Error;
+
+use crate::filters::crew::Row;
 
 /// The quality of pictures when none is given, from 1 (best) to 31. Files of
 /// one picture have a better one, but a video is made of many.
@@ -22,8 +22,7 @@ pub struct Stills {
     format: ImageFormat,
     colour: Colour,
     options: ImageOptions,
-    threads: usize,
-    waiting: Vec<(Duration, Picture)>,
+    row: Row<Result<Packet, Error>>,
 }
 
 impl Stills {
@@ -40,7 +39,6 @@ impl Stills {
         quality: Option<u8>,
         threads: usize,
     ) -> Self {
-        let cores = || std::thread::available_parallelism().map_or(1, usize::from);
         Stills {
             track,
             codec,
@@ -51,9 +49,7 @@ impl Stills {
                 pixel_aspect: pixels.filter(|shape| !shape.is_square()),
                 ..ImageOptions::default()
             },
-            // More would only take memory.
-            threads: if threads == 0 { cores() } else { threads }.min(32),
-            waiting: Vec::new(),
+            row: Row::new(threads),
         }
     }
 
@@ -65,30 +61,6 @@ impl Stills {
             _ => Colour { matrix: 0, full_range: Some(true), ..colour },
         }
     }
-
-    fn encode_waiting(&mut self) -> Result<Vec<Packet>, Error> {
-        let waiting = std::mem::take(&mut self.waiting);
-        let encode = |(pts, picture): &(Duration, Picture)| {
-            let kind = YuvKind::of_video(self.colour, picture.height);
-            let data = encode_image(picture, kind, self.format, &self.options)?.into();
-            Ok(Packet { track: self.track, pts: *pts, keyframe: true, data })
-        };
-        if let [one] = &waiting[..] {
-            return Ok(vec![encode(one)?]);
-        }
-        std::thread::scope(|scope| {
-            let encode = &encode;
-            let workers: Vec<_> =
-                waiting.iter().map(|picture| scope.spawn(move || encode(picture))).collect();
-            workers
-                .into_iter()
-                .map(|worker| {
-                    let failed = |_| Err(Error::Encode("a picture could not be encoded".into()));
-                    worker.join().unwrap_or_else(failed)
-                })
-                .collect()
-        })
-    }
 }
 
 impl Encoder for Stills {
@@ -97,11 +69,15 @@ impl Encoder for Stills {
     }
 
     fn encode(&mut self, frame: &Frame) -> Result<Vec<Packet>, Error> {
-        self.waiting.push((frame.pts, Picture::from(frame.clone())));
-        if self.waiting.len() < self.threads {
-            return Ok(Vec::new());
-        }
-        self.encode_waiting()
+        let picture = Picture::from(frame.clone());
+        let kind = YuvKind::of_video(self.colour, picture.height);
+        let (track, pts, format, options) = (self.track, frame.pts, self.format, self.options);
+        let weight = picture.planes.iter().map(|plane| 2 * plane.len() as u64).sum();
+        let packet = self.row.push(weight, move || {
+            let data = encode_image(&picture, kind, format, &options)?.into();
+            Ok(Packet { track, pts, keyframe: true, data })
+        })?;
+        packet.into_iter().collect()
     }
 
     fn encode_keyframe(&mut self, frame: &Frame) -> Result<Vec<Packet>, Error> {
@@ -109,7 +85,7 @@ impl Encoder for Stills {
     }
 
     fn flush(&mut self) -> Result<Vec<Packet>, Error> {
-        self.encode_waiting()
+        std::iter::from_fn(|| self.row.next().and_then(Option::transpose).transpose()).collect()
     }
 
     fn extra_data(&self) -> Vec<u8> {

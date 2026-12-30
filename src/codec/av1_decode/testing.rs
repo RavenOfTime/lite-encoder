@@ -7,9 +7,10 @@ use super::frame::{BlockInfo, Frame, Plane};
 use super::header::{FrameHeader, FrameType, HeaderReader};
 use super::inter::References;
 use super::job::Factory;
-use super::picture::{Layout, Parsed, Picture};
+use super::picture::{Band, Layout, Parsed, Picture};
 use super::reconstruct::{Buffers, Reconstructor, Window};
 use super::records::Records;
+use super::sample::Sample;
 use super::sequence::SequenceHeader;
 use super::stream::{Sink, StreamReader};
 use super::tables::{DC_PRED, GLOBALMV};
@@ -115,14 +116,14 @@ pub fn with_references<T>(
 }
 
 /// Hands `test` what reconstructs row `row` of the superblocks of a frame, in
-/// which `prepare` has put blocks. The window has no rows but its own.
+/// 8 bits in which `prepare` has put blocks. The window has no rows but its own.
 pub fn with_reconstructor<T>(
     parts: &Parts,
     header: &FrameHeader,
     refs: &References,
     row: usize,
     prepare: impl FnOnce(&mut Frame),
-    test: impl FnOnce(&mut Reconstructor) -> T,
+    test: impl FnOnce(&mut Reconstructor<u8>) -> T,
 ) -> T {
     let mut frame = Frame::default();
     frame.start(&parts.seq, header);
@@ -166,18 +167,25 @@ pub fn finished(
 ) -> Picture {
     let (picture, writers) = Factory::new(1).picture(seq, &Arc::new(header.clone()));
     let layout = picture.layout;
-    let bands = (0..layout.count).map(|band| {
-        let mut planes = layout.blank(band);
-        for (i, plane) in planes.iter_mut().enumerate().take(layout.plane_count) {
-            let Plane { stride, top, .. } = *plane;
-            for (at, to) in plane.data.iter_mut().enumerate() {
-                *to = sample(i, at % stride, top + at / stride);
-            }
-        }
-        planes
+    writers.publish(parsed, layout.count, |band| {
+        (band_of(&layout, band, &sample), band_of(&layout, band, &sample))
     });
-    writers.publish(parsed, bands);
     picture
+}
+
+fn band_of<S: Sample>(
+    layout: &Layout,
+    band: usize,
+    sample: &impl Fn(usize, usize, usize) -> u16,
+) -> Band<S> {
+    let mut planes = layout.blank(band);
+    for (i, plane) in planes.iter_mut().enumerate().take(layout.plane_count) {
+        let Plane { stride, top, .. } = *plane;
+        for (at, to) in plane.data.iter_mut().enumerate() {
+            *to = S::from_u16(sample(i, at % stride, top + at / stride));
+        }
+    }
+    planes
 }
 
 /// What the neighbours of a block see of an intra block, or of an inter

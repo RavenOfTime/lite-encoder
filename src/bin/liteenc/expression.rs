@@ -3,7 +3,7 @@
 //! The names and the rules are those of ffmpeg's expressions. A text is read
 //! once, and then [`Expression::of`] can be asked for every picture.
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Whatever has to be computed before the function is called.
 type Function = (&'static str, usize, usize, fn(&[f64]) -> f64);
@@ -46,8 +46,23 @@ const FUNCTIONS: &[Function] = &[
     ("cosh", 1, 1, |v| v[0].cosh()),
     ("tanh", 1, 1, |v| v[0].tanh()),
     ("gauss", 1, 1, |v| (-v[0] * v[0] / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt()),
+    // For a value the least and the most one, and what to do: `lut` puts the
+    // first three in front.
+    ("gammaval", 4, 4, |v| gamma(v[0], v[1], v[2], |part| part.powf(v[3]))),
+    ("gammaval709", 4, 4, |v| {
+        // The curve of BT.709.
+        gamma(v[0], v[1], v[2], |part| match part < 0.018 {
+            true => 4.5 * part,
+            false => 1.099 * part.powf(1.0 / v[3]) - 0.099,
+        })
+    }),
     ("squish", 1, 1, |v| 1.0 / (1.0 + (4.0 * v[0]).exp())),
 ];
+
+fn gamma(value: f64, least: f64, most: f64, of: impl Fn(f64) -> f64) -> f64 {
+    let part = (value.max(least).min(most) - least) / (most - least);
+    of(part) * (most - least) + least
+}
 
 /// Those that don't look at all they are given, or that remember something.
 const SPECIAL: &[(&str, usize, usize, Special)] = &[
@@ -75,8 +90,29 @@ const MAX_DEPTH: usize = 50;
 /// How many numbers `st` can keep.
 const PLACES: usize = 10;
 
-/// One more is for `rand`.
-type Places = [f64; PLACES + 1];
+/// What `st` puts away and `ld` finds again, and in the last place what `random`
+/// goes on from. They are atomic only so that an expression may move between
+/// threads: each one works with a copy of its own.
+#[derive(Debug, Default)]
+struct Places([AtomicU64; PLACES + 1]);
+
+impl Places {
+    fn get(&self, at: usize) -> f64 {
+        f64::from_bits(self.0[at].load(Ordering::Relaxed))
+    }
+
+    fn set(&self, at: usize, value: f64) {
+        self.0[at].store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Clone for Places {
+    fn clone(&self) -> Self {
+        let places = Places::default();
+        (0..=PLACES).for_each(|at| places.set(at, self.get(at)));
+        places
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Special {
@@ -112,7 +148,7 @@ pub struct Expression {
     names: Vec<String>,
     root: Term,
     /// What `st` has put away.
-    places: Cell<Places>,
+    places: Places,
 }
 
 impl PartialEq for Expression {
@@ -132,7 +168,7 @@ impl Expression {
             Some(_) => return Err(format!("`{}` makes no sense there", parser.rest.trim_start())),
         }
         let names = names.iter().map(|name| name.to_string()).collect();
-        Ok(Expression { text: text.to_string(), names, root, places: Cell::new([0.0; PLACES + 1]) })
+        Ok(Expression { text: text.to_string(), names, root, places: Places::default() })
     }
 
     /// The value, which may be infinite or not a number. So is a variable that is
@@ -169,7 +205,7 @@ impl Expression {
 }
 
 impl Term {
-    fn value(&self, values: &[f64], places: &Cell<Places>) -> f64 {
+    fn value(&self, values: &[f64], places: &Places) -> f64 {
         let of = |term: &Term| term.value(values, places);
         match self {
             Term::Number(number) => *number,
@@ -182,7 +218,7 @@ impl Term {
             }),
             Term::Power(both) => of(&both[0]).powf(of(&both[1])),
             Term::Call(place, terms) => {
-                let mut arguments = [0.0; 3];
+                let mut arguments = [0.0; 4];
                 for (argument, term) in arguments.iter_mut().zip(terms) {
                     *argument = of(term);
                 }
@@ -194,12 +230,10 @@ impl Term {
                     let is_true = (of(&terms[0]) != 0.0) == (*special == Special::If);
                     terms.get(if is_true { 1 } else { 2 }).map_or(0.0, of)
                 }
-                Special::Load => places.get()[place(of(&terms[0]))],
+                Special::Load => places.get(place(of(&terms[0]))),
                 Special::Store => {
                     let (at, value) = (place(of(&terms[0])), of(&terms[1]));
-                    let mut all = places.get();
-                    all[at] = value;
-                    places.set(all);
+                    places.set(at, value);
                     value
                 }
                 Special::Random => random(places, place(of(&terms[0]))),
@@ -228,15 +262,14 @@ impl Term {
 }
 
 /// A number from 0 to 1 that nobody expects, after the one in a place.
-fn random(places: &Cell<Places>, at: usize) -> f64 {
-    let mut all = places.get();
+fn random(places: &Places, at: usize) -> f64 {
     // SplitMix64, whose state is what `st` can set.
-    let state = all[at].to_bits().wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let state = places.get(at).to_bits().wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut bits = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    all[at] = ((bits ^ (bits >> 31)) >> 11) as f64 / (1_u64 << 53) as f64;
-    places.set(all);
-    all[at]
+    let number = ((bits ^ (bits >> 31)) >> 11) as f64 / (1_u64 << 53) as f64;
+    places.set(at, number);
+    number
 }
 
 fn place(number: f64) -> usize {
@@ -317,7 +350,13 @@ impl Parser<'_> {
             if self.takes('-') {
                 is_negative = !is_negative;
             } else if !self.takes('+') {
+                // The sign of `-6dB` is one of the level: that is a half, and not -2.
+                let digits = self.rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+                let is_level = digits.len() < self.rest.len() && digits.starts_with("dB");
                 let term = self.power()?;
+                if let (Term::Number(number), true, true) = (&term, is_level, is_negative) {
+                    return Ok(Term::Number(1.0 / number));
+                }
                 return Ok(match term {
                     Term::Number(number) if is_negative => Term::Number(-number),
                     term if is_negative => Term::Sum(vec![(true, term)]),
@@ -508,6 +547,7 @@ mod tests {
             ("between(iw,1920,2000)+not(iw)+clip(5,0,2)", 3.0),
             ("2^3^2 + -2^2", 60.0),
             ("1e3+0x10+2k+20dB", 3026.0),
+            ("50*-20dB+1-20dB", -4.0),
             ("st(1,5);ld(1)*2", 10.0),
             ("if(0,1,if(1,7))+ifnot(0,1)", 8.0),
             ("hypot(3,4)+round(100*sin(PI/2))", 105.0),

@@ -3,14 +3,15 @@
 //! arrays that 5.11.5 fills), and the form that samples are kept in.
 
 use super::header::FrameHeader;
+use super::sample::Sample;
 use super::sequence::SequenceHeader;
 
 /// Rows of one plane of samples, from row `top` on. They are stored with
 /// whole superblocks, so that a block at the edge of the picture can be
 /// written like any other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Plane {
-    pub data: Vec<u16>,
+pub struct Plane<S> {
+    pub data: Vec<S>,
     pub stride: usize,
     /// The part of the whole plane that belongs to the picture.
     pub width: usize,
@@ -19,10 +20,11 @@ pub struct Plane {
     pub top: usize,
 }
 
-impl Plane {
+impl<S: Sample> Plane<S> {
     #[cfg(test)]
-    pub fn new(width: usize, height: usize, padded: (usize, usize)) -> Plane {
-        Plane { data: vec![0; padded.0 * padded.1], stride: padded.0, width, height, top: 0 }
+    pub fn new(width: usize, height: usize, padded: (usize, usize)) -> Self {
+        let data = vec![S::default(); padded.0 * padded.1];
+        Plane { data, stride: padded.0, width, height, top: 0 }
     }
 
     /// The place of a sample in `data`.
@@ -38,12 +40,12 @@ impl Plane {
 
     /// Row `y` with its padding.
     #[inline]
-    pub fn row(&self, y: usize) -> &[u16] {
+    pub fn row(&self, y: usize) -> &[S] {
         &self.data[self.at(0, y)..][..self.stride]
     }
 
     #[inline]
-    pub fn row_mut(&mut self, y: usize) -> &mut [u16] {
+    pub fn row_mut(&mut self, y: usize) -> &mut [S] {
         let at = self.at(0, y);
         &mut self.data[at..][..self.stride]
     }

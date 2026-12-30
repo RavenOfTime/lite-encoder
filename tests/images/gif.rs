@@ -222,6 +222,44 @@ fn few_colours_come_back_as_they_were() {
     }
 }
 
+/// Several pictures are drawn and compressed at the same time.
+#[test]
+fn the_number_of_threads_changes_nothing() {
+    // Smooth pictures that move, some with a hole, and one shown for longer.
+    let pictures: Vec<Picture> = (0..40_u32)
+        .map(|i| {
+            let is_open = |x: u32, y: u32| i % 11 > 7 && x / 8 == i % 5 && y > 9;
+            let pixel = |x: u32, y: u32| {
+                let colour = [(3 * x + 5 * i) as u8, (4 * y) as u8, (x * y / 8) as u8];
+                [colour[0], colour[1], colour[2], if is_open(x, y) { 0 } else { 255 }]
+            };
+            let samples = (0..40).flat_map(|y| (0..50).flat_map(move |x| pixel(x, y))).collect();
+            picture(50, 40, PixelFormat::Rgba, samples)
+        })
+        .collect();
+    let mut maker = PaletteMaker::new();
+    for picture in &pictures {
+        maker.add_picture(picture).unwrap();
+    }
+    for dither in [Dither::None, Dither::Ordered, Dither::ErrorDiffusion] {
+        for palette in [None, Some(maker.finish())] {
+            let made = |threads| {
+                let palette = palette.clone();
+                let options = GifOptions { dither, palette, tolerance: 2, threads, plays: 1 };
+                let mut writer = GifWriter::new(Vec::new(), 50, 40, options).unwrap();
+                for (picture, i) in pictures.iter().zip(0..) {
+                    writer.write(picture, ms(if i < 30 { 40 * i } else { 5000 + 50 * i })).unwrap();
+                }
+                writer.finish(ms(9000)).unwrap()
+            };
+            let alone = made(1);
+            for threads in [2, 5, 0] {
+                assert!(made(threads) == alone, "{dither:?} with {threads} threads");
+            }
+        }
+    }
+}
+
 #[test]
 fn only_what_changes_is_written() {
     let mut samples: Vec<u8> = wavy(3 * 100 * 80, 5);

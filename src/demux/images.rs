@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::codec::gif::GifReader;
 use crate::codec::jpeg::{self, ChromaPlace, JpegPicture, YuvKind};
+use crate::codec::webp::{self, WebpPicture};
 use crate::codec::{bmp, png};
 use crate::filter::{Kernel, Matrix, Picture, PixelFormat, Range, ScaleJob, Scaler};
 use crate::media::{Colour, Frame, PixelAspect, Rotation};
@@ -26,6 +27,9 @@ pub enum ImageFormat {
     /// and [`GifWriter`](crate::codec::gif::GifWriter) makes one.
     Gif,
     Bmp,
+    /// As a still picture. [`WebpReader`](webp::WebpReader) reads all pictures of
+    /// an animation.
+    Webp,
 }
 
 impl ImageFormat {
@@ -37,6 +41,7 @@ impl ImageFormat {
             "png" | "apng" => Some(ImageFormat::Png),
             "gif" => Some(ImageFormat::Gif),
             "bmp" | "dib" => Some(ImageFormat::Bmp),
+            "webp" => Some(ImageFormat::Webp),
             _ => None,
         }
     }
@@ -51,6 +56,8 @@ impl ImageFormat {
             Some(ImageFormat::Gif)
         } else if bmp::is_bmp(data) {
             Some(ImageFormat::Bmp)
+        } else if webp::is_webp(data) {
+            Some(ImageFormat::Webp)
         } else {
             None
         }
@@ -288,6 +295,13 @@ const FRAME_KIND: YuvKind =
 enum Content {
     /// As it is stored, to go to video in one step.
     Jpeg(JpegPicture),
+    /// The same for lossy WebP.
+    Webp {
+        /// With samples as [`webp::YUV_KIND`] says.
+        picture: Picture,
+        /// How much each pixel covers, as grey.
+        alpha: Option<Picture>,
+    },
     /// Grey in the full range, RGB or RGBA.
     Other(Picture),
 }
@@ -331,14 +345,24 @@ impl StillImage {
                 Ok(other(first.picture, reader.pixel_aspect()))
             }
             Some(ImageFormat::Bmp) => Ok(other(bmp::decode(data)?, None)),
-            None => Err(Error::Decode("not a JPEG, PNG, GIF or BMP file".into())),
+            Some(ImageFormat::Webp) => {
+                let image = webp::decode(data)?;
+                let content = match image.picture {
+                    WebpPicture::Lossless(picture) => Content::Other(picture),
+                    WebpPicture::Lossy { picture, alpha } => Content::Webp { picture, alpha },
+                };
+                Ok(StillImage { content, rotation: image.rotation, pixel_aspect: None })
+            }
+            None => Err(Error::Decode("not a JPEG, PNG, GIF, BMP or WebP file".into())),
         }
     }
 
     pub fn size(&self) -> (u32, u32) {
         match &self.content {
             Content::Jpeg(picture) => (picture.width, picture.height),
-            Content::Other(picture) => (picture.width, picture.height),
+            Content::Webp { picture, .. } | Content::Other(picture) => {
+                (picture.width, picture.height)
+            }
         }
     }
 
@@ -347,6 +371,7 @@ impl StillImage {
     pub fn into_picture(self) -> Result<Picture> {
         match self.content {
             Content::Jpeg(picture) => picture.into_picture(),
+            Content::Webp { .. } => self.to_rgb(),
             Content::Other(picture) => Ok(picture),
         }
     }
@@ -355,6 +380,13 @@ impl StillImage {
     pub fn to_rgb(&self) -> Result<Picture> {
         match &self.content {
             Content::Jpeg(picture) => picture.to_rgb(),
+            Content::Webp { picture, alpha } => {
+                let picture = webp::lossy_to_rgb(picture)?;
+                Ok(match alpha {
+                    Some(alpha) => with_alpha(&picture, alpha),
+                    None => picture,
+                })
+            }
             Content::Other(picture) if picture.format == PixelFormat::Gray => {
                 scaled(picture, PixelFormat::Rgb24)
             }
@@ -364,8 +396,10 @@ impl StillImage {
 
     /// How much each pixel covers, if the file says so.
     pub fn alpha(&self) -> Result<Option<Picture>> {
-        let Content::Other(picture) = &self.content else {
-            return Ok(None);
+        let picture = match &self.content {
+            Content::Jpeg(_) => return Ok(None),
+            Content::Webp { alpha, .. } => return Ok(alpha.clone()),
+            Content::Other(picture) => picture,
         };
         if picture.format != PixelFormat::Rgba {
             return Ok(None);
@@ -384,9 +418,22 @@ impl StillImage {
     pub fn to_frame(&self, pts: Duration) -> Result<Frame> {
         let picture = match &self.content {
             Content::Jpeg(picture) => picture.to_video(FRAME_KIND)?,
+            Content::Webp { picture, .. } => jpeg::to_kind(picture, webp::YUV_KIND, FRAME_KIND),
             Content::Other(picture) => scaled(picture, PixelFormat::Yuv420p)?,
         };
         Ok(Frame { pts, ..Frame::try_from(picture)? })
+    }
+}
+
+/// An RGB picture in RGBA. Both have rows without padding.
+fn with_alpha(picture: &Picture, alpha: &Picture) -> Picture {
+    let pixels = picture.planes[0].as_chunks::<3>().0.iter().zip(&alpha.planes[0]);
+    Picture {
+        format: PixelFormat::Rgba,
+        width: picture.width,
+        height: picture.height,
+        planes: vec![pixels.flat_map(|(&[r, g, b], &alpha)| [r, g, b, alpha]).collect()],
+        strides: vec![4 * picture.width as usize],
     }
 }
 

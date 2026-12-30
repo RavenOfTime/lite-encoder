@@ -21,6 +21,8 @@ pub(crate) mod info;
 pub mod language;
 pub(crate) mod matroska;
 
+pub use id3::Id3Version;
+
 /// Everything a file says about itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Metadata {

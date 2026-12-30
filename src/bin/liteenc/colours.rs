@@ -57,6 +57,24 @@ const MATRICES: &[(&str, u8)] = &[
     ("bt2020_cl", 10),
 ];
 
+/// What ffmpeg calls the range, the matrix, the primaries and the transfer.
+pub fn names(colour: &Colour) -> [&'static str; 4] {
+    let name = |names: &[(&'static str, u8)], code: u8| {
+        names.iter().find(|(_, known)| *known == code).map_or("unknown", |(name, _)| name)
+    };
+    let range = match colour.full_range {
+        None => "unknown",
+        Some(false) => "tv",
+        Some(true) => "pc",
+    };
+    [
+        range,
+        name(MATRICES, colour.matrix),
+        name(PRIMARIES, colour.primaries),
+        name(TRANSFERS, colour.transfer),
+    ]
+}
+
 /// Take in one of the `-color_` options.
 pub fn take(colour: &mut Colour, option: &str, name: &str) -> Result<(), String> {
     if option == "-color_range" {

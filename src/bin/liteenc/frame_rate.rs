@@ -1,6 +1,7 @@
 //! A track's frame rate as a fraction, from what its parameter sets state and
 //! from its packets' times.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use lite_encoder::media::PixelAspect;
@@ -46,32 +47,40 @@ impl Times {
     /// follow each other closely.
     pub fn fixed_rate(&self, stated: Option<(u32, u32)>) -> (u32, u32) {
         let average = self.frame_rate(stated);
+        let times = self.sorted();
+        if is_even(&times, average, 0.75) {
+            return average;
+        }
+        close_rate(&times, stated).unwrap_or(average)
+    }
+
+    /// For a file that has no times at all: the rate at which the pictures have to
+    /// come, if they don't come at an even one by themselves. Some are then shown
+    /// twice, or not at all, so that the others come in time.
+    pub fn rate_to_fill(&self, stated: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let times = self.sorted();
+        // One that is missing in the middle moves the others by half a picture.
+        if times.len() < 3 || is_even(&times, self.frame_rate(stated), 0.25) {
+            return None;
+        }
+        // The usual one will do unless too many would come at the same time.
+        let usual = rate_of_gaps(&times, stated, |gaps| {
+            let middle = gaps[gaps.len() / 2];
+            middle * 0.5..middle * 1.9
+        });
+        let fits = |&(frames, units): &(u32, u32)| {
+            let rate = f64::from(frames) / f64::from(units);
+            let place = |time: Duration| ((time - times[0]).as_secs_f64() * rate).round() as u64;
+            let lost = times.windows(2).filter(|pair| place(pair[0]) == place(pair[1])).count();
+            lost * 100 <= times.len()
+        };
+        usual.filter(fits).or_else(|| close_rate(&times, stated))
+    }
+
+    fn sorted(&self) -> Vec<Duration> {
         let mut times = self.all.clone();
         times.sort_unstable();
-        let each = f64::from(average.1) / f64::from(average.0);
-        let is_even = times.iter().enumerate().all(|(place, &time)| {
-            let place = place as f64 * each;
-            ((time - times[0]).as_secs_f64() - place).abs() < each * 0.75
-        });
-        if is_even {
-            return average;
-        }
-        let mut gaps: Vec<f64> = times.windows(2).map(|t| (t[1] - t[0]).as_secs_f64()).collect();
-        gaps.retain(|gap| *gap > 0.0);
-        if gaps.is_empty() {
-            return average;
-        }
-        gaps.sort_unstable_by(f64::total_cmp);
-        // A few may be shorter by mistake.
-        let short = gaps[gaps.len() / 20].max(1.0 / MAX_FIXED_RATE);
-        let usual: Vec<f64> = gaps.into_iter().filter(|gap| *gap < short * 1.5).collect();
-        let rate = (usual.len() as f64 / usual.iter().sum::<f64>()).min(MAX_FIXED_RATE);
-        if let Some((frames, units)) = stated {
-            if is_near(rate, f64::from(frames) / f64::from(units), FIXED_SLACK) {
-                return stated_rate(stated);
-            }
-        }
-        usual_rate(rate, FIXED_SLACK).or_else(|| thousandths(rate)).unwrap_or(average)
+        times
     }
 
     /// Frames per second as a fraction. `stated` is what the parameter sets
@@ -97,6 +106,48 @@ impl Times {
             .or_else(|| thousandths(average))
             .unwrap_or_else(|| stated_rate(stated))
     }
+}
+
+/// Whether each of these times is less than `slack` pictures away from its place at
+/// this rate.
+fn is_even(times: &[Duration], (frames, units): (u32, u32), slack: f64) -> bool {
+    let each = f64::from(units) / f64::from(frames);
+    times.iter().enumerate().all(|(place, &time)| {
+        ((time - times[0]).as_secs_f64() - place as f64 * each).abs() < each * slack
+    })
+}
+
+/// The rate of those pictures that follow each other closely.
+fn close_rate(times: &[Duration], stated: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    rate_of_gaps(times, stated, |gaps| {
+        // A few may be shorter by mistake.
+        let short = gaps[gaps.len() / 20].max(1.0 / MAX_FIXED_RATE);
+        0.0..short * 1.5
+    })
+}
+
+/// The rate at which the pictures would come if all the gaps between them were as
+/// those that `choose` takes. It gets all of them, the shortest first.
+fn rate_of_gaps(
+    times: &[Duration],
+    stated: Option<(u32, u32)>,
+    choose: impl Fn(&[f64]) -> Range<f64>,
+) -> Option<(u32, u32)> {
+    let mut gaps: Vec<f64> = times.windows(2).map(|t| (t[1] - t[0]).as_secs_f64()).collect();
+    gaps.retain(|gap| *gap > 0.0);
+    if gaps.is_empty() {
+        return None;
+    }
+    gaps.sort_unstable_by(f64::total_cmp);
+    let chosen = choose(&gaps);
+    gaps.retain(|gap| chosen.contains(gap));
+    let rate = (gaps.len() as f64 / gaps.iter().sum::<f64>()).min(MAX_FIXED_RATE);
+    if let Some((frames, units)) = stated {
+        if is_near(rate, f64::from(frames) / f64::from(units), FIXED_SLACK) {
+            return Some(stated_rate(stated));
+        }
+    }
+    usual_rate(rate, FIXED_SLACK).or_else(|| thousandths(rate))
 }
 
 fn is_near(rate: f64, other: f64, slack: f64) -> bool {
@@ -173,6 +224,26 @@ mod tests {
         // Nothing to go by.
         assert_eq!(at_seconds([]).fixed_rate(None), (DEFAULT_FRAME_RATE, 1));
         assert_eq!(at_seconds([0.0, 0.0, 0.0]).fixed_rate(None), (DEFAULT_FRAME_RATE, 1));
+    }
+
+    #[test]
+    fn what_is_missing_is_filled_in_where_there_are_no_times() {
+        let even = at_seconds((0..300).map(|n| f64::from(n) * 1.001 / 30.0));
+        assert_eq!(even.rate_to_fill(None), None);
+        // A constant rate that is nobody's has nothing to fill in.
+        assert_eq!(at_seconds((0..5000).map(|n| f64::from(n) / 29.8)).rate_to_fill(None), None);
+        for missing in [1, 2, 150, 298] {
+            let gap = at_seconds((0..300).filter(|n| *n != missing).map(|n| f64::from(n) / 25.0));
+            assert_eq!(gap.rate_to_fill(None), Some((25, 1)), "without {missing}");
+        }
+        // A telephone takes them when it can.
+        let shaken = (0..900).map(|n| (f64::from(n) + f64::from(n * 7 % 11) / 25.0) / 30.0);
+        assert_eq!(at_seconds(shaken).rate_to_fill(None), Some((30, 1)));
+        // A third of it has twice as many pictures, and none of them are lost.
+        let mixed = (0..900).filter(|n| (300..600).contains(n) || n % 2 == 0);
+        assert_eq!(at_seconds(mixed.map(|n| f64::from(n) / 50.0)).rate_to_fill(None), Some((50, 1)));
+        assert_eq!(at_seconds([0.0, 4.0]).rate_to_fill(None), None);
+        assert_eq!(at_seconds([]).rate_to_fill(None), None);
     }
 
     /// `count` packets at `frames / units` a second from `start_ms`, each

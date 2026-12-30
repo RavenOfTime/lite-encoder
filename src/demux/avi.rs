@@ -19,11 +19,13 @@ use super::wav::{format_name, parse_format};
 use super::{av1, hvcc_colour, Demuxer, PacketInfo, SkippedKind, SkippedTrack, Source};
 use crate::audio::frames_to_time;
 use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::ffv1;
 use crate::codec::flac::metadata::{self, StreamInfo};
 use crate::codec::h264::{annexb, avcc};
 use crate::codec::h265::{annexb as hevc_annexb, info as hevc_info};
 use crate::codec::mpeg4::header::{start, Maker};
 use crate::codec::mpeg4::stream::{self as mpeg4, Slots, Timed};
+use crate::codec::prores;
 use crate::codec::vp9::header::is_key_frame;
 use crate::filter::{Picture, PixelFormat};
 use crate::media::tags::{info, Tags};
@@ -546,6 +548,7 @@ fn is_key(codec: Codec, data: &[u8]) -> bool {
         // RFC 6386, 9.1: the first bit is 0 in a key frame.
         Codec::Vp8 => data.first().is_some_and(|byte| byte & 1 == 0),
         Codec::Av1 => av1::is_key(data),
+        Codec::FFV1 => ffv1::is_key(data),
         _ => true,
     }
 }
@@ -707,6 +710,17 @@ impl About {
             b"VP90" => Codec::Vp9,
             b"VP80" => Codec::Vp8,
             b"MPNG" | b"PNG " => Codec::Png,
+            b"FFV1" => {
+                // The header counts what is behind it, and the chunk what fills it up
+                // to an even size as well.
+                let count = (number(0) as usize).saturating_sub(40);
+                extra_data = extra[..count.min(extra.len())].to_vec();
+                Codec::FFV1
+            }
+            _ if prores::is_name(&name.to_ascii_lowercase()) => {
+                extra_data = name.to_ascii_lowercase();
+                Codec::ProRes
+            }
             b"AV01" => {
                 let Some((sequence, record)) = av1::setup(data) else {
                     return Ok(None);

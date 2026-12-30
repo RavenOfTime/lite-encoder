@@ -2,7 +2,7 @@
 //! of a block (5.11.34 to 5.11.36), their coefficients (5.11.39, 5.11.40,
 //! 5.11.47) with the contexts of 8.3.2, and dequantization (7.12.2, 7.12.3).
 
-use super::cdf::Cdf;
+use super::cdf::Fours;
 use super::header::TxMode;
 use super::qm_tables;
 use super::quant_tables::{AC_QLOOKUP, DC_QLOOKUP};
@@ -30,8 +30,9 @@ struct TxBlock {
 #[derive(Default)]
 struct Coefficients {
     tx_type: u8,
-    /// Rows up to the last one with a coefficient.
+    /// Rows and columns with coefficients, or a few more.
     rows: usize,
+    cols: usize,
     only_dc: bool,
 }
 
@@ -281,6 +282,7 @@ impl TileDecoder<'_> {
                 tx: tx as u8,
                 tx_type: found.tx_type,
                 rows: found.rows as u8,
+                cols: found.cols as u8,
                 only_dc: found.only_dc,
                 have_above_right: decoded[sub_y4] >> (sub_x4 + step_x + 1) & 1 == 1,
                 have_below_left: decoded[sub_y4 + step_y + 1] >> sub_x4 & 1 == 1,
@@ -451,8 +453,8 @@ impl TileDecoder<'_> {
             TxClass::Horizontal => self.read_levels::<1>(steps, tx, size_ctx, ptype),
             TxClass::Vertical => self.read_levels::<2>(steps, tx, size_ctx, ptype),
         };
-        let rows = self.read_signs(quantizer, &at, tx_type, count)?;
-        Ok(Some(Coefficients { tx_type, rows, only_dc: eob == 1 }))
+        let (rows, cols) = self.read_signs(quantizer, &at, tx_type, count)?;
+        Ok(Some(Coefficients { tx_type, rows, cols, only_dc: eob == 1 }))
     }
 
     /// `eob_pt_*`, `eob_extra` and `eob_extra_bit`: one more than the scan
@@ -496,13 +498,14 @@ impl TileDecoder<'_> {
         // The compiler can keep a decoder of its own in registers.
         let mut symbols = self.symbols.clone();
         let Work { levels, found, .. } = &mut *self.work;
+        let (levels, found) = (&mut **levels, &mut **found);
 
         /// Up to 4 increments of up to 3 on a level of 3.
         #[inline(always)]
-        fn more(symbols: &mut SymbolDecoder, cdf: &mut Cdf<5>) -> u32 {
+        fn more(symbols: &mut SymbolDecoder, cdf: &mut Fours) -> u32 {
             let mut level = 3;
             for _ in 0..4 {
-                let increment = symbols.symbol_here(cdf) as u32;
+                let increment = symbols.four(cdf) as u32;
                 level += increment;
                 if increment < 3 {
                     break;
@@ -553,7 +556,7 @@ impl TileDecoder<'_> {
             } else {
                 usize::from(((five >> 8) + 1) >> 1).min(4) + usize::from(step.base_ctx)
             };
-            let mut level = symbols.symbol_here(&mut base_cdfs[ctx]) as u32;
+            let mut level = symbols.four(&mut base_cdfs[ctx]) as u32;
             if level == 3 {
                 let ctx = usize::from(((three & 0xff) + 1) >> 1).min(6);
                 level = more(&mut symbols, &mut br_cdfs[ctx + usize::from(step.br_ctx)]);
@@ -569,16 +572,18 @@ impl TileDecoder<'_> {
 
     /// The second half of `coeffs()`: signs and the rest of large levels, for
     /// the first `count` entries of `Work::found` from the last to the first,
-    /// with steps 1a to 1f of the reconstruction (7.12.3). Gives the number
-    /// of rows up to the last one with a coefficient.
+    /// with steps 1a to 1f of the reconstruction (7.12.3). Gives the numbers
+    /// of rows and columns with coefficients. The rows are rounded up to a
+    /// power of two.
     fn read_signs(
         &mut self,
         quantizer: &Quantizer,
         at: &TxBlock,
         tx_type: u8,
         count: usize,
-    ) -> Result<usize, Error> {
-        let log2_w = TX_WIDTH_LOG2[at.tx].min(5);
+    ) -> Result<(usize, usize), Error> {
+        let log2_h = TX_HEIGHT_LOG2[at.tx].min(5);
+        let last_row = (1 << log2_h) - 1;
         // dqDenom, as a shift.
         let shift = match at.tx {
             TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 1,
@@ -588,7 +593,7 @@ impl TileDecoder<'_> {
         let limit = 1u32 << (7 + self.seq.bit_depth);
         let matrix = quantizer.matrix.filter(|_| tx_type < IDTX);
         let weight = |pos: usize| {
-            let (row, col) = (pos >> log2_w, pos & ((1 << log2_w) - 1));
+            let (row, col) = (pos & last_row, pos >> log2_h);
             matrix.map(|level| matrix_weight(level, at.plane, at.tx, row, col))
         };
         let mut cul_level = 0u32;
@@ -605,7 +610,7 @@ impl TileDecoder<'_> {
         let mut symbols = self.symbols.clone();
         let Work { levels, found, .. } = &mut *self.work;
         let found = &mut found[..count];
-        let mut last_pos = 0;
+        let (mut last_pos, mut all_pos) = (0, 0);
         for entry in found.iter_mut().rev() {
             levels[entry.level_at()] = 0;
             let (pos, mut level) = (entry.pos(), entry.level());
@@ -628,13 +633,14 @@ impl TileDecoder<'_> {
             }
             cul_level += level;
             last_pos = last_pos.max(pos);
+            all_pos |= pos;
             let value = if negative { -(size as i32) } else { size as i32 };
             *entry = Coefficient::new(pos, value);
         }
         self.symbols = symbols;
         self.records.add_coefficients(found);
         self.store_coeff_ctx(at, cul_level.min(63) as u8, dc_category);
-        Ok((last_pos >> log2_w) + 1)
+        Ok((((all_pos & last_row) + 1).next_power_of_two(), (last_pos >> log2_h) + 1))
     }
 
     /// `AboveLevelContext` and the other three arrays at the end of

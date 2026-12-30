@@ -9,14 +9,17 @@ pub enum Speaker {
     LowFrequency = 0x8,
     BackLeft = 0x10,
     BackRight = 0x20,
+    /// Between left and centre.
+    FrontLeftOfCentre = 0x40,
+    FrontRightOfCentre = 0x80,
     BackCentre = 0x100,
     SideLeft = 0x200,
     SideRight = 0x400,
 }
 
 use Speaker::{
-    BackCentre, BackLeft, BackRight, FrontCentre, FrontLeft, FrontRight, LowFrequency, SideLeft,
-    SideRight,
+    BackCentre, BackLeft, BackRight, FrontCentre, FrontLeft, FrontLeftOfCentre, FrontRight,
+    FrontRightOfCentre, LowFrequency, SideLeft, SideRight,
 };
 
 /// The speakers of a buffer, in the order of its channels. Names and orders
@@ -42,10 +45,12 @@ pub enum ChannelLayout {
     Surround61,
     /// A back pair, then a side pair.
     Surround71,
+    /// A back pair, then one next to the centre: ALAC's eight channels.
+    Surround71Wide,
 }
 
 impl ChannelLayout {
-    pub const ALL: [ChannelLayout; 11] = [
+    pub const ALL: [ChannelLayout; 12] = [
         ChannelLayout::Mono,
         ChannelLayout::Stereo,
         ChannelLayout::Stereo21,
@@ -57,6 +62,7 @@ impl ChannelLayout {
         ChannelLayout::Surround51Side,
         ChannelLayout::Surround61,
         ChannelLayout::Surround71,
+        ChannelLayout::Surround71Wide,
     ];
 
     /// ffmpeg's name for the layout.
@@ -73,6 +79,7 @@ impl ChannelLayout {
             ChannelLayout::Surround51Side => "5.1(side)",
             ChannelLayout::Surround61 => "6.1",
             ChannelLayout::Surround71 => "7.1",
+            ChannelLayout::Surround71Wide => "7.1(wide)",
         }
     }
 
@@ -127,6 +134,16 @@ impl ChannelLayout {
                 BackRight,
                 SideLeft,
                 SideRight,
+            ],
+            ChannelLayout::Surround71Wide => &[
+                FrontLeft,
+                FrontRight,
+                FrontCentre,
+                LowFrequency,
+                BackLeft,
+                BackRight,
+                FrontLeftOfCentre,
+                FrontRightOfCentre,
             ],
         }
     }

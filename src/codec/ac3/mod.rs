@@ -1,5 +1,6 @@
 //! AC-3 and E-AC-3, also known as Dolby Digital and Dolby Digital Plus: a
-//! decoder after ETSI TS 102 366, which is the text of ATSC A/52.
+//! decoder after ETSI TS 102 366, which is the text of ATSC A/52, and an
+//! [`encoder`] for AC-3.
 //!
 //! A frame has 1, 2, 3 or 6 blocks of 256 samples for up to five channels and
 //! one for low frequencies. More channels, as in 7.1, are in dependent frames
@@ -17,6 +18,7 @@ mod allocation;
 mod bits;
 mod coupling;
 mod decoder;
+pub mod encoder;
 mod exponents;
 mod extension;
 mod frame;

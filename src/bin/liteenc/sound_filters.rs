@@ -9,10 +9,32 @@ use lite_encoder::audio::{ChannelLayout, Mixer, Speaker};
 use crate::expression::Expression;
 use crate::filters::sounds::SoundFilter;
 use crate::filters::{split, Options};
+use crate::say::note;
 
 /// Each of the simple filters with its option.
 const FILTERS: [(&str, &str); 3] =
     [("volume", "volume"), ("aresample", "sample_rate"), ("pan", "args")];
+
+/// What else `aresample` can be told. Gaps are always filled with silence and
+/// what comes twice is cut, which is what `async=1` is for.
+const LEFT_TO_ITSELF: [&[&str]; 2] = [&["async"], &["min_hard_comp"]];
+
+/// And how it should count, which is not its business here.
+const WITHOUT_EFFECT: [&[&str]; 13] = [
+    &["min_comp"],
+    &["comp_duration"],
+    &["max_soft_comp"],
+    &["resampler"],
+    &["precision"],
+    &["cheby"],
+    &["filter_size"],
+    &["phase_shift"],
+    &["linear_interp"],
+    &["exact_rational"],
+    &["cutoff", "resample_cutoff"],
+    &["filter_type"],
+    &["dither_method"],
+];
 
 /// All sound filters together.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +43,8 @@ pub struct SoundFilters {
     gain: f64,
     pub sample_rate: Option<u32>,
     pan: Option<Pan>,
+    /// Whether sound that starts late has silence in front: `first_pts=0`.
+    pub fills_start: bool,
     /// All filters in their order if one of them is not simple. The others are
     /// not set then.
     pub ordered: Vec<SoundFilter>,
@@ -63,8 +87,13 @@ pub const SPEAKERS: [(&str, Speaker); 9] = [
 impl SoundFilters {
     /// The filters of an `-af`, which are separated by commas.
     pub fn new(text: &str) -> Result<Self, String> {
-        let plain =
-            SoundFilters { gain: 1.0, sample_rate: None, pan: None, ordered: Vec::new() };
+        let plain = SoundFilters {
+            gain: 1.0,
+            sample_rate: None,
+            pan: None,
+            fills_start: false,
+            ordered: Vec::new(),
+        };
         let filters = split(text, ',')?;
         let name = |filter: &str| filter.split('=').next().unwrap_or("").trim().to_string();
         let is_simple = |filter: &String| FILTERS.iter().any(|(known, _)| *known == name(filter));
@@ -93,13 +122,13 @@ impl SoundFilters {
             let value = match name {
                 // It has a grammar of its own.
                 "pan" => options.map(str::to_string),
-                _ => {
-                    let known: &[&[&str]] = match name {
-                        "volume" => &[&["volume"]],
-                        _ => &[&["sample_rate", "osr", "out_sample_rate"]],
-                    };
-                    Options::new(name, known, options)?.get(option).map(str::to_string)
+                "volume" => {
+                    Options::new(name, &[&["volume"]], options)?.get(option).map(str::to_string)
                 }
+                _ => match all.resampling(name, options)? {
+                    Some(rate) => Some(rate),
+                    None => continue,
+                },
             };
             let value = value.ok_or_else(|| wrong(format!("{option} is missing")))?;
             match name {
@@ -116,6 +145,32 @@ impl SoundFilters {
         Ok(all)
     }
 
+    /// Take the options of `aresample`. The rate is not always one of them.
+    fn resampling(&mut self, name: &str, text: Option<&str>) -> Result<Option<String>, String> {
+        let own: [&[&str]; 2] = [&["sample_rate", "osr", "out_sample_rate"], &["first_pts"]];
+        let known: Vec<_> =
+            own.into_iter().chain(LEFT_TO_ITSELF).chain(WITHOUT_EFFECT).collect();
+        let options = Options::new(name, &known, text)?;
+        for option in LEFT_TO_ITSELF.iter().chain(&own[1..]).map(|names| names[0]) {
+            options.number(option, 0.0, f64::MIN, f64::MAX)?;
+        }
+        for option in WITHOUT_EFFECT.iter().map(|names| names[0]) {
+            if let Some(value) = options.get(option) {
+                note!("`{name}`: `{option}={value}` changes nothing here");
+            }
+        }
+        match options.get("first_pts") {
+            Some("0") => self.fills_start = true,
+            Some(_) => return Err(options.wrong("first_pts", "only 0 is known")),
+            None => {}
+        }
+        let rate = options.get("sample_rate").map(str::to_string);
+        match rate.is_none() && known.iter().all(|names| options.get(names[0]).is_none()) {
+            true => Err(format!("`{name}`: sample_rate is missing")),
+            false => Ok(rate),
+        }
+    }
+
     /// What does this to sound of a layout, and the layout it gives. `None` when
     /// there is nothing to do.
     pub fn mixer(&self, from: ChannelLayout) -> Result<Option<(Mixer, ChannelLayout)>, String> {
@@ -123,7 +178,7 @@ impl SoundFilters {
             return Ok(None);
         }
         let (layout, mut matrix) = match &self.pan {
-            Some(pan) => (pan.layout, pan.matrix(from)?),
+            Some(pan) => (pan.layout, pan.matrix(from)),
             None => {
                 let all = 0..from.channels();
                 let row = |out| all.clone().map(|n| f64::from(u8::from(n == out))).collect();
@@ -158,21 +213,22 @@ fn channel(text: &str) -> Result<Channel, String> {
 }
 
 impl Channel {
-    fn place(self, layout: ChannelLayout) -> Result<usize, String> {
-        let place = match self {
+    fn place(self, layout: ChannelLayout) -> Option<usize> {
+        match self {
             Channel::Number(number) => Some(number).filter(|&n| n < layout.channels()),
             Channel::Of(speaker) => layout.speakers().iter().position(|&s| s == speaker),
+        }
+    }
+
+    fn missing_in(self, layout: ChannelLayout) -> String {
+        let name = match self {
+            Channel::Number(number) => format!("c{number}"),
+            Channel::Of(speaker) => SPEAKERS
+                .iter()
+                .find(|(_, known)| *known == speaker)
+                .map_or(String::new(), |(name, _)| name.to_string()),
         };
-        place.ok_or_else(|| {
-            let name = match self {
-                Channel::Number(number) => format!("c{number}"),
-                Channel::Of(speaker) => SPEAKERS
-                    .iter()
-                    .find(|(_, known)| *known == speaker)
-                    .map_or(String::new(), |(name, _)| name.to_string()),
-            };
-            format!("there is no channel {name} in {} sound", layout.name())
-        })
+        format!("there is no channel {name} in {} sound", layout.name())
     }
 }
 
@@ -194,7 +250,8 @@ impl Pan {
                 format!("`{part}` is not like c0=0.5*c0+0.5*c1")
             })?;
             let (name, sum) = part.split_at(place);
-            let output = channel(name)?.place(layout)?;
+            let output = channel(name)?;
+            let output = output.place(layout).ok_or_else(|| output.missing_in(layout))?;
             if outputs.iter().any(|other| other.channel == output) {
                 return Err(format!("`{}` is there twice", name.trim()));
             }
@@ -207,19 +264,24 @@ impl Pan {
         Ok(Pan { layout, outputs })
     }
 
-    fn matrix(&self, from: ChannelLayout) -> Result<Vec<Vec<f64>>, String> {
+    fn matrix(&self, from: ChannelLayout) -> Vec<Vec<f64>> {
         let mut matrix = vec![vec![0.0; from.channels()]; self.layout.channels()];
         for Output { channel, is_even, inputs } in &self.outputs {
             let row = &mut matrix[*channel];
             for (gain, input) in inputs {
-                row[input.place(from).map_err(|e| format!("`pan`: {e}"))?] += gain;
+                // One line is used for files of many layouts, so a channel that
+                // this one lacks is silent, as it is in ffmpeg.
+                match input.place(from) {
+                    Some(place) => row[place] += gain,
+                    None => note!("`pan`: {}: it is taken as silent", input.missing_in(from)),
+                }
             }
             let sum: f64 = row.iter().map(|gain| gain.abs()).sum();
             if *is_even && sum > 0.0 {
                 row.iter_mut().for_each(|gain| *gain /= sum);
             }
         }
-        Ok(matrix)
+        matrix
     }
 }
 
@@ -271,6 +333,7 @@ mod tests {
             ("volume=volume=2*1.5,volume=0.5", &[0.75, -0.375]),
             ("volume=1", &[0.5, -0.25]),
             ("aresample=8000", &[0.5, -0.25]),
+            ("aresample=async=1:first_pts=0:resampler=soxr", &[0.5, -0.25]),
             ("pan=stereo|c0=c1|c1=c0", &[-0.25, 0.5]),
             ("pan=stereo|FL=FR|FR=0.5*FL", &[-0.25, 0.25]),
             ("pan=mono|c0=0.5*c0+0.5*c1", &[0.125]),
@@ -280,12 +343,24 @@ mod tests {
             ("pan=mono|FC<3*FL+FR", &[0.3125]),
             // A channel that nothing goes into is silent.
             ("pan=3.0|c2=c0,volume=2", &[0.0, 0.0, 1.0]),
+            // So is one that the input lacks, and it has no share where the
+            // others are made to add up to 1.
+            ("pan=mono|c0=LFE", &[0.0]),
+            ("pan=stereo|FL=FC+0.3*FL|FR=FC+0.3*FR", &[0.15, -0.075]),
+            ("pan=mono|c0<FC+FL", &[0.5]),
         ] {
             assert_eq!(made(text, [0.5, -0.25]), expected, "{text}");
         }
         let louder = made("volume=6.0206dB", [0.25, 0.25]);
         assert!((louder[0] - 0.5).abs() < 1e-5, "{louder:?}");
-        assert_eq!(SoundFilters::new("aresample=1,aresample=2").unwrap().sample_rate, Some(2));
+        for (text, rate) in [
+            ("aresample=1,aresample=2", Some(2)),
+            ("aresample=async=1000:osr=8000", Some(8000)),
+            ("aresample=8000:async=1", Some(8000)),
+            ("aresample=async=1", None),
+        ] {
+            assert_eq!(SoundFilters::new(text).unwrap().sample_rate, rate, "{text}");
+        }
         assert!(SoundFilters::new("volume=1").unwrap().mixer(ChannelLayout::Mono).unwrap().is_none());
     }
 
@@ -301,7 +376,10 @@ mod tests {
             ("volume=x", "`x` is not known"),
             ("volume=1:precision=fixed", "no option `precision`"),
             ("aresample=0", "`0` is not a rate"),
-            ("aresample=async=1", "no option `async`"),
+            ("aresample", "sample_rate is missing"),
+            ("aresample=async=yes", "async"),
+            ("aresample=first_pts=5", "only 0 is known"),
+            ("aresample=tsf=fltp", "no option `tsf`"),
             ("pan=mono", ""),
             ("pan=wide|c0=c0", "`wide` is not a layout"),
             ("pan=mono|c1=c0", "no channel c1 in mono"),
@@ -320,10 +398,5 @@ mod tests {
         }
         assert!(SoundFilters::new("volume=2,volume=3").unwrap().ordered.is_empty());
         assert_eq!(SoundFilters::new("volume=2,anull,volume=3").unwrap().ordered.len(), 3);
-        // Only the input shows whether it has a channel.
-        let filters = SoundFilters::new("pan=mono|c0=LFE").unwrap();
-        let error = filters.mixer(ChannelLayout::Stereo).err().unwrap();
-        assert!(error.contains("no channel LFE in stereo"), "{error}");
-        assert!(filters.mixer(ChannelLayout::Surround51).is_ok());
     }
 }

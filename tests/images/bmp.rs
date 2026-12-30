@@ -90,11 +90,14 @@ fn masks_say_where_the_colours_are() {
     let masks = [0xF800_u32, 0x7E0, 0x1F].map(u32::to_le_bytes).concat();
     let pixels = [31 << 11 | 1, 63 << 5].map(u16::to_le_bytes).concat();
     assert_eq!(samples(&file([2, 1], [16, 3, 40], &masks, &pixels)), [255, 0, 8, 0, 255, 0]);
-    // The fourth byte of 32 bits means nothing without a mask.
+    // The fourth byte of 32 bits is taken for alpha without a mask too, as in
+    // ffmpeg, unless it is 0 everywhere.
     let pixels = [1, 2, 3, 77];
-    assert_eq!(samples(&file([1, 1], [32, 0, 40], &[], &pixels)), [3, 2, 1]);
+    assert_eq!(samples(&file([1, 1], [32, 0, 40], &[], &pixels)), [3, 2, 1, 77]);
+    assert_eq!(samples(&file([2, 1], [32, 0, 40], &[], &[1, 2, 3, 0, 4, 5, 6, 0])), [3, 2, 1, 6, 5, 4]);
     let masks = [0xFF_u32, 0xFF00, 0xFF_0000, 0xFF00_0000].map(u32::to_le_bytes).concat();
     assert_eq!(samples(&file([1, 1], [32, 3, 56], &masks, &pixels)), [1, 2, 3, 77]);
+    assert_eq!(samples(&file([1, 1], [32, 3, 56], &masks, &[1, 2, 3, 0])), [1, 2, 3]);
 }
 
 #[test]

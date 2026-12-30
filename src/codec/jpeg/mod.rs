@@ -25,6 +25,8 @@ pub use decode::decode;
 pub use encode::{encode, JpegOptions, Quality};
 pub use mjpeg::{split_pictures, MjpegDecoder};
 
+pub(crate) use markers::orientation;
+
 use crate::filter::{Picture, PixelFormat};
 use crate::media::{Colour, PixelAspect, Rotation};
 use crate::{Error, Result};
@@ -65,6 +67,38 @@ pub struct Component {
     /// Samples from the start of a row to that of the next.
     pub stride: usize,
     pub samples: Vec<u8>,
+}
+
+/// A YUV or grey picture in 4:2:0 whose samples mean something else.
+pub(crate) fn to_kind(picture: &Picture, from: YuvKind, to: YuvKind) -> Picture {
+    let (width, height) = (picture.width, picture.height);
+    let mut planes = convert::yuv(picture, from, to, (2, 2));
+    let half = width.div_ceil(2) as usize;
+    if planes.len() == 1 {
+        planes.extend(vec![vec![128; half * height.div_ceil(2) as usize]; 2]);
+    }
+    let strides = vec![width as usize, half, half];
+    Picture { format: PixelFormat::Yuv420p, width, height, planes, strides }
+}
+
+/// The planes of a 4:2:0 picture with chroma at the size of luma, where its
+/// samples lie in the middle of those they belong to.
+pub(crate) fn whole_planes(picture: &Picture) -> [Vec<u8>; 3] {
+    let size = (picture.width as usize, picture.height as usize);
+    [0, 1, 2].map(|i| {
+        let is_luma = i == 0;
+        let side = |side: u32| if is_luma { side } else { side.div_ceil(2) };
+        let factor = if is_luma { 2 } else { 1 };
+        let component = Component {
+            across: factor,
+            down: factor,
+            width: side(picture.width),
+            height: side(picture.height),
+            stride: picture.strides[i],
+            samples: picture.planes[i].clone(),
+        };
+        colour::enlarged(&component, (2, 2), size)
+    })
 }
 
 /// A picture in the form that JPEG stores.
@@ -197,13 +231,7 @@ impl JpegPicture {
             let planes = convert::from_rgb(&picture, (1, 1));
             picture = Picture { format: PixelFormat::Yuv444p, width, height, planes, strides };
         }
-        let mut planes = convert::yuv(&picture, YuvKind::JPEG, kind, (2, 2));
-        let half = width.div_ceil(2) as usize;
-        if planes.len() == 1 {
-            planes.extend(vec![vec![128; half * height.div_ceil(2) as usize]; 2]);
-        }
-        let strides = vec![width as usize, half, half];
-        Ok(Picture { format: PixelFormat::Yuv420p, width, height, planes, strides })
+        Ok(to_kind(&picture, YuvKind::JPEG, kind))
     }
 
     /// The largest sampling factors, across and down.

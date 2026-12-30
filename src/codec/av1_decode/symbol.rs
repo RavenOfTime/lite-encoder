@@ -1,7 +1,7 @@
 //! The symbol decoder (8.2): initialization, symbols with CDF adaptation,
 //! plain bits, and the check of a tile's last bits.
 
-use super::cdf::Cdf;
+use super::cdf::{Cdf, Fours, Targets, TARGETS};
 use crate::Error;
 
 /// Bits of `SymbolDecoder::window` below `SymbolValue`.
@@ -24,6 +24,9 @@ pub struct SymbolDecoder<'a> {
     range: u32,
     /// `disable_cdf_update` is 0.
     adapt: bool,
+    /// [`TARGETS`]. If the compiler knew the table it would put together a part
+    /// of each entry by itself, which takes longer than to load it.
+    targets: &'static Targets,
 }
 
 impl<'a> SymbolDecoder<'a> {
@@ -37,6 +40,7 @@ impl<'a> SymbolDecoder<'a> {
             filled: -15,
             range: 1 << 15,
             adapt,
+            targets: &TARGETS,
         };
         decoder.refill();
         decoder
@@ -45,14 +49,21 @@ impl<'a> SymbolDecoder<'a> {
     /// Fills the window with whole bytes.
     #[inline]
     fn refill(&mut self) {
-        let mut shift = BELOW as i32 - 8 - self.filled;
-        while shift >= 0 {
-            let byte = self.data.get(self.taken).copied().unwrap_or(0);
-            self.window |= u64::from(!byte) << shift;
-            self.taken += 1;
-            self.filled += 8;
-            shift -= 8;
+        // As many as have room below `filled` bits.
+        let bytes = ((BELOW as i32 - self.filled) >> 3) as usize;
+        let shift = (BELOW as i32 - 8 - self.filled) as u32 & 63;
+        if let Some(next) = self.data.get(self.taken..).and_then(|data| data.first_chunk::<8>()) {
+            // The first byte goes to `shift`. Of the last one some bits may get
+            // in that don't count yet. They will be the same the next time.
+            self.window |= (!u64::from_be_bytes(*next) >> 1) >> (55 - shift.min(55));
+        } else {
+            for i in 0..bytes {
+                let byte = self.data.get(self.taken + i).copied().unwrap_or(0);
+                self.window |= u64::from(!byte) << ((shift as i32 - 8 * i as i32) & 63);
+            }
         }
+        self.taken += bytes;
+        self.filled += 8 * bytes as i32;
     }
 
     /// Takes the part of the range from `low` to `high`, and scales it back
@@ -77,12 +88,6 @@ impl<'a> SymbolDecoder<'a> {
     /// on a symbol of up to four values, by far the most frequent ones.
     #[inline]
     pub fn symbol<const M: usize>(&mut self, cdf: &mut Cdf<M>) -> usize {
-        self.symbol_here(cdf)
-    }
-
-    /// The same without a function call, for the busiest loop.
-    #[inline(always)]
-    pub fn symbol_here<const M: usize>(&mut self, cdf: &mut Cdf<M>) -> usize {
         let cdf = &mut cdf.0;
         let symbol = match M {
             3 => usize::from(self.read_flag(cdf[0])),
@@ -91,6 +96,25 @@ impl<'a> SymbolDecoder<'a> {
         };
         if self.adapt {
             adapt(cdf, symbol);
+        }
+        symbol
+    }
+
+    /// `read_symbol()` for one of four symbols with an array in the fast form,
+    /// for the busiest loop.
+    #[inline(always)]
+    pub fn four(&mut self, cdf: &mut Fours) -> usize {
+        let value = (self.window >> BELOW) as u32;
+        let rough = self.range >> 8;
+        let left = &cdf.0;
+        let edge = |i: usize| ((rough * u32::from(left[i] >> 6)) >> 1) + 4 * (3 - i as u32);
+        // Symbol i has the range from edges[i + 1] to edges[i].
+        let edges = [self.range, edge(0), edge(1), edge(2), 0];
+        let below = |i: usize| usize::from(value < edges[i]);
+        let symbol = (below(1) + below(2) + below(3)) & 3;
+        self.renormalize(edges[symbol + 1], edges[symbol]);
+        if self.adapt {
+            cdf.adapt(symbol, self.targets);
         }
         symbol
     }

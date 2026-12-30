@@ -21,6 +21,7 @@ use crate::codec::g711::Law;
 use crate::codec::mp3::FrameHeader;
 use crate::codec::mpeg4::header::Maker;
 use crate::codec::mpeg4::stream as mpeg4;
+use crate::codec::prores;
 use crate::media::tags::info;
 use crate::media::{Codec, Metadata, Packet, PixelAspect, Track, TrackKind};
 use crate::Error;
@@ -696,6 +697,7 @@ impl Stream {
                 Some(Maker::DivX { .. }) => b"DX50",
                 _ => b"FMP4",
             }),
+            Codec::ProRes => Some(prores::name(&self.track.extra_data).unwrap_or(b"apcn")),
             codec => fourcc(codec),
         };
         out.bytes.extend(if code.is_some() { b"vids" } else { b"auds" });
@@ -714,10 +716,14 @@ impl Stream {
         self.format_at = place(out);
         match code {
             Some(code) => {
-                // A BITMAPINFOHEADER: one plane of 24 bits.
-                out.numbers(&[40, width, height, 1 | 24 << 16]);
+                // A BITMAPINFOHEADER: one plane of 24 bits. The setup record of FFV1
+                // is behind it and counts as part of it.
+                let is_ffv1 = self.track.codec == Codec::FFV1;
+                let record = if is_ffv1 { &self.track.extra_data[..] } else { &[] };
+                out.numbers(&[40 + record.len() as u32, width, height, 1 | 24 << 16]);
                 out.bytes.extend(code);
                 out.numbers(&[width.saturating_mul(height).saturating_mul(3), 0, 0, 0, 0]);
+                out.bytes.extend(record);
             }
             None => out.bytes.extend(self.sound_format()?),
         }
@@ -830,6 +836,9 @@ fn fourcc(codec: Codec) -> Option<&'static [u8; 4]> {
         Codec::Vp9 => b"VP90",
         Codec::Vp8 => b"VP80",
         Codec::Mpeg4 => b"FMP4",
+        // Which of its names is in the track.
+        Codec::ProRes => b"apcn",
+        Codec::FFV1 => b"FFV1",
         Codec::Mjpeg => b"MJPG",
         Codec::Png => b"MPNG",
         _ => return None,

@@ -5,6 +5,7 @@ use std::ops::Range;
 use super::frame::{BlockInfo, Frame, Plane};
 use super::header::{FrameHeader, INTRA_FRAME, SEG_LVL_ALT_LF_Y_V};
 use super::lanes::interleave_halves;
+use super::sample::{Depth, Sample};
 use super::tables::*;
 use super::tile::Block;
 
@@ -98,7 +99,12 @@ impl Deblocking {
     /// then all horizontal ones. No filter reaches across a row of 64x64 blocks
     /// but upwards from its first edge, so this can do one row after the other.
     /// `planes` has to hold 8 luma rows more above it.
-    pub fn filter_row(&self, frame: &Frame, planes: &mut [Plane; 3], mi_row: usize) {
+    pub fn filter_row<S: Sample>(
+        &self,
+        frame: &Frame,
+        planes: &mut [Plane<S>; 3],
+        mi_row: usize,
+    ) {
         for (i, plane) in planes.iter_mut().enumerate().take(frame.plane_count) {
             if !self.planes[i] {
                 continue;
@@ -111,7 +117,7 @@ impl Deblocking {
                 stride: plane.stride,
                 top: plane.top,
                 data: &mut plane.data,
-                bit_depth: self.bit_depth,
+                depth: Depth::new(self.bit_depth),
                 strengths: &self.strengths,
             };
             vertical_edges(frame, i, rows.clone(), end.0, Queues::new(&mut edges));
@@ -128,12 +134,12 @@ fn has_only_block_edges(block: &BlockInfo) -> bool {
 
 /// The edge loop filter process (7.14.2) for the vertical edges of some rows
 /// of 4x4 blocks. Each edge is decided for 4 lines at a time.
-fn vertical_edges(
+fn vertical_edges<S: Sample>(
     frame: &Frame,
     plane: usize,
     rows: Range<usize>,
     end: usize,
-    mut queues: Queues<false>,
+    mut queues: Queues<S, false>,
 ) {
     let (sx, sy) = frame.subsampling(plane);
     let cols = frame.mi_cols >> sx;
@@ -168,12 +174,12 @@ fn vertical_edges(
 }
 
 /// The same for the horizontal edges.
-fn horizontal_edges(
+fn horizontal_edges<S: Sample>(
     frame: &Frame,
     plane: usize,
     rows: Range<usize>,
     end: usize,
-    mut queues: Queues<true>,
+    mut queues: Queues<S, true>,
 ) {
     let (sx, sy) = frame.subsampling(plane);
     let cols = frame.mi_cols >> sx;
@@ -220,27 +226,27 @@ fn horizontal_edges(
 }
 
 /// The samples of a plane and what the filters need besides.
-struct Edges<'a> {
-    data: &'a mut [u16],
+struct Edges<'a, S> {
+    data: &'a mut [S],
     stride: usize,
     /// Which row of the plane `data` starts with.
     top: usize,
-    bit_depth: u8,
+    depth: Depth<S>,
     strengths: &'a [Strength; 64],
 }
 
 /// Edges that wait until two of the same filter size are there: the filters
 /// work on eight lines. No two edges of the same direction reach the same
 /// samples, so their order doesn't matter.
-struct Queues<'a, 'b, const HORIZONTAL: bool> {
-    edges: &'a mut Edges<'b>,
+struct Queues<'a, 'b, S, const HORIZONTAL: bool> {
+    edges: &'a mut Edges<'b, S>,
     /// Where the first sample behind the edge is and the level, by filter
     /// size: 4, 8 (in chroma 6) and 16.
     waiting: [Option<(usize, u8)>; 3],
 }
 
-impl<'a, 'b, const HORIZONTAL: bool> Queues<'a, 'b, HORIZONTAL> {
-    fn new(edges: &'a mut Edges<'b>) -> Self {
+impl<'a, 'b, S: Sample, const HORIZONTAL: bool> Queues<'a, 'b, S, HORIZONTAL> {
+    fn new(edges: &'a mut Edges<'b, S>) -> Self {
         Queues { edges, waiting: [None; 3] }
     }
 
@@ -277,7 +283,7 @@ struct Limits {
     thresh: Lanes,
 }
 
-impl Edges<'_> {
+impl<S: Sample> Edges<'_, S> {
     #[inline(always)]
     fn filter<const HORIZONTAL: bool>(
         &mut self,
@@ -323,9 +329,9 @@ impl Edges<'_> {
         if HORIZONTAL {
             load_rows(self.data, at, stride, &mut lines);
         } else {
-            load_columns::<N, AREA>(self.data, at, stride, &mut lines);
+            load_columns::<S, N, AREA>(self.data, at, stride, &mut lines);
         }
-        let max = ((1u32 << self.bit_depth) - 1) as i16;
+        let max = self.depth.max();
         let changed = match TAPS {
             4 => filter_4(lines.first_chunk_mut().expect("4 samples"), &limits, max),
             6 => filter_6(lines.first_chunk_mut().expect("8 samples"), &limits, max),
@@ -338,15 +344,15 @@ impl Edges<'_> {
         if HORIZONTAL {
             store_rows(self.data, at, stride, &lines);
         } else {
-            store_columns::<N, AREA>(self.data, at, stride, &mut lines);
+            store_columns::<S, N, AREA>(self.data, at, stride, &mut lines);
         }
     }
 }
 
 /// Loads eight columns across a horizontal edge.
 #[inline(always)]
-fn load_rows<const AREA: usize>(
-    data: &[u16],
+fn load_rows<S: Sample, const AREA: usize>(
+    data: &[S],
     at: [usize; 2],
     stride: usize,
     lines: &mut [i16; AREA],
@@ -354,52 +360,52 @@ fn load_rows<const AREA: usize>(
     if at[1] == at[0] + 4 {
         // Side by side, as most are.
         for (i, line) in lines.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let from: &[u16; 8] = window(data, at[0] + i * stride);
-            *line = from.map(|s| s as i16);
+            let from: &[S; 8] = window(data, at[0] + i * stride);
+            *line = from.map(S::to_i16);
         }
         return;
     }
     for (i, line) in lines.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         for (half, at) in line.as_chunks_mut::<4>().0.iter_mut().zip(at) {
-            let from: &[u16; 4] = window(data, at + i * stride);
-            *half = from.map(|s| s as i16);
+            let from: &[S; 4] = window(data, at + i * stride);
+            *half = from.map(S::to_i16);
         }
     }
 }
 
 /// The way back of [`load_rows`].
 #[inline(always)]
-fn store_rows<const AREA: usize>(
-    data: &mut [u16],
+fn store_rows<S: Sample, const AREA: usize>(
+    data: &mut [S],
     at: [usize; 2],
     stride: usize,
     lines: &[i16; AREA],
 ) {
     if at[1] == at[0] + 4 {
         for (i, line) in lines.as_chunks::<8>().0.iter().enumerate() {
-            *window_mut(data, at[0] + i * stride) = line.map(|s| s as u16);
+            *window_mut(data, at[0] + i * stride) = line.map(|s| S::from_u16(s as u16));
         }
         return;
     }
     for (i, line) in lines.as_chunks::<8>().0.iter().enumerate() {
         for (half, at) in line.as_chunks::<4>().0.iter().zip(at) {
-            *window_mut(data, at + i * stride) = half.map(|s| s as u16);
+            *window_mut(data, at + i * stride) = half.map(|s| S::from_u16(s as u16));
         }
     }
 }
 
 /// Loads eight rows across a vertical edge, `N` samples of each.
 #[inline(always)]
-fn load_columns<const N: usize, const AREA: usize>(
-    data: &[u16],
+fn load_columns<S: Sample, const N: usize, const AREA: usize>(
+    data: &[S],
     at: [usize; 2],
     stride: usize,
     lines: &mut [i16; AREA],
 ) {
     let mut rows = [0; AREA];
     for (i, row) in rows.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-        let from: &[u16; N] = window(data, at[i / 4] + i % 4 * stride);
-        *row = from.map(|s| s as i16);
+        let from: &[S; N] = window(data, at[i / 4] + i % 4 * stride);
+        *row = from.map(S::to_i16);
     }
     // The place of a sample is its row in three bits followed by its number
     // in the line. Each step moves the first bit to the end.
@@ -410,8 +416,8 @@ fn load_columns<const N: usize, const AREA: usize>(
 
 /// The way back of [`load_columns`].
 #[inline(always)]
-fn store_columns<const N: usize, const AREA: usize>(
-    data: &mut [u16],
+fn store_columns<S: Sample, const N: usize, const AREA: usize>(
+    data: &mut [S],
     at: [usize; 2],
     stride: usize,
     lines: &mut [i16; AREA],
@@ -427,18 +433,18 @@ fn store_columns<const N: usize, const AREA: usize>(
     }
     let rows = if N == 8 { &rows } else { &*lines };
     for (i, row) in rows.as_chunks::<N>().0.iter().enumerate() {
-        *window_mut(data, at[i / 4] + i % 4 * stride) = row.map(|s| s as u16);
+        *window_mut(data, at[i / 4] + i % 4 * stride) = row.map(|s| S::from_u16(s as u16));
     }
 }
 
 /// `N` samples from `at` on.
 #[inline(always)]
-fn window<const N: usize>(data: &[u16], at: usize) -> &[u16; N] {
+fn window<S, const N: usize>(data: &[S], at: usize) -> &[S; N] {
     data[at..].first_chunk().expect("the edges are inside the plane")
 }
 
 #[inline(always)]
-fn window_mut<const N: usize>(data: &mut [u16], at: usize) -> &mut [u16; N] {
+fn window_mut<S, const N: usize>(data: &mut [S], at: usize) -> &mut [S; N] {
     data[at..].first_chunk_mut().expect("the edges are inside the plane")
 }
 

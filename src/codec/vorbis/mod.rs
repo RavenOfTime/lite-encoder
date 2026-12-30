@@ -26,7 +26,7 @@ mod codebook;
 mod decoder;
 mod floor;
 mod headers;
-mod mdct;
+pub(crate) mod mdct;
 mod residue;
 mod tables;
 

@@ -349,6 +349,10 @@ pub(super) fn sample_entry(
                     (if complete { b"hvc1" } else { b"hev1" }, bx(b"hvcC", &record))
                 }
                 Setup::Av1 => (b"av01", bx(b"av1C", &t.track.extra_data)),
+                Setup::ProRes(name) => (name, Vec::new()),
+                // Before version 3 there is no setup record.
+                Setup::Ffv1 if t.track.extra_data.is_empty() => (b"FFV1", Vec::new()),
+                Setup::Ffv1 => (b"FFV1", bx(b"glbl", &t.track.extra_data)),
                 Setup::Vp9 => {
                     let key = t
                         .vp9_key
@@ -417,7 +421,7 @@ pub(super) fn sample_entry(
             entry.extend_from_slice(&bx(box_name, &record));
             Ok(bx(name, &entry))
         }
-        (&TrackKind::Audio { channels, sample_rate }, Setup::Carried(Carried::Alac, _)) => {
+        (&TrackKind::Audio { channels, sample_rate }, Setup::Alac(_)) => {
             let setup = &t.track.extra_data;
             let bits = u16::from(setup[5]);
             let mut entry = audio_entry_fields(u16::from(channels), bits, sample_rate);

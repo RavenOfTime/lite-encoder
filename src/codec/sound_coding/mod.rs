@@ -2,6 +2,7 @@
 //! what noise and bits are worth against each other, and a writer of bits.
 
 pub(crate) mod attack;
+pub(crate) mod bands;
 pub(crate) mod bits;
 pub(crate) mod cost;
 pub(crate) mod ear;

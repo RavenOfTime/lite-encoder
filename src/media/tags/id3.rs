@@ -1,5 +1,6 @@
 //! ID3 tags: versions 2.2, 2.3 and 2.4 in front of the sound, and version 1 at
-//! the end of the file (<https://id3.org>). Version 2.4 is written.
+//! the end of the file (<https://id3.org>). Version 2.4 is written, or 2.3 for
+//! players that know nothing newer.
 //!
 //! The text of a frame can have several values with a zero between them. That
 //! is how 2.4 has it, and programs wrote it into older tags as well.
@@ -13,6 +14,16 @@ use super::{
     close_chapters, guess_text, latin1, ours, theirs, Chapter, Cover, Metadata, Tags,
     MOST_CHAPTERS,
 };
+
+/// The version of a tag that is written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Id3Version {
+    /// 2.3, of 1999: what Windows and old players read.
+    V3,
+    /// 2.4.
+    #[default]
+    V4,
+}
 
 /// The frames with a text, and our names for what is in them.
 const FRAMES: [(&str, &str); 22] = [
@@ -540,10 +551,10 @@ fn genres(text: &str) -> Vec<String> {
 
 /// The body of a tag of version 2.4, with its header, or nothing when there is
 /// nothing to say.
-pub(crate) fn write(metadata: &Metadata) -> Vec<u8> {
-    let mut frames = Vec::new();
+pub(crate) fn write(metadata: &Metadata, version: Id3Version) -> Vec<u8> {
+    let mut out = Writer { frames: Vec::new(), version };
     for (name, values) in metadata.tags.groups() {
-        write_tag(&mut frames, name, &values);
+        out.tag(name, &values);
     }
     for (n, cover) in metadata.covers.iter().enumerate() {
         // No two of them may have the same kind and description.
@@ -554,77 +565,166 @@ pub(crate) fn write(metadata: &Metadata) -> Vec<u8> {
             0 => (&cover.description).into(),
             _ => format!("{} {}", cover.description, before + 1).into(),
         };
-        let head = [&[3][..], cover.mime.as_bytes(), &[0, cover.kind], description.as_bytes(), &[0]];
-        write_frame(&mut frames, "APIC", &[&head.concat(), &cover.data]);
+        let encoding = out.encoding(&[&description]);
+        let head = [&[encoding][..], cover.mime.as_bytes(), &[0, cover.kind]].concat();
+        out.frame("APIC", &[&head, &ended(&description, encoding), &cover.data]);
     }
-    write_chapters(&mut frames, &metadata.chapters);
+    out.chapters(&metadata.chapters);
+    let number = match version {
+        Id3Version::V3 => 3,
+        Id3Version::V4 => 4,
+    };
     // What is larger than the header can say isn't written.
-    match seven_bits(frames.len()) {
-        Some(size) if !frames.is_empty() => {
-            [b"ID3\x04\0\0", &size[..], &frames].concat()
+    match seven_bits(out.frames.len()) {
+        Some(size) if !out.frames.is_empty() => {
+            [b"ID3", &[number, 0, 0][..], &size[..], &out.frames].concat()
         }
         _ => Vec::new(),
     }
 }
 
-fn write_tag(frames: &mut Vec<u8>, name: &str, values: &[&str]) {
-    let text = values.join("\0");
-    if let Some(owner) = name.strip_prefix(PRIVATE) {
-        let owner = [owner.as_bytes(), &[0]].concat();
-        return write_frame(frames, "PRIV", &[&owner, &unescaped(&text)]);
+/// The numbers that stand in front of a text for how it is stored.
+const LATIN1: u8 = 0;
+const UTF16: u8 = 1;
+const UTF8: u8 = 3;
+
+/// A text as it is stored. Each UTF-16 text starts with a byte order mark.
+fn encoded(text: &str, encoding: u8) -> Vec<u8> {
+    if encoding != UTF16 {
+        return text.as_bytes().to_vec();
     }
-    // Neither the language nor a name for them is known.
-    let id = match name.to_ascii_lowercase().as_str() {
-        "comment" => "COMM",
-        "lyrics" => "USLT",
-        _ => {
-            let is_frame = name.len() == 4
-                && name.starts_with('T')
-                && name != "TXXX"
-                && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
-            let known = theirs(&FRAMES, name).copied().or(is_frame.then_some(name));
-            return match known {
-                Some(id) => write_frame(frames, id, &[&[3], text.as_bytes()]),
-                None => write_frame(frames, "TXXX", &[&[3], name.as_bytes(), &[0], text.as_bytes()]),
-            };
+    let units = std::iter::once(0xfeff).chain(text.encode_utf16());
+    units.flat_map(u16::to_le_bytes).collect()
+}
+
+/// The same with a zero behind it.
+fn ended(text: &str, encoding: u8) -> Vec<u8> {
+    let mut text = encoded(text, encoding);
+    text.extend_from_slice(if encoding == UTF16 { &[0, 0] } else { &[0] });
+    text
+}
+
+/// The year, the day and the time, as version 2.3 has them in frames of their
+/// own, of a date such as `2020-03-04 10:20`.
+fn split_date(date: &str) -> Option<[Option<String>; 3]> {
+    let digits = |from: usize, to: usize| {
+        date.get(from..to).filter(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let is_dashed = date.len() == 4 || date.as_bytes().get(4) == Some(&b'-');
+    let year = digits(0, 4).filter(|_| is_dashed)?.to_string();
+    let pair = |a: Option<&str>, b: Option<&str>| Some([a?, b?].concat());
+    Some([Some(year), pair(digits(8, 10), digits(5, 7)), pair(digits(11, 13), digits(14, 16))])
+}
+
+/// Frames that only version 2.4 has. In 2.3 their texts go under the names that
+/// they have here.
+const NEW_FRAMES: [&str; 5] = ["TDRL", "TDEN", "TSOT", "TSOP", "TSOA"];
+
+/// The frames of a tag that is being written.
+struct Writer {
+    frames: Vec<u8>,
+    version: Id3Version,
+}
+
+impl Writer {
+    /// How these texts are stored. Version 2.3 has no UTF-8, and what isn't plain
+    /// ASCII is read in the wrong way too often as Latin-1.
+    fn encoding(&self, texts: &[&str]) -> u8 {
+        match self.version {
+            Id3Version::V4 => UTF8,
+            Id3Version::V3 if texts.iter().all(|text| text.is_ascii()) => LATIN1,
+            Id3Version::V3 => UTF16,
         }
-    };
-    // These have one text, of any length.
-    write_frame(frames, id, &[b"\x03XXX\0", values.join("\n").as_bytes()]);
-}
+    }
 
-/// The chapters, and a frame that says which ones there are.
-fn write_chapters(frames: &mut Vec<u8>, chapters: &[Chapter]) {
-    if chapters.is_empty() {
-        return;
+    fn tag(&mut self, name: &str, values: &[&str]) {
+        let is_old = self.version == Id3Version::V3;
+        // One text, with a zero between the values, or in 2.3 a slash.
+        let text = values.join(if is_old { "/" } else { "\0" });
+        if let Some(owner) = name.strip_prefix(PRIVATE) {
+            let owner = [owner.as_bytes(), &[0]].concat();
+            return self.frame("PRIV", &[&owner, &unescaped(&values.join("\0"))]);
+        }
+        // Neither the language nor a name for them is known.
+        let id = match name.to_ascii_lowercase().as_str() {
+            "comment" => "COMM",
+            "lyrics" => "USLT",
+            _ => {
+                let is_frame = name.len() == 4
+                    && name.starts_with('T')
+                    && name != "TXXX"
+                    && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+                let known = theirs(&FRAMES, name).copied().or(is_frame.then_some(name));
+                match known {
+                    Some("TDRC") if is_old => {
+                        if let Some(parts) = split_date(&text) {
+                            for (id, part) in ["TYER", "TDAT", "TIME"].into_iter().zip(parts) {
+                                if let Some(part) = part {
+                                    self.frame(id, &[&[LATIN1], part.as_bytes()]);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    Some(id) if !(is_old && NEW_FRAMES.contains(&id)) => {
+                        let encoding = self.encoding(&[&text]);
+                        return self.frame(id, &[&[encoding], &encoded(&text, encoding)]);
+                    }
+                    _ => {}
+                }
+                let encoding = self.encoding(&[name, &text]);
+                let texts = [ended(name, encoding), encoded(&text, encoding)].concat();
+                return self.frame("TXXX", &[&[encoding], &texts]);
+            }
+        };
+        // These have one text, of any length.
+        let text = values.join("\n");
+        let encoding = self.encoding(&[&text]);
+        let texts = [ended("", encoding), encoded(&text, encoding)].concat();
+        self.frame(id, &[&[encoding], b"XXX", &texts]);
     }
-    let ms = |time: Duration| u32::try_from((time.as_micros() + 500) / 1000).unwrap_or(u32::MAX).to_be_bytes();
-    // The list counts them with one byte.
-    if let Ok(count) = u8::try_from(chapters.len()) {
-        let mut list = b"toc\0\x03".to_vec();
-        list.push(count);
-        list.extend((0..count).flat_map(|n| format!("ch{n}\0").into_bytes()));
-        write_frame(frames, "CTOC", &[&list]);
-    }
-    for (n, chapter) in chapters.iter().enumerate() {
-        let mut title = Vec::new();
-        write_frame(&mut title, "TIT2", &[&[3], chapter.title.as_bytes()]);
-        let id = format!("ch{n}\0");
-        // All ones is for not saying where in the file it is.
-        let times = [ms(chapter.start), ms(chapter.end), [0xff; 4], [0xff; 4]].concat();
-        write_frame(frames, "CHAP", &[id.as_bytes(), &times, &title]);
-    }
-}
 
-fn write_frame(out: &mut Vec<u8>, id: &str, parts: &[&[u8]]) {
-    let Some(size) = seven_bits(parts.iter().map(|part| part.len()).sum()) else {
-        return;
-    };
-    out.extend_from_slice(id.as_bytes());
-    out.extend_from_slice(&size);
-    out.extend_from_slice(&[0, 0]);
-    for part in parts {
-        out.extend_from_slice(part);
+    /// The chapters, and a frame that says which ones there are.
+    fn chapters(&mut self, chapters: &[Chapter]) {
+        if chapters.is_empty() {
+            return;
+        }
+        let ms = |time: Duration| {
+            u32::try_from((time.as_micros() + 500) / 1000).unwrap_or(u32::MAX).to_be_bytes()
+        };
+        // The list counts them with one byte.
+        if let Ok(count) = u8::try_from(chapters.len()) {
+            let mut list = b"toc\0\x03".to_vec();
+            list.push(count);
+            list.extend((0..count).flat_map(|n| format!("ch{n}\0").into_bytes()));
+            self.frame("CTOC", &[&list]);
+        }
+        for (n, chapter) in chapters.iter().enumerate() {
+            let mut title = Writer { frames: Vec::new(), version: self.version };
+            let encoding = self.encoding(&[&chapter.title]);
+            title.frame("TIT2", &[&[encoding], &encoded(&chapter.title, encoding)]);
+            let id = format!("ch{n}\0");
+            // All ones is for not saying where in the file it is.
+            let times = [ms(chapter.start), ms(chapter.end), [0xff; 4], [0xff; 4]].concat();
+            self.frame("CHAP", &[id.as_bytes(), &times, &title.frames]);
+        }
+    }
+
+    fn frame(&mut self, id: &str, parts: &[&[u8]]) {
+        let size = parts.iter().map(|part| part.len()).sum();
+        // The size of a whole tag has the same limit in both versions.
+        let Some(seven) = seven_bits(size) else {
+            return;
+        };
+        self.frames.extend_from_slice(id.as_bytes());
+        self.frames.extend_from_slice(&match self.version {
+            Id3Version::V3 => (size as u32).to_be_bytes(),
+            Id3Version::V4 => seven,
+        });
+        self.frames.extend_from_slice(&[0, 0]);
+        for part in parts {
+            self.frames.extend_from_slice(part);
+        }
     }
 }
 
@@ -820,17 +920,57 @@ mod tests {
             Chapter { start: time(0), end: time(1500), title: "Öne".into() },
             Chapter { start: time(1500), end: time(2000), title: String::new() },
         ];
-        let data = Bytes::from(write(&metadata));
+        let data = Bytes::from(write(&metadata, Id3Version::V4));
         let read_back = read(&data);
         metadata.covers[1].description = " 2".into();
         assert_eq!(read_back, metadata);
         assert_eq!(crate::demux::id3v2_length(&data), data.len());
-        assert!(write(&Metadata::default()).is_empty());
+        assert!(write(&Metadata::default(), Id3Version::V4).is_empty());
 
         // More than a list can count still are chapters.
         let chapter = metadata.chapters[0].clone();
         let many = Metadata { chapters: vec![chapter; 1000], ..Default::default() };
-        assert_eq!(read(&write(&many).into()).chapters.len(), 1000);
+        assert_eq!(read(&write(&many, Id3Version::V4).into()).chapters.len(), 1000);
+    }
+
+    #[test]
+    fn version_2_3_says_the_same_in_its_own_way() {
+        let mut metadata = Metadata::default();
+        for (name, value) in [
+            ("title", "Tïtle 日本"), ("artist", "A"), ("artist", "B"), ("comment", "öne"),
+            ("date", "2020-03-04T10:20:30"), ("title-sort", "S"), ("Custom", "é"), ("album", "Plain"),
+        ] {
+            metadata.tags.add(name, value);
+        }
+        let mut cover = Cover::new(Bytes::from_static(b"\xff\xd8\xff\xe0 data"), "").unwrap();
+        cover.description = "Größe".into();
+        metadata.covers.push(cover);
+        let time = Duration::from_millis;
+        metadata.chapters.push(Chapter { start: time(0), end: time(9), title: "Ö".into() });
+        // A frame of more than 127 bytes shows how sizes are written.
+        metadata.tags.add("lyrics", "la ".repeat(100));
+        let data = Bytes::from(write(&metadata, Id3Version::V3));
+        assert_eq!(data[..6], *b"ID3\x03\0\0");
+        for (id, content) in [
+            ("TYER", &b"\x002020"[..]), ("TDAT", b"\x000403"), ("TIME", b"\x001020"),
+            ("TALB", b"\0Plain"), ("TPE1", b"\0A/B"), ("TXXX", b"\0title-sort\0S"),
+        ] {
+            let frame = [id.as_bytes(), &(content.len() as u32).to_be_bytes(), &[0, 0], content].concat();
+            assert!(data.windows(frame.len()).any(|at| at == frame), "{id}");
+        }
+        assert!(!data.windows(4).any(|at| at == b"TDRC" || at == b"TSOT"));
+        let read_back = read(&data);
+        assert_eq!((&read_back.covers, &read_back.chapters), (&metadata.covers, &metadata.chapters));
+        let text = |name: &str| read_back.tags.get(name).map(String::from);
+        for (name, value) in [("title", "Tïtle 日本"), ("comment", "öne"), ("Custom", "é"), ("artist", "A/B")] {
+            assert_eq!(text(name).as_deref(), Some(value));
+        }
+        assert_eq!(text("lyrics").unwrap().trim_end().len(), 299);
+        assert!(text("date").unwrap().starts_with("2020-03-04"), "{:?}", text("date"));
+        for (date, parts) in [("1999", 1), ("2001-02-03", 2), ("20010203", 0), ("spring", 0), ("2001-1", 1)] {
+            let found = split_date(date).map_or(0, |parts| parts.iter().flatten().count());
+            assert_eq!(found, parts, "{date}");
+        }
     }
 
     #[test]
@@ -845,7 +985,7 @@ mod tests {
             end: Duration::MAX,
             title: "C".into(),
         });
-        let data = write(&metadata);
+        let data = write(&metadata, Id3Version::V4);
         for version in 2..=5 {
             for at in 0..data.len() {
                 for byte in [0, 0x7f, 0xff] {

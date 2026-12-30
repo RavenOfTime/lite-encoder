@@ -18,6 +18,7 @@ use super::metadata::{StreamInfo, BLOCK_STREAMINFO, MARKER, STREAMINFO_LEN};
 use super::residual;
 use super::subframe::{self, Coding, Encoded};
 use super::{lpc, sample_range, PcmBlock};
+use crate::avx2::{self, Kernel};
 use crate::Error;
 
 /// Samples per channel in every frame but the last.
@@ -99,7 +100,9 @@ impl FlacEncoder {
         if !block.samples.len().is_multiple_of(channels) {
             return Err(bad("block does not hold a whole number of samples per channel"));
         }
-        check_range(&block.samples, bits_per_sample)?;
+        if !Values::of(&block.samples).fit(u32::from(bits_per_sample)) && !block.samples.is_empty() {
+            return Err(misfit(&block.samples, bits_per_sample));
+        }
         update_md5(&mut self.md5, &block.samples, bits_per_sample);
         self.total_samples += (block.samples.len() / channels) as u64;
         let frame_len = BLOCK_SIZE * channels;
@@ -155,17 +158,74 @@ impl FlacEncoder {
     }
 }
 
-/// Refuses samples that do not fit in `bits` bits.
-fn check_range(samples: &[i32], bits: u8) -> Result<(), Error> {
-    let (low, high) = sample_range(u32::from(bits));
-    // `bits` is 24 at most, so the limits fit too.
-    let (low, high) = (low as i32, high as i32);
-    let outside = |s: i32| s < low || s > high;
-    if samples.iter().fold(false, |any, &s| any | outside(s)) {
-        let sample = samples.iter().find(|&&s| outside(s)).unwrap_or(&0);
-        return Err(bad(format!("sample {sample} does not fit in {bits} bits")));
+/// What there is to say about all samples of a channel.
+#[derive(Debug, Clone, Copy)]
+struct Values {
+    least: i32,
+    most: i32,
+    /// Every bit that is set in one of them.
+    used: i32,
+}
+
+impl Values {
+    fn of(samples: &[i32]) -> Values {
+        avx2::run(Look(samples))
     }
-    Ok(())
+
+    /// Whether samples of `bits` bits can hold them.
+    fn fit(self, bits: u32) -> bool {
+        let (low, high) = sample_range(bits);
+        i64::from(self.least) >= low && i64::from(self.most) <= high
+    }
+}
+
+struct Look<'a>(&'a [i32]);
+
+impl Kernel for Look<'_> {
+    type Output = Values;
+
+    #[inline(always)]
+    fn run(self) -> Values {
+        let mut all = Values { least: i32::MAX, most: i32::MIN, used: 0 };
+        for &sample in self.0 {
+            all.least = all.least.min(sample);
+            all.most = all.most.max(sample);
+            all.used |= sample;
+        }
+        all
+    }
+}
+
+/// The error for samples of which one does not fit in `bits` bits.
+fn misfit(samples: &[i32], bits: u8) -> Error {
+    let (low, high) = sample_range(u32::from(bits));
+    let sample = samples.iter().find(|&&s| !(low..=high).contains(&i64::from(s))).unwrap_or(&0);
+    bad(format!("sample {sample} does not fit in {bits} bits"))
+}
+
+/// Pairs of samples as their two channels, the difference of these and their
+/// mean. Samples of 32 bits wrap round, and are refused later.
+struct Split<'a> {
+    pairs: &'a [[i32; 2]],
+    left: &'a mut [i32],
+    right: &'a mut [i32],
+    side: &'a mut [i32],
+    mid: &'a mut [i32],
+}
+
+impl Kernel for Split<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let planes = self.left.iter_mut().zip(self.right).zip(self.side).zip(self.mid);
+        for (&[a, b], (((left, right), side), mid)) in self.pairs.iter().zip(planes) {
+            *left = a;
+            *right = b;
+            *side = a.wrapping_sub(b);
+            *mid = a.wrapping_add(b) >> 1;
+        }
+    }
 }
 
 /// Encodes single frames, for containers that store them one by one. The
@@ -218,23 +278,29 @@ impl FrameEncoder {
                 self.channels
             )));
         }
-        check_range(interleaved, self.bits_per_sample)?;
         let channels = usize::from(self.channels);
         let block_size = interleaved.len() / channels;
         let bits = u32::from(self.bits_per_sample);
-        let mut planes: Vec<Vec<i32>> = (0..channels)
-            .map(|c| interleaved.iter().skip(c).step_by(channels).copied().collect())
-            .collect();
 
         let mut assignment = ChannelAssignment::Independent(self.channels as u8);
         let chosen: Vec<Channel> = if channels == 2 {
-            let (right, left) = (planes.pop().unwrap_or_default(), planes.pop().unwrap_or_default());
-            let side = left.iter().zip(&right).map(|(l, r)| l - r).collect();
-            let mid = left.iter().zip(&right).map(|(l, r)| (l + r) >> 1).collect();
-            let left = self.analyse(left, bits);
-            let right = self.analyse(right, bits);
-            let side = self.analyse(side, bits + 1);
-            let mid = self.analyse(mid, bits);
+            let [mut left, mut right, mut side, mut mid] = [0; 4].map(|_| vec![0; block_size]);
+            avx2::run(Split {
+                pairs: interleaved.as_chunks().0,
+                left: &mut left,
+                right: &mut right,
+                side: &mut side,
+                mid: &mut mid,
+            });
+            let (left_values, right_values) = (Values::of(&left), Values::of(&right));
+            if !(left_values.fit(bits) && right_values.fit(bits)) {
+                return Err(misfit(interleaved, self.bits_per_sample));
+            }
+            let (side_values, mid_values) = (Values::of(&side), Values::of(&mid));
+            let left = self.analyse(left, left_values, bits);
+            let right = self.analyse(right, right_values, bits);
+            let side = self.analyse(side, side_values, bits + 1);
+            let mid = self.analyse(mid, mid_values, bits);
             let options = [
                 (ChannelAssignment::Independent(2), left.estimate + right.estimate),
                 (ChannelAssignment::LeftSide, left.estimate + side.estimate),
@@ -254,7 +320,16 @@ impl FrameEncoder {
                 ChannelAssignment::Independent(_) => vec![left, right],
             }
         } else {
-            planes.into_iter().map(|plane| self.analyse(plane, bits)).collect()
+            let mut chosen = Vec::with_capacity(channels);
+            for channel in 0..channels {
+                let plane: Vec<i32> = interleaved.iter().skip(channel).step_by(channels).copied().collect();
+                let values = Values::of(&plane);
+                if !values.fit(bits) {
+                    return Err(misfit(interleaved, self.bits_per_sample));
+                }
+                chosen.push(self.analyse(plane, values, bits));
+            }
+            chosen
         };
 
         let mut header = Vec::with_capacity(16);
@@ -266,7 +341,7 @@ impl FrameEncoder {
             self.bits_per_sample,
             &mut header,
         );
-        let mut writer = BitWriter::with_capacity(interleaved.len() * 4);
+        let mut writer = BitWriter::with_capacity(interleaved.len() * usize::from(self.bits_per_sample) / 8 + 64);
         for &byte in &header {
             writer.write(u32::from(byte), 8);
         }
@@ -281,25 +356,27 @@ impl FrameEncoder {
 
     /// Looks for good predictors of one channel of a frame and estimates its
     /// size, without coding anything.
-    fn analyse(&mut self, samples: Vec<i32>, bits: u32) -> Channel {
+    fn analyse(&mut self, samples: Vec<i32>, values: Values, bits: u32) -> Channel {
         let n = samples.len();
-        let first = samples[0];
         let mut channel = Channel {
             samples,
+            largest: values.least.unsigned_abs().max(values.most.unsigned_abs()),
             bits,
+            is_constant: false,
             wasted: 0,
             fixed_order: 0,
             predictors: Vec::new(),
             estimate: 0.0,
         };
-        if channel.samples.iter().all(|&s| s == first) {
+        channel.is_constant = values.least == values.most;
+        if channel.is_constant {
             return channel;
         }
         // Low bits that are zero in every sample need not be stored.
-        let used = channel.samples.iter().fold(0, |acc, &s| acc | s);
-        channel.wasted = used.trailing_zeros().min(bits - 1);
+        channel.wasted = values.used.trailing_zeros().min(bits - 1);
         if channel.wasted > 0 {
             channel.samples.iter_mut().for_each(|s| *s >>= channel.wasted);
+            channel.largest >>= channel.wasted;
         }
         let samples = &channel.samples;
         let (order, size) = best_fixed_order(samples);
@@ -314,8 +391,7 @@ impl FrameEncoder {
             self.window = lpc::welch_window(n);
             self.window_energy = self.window.iter().map(|w| w * w).sum();
         }
-        let windowed: Vec<f64> = samples.iter().zip(&self.window).map(|(&s, w)| f64::from(s) * w).collect();
-        let autoc = lpc::autocorrelation(&windowed, max_order);
+        let autoc = lpc::autocorrelation(samples, &self.window, max_order);
         // What each order should come to, from the error that the recursion
         // says it leaves.
         let coded_bits = bits - channel.wasted;
@@ -343,8 +419,12 @@ impl FrameEncoder {
 struct Channel {
     /// Without the wasted bits.
     samples: Vec<i32>,
+    /// The largest magnitude of them.
+    largest: u32,
     /// Sample size, wasted bits included.
     bits: u32,
+    /// All samples are the same.
+    is_constant: bool,
     wasted: u32,
     /// The FIXED predictor to try.
     fixed_order: usize,
@@ -360,7 +440,7 @@ impl Channel {
         let samples = &self.samples[..];
         let n = samples.len();
         let first = samples[0];
-        if samples.iter().all(|&s| s == first) {
+        if self.is_constant {
             return Encoded {
                 coding: Coding::Constant(first),
                 wasted: 0,
@@ -391,8 +471,7 @@ impl Channel {
             };
         }
 
-        let real: Vec<f64> = samples.iter().map(|&s| f64::from(s)).collect();
-        let largest = samples.iter().fold(0, |most: u32, s| most.max(s.unsigned_abs()));
+        let mut history = lpc::History::new(samples, self.largest);
         let precision = lpc_precision(n);
         for predictor in &self.predictors {
             let order = predictor.len();
@@ -400,7 +479,7 @@ impl Channel {
             if coefs.iter().all(|&c| c == 0) {
                 continue;
             }
-            let Some(residual) = lpc::residual(samples, &real, largest, &coefs, shift) else {
+            let Some(residual) = history.residual(&coefs, shift) else {
                 continue;
             };
             let plan = residual::plan(&residual, order);
@@ -439,86 +518,121 @@ fn lpc_precision(n: usize) -> u32 {
 /// residuals, from sample `order` on. Samples are at most 25 bits, so the
 /// fourth differences stay within 29.
 fn fixed_residual(samples: &[i32], order: usize) -> Vec<i32> {
-    // Each sample with the ones before it.
-    let back = |places: usize| &samples[order - places..];
-    let first = samples[order..].iter();
+    let mut out = vec![0; samples.len() - order];
+    let out_ref = &mut out[..];
     match order {
-        0 => samples.to_vec(),
-        1 => first.zip(back(1)).map(|(a, b)| a - b).collect(),
-        2 => first.zip(back(1)).zip(back(2)).map(|((a, b), c)| a - 2 * b + c).collect(),
-        3 => first
-            .zip(back(1))
-            .zip(back(2))
-            .zip(back(3))
-            .map(|(((a, b), c), d)| a - 3 * (b - c) - d)
-            .collect(),
-        _ => first
-            .zip(back(1))
-            .zip(back(2))
-            .zip(back(3))
-            .zip(back(4))
-            .map(|((((a, b), c), d), e)| a - 4 * (b + d) + 6 * c + e)
-            .collect(),
+        0 => out.copy_from_slice(samples),
+        1 => avx2::run(Differences { samples, out: out_ref, weights: [-1, 1] }),
+        2 => avx2::run(Differences { samples, out: out_ref, weights: [1, -2, 1] }),
+        3 => avx2::run(Differences { samples, out: out_ref, weights: [-1, 3, -3, 1] }),
+        _ => avx2::run(Differences { samples, out: out_ref, weights: [1, -4, 6, -4, 1] }),
+    }
+    out
+}
+
+/// Sums of each `N` samples in a row by their weights.
+struct Differences<'a, const N: usize> {
+    samples: &'a [i32],
+    out: &'a mut [i32],
+    weights: [i32; N],
+}
+
+impl<const N: usize> Kernel for Differences<'_, N> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (out, samples) in self.out.iter_mut().zip(self.samples.windows(N)) {
+            let mut sum = 0;
+            for (weight, sample) in self.weights.iter().zip(samples) {
+                sum += weight * sample;
+            }
+            *out = sum;
+        }
     }
 }
 
+/// Samples that share a Rice parameter when [`best_fixed_order`] compares.
+const RUN: usize = 64;
+/// All orders of FIXED predictors, 0 with them.
+const TERMS: usize = MAX_FIXED_ORDER + 1;
+
 /// The FIXED order that should code `samples` in the fewest bits, and about
 /// how many, judged by Rice codes with a parameter of their own for every
-/// `RUN` samples.
+/// [`RUN`] samples. Takes up to [`BLOCK_SIZE`] samples.
 fn best_fixed_order(samples: &[i32]) -> (usize, u64) {
-    const RUN: usize = 64;
-    const LANES: usize = 8;
-    const TERMS: usize = MAX_FIXED_ORDER + 1;
-    // Adds the magnitudes of the differences of every order, at `N` samples
-    // from `at` on.
-    fn add<const N: usize>(samples: &[i32], at: usize, sums: &mut [[u32; N]; TERMS]) {
-        let mut differences = [[0i32; N]; TERMS];
-        for (back, row) in differences.iter_mut().enumerate() {
-            if let Some(earlier) = samples[at - back..].first_chunk::<N>() {
-                *row = *earlier;
-            }
-        }
-        for (order, sums) in sums.iter_mut().enumerate() {
-            // Row 0 holds the differences of this order, the later rows
-            // those of one sample earlier each.
-            for (sum, d) in sums.iter_mut().zip(&differences[0]) {
-                *sum += d.unsigned_abs();
-            }
-            for i in 0..MAX_FIXED_ORDER - order {
-                let earlier = differences[i + 1];
-                for (d, e) in differences[i].iter_mut().zip(earlier) {
-                    *d -= e;
-                }
-            }
+    let mut sums = [[0u64; BLOCK_SIZE / RUN]; TERMS];
+    let coded = samples.len().saturating_sub(MAX_FIXED_ORDER);
+    let runs = coded / RUN;
+    avx2::run(Magnitudes { samples, sums: &mut sums });
+    let mut last = [0u64; TERMS];
+    for at in MAX_FIXED_ORDER + runs * RUN..samples.len() {
+        let mut one = [[0u32; 1]; TERMS];
+        add_magnitudes(samples, at, &mut one);
+        for (last, [one]) in last.iter_mut().zip(one) {
+            *last += u64::from(one);
         }
     }
-    let mut sizes = [0u64; TERMS];
-    let mut start = MAX_FIXED_ORDER;
-    while start < samples.len() {
-        let end = (start + RUN).min(samples.len());
-        // A sum takes at most `RUN / LANES` magnitudes of 28 bits, and so
-        // fits in 32.
-        let mut sums = [[0u32; LANES]; TERMS];
-        let mut rest = [[0u32; 1]; TERMS];
-        let mut at = start;
-        while at + LANES <= end {
-            add(samples, at, &mut sums);
-            at += LANES;
-        }
-        for at in at..end {
-            add(samples, at, &mut rest);
-        }
-        let count = (end - start) as u64;
-        for ((size, sums), [rest]) in sizes.iter_mut().zip(sums).zip(rest) {
-            let sum = sums.iter().map(|&s| u64::from(s)).sum::<u64>() + u64::from(rest);
-            // Folding doubles a magnitude.
-            *size += residual::rice_parameter(2 * sum, count, 30).1;
-        }
-        start = end;
-    }
+    let sizes = sums.iter().zip(last).map(|(sums, last)| {
+        // Folding doubles a magnitude.
+        let doubled = sums.map(|sum| 2 * sum);
+        residual::rice_bits(&doubled[..runs], RUN) + residual::rice_parameter(2 * last, (coded % RUN) as u64, 30).1
+    });
     // With no more samples than the highest order, all sizes are 0 and the
     // first, order 0, is taken.
-    sizes.into_iter().enumerate().min_by_key(|&(_, size)| size).unwrap_or((0, 0))
+    sizes.enumerate().min_by_key(|&(_, size)| size).unwrap_or((0, 0))
+}
+
+/// Adds the magnitudes of the differences of every order, at `N` samples from
+/// `at` on.
+#[inline(always)]
+fn add_magnitudes<const N: usize>(samples: &[i32], at: usize, sums: &mut [[u32; N]; TERMS]) {
+    let mut differences = [[0i32; N]; TERMS];
+    for (back, row) in differences.iter_mut().enumerate() {
+        if let Some(earlier) = samples[at - back..].first_chunk::<N>() {
+            *row = *earlier;
+        }
+    }
+    for (order, sums) in sums.iter_mut().enumerate() {
+        // Row 0 holds the differences of this order, the later rows those of
+        // one sample earlier each.
+        for (sum, d) in sums.iter_mut().zip(&differences[0]) {
+            *sum += d.unsigned_abs();
+        }
+        for i in 0..MAX_FIXED_ORDER - order {
+            let earlier = differences[i + 1];
+            for (d, e) in differences[i].iter_mut().zip(earlier) {
+                *d -= e;
+            }
+        }
+    }
+}
+
+/// The sums of the magnitudes of all differences for every whole run behind
+/// the first [`MAX_FIXED_ORDER`] samples. One lane adds up to 8 magnitudes of
+/// 28 bits, and so its sum fits in 32.
+struct Magnitudes<'a> {
+    samples: &'a [i32],
+    sums: &'a mut [[u64; BLOCK_SIZE / RUN]; TERMS],
+}
+
+impl Kernel for Magnitudes<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        const LANES: usize = 8;
+        let runs = self.samples.len().saturating_sub(MAX_FIXED_ORDER) / RUN;
+        for run in 0..runs.min(BLOCK_SIZE / RUN) {
+            let mut sums = [[0u32; LANES]; TERMS];
+            for row in 0..RUN / LANES {
+                add_magnitudes(self.samples, MAX_FIXED_ORDER + run * RUN + row * LANES, &mut sums);
+            }
+            for (all, sums) in self.sums.iter_mut().zip(sums) {
+                all[run] = sums.iter().map(|&sum| u64::from(sum)).sum();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -597,7 +711,7 @@ mod tests {
     #[test]
     fn best_fixed_order_fits_the_signal() {
         // The n-th sums of small noise are what order n predicts best.
-        for (len, orders) in [(4096usize, 0..=1usize), (5000, 0..=1), (77, 0..=MAX_FIXED_ORDER)] {
+        for (len, orders) in [(4096usize, 0..=1usize), (4000, 0..=1), (77, 0..=MAX_FIXED_ORDER)] {
             let mut samples = noise(len, 4);
             for order in orders {
                 let (best, size) = best_fixed_order(&samples);
@@ -621,6 +735,37 @@ mod tests {
             let line: Vec<i32> = (0..len as i32).map(|i| i * i * i * 100).collect();
             assert!(best_fixed_order(&line).0 < len);
         }
+    }
+
+    /// The loudest noise there is needs sums of more than 32 bits.
+    #[test]
+    fn best_fixed_order_of_loud_noise() {
+        let samples: Vec<i32> = (0..BLOCK_SIZE).map(|i| if i % 2 == 0 { 1 << 24 } else { -(1 << 24) }).collect();
+        // Every difference doubles what is there.
+        let (order, size) = best_fixed_order(&samples);
+        let runs = (BLOCK_SIZE - MAX_FIXED_ORDER) / RUN;
+        let rest = (BLOCK_SIZE - MAX_FIXED_ORDER) % RUN;
+        let bits = |count: usize| residual::rice_parameter((count as u64) << 25, count as u64, 30).1;
+        assert_eq!((order, size), (0, runs as u64 * bits(RUN) + bits(rest)));
+    }
+
+    #[test]
+    fn kernels_do_the_same_without_avx2() {
+        let samples = noise(2 * BLOCK_SIZE, 17);
+        let mut planes = [[0; 4]; 2].map(|planes| planes.map(|_: i32| vec![0; BLOCK_SIZE]));
+        let [a, b] = &mut planes;
+        for (planes, with_avx2) in [(a, false), (b, true)] {
+            let [left, right, side, mid] = planes;
+            let split = Split { pairs: samples.as_chunks().0, left, right, side, mid };
+            if with_avx2 { avx2::run(split) } else { split.run() }
+        }
+        assert_eq!(planes[0], planes[1]);
+        assert_eq!(planes[0][2][7], samples[14] - samples[15]);
+        assert_eq!(planes[0][3][7], (samples[14] + samples[15]) >> 1);
+        let mut sums = [[[0; BLOCK_SIZE / RUN]; TERMS]; 2];
+        Magnitudes { samples: &samples[..BLOCK_SIZE], sums: &mut sums[0] }.run();
+        avx2::run(Magnitudes { samples: &samples[..BLOCK_SIZE], sums: &mut sums[1] });
+        assert_eq!(sums[0], sums[1]);
     }
 
     /// Each kind of stereo goes to the assignment that suits it, and comes
@@ -661,7 +806,7 @@ mod tests {
             .collect();
         let order = |rate: u32| {
             let mut encoder = FrameEncoder::new(1, rate, 24).unwrap();
-            match encoder.analyse(samples.clone(), 24).encode().coding {
+            match encoder.analyse(samples.clone(), Values::of(&samples), 24).encode().coding {
                 Coding::Lpc { coefs, .. } => coefs.len(),
                 other => panic!("{other:?}"),
             }

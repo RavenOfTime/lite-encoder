@@ -27,6 +27,8 @@ pub enum PixelFormat {
     Bgr24,
     Rgba,
     Bgra,
+    /// Three planes for G, B and R, all the same size.
+    Gbrp,
     /// As `Yuv420p` with 10-bit samples, each two bytes, low byte first.
     Yuv420p10,
 }
@@ -53,7 +55,7 @@ pub(crate) struct Place {
 }
 
 impl PixelFormat {
-    pub const ALL: [PixelFormat; 10] = [
+    pub const ALL: [PixelFormat; 11] = [
         PixelFormat::Yuv420p,
         PixelFormat::Yuv422p,
         PixelFormat::Yuv444p,
@@ -63,6 +65,7 @@ impl PixelFormat {
         PixelFormat::Bgr24,
         PixelFormat::Rgba,
         PixelFormat::Bgra,
+        PixelFormat::Gbrp,
         PixelFormat::Yuv420p10,
     ];
 
@@ -78,6 +81,7 @@ impl PixelFormat {
             PixelFormat::Bgr24 => "bgr24",
             PixelFormat::Rgba => "rgba",
             PixelFormat::Bgra => "bgra",
+            PixelFormat::Gbrp => "gbrp",
             PixelFormat::Yuv420p10 => "yuv420p10le",
         }
     }
@@ -101,6 +105,7 @@ impl PixelFormat {
             PixelFormat::Yuv420p
             | PixelFormat::Yuv422p
             | PixelFormat::Yuv444p
+            | PixelFormat::Gbrp
             | PixelFormat::Yuv420p10 => 3,
             PixelFormat::Nv12 => 2,
             PixelFormat::Gray
@@ -119,9 +124,11 @@ impl PixelFormat {
             | PixelFormat::Nv12
             | PixelFormat::Yuv420p10 => Family::Yuv,
             PixelFormat::Gray => Family::Gray,
-            PixelFormat::Rgb24 | PixelFormat::Bgr24 | PixelFormat::Rgba | PixelFormat::Bgra => {
-                Family::Rgb
-            }
+            PixelFormat::Rgb24
+            | PixelFormat::Bgr24
+            | PixelFormat::Rgba
+            | PixelFormat::Bgra
+            | PixelFormat::Gbrp => Family::Rgb,
         }
     }
 
@@ -156,6 +163,7 @@ impl PixelFormat {
             PixelFormat::Bgr24 => (0, 2 - channel, 3),
             PixelFormat::Rgba => (0, channel, 4),
             PixelFormat::Bgra => (0, [2, 1, 0, 3][channel], 4),
+            PixelFormat::Gbrp => ([2, 0, 1][channel], 0, 1),
         };
         Place {
             plane,
@@ -178,7 +186,7 @@ impl PixelFormat {
             (PixelFormat::Rgb24 | PixelFormat::Bgr24, _) => (3 * width, height),
             (PixelFormat::Rgba | PixelFormat::Bgra, _) => (4 * width, height),
             (PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Nv12, 0)
-            | (PixelFormat::Yuv444p | PixelFormat::Gray, _) => (width, height),
+            | (PixelFormat::Yuv444p | PixelFormat::Gray | PixelFormat::Gbrp, _) => (width, height),
         }
     }
 }

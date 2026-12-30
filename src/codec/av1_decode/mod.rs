@@ -25,6 +25,7 @@
 //! make a difference to what comes out, only to when.
 
 pub mod bits;
+mod byte_filters;
 mod cdef;
 mod cdf;
 mod cdf_tables;
@@ -54,6 +55,7 @@ mod reconstruct;
 mod records;
 mod residual;
 mod restoration;
+mod sample;
 mod scan;
 pub mod sequence;
 pub(crate) mod stream;
@@ -92,6 +94,16 @@ pub enum ChromaFormat {
     Yuv444,
 }
 
+/// The samples of a picture: Y, U and V. A monochrome picture has two empty
+/// planes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Planes {
+    /// Of a picture with 8 bits a sample.
+    Eight([Vec<u8>; 3]),
+    /// Of one with 10 or 12, which are the low bits.
+    Deep([Vec<u16>; 3]),
+}
+
 /// A decoded picture, with its film grain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Av1Frame {
@@ -100,8 +112,7 @@ pub struct Av1Frame {
     pub bit_depth: u8,
     pub format: ChromaFormat,
     pub colour: Colour,
-    /// Y, U and V. A monochrome picture has two empty planes.
-    pub planes: [Vec<u16>; 3],
+    pub planes: Planes,
     /// Samples from one row to the next.
     pub strides: [usize; 3],
     /// The time handed in with the unit that shows the picture.

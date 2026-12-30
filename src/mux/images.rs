@@ -11,23 +11,32 @@ use crate::codec::jpeg::{
     self, ChromaPlace, JpegInfo, JpegOptions, JpegPicture, Quality, Sampling, YuvKind,
 };
 use crate::codec::png::{self, PngInfo, PngPicture};
+use crate::codec::webp;
 use crate::demux::images::{ImageFormat, NamePattern};
 use crate::filter::{Kernel, Picture, PixelFormat, Range, ScaleJob, Scaler};
 use crate::media::{Colour, Frame, PixelAspect};
 use crate::{Error, Result};
 
 /// How to encode pictures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageOptions {
-    /// For JPEG. PNG and BMP lose nothing.
+    /// For JPEG.
     pub quality: Quality,
+    /// For WebP: from 0 to 100, or nothing for files that lose nothing, like those of
+    /// the other formats.
+    pub webp_quality: Option<f32>,
     pub effort: Effort,
     pub pixel_aspect: Option<PixelAspect>,
 }
 
 impl Default for ImageOptions {
     fn default() -> Self {
-        ImageOptions { quality: Quality::Scale(2), effort: Effort::Normal, pixel_aspect: None }
+        ImageOptions {
+            quality: Quality::Scale(2),
+            webp_quality: None,
+            effort: Effort::Normal,
+            pixel_aspect: None,
+        }
     }
 }
 
@@ -35,8 +44,8 @@ impl Default for ImageOptions {
 /// one mean, so that the file looks the same.
 ///
 /// JPEG files have the chroma of the picture, and that of 4:2:0 for an RGB
-/// one. PNG files are grey, RGB or RGBA, BMP files RGB or RGBA. GIF files get
-/// the 256 colours that suit the picture best.
+/// one. PNG files are grey, RGB or RGBA, BMP and WebP files RGB or RGBA. GIF
+/// files get the 256 colours that suit the picture best.
 pub fn encode_image(
     picture: &Picture,
     kind: YuvKind,
@@ -70,11 +79,21 @@ pub fn encode_image(
             writer.finish(Duration::ZERO)
         }
         ImageFormat::Bmp => bmp::encode(&full_range(picture, kind)?),
+        ImageFormat::Webp => match options.webp_quality {
+            None => webp::encode_lossless(&full_range(picture, kind)?, options.effort),
+            Some(quality) if webp::can_take(picture.format, kind) => {
+                webp::encode_lossy(picture, kind, quality, options.effort)
+            }
+            Some(quality) => {
+                webp::encode_lossy(&full_range(picture, kind)?, YuvKind::JPEG, quality, options.effort)
+            }
+        },
     }
 }
 
 /// A YUV picture in RGB, or a grey one in the full range. One in RGB stays.
-fn full_range(picture: &Picture, kind: YuvKind) -> Result<Picture> {
+/// `kind` is as in [`encode_image`].
+pub fn full_range(picture: &Picture, kind: YuvKind) -> Result<Picture> {
     let is_gray = picture.format == PixelFormat::Gray;
     let is_rgb =
         matches!(picture.format, PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra);
@@ -131,6 +150,12 @@ impl ImageWriter {
     /// Write the next file, over one that has its name. Returns how large it
     /// is.
     pub fn write(&mut self, picture: &Picture, kind: YuvKind) -> Result<u64> {
+        let data = encode_image(picture, kind, self.format, &self.options)?;
+        self.write_file(&data)
+    }
+
+    /// The same for a picture that is already encoded.
+    pub fn write_file(&mut self, data: &[u8]) -> Result<u64> {
         if self.has_written && !self.is_numbered() {
             let path = self.next_path();
             return Err(Error::Mux(format!(
@@ -140,9 +165,8 @@ impl ImageWriter {
                 path.extension().unwrap_or_default().to_string_lossy(),
             )));
         }
-        let data = encode_image(picture, kind, self.format, &self.options)?;
         let path = self.next_path();
-        std::fs::write(&path, &data)
+        std::fs::write(&path, data)
             .map_err(|error| Error::Mux(format!("cannot write {}: {error}", path.display())))?;
         self.has_written = true;
         let past = || Error::Mux("there are no numbers left for more files".into());

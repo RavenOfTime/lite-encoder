@@ -6,7 +6,7 @@
 //! below follow the syntax of the AV1 specification, sections 5.3 to 5.9.
 
 use lite_encoder::codec::av1_decode::header::{FrameType, HeaderOutcome};
-use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, ChromaFormat, HeaderWalker};
+use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, ChromaFormat, HeaderWalker, Planes};
 use lite_encoder::demux::mp4::Mp4Demuxer;
 use lite_encoder::demux::Demuxer;
 use lite_encoder::media::Codec;
@@ -65,8 +65,17 @@ fn md5(mut data: Vec<u8>) -> String {
 
 fn frame_md5(frame: &Av1Frame) -> String {
     let (width, height) = (frame.width as usize, frame.height as usize);
+    // Each plane as bytes, with how many there are for a sample.
+    let (planes, size) = match &frame.planes {
+        Planes::Eight(planes) => (planes.clone(), 1),
+        Planes::Deep(planes) => {
+            let bytes = |plane: &Vec<u16>| plane.iter().flat_map(|s| s.to_le_bytes()).collect();
+            (planes.each_ref().map(bytes), 2)
+        }
+    };
+    assert_eq!(size, if frame.bit_depth > 8 { 2 } else { 1 });
     let mut bytes = Vec::new();
-    for (plane, samples) in frame.planes.iter().enumerate() {
+    for (plane, samples) in planes.iter().enumerate() {
         let (x_step, y_step) = match (plane, frame.format) {
             (0, _) | (_, ChromaFormat::Yuv444) => (1, 1),
             (_, ChromaFormat::Yuv422) => (2, 1),
@@ -74,11 +83,8 @@ fn frame_md5(frame: &Av1Frame) -> String {
             (_, ChromaFormat::Monochrome) => continue,
         };
         let (width, height) = (width.div_ceil(x_step), height.div_ceil(y_step));
-        for row in samples.chunks(frame.strides[plane]).take(height) {
-            for &sample in &row[..width] {
-                let sample = sample.to_le_bytes();
-                bytes.extend_from_slice(&sample[..if frame.bit_depth > 8 { 2 } else { 1 }]);
-            }
+        for row in samples.chunks(frame.strides[plane] * size).take(height) {
+            bytes.extend_from_slice(&row[..width * size]);
         }
     }
     md5(bytes)

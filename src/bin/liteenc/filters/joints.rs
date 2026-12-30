@@ -5,7 +5,7 @@
 //! is a matter of times alone, so nothing is drawn while only those are wanted.
 
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use lite_encoder::audio::ChannelLayout;
 use lite_encoder::codec::jpeg::YuvKind;
@@ -13,7 +13,8 @@ use lite_encoder::filter::{Kernel, Picture, PixelFormat, Range, ScaleJob, Scaler
 use lite_encoder::Error;
 
 use super::flow::{Edge, Ports, Work, Worker};
-use super::stage::{Layer, Shot, Sound, SoundLink, Stage, SECOND};
+use super::more::{self, Several, Want};
+use super::stage::{Layer, Link, Samples, Shot, Sound, SoundLink, Spot, Stage, SECOND};
 use super::{Names, Options, Shape};
 use crate::expression::Expression;
 use crate::graph::AnyLink;
@@ -22,7 +23,7 @@ use crate::run::Failure;
 
 /// Times that are no further apart are the same: files round them, each in its
 /// own way.
-const SAME: i64 = SECOND / 1000;
+pub const SAME: i64 = SECOND / 1000;
 
 /// Samples that are mixed at a time.
 const BLOCK: usize = 1024;
@@ -34,7 +35,7 @@ const MOST: f64 = 1024.0;
 type Size = (u32, u32);
 
 /// A link, and whether it goes on for ever.
-type Outlook = (AnyLink, bool);
+pub type Outlook = (AnyLink, bool);
 
 const INPUTS: Names = &["inputs", "n"];
 
@@ -137,20 +138,40 @@ pub enum Joint {
         fades: Option<f64>,
     },
     Merge(usize),
+    /// Those of [`more`].
+    More(Several),
 }
 
 /// Whether there is a filter of this name here.
 pub fn is_known(name: &str) -> bool {
-    FILTERS.iter().any(|(known, _)| *known == name)
+    names().any(|known| known == name)
 }
 
 pub fn names() -> impl Iterator<Item = &'static str> {
-    FILTERS.iter().map(|(name, _)| *name)
+    FILTERS.iter().map(|(name, _)| *name).chain(more::all_joints().map(|entry| entry.name))
+}
+
+/// What becomes of pictures when those that go with them are over.
+pub fn over(options: &Options) -> Result<Over, String> {
+    let list = [("repeat", Over::Repeat), ("pass", Over::Pass), ("endall", Over::End)];
+    let mut over = options.choice("eof_action", Over::Repeat, &list)?;
+    if !options.flag("repeatlast", true)? {
+        over = Over::Pass;
+    }
+    if options.flag("shortest", false)? {
+        over = Over::End;
+    }
+    Ok(over)
 }
 
 impl Joint {
     /// `name` is one of [`names`].
     pub fn new(name: &str, options: Option<&str>) -> Result<Self, String> {
+        if let Some(entry) = more::find_joint(name) {
+            let text = format!("{name}={}", options.unwrap_or_default());
+            let options = Options::new(name, entry.options, options)?;
+            return Ok(Joint::More((entry.new)(&options)?.named(text)));
+        }
         let known = FILTERS.iter().find(|(known, _)| *known == name).map_or(&[][..], |(_, k)| *k);
         let options = &Options::new(name, known, options)?;
         let count = |name: &str, usual: f64, least: f64| {
@@ -160,14 +181,6 @@ impl Joint {
             "split" => Joint::Split(Kind::Video, count("outputs", 2.0, 1.0)?),
             "asplit" => Joint::Split(Kind::Audio, count("outputs", 2.0, 1.0)?),
             "overlay" => {
-                let list = [("repeat", Over::Repeat), ("pass", Over::Pass), ("endall", Over::End)];
-                let mut over = options.choice("eof_action", Over::Repeat, &list)?;
-                if !options.flag("repeatlast", true)? {
-                    over = Over::Pass;
-                }
-                if options.flag("shortest", false)? {
-                    over = Over::End;
-                }
                 let side = |name| options.expression(name, "0", &OVERLAY_NAMES).map(Box::new);
                 let enable = options.get("enable").map(|_| side("enable")).transpose()?;
                 Joint::Overlay {
@@ -175,7 +188,7 @@ impl Joint {
                     y: side("y")?,
                     enable,
                     is_still: options.choice("eval", false, &[("frame", false), ("init", true)])?,
-                    over,
+                    over: self::over(options)?,
                 }
             }
             "hstack" | "vstack" | "xstack" => {
@@ -256,6 +269,16 @@ impl Joint {
             Joint::Concat { parts, .. } => self.outputs().repeat(*parts),
             Joint::Mix { weights, .. } => vec![Kind::Audio; weights.len()],
             Joint::Merge(inputs) => vec![Kind::Audio; *inputs],
+            Joint::More(joint) => joint.inputs.iter().map(|(kind, _)| *kind).collect(),
+        }
+    }
+
+    /// The samples that an input has to have.
+    pub fn wants(&self, input: usize) -> Want {
+        match self {
+            Joint::Split(..) => Want::Any,
+            Joint::More(joint) => joint.inputs.get(input).map_or(Want::Any, |(_, want)| *want),
+            _ => Want::Yuv,
         }
     }
 
@@ -267,6 +290,7 @@ impl Joint {
                 [vec![Kind::Video; *pictures], vec![Kind::Audio; *sounds]].concat()
             }
             Joint::Mix { .. } | Joint::Merge(_) => vec![Kind::Audio],
+            Joint::More(joint) => joint.outputs.clone(),
         }
     }
 
@@ -276,12 +300,26 @@ impl Joint {
         let streams = self.outputs().len().max(1);
         let like = |number: usize| match self {
             Joint::Concat { .. } => given[number % streams],
+            Joint::More(joint) => {
+                let kind = joint.inputs[number].0;
+                let first = joint.inputs.iter().position(|(other, _)| *other == kind);
+                given[first.unwrap_or(number)]
+            }
             _ => given[0],
         };
+        let samples = given.iter().map(|link| match link {
+            AnyLink::Pictures(link) => link.samples,
+            AnyLink::Sound(_) => Samples::Yuv,
+        });
+        let samples: Vec<Samples> = samples.collect();
         let alike = given.iter().enumerate().map(|(number, link)| match (*link, like(number)) {
             (AnyLink::Pictures(link), AnyLink::Pictures(like)) => {
                 let (colour, kind) = (like.colour, like.kind);
-                AnyLink::Pictures(super::stage::Link { colour, kind, ..link })
+                let samples = match self {
+                    Joint::More(joint) => joint.samples(number, &samples),
+                    _ => self.wants(number).of(link.samples),
+                };
+                AnyLink::Pictures(Link { colour, kind, samples, ..link })
             }
             (AnyLink::Sound(link), AnyLink::Sound(like)) => AnyLink::Sound(match self {
                 Joint::Merge(_) => SoundLink { rate: like.rate, ..link },
@@ -297,6 +335,7 @@ impl Joint {
     pub fn worker(
         &self,
         given: &[Outlook],
+        spot: &Spot,
     ) -> Result<(Box<dyn Worker>, Vec<Outlook>), String> {
         let shapes: Vec<Shape> = given
             .iter()
@@ -316,6 +355,7 @@ impl Joint {
         let all = given.iter().all(|(_, is_endless)| *is_endless);
         let any = given.iter().any(|(_, is_endless)| *is_endless);
         Ok(match self {
+            Joint::More(joint) => joint.worker(given, spot)?,
             Joint::Split(_, outputs) => (Box::new(Split), vec![given[0]; *outputs]),
             Joint::Overlay { x, y, enable, is_still, over } => {
                 let size = |shape: &Shape| [f64::from(shape.size.0), f64::from(shape.size.1)];
@@ -323,17 +363,14 @@ impl Joint {
                 let values = [
                     main_w, main_w, main_h, main_h, w, w, h, h, f64::NAN, f64::NAN, 2.0, 2.0, 0.0, 0.0,
                 ];
-                let is_endless = if *over == Over::End { all } else { any };
+                let is_endless = Pair::is_endless(*over, given);
                 let worker = Overlay {
-                    feeds: Default::default(),
+                    pair: Pair::new(*over),
                     place: [x.clone(), y.clone()],
                     enable: enable.clone(),
                     still: None,
                     is_still: *is_still,
                     values,
-                    over: *over,
-                    late: None,
-                    has_gone_on: false,
                 };
                 (Box::new(worker), vec![(first, is_endless)])
             }
@@ -350,7 +387,7 @@ impl Joint {
                     range: link.kind.range,
                     is_shortest: *is_shortest,
                 };
-                let link = super::stage::Link { shape: Shape { size, ..link.shape }, ..link };
+                let link = Link { shape: Shape { size, ..link.shape }, ..link };
                 let is_endless = if *is_shortest { all } else { any };
                 (Box::new(worker), vec![(AnyLink::Pictures(link), is_endless)])
             }
@@ -518,16 +555,16 @@ impl Worker for Split {
 
 /// The pictures of one input, as far as they are known.
 #[derive(Default)]
-struct Feed {
-    now: Option<Shot>,
-    next: Option<Shot>,
+pub struct Feed {
+    pub now: Option<Shot>,
+    pub next: Option<Shot>,
     /// Until when the last one is seen, once there is no other.
-    end: Option<i64>,
+    pub end: Option<i64>,
 }
 
 impl Feed {
     /// Whether the next picture is known, or that there is none.
-    fn look(&mut self, edge: &mut Edge) -> bool {
+    pub fn look(&mut self, edge: &mut Edge) -> bool {
         if self.next.is_none() && self.end.is_none() {
             self.next = edge.pop();
             if self.next.is_none() {
@@ -538,7 +575,7 @@ impl Feed {
     }
 
     /// When the next picture comes.
-    fn time(&self) -> Option<i64> {
+    pub fn time(&self) -> Option<i64> {
         self.next.as_ref().map(|shot| shot.time)
     }
 
@@ -548,9 +585,91 @@ impl Feed {
     }
 }
 
+/// The pictures of a first input, each with the one of a second input that is
+/// seen at the same time.
+pub struct Pair {
+    feeds: [Feed; 2],
+    over: Over,
+    /// Once the first input is over: the time of the next picture that comes
+    /// from the second for the last one of the first, and whether there was one.
+    late: Option<i64>,
+    has_gone_on: bool,
+}
+
+/// What came of a call to [`Pair::next`].
+pub enum Paired {
+    /// The work is not done, or it is all done.
+    Not(Work),
+    Both(Shot, Option<Shot>),
+}
+
+impl Pair {
+    pub fn new(over: Over) -> Self {
+        Pair { feeds: Default::default(), over, late: None, has_gone_on: false }
+    }
+
+    /// Whether what comes out goes on for ever, by whether the inputs do.
+    pub fn is_endless(over: Over, given: &[Outlook]) -> bool {
+        let mut each = given.iter().map(|(_, is_endless)| *is_endless);
+        if over == Over::End { each.all(|is| is) } else { each.any(|is| is) }
+    }
+
+    pub fn next(&mut self, ports: &mut Ports) -> Paired {
+        if ports.output(0).is_closed {
+            (0..2).for_each(|number| ports.input(number).close());
+            return Paired::Not(Work::Done);
+        }
+        if !self.feeds[0].look(ports.input(0)) {
+            return Paired::Not(Work::Needs(0));
+        }
+        let below = self.feeds[0].time().or(self.late);
+        if below.is_none() && !self.feeds[1].look(ports.input(1)) {
+            return Paired::Not(Work::Needs(1));
+        }
+        // When the first input is over, its last picture stays as long as
+        // there are others in the second.
+        let next = below.or(self.feeds[1].time().filter(|_| self.over == Over::Repeat));
+        self.late = next.filter(|_| self.feeds[0].next.is_none());
+        let Some(time) = next.filter(|_| below.is_some() || self.feeds[0].now.is_some()) else {
+            let ends = self.feeds.iter().filter_map(|feed| feed.end);
+            ports.output(0).end = if self.has_gone_on { ends.max() } else { self.feeds[0].end };
+            ports.input(1).close();
+            return Paired::Not(Work::Done);
+        };
+        loop {
+            if !self.feeds[1].look(ports.input(1)) {
+                return Paired::Not(Work::Needs(1));
+            }
+            if self.feeds[1].time().is_none_or(|next| next > time.saturating_add(SAME)) {
+                break;
+            }
+            self.feeds[1].now = self.feeds[1].next.take();
+        }
+        if self.feeds[1].is_over(time) {
+            match self.over {
+                Over::Repeat => {}
+                Over::Pass => self.feeds[1].now = None,
+                Over::End => {
+                    ports.input(0).close();
+                    ports.output(0).end = Some(time);
+                    return Paired::Not(Work::Done);
+                }
+            }
+        }
+        self.has_gone_on = self.late.take().is_some();
+        let Feed { now, next, .. } = &mut self.feeds[0];
+        let shot = next.take().or(now.take()).map(|shot| Shot { time, ..shot });
+        now.clone_from(&shot);
+        match shot {
+            Some(shot) => Paired::Both(shot, self.feeds[1].now.clone()),
+            None => Paired::Not(Work::Some),
+        }
+    }
+}
+
 struct Overlay {
     /// The pictures below, and those on top.
-    feeds: [Feed; 2],
+    pair: Pair,
     place: [Box<Expression>; 2],
     enable: Option<Box<Expression>>,
     /// Where the first one was, if all others are to be there too.
@@ -558,11 +677,6 @@ struct Overlay {
     is_still: bool,
     /// Those of [`OVERLAY_NAMES`].
     values: [f64; 14],
-    over: Over,
-    /// Once the pictures below are over: the time of the next one that comes on
-    /// top of the last of them, and whether there was one.
-    late: Option<i64>,
-    has_gone_on: bool,
 }
 
 impl Overlay {
@@ -587,61 +701,16 @@ impl Overlay {
 
 impl Worker for Overlay {
     fn work(&mut self, ports: &mut Ports) -> Result<Work, Failure> {
-        if ports.output(0).is_closed {
-            (0..2).for_each(|number| ports.input(number).close());
-            return Ok(Work::Done);
-        }
-        if !self.feeds[0].look(ports.input(0)) {
-            return Ok(Work::Needs(0));
-        }
-        let below = self.feeds[0].time().or(self.late);
-        if below.is_none() && !self.feeds[1].look(ports.input(1)) {
-            return Ok(Work::Needs(1));
-        }
-        // When the pictures below are over, their last one stays as long as
-        // others come on top.
-        let next = below.or(self.feeds[1].time().filter(|_| self.over == Over::Repeat));
-        self.late = next.filter(|_| self.feeds[0].next.is_none());
-        let Some(time) = next.filter(|_| below.is_some() || self.feeds[0].now.is_some()) else {
-            let ends = self.feeds.iter().filter_map(|feed| feed.end);
-            ports.output(0).end = if self.has_gone_on { ends.max() } else { self.feeds[0].end };
-            ports.input(1).close();
-            return Ok(Work::Done);
-        };
-        loop {
-            if !self.feeds[1].look(ports.input(1)) {
-                return Ok(Work::Needs(1));
-            }
-            if self.feeds[1].time().is_none_or(|next| next > time.saturating_add(SAME)) {
-                break;
-            }
-            self.feeds[1].now = self.feeds[1].next.take();
-        }
-        if self.feeds[1].is_over(time) {
-            match self.over {
-                Over::Repeat => {}
-                Over::Pass => self.feeds[1].now = None,
-                Over::End => {
-                    ports.input(0).close();
-                    ports.output(0).end = Some(time);
-                    return Ok(Work::Done);
-                }
-            }
-        }
-        self.has_gone_on = self.late.take().is_some();
-        let Feed { now, next, .. } = &mut self.feeds[0];
-        let shot = next.take().or(now.take()).map(|shot| Shot { time, ..shot });
-        now.clone_from(&shot);
-        let Some(mut shot) = shot else {
-            return Ok(Work::Some);
+        let (mut shot, top) = match self.pair.next(ports) {
+            Paired::Not(work) => return Ok(work),
+            Paired::Both(shot, top) => (shot, top),
         };
         let corner = self.corner(shot.seconds());
-        let top = self.feeds[1].now.as_ref().and_then(|top| top.layer.as_ref());
-        if let (Some(corner), Some(top)) = (corner, top) {
+        if let (Some(corner), Some(top)) = (corner, top.and_then(|top| top.layer)) {
             shot.layer = shot.layer.take().map(|below| {
-                let mut layer = Rc::unwrap_or_clone(below);
-                layer.cover(top, corner);
-                Rc::new(layer)
+                let mut layer = Arc::unwrap_or_clone(below);
+                layer.cover(&top, corner);
+                Arc::new(layer)
             });
         }
         ports.output(0).push(shot);
@@ -752,8 +821,8 @@ struct Stack {
 }
 
 impl Stack {
-    fn draw(&self) -> Result<Option<Rc<Layer>>, Error> {
-        let layers: Option<Vec<&Rc<Layer>>> =
+    fn draw(&self) -> Result<Option<Arc<Layer>>, Error> {
+        let layers: Option<Vec<&Arc<Layer>>> =
             self.feeds.iter().map(|feed| feed.now.as_ref()?.layer.as_ref()).collect();
         let Some(layers) = layers else {
             return Ok(None);
@@ -762,11 +831,11 @@ impl Stack {
         let black = if self.range == Range::Full { 0 } else { 16 };
         picture.planes[0].fill(black);
         picture.planes[1..].iter_mut().for_each(|plane| plane.fill(128));
-        let mut whole = Layer { picture, alpha: None };
+        let mut whole = Layer::new(picture, None);
         for (layer, corner) in layers.into_iter().zip(&self.corners) {
             whole.cover(layer, (corner.0 & !1, corner.1 & !1));
         }
-        Ok(Some(Rc::new(whole)))
+        Ok(Some(Arc::new(whole)))
     }
 }
 
@@ -805,7 +874,7 @@ impl Worker for Stack {
                 continue;
             }
             let is_key = self.feeds.iter().all(|feed| feed.now.as_ref().is_none_or(|shot| shot.is_key));
-            ports.output(0).push(Shot { time, layer: self.draw()?, is_key });
+            ports.output(0).push(Shot { time, layer: self.draw()?, is_key, tags: None });
             return Ok(Work::Some);
         }
     }
@@ -1075,7 +1144,7 @@ pub struct Rekind {
     to: YuvKind,
     scalers: Option<(Size, Box<[Scaler; 2]>)>,
     /// Pictures are often the same one again.
-    last: Option<(Rc<Layer>, Rc<Layer>)>,
+    last: Option<(Arc<Layer>, Arc<Layer>)>,
 }
 
 impl Rekind {
@@ -1115,12 +1184,12 @@ impl Rekind {
 impl Stage for Rekind {
     fn push(&mut self, mut shot: Shot, out: &mut VecDeque<Shot>) -> Result<(), Failure> {
         if let Some(layer) = shot.layer.take() {
-            let known = self.last.as_ref().filter(|(before, _)| Rc::ptr_eq(before, &layer));
+            let known = self.last.as_ref().filter(|(before, _)| Arc::ptr_eq(before, &layer));
             let turned = match known {
                 Some((_, turned)) => turned.clone(),
                 None => {
                     let picture = self.turn(&layer.picture)?;
-                    Rc::new(Layer { picture, alpha: layer.alpha.clone() })
+                    Arc::new(Layer::new(picture, layer.alpha.clone()))
                 }
             };
             self.last = Some((layer, turned.clone()));

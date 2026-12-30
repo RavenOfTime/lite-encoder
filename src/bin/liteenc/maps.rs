@@ -31,6 +31,12 @@ pub enum Kind {
 }
 
 impl Map {
+    /// Whether it takes the first stream of this kind, and nothing else.
+    pub fn is_first(&self, kind: Kind) -> bool {
+        let is_one = self.kind == Some(kind) && self.number.unwrap_or(0) == 0;
+        is_one && self.input == 0 && !self.removes
+    }
+
     /// The output of a filter that it chooses, if it isn't a stream.
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()

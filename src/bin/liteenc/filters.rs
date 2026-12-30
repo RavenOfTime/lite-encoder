@@ -6,19 +6,30 @@
 //! What changes how a picture looks is in [`looks`], and what changes which
 //! pictures there are in [`timing`].
 
+mod between;
+mod colouring;
 mod colours;
+mod finders;
+mod legend;
+mod likeness;
+mod mixing;
+mod shapes;
+mod sight;
+pub mod crew;
 pub mod flow;
 pub mod inlet;
 pub mod joints;
 pub mod loud;
 pub mod looks;
+pub mod more;
+pub mod palettes;
 pub mod sounds;
 pub mod stage;
 pub mod timing;
 pub mod words;
 
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lite_encoder::codec::jpeg::YuvKind;
@@ -33,8 +44,10 @@ use crate::expression::Expression;
 use crate::run::Failure;
 
 pub use colours::Colour;
+use crew::{Crew, Hands, Work};
 use looks::Look;
-use stage::{Layer, Line, Link, Pace, Shot, Stage};
+use more::{Moment, More, Want};
+use stage::{Layer, Line, Link, Pace, Samples, Shot, Spot, Stage};
 use timing::{Constant, Timing};
 use words::Words;
 
@@ -194,6 +207,12 @@ const WITH_ENABLE: &[&str] = &[
 ];
 
 
+fn has_enable(filter: &str) -> bool {
+    WITH_ENABLE.contains(&filter)
+        || more::find(filter).is_some_and(|entry| entry.has_enable)
+        || more::find_joint(filter).is_some_and(|entry| entry.has_enable)
+}
+
 /// The kernels that ffmpeg has by the same names.
 const KERNELS: &[(&str, Kernel)] = &[
     ("neighbor", Kernel::Point),
@@ -268,10 +287,14 @@ pub enum Filter {
     /// `None` for a shape that nobody knows.
     PixelShape(Option<PixelAspect>),
     PictureShape(Option<PixelAspect>),
-    /// The pictures are in this format already.
+    Null,
+    /// yuv420p, which most pictures are already.
     SameFormat,
+    Rgb,
     Look(Look),
     Timing(Timing),
+    /// Those of [`more`].
+    More(More),
     /// Another filter that is only at work while the value is not 0.
     While(Box<Expression>, Box<Filter>),
 }
@@ -302,6 +325,9 @@ const WITH_ALPHA: &[&str] = &[
     "yuva420p", "yuva422p", "yuva444p", "rgba", "argb", "bgra", "abgr", "gbrap", "ya8",
 ];
 
+const WITH_RGB: &[&str] =
+    &["rgb24", "bgr24", "gbrp", "rgb0", "bgr0", "0rgb", "0bgr", "rgb48le", "gbrp10le"];
+
 /// The filters of a `-vf`, which are separated by commas.
 pub fn parse(text: &str) -> Result<Vec<Filter>, String> {
     split(text, ',')?.iter().map(|filter| Filter::new(filter)).collect()
@@ -329,6 +355,7 @@ pub fn rate_of(filters: &[Filter]) -> Option<(u32, u32)> {
 }
 
 /// The options of one filter by name.
+#[derive(Clone)]
 pub struct Options {
     filter: String,
     /// By the first of an option's names.
@@ -354,7 +381,7 @@ impl Options {
             let (name, value) = match part.split_once('=').filter(|(name, _)| is_name(name)) {
                 Some((name, value)) => {
                     let name = name.trim();
-                    if name == "enable" && WITH_ENABLE.contains(&filter) {
+                    if name == "enable" && has_enable(filter) {
                         given.retain(|(before, _)| *before != "enable");
                         given.push(("enable", value.trim().to_string()));
                         continue;
@@ -469,7 +496,7 @@ fn is_name(text: &str) -> bool {
 impl Filter {
     /// Whether there is a filter of this name for pictures.
     pub fn is_known(name: &str) -> bool {
-        FILTERS.iter().any(|(known, _)| *known == name)
+        FILTERS.iter().any(|(known, _)| *known == name) || more::find(name).is_some()
     }
 
     /// One filter with its options, such as `scale=640:-2`.
@@ -478,12 +505,18 @@ impl Filter {
             Some((name, options)) => (name.trim(), Some(options)),
             None => (text.trim(), None),
         };
-        let Some((_, known)) = FILTERS.iter().find(|(known, _)| *known == name) else {
-            let names: Vec<&str> = FILTERS.iter().map(|(name, _)| *name).collect();
+        let own = FILTERS.iter().find(|(known, _)| *known == name).map(|(_, known)| *known);
+        let entry = more::find(name);
+        let Some(known) = own.or(entry.map(|entry| entry.options)) else {
+            let names = FILTERS.iter().map(|(name, _)| *name).chain(more::all().map(|e| e.name));
+            let names: Vec<&str> = names.collect();
             return Err(format!("there is no filter `{name}`; there are {}", names.join(", ")));
         };
         let options = Options::new(name, known, options)?;
-        let filter = Self::with(name, &options)?;
+        let filter = match entry {
+            Some(entry) => Filter::More((entry.new)(&options)?.named(text)),
+            None => Self::with(name, &options)?,
+        };
         let Some(enable) = options.get("enable") else {
             return Ok(filter);
         };
@@ -546,13 +579,15 @@ impl Filter {
                     Filter::Look(Look::Transparent)
                 } else if has(&["gray"]) {
                     Filter::Look(Look::Grey)
+                } else if has(WITH_RGB) {
+                    Filter::Rgb
                 } else {
-                    let reason = "all pictures are yuv420p, and stay so, but for `gray` and for \
-                                  transparent ones like `yuva420p` and `rgba`";
+                    let reason = "there are yuv420p, gray, rgb24, and transparent ones like \
+                                  yuva420p and rgba";
                     return Err(options.wrong("pix_fmts", reason));
                 }
             }
-            "null" => Filter::SameFormat,
+            "null" => Filter::Null,
             "fade" => Filter::Look(Look::fade(options)?),
             "eq" => Filter::Look(Look::equalise(options)?),
             "hue" => Filter::Look(Look::hue(options)?),
@@ -785,6 +820,7 @@ fn shape_of(mut width: u128, mut height: u128) -> Option<PixelAspect> {
 }
 
 /// What a filter does to pictures of one shape.
+#[derive(Clone)]
 enum Step {
     /// Of the picture and of its opacity.
     Scale(Box<[Resizer; 2]>),
@@ -799,24 +835,51 @@ enum Step {
 impl Filter {
     /// What works on the pictures of `link`, one after the other, and what they
     /// are like after it.
-    pub fn stage(&self, link: Link) -> Result<(Vec<Box<dyn Stage>>, Link), String> {
+    pub fn stage(&self, link: Link, spot: &Spot) -> Result<(Vec<Box<dyn Stage>>, Link), String> {
+        let (mut stages, link) = more::prepared(link, self.wants());
+        let (own, link) = self.own_stage(link, spot)?;
+        stages.extend(own);
+        Ok((stages, link))
+    }
+
+    /// The samples it works on.
+    pub fn wants(&self) -> Want {
+        match self {
+            Filter::More(more) => more.wants,
+            Filter::Rgb => Want::Rgb,
+            Filter::Look(Look::Transparent) => Want::Any,
+            Filter::Look(_) | Filter::SameFormat | Filter::Transpose(..) | Filter::Pad { .. } => Want::Yuv,
+            Filter::Timing(timing) if timing.draws() => Want::Yuv,
+            Filter::Scale { .. } => Want::Planes,
+            Filter::While(_, filter) => filter.wants(),
+            _ => Want::Any,
+        }
+    }
+
+    /// The same as [`Self::stage`] for pictures with the samples that it wants.
+    fn own_stage(&self, link: Link, spot: &Spot) -> Result<(Vec<Box<dyn Stage>>, Link), String> {
         let from = link.shape;
         let one = |stage: Box<dyn Stage>, link| (vec![stage], link);
         Ok(match self {
             Filter::Fps(rate) => {
                 let stage = Box::new(Constant::new(*rate, link.origin));
-                one(stage, Link { rate: Some(*rate), ..link })
+                let tick = f64::from(rate.1) / f64::from(rate.0);
+                one(stage, Link { rate: Some(*rate), tick, ..link })
             }
             Filter::Look(look) => {
                 let (stage, shape) = look.stage(&link)?;
-                one(Box::new(stage), Link { shape, ..link })
+                one(stage, Link { shape, ..link })
             }
             Filter::Timing(timing) => {
                 let (stage, link) = timing.stage(link)?;
                 one(stage, link)
             }
+            Filter::More(more) => {
+                let (stage, link) = more.stage(link, spot)?;
+                one(stage, link)
+            }
             Filter::While(enable, filter) => {
-                let (mut stages, after) = filter.stage(link)?;
+                let (mut stages, after) = filter.own_stage(link, spot)?;
                 if after.shape != from {
                     return Err("`enable` is not for filters that change the size".into());
                 }
@@ -826,13 +889,33 @@ impl Filter {
                 let size = [f64::from(from.size.0), f64::from(from.size.1)];
                 one(Box::new(While { enable: (**enable).clone(), stage, size, count: 0 }), after)
             }
+            Filter::Scale { width, height, kernel, fit }
+                if spot.gives_rgb && link.samples == Samples::Yuv =>
+            {
+                // Both at once, so that colours lose nothing to 4:2:0.
+                let size = scaled_size(from.size, from.size(width, height), *fit)?;
+                let kind = link.kind;
+                let whole = PixelFormat::Yuv444p;
+                let mut picture = Resizer { out: Some(whole), ..Resizer::new(size, *kernel) };
+                let mut alpha = Resizer::new(size, *kernel);
+                let stage = more::alone(true, move |layer, _| {
+                    if (layer.picture.width, layer.picture.height) != size {
+                        picture.fit(&mut layer.picture)?;
+                    }
+                    if let Some(own) = &mut layer.alpha {
+                        alpha.fit(own)?;
+                    }
+                    more::into_rgb(layer, kind)
+                });
+                one(stage, Link { shape: from.scaled(size), samples: Samples::Rgb, ..link })
+            }
             _ => {
                 let (steps, shape) = Step::new(self, from, link.kind)?;
                 let link = Link { shape, ..link };
                 if steps.is_empty() {
                     return Ok((Vec::new(), link));
                 }
-                one(Box::new(Steps { steps, last: None }), link)
+                one(Steps::stage(steps), link)
             }
         })
     }
@@ -861,8 +944,19 @@ impl Filter {
         match self {
             Filter::Timing(Timing::Deinterlace { is_double, .. }) => *is_double,
             Filter::Timing(_) => true,
+            Filter::More(more) => more.is_timing,
             Filter::While(_, filter) => filter.is_timing(),
             _ => false,
+        }
+    }
+
+    /// Whether it is only at work in a graph, where pictures can be RGB and
+    /// where it is known which reading is the last one.
+    pub fn needs_graph(&self) -> bool {
+        match self {
+            Filter::More(_) | Filter::Rgb => true,
+            Filter::While(_, filter) => filter.needs_graph(),
+            _ => self.is_timing(),
         }
     }
 }
@@ -954,7 +1048,7 @@ impl Step {
     }
 
     fn run(&mut self, layer: &mut Layer) -> Result<(), Error> {
-        let Layer { picture, alpha } = layer;
+        let Layer { picture, alpha, .. } = layer;
         match self {
             Step::Scale(resizers) => {
                 resizers[0].fit(picture)?;
@@ -1015,37 +1109,22 @@ fn turn(picture: &mut Picture, rotation: Rotation) -> Result<(), Error> {
 }
 
 /// Steps that do the same to every picture.
-struct Steps {
-    steps: Vec<Step>,
-    /// A picture that is shown several times is only changed once.
-    last: Option<(Rc<Layer>, Rc<Layer>)>,
+#[derive(Clone)]
+struct Steps(Vec<Step>);
+
+impl Work for Steps {
+    fn run(&mut self, layer: &mut Layer, _: Moment) -> Result<(), Error> {
+        self.0.iter_mut().try_for_each(|step| step.run(layer))
+    }
+
+    fn another(&self) -> Box<dyn Work> {
+        Box::new(self.clone())
+    }
 }
 
-impl Stage for Steps {
-    fn push(&mut self, shot: Shot, out: &mut VecDeque<Shot>) -> Result<(), Failure> {
-        let Shot { time, layer: Some(layer), is_key } = shot else {
-            out.push_back(shot);
-            return Ok(());
-        };
-        let known = self.last.take().filter(|(before, _)| Rc::ptr_eq(before, &layer));
-        let after = match known {
-            Some((before, after)) => {
-                self.last = Some((before, Rc::clone(&after)));
-                after
-            }
-            None => {
-                let before = (Rc::strong_count(&layer) > 1).then(|| Rc::clone(&layer));
-                let mut changed = Rc::unwrap_or_clone(layer);
-                for step in &mut self.steps {
-                    step.run(&mut changed)?;
-                }
-                let after = Rc::new(changed);
-                self.last = before.map(|before| (before, Rc::clone(&after)));
-                after
-            }
-        };
-        out.push_back(Shot { time, layer: Some(after), is_key });
-        Ok(())
+impl Steps {
+    fn stage(steps: Vec<Step>) -> Box<dyn Stage> {
+        Box::new(Crew::new(true, Box::new(Steps(steps))))
     }
 }
 
@@ -1074,6 +1153,10 @@ impl Stage for While {
 
     fn finish(&mut self, end: i64, out: &mut VecDeque<Shot>) -> Result<i64, Failure> {
         self.stage.finish(end, out)
+    }
+
+    fn use_hands(&mut self, hands: &Hands) {
+        self.stage.use_hands(hands);
     }
 }
 
@@ -1140,13 +1223,14 @@ fn nanos(time: Duration) -> i64 {
 impl Chain {
     /// `shape`, `colour` and `rate` are those of the pictures that come in. A
     /// constant rate has a picture at `origin`, and `zero` is the time from which
-    /// the filters count.
+    /// the filters count. With 0 for `threads` they use all cores.
     pub fn new(
         filters: &[Filter],
         shape: Shape,
         colour: lite_encoder::media::Colour,
         rate: Option<(u32, u32)>,
         (origin, zero): (Duration, Duration),
+        threads: usize,
     ) -> Result<Self, Failure> {
         if shape.size.0 == 0 || shape.size.1 == 0 {
             return Err(Failure::unsupported("the input does not say how large its pictures are"));
@@ -1156,17 +1240,24 @@ impl Chain {
             shape,
             colour,
             kind: YuvKind::of_video(colour, shape.size.1),
+            samples: Samples::Yuv,
+            has_alpha: false,
             rate,
             unit: 1e-6,
+            tick: 1e-6,
             origin: nanos(origin).saturating_sub(zero),
         };
-        let mut stages: Vec<Box<dyn Stage>> = vec![Box::new(Resizer::entry(link.shape.size))];
+        let mut stages: Vec<Box<dyn Stage>> = vec![Resizer::entry(link.shape.size)];
         let mut link = link;
-        for filter in filters {
-            let (more, after) = filter.stage(link).map_err(Failure::usage)?;
+        // What comes out are frames, and these are yuv420p.
+        for (number, filter) in filters.iter().chain([&Filter::SameFormat]).enumerate() {
+            let spot = Spot { number, speaks: true, is_real: true, gives_rgb: false };
+            let (more, after) = filter.stage(link, &spot).map_err(Failure::usage)?;
             stages.extend(more);
             link = after;
         }
+        // The first one has nothing to do for most films.
+        Hands::new(threads).lend(&mut stages[1..]);
         Ok(Chain {
             line: Line::new(stages),
             shape: link.shape,
@@ -1190,8 +1281,8 @@ impl Chain {
     pub fn push(&mut self, frame: Frame, take: &mut Take) -> Result<(), Failure> {
         let time = nanos(frame.pts);
         self.pace.see(time);
-        let layer = Rc::new(Layer { picture: Picture::from(frame), alpha: None });
-        self.line.push(Shot { time: time - self.zero, layer: Some(layer), is_key: false });
+        let layer = Arc::new(Layer::new(Picture::from(frame), None));
+        self.line.push(Shot { time: time - self.zero, layer: Some(layer), is_key: false, tags: None });
         self.give(take)
     }
 
@@ -1218,25 +1309,28 @@ impl Chain {
 }
 
 /// Brings pictures of any size to the same one.
+#[derive(Clone)]
 pub struct Resizer {
     size: (u32, u32),
     kernel: Kernel,
+    /// The format that comes out, if it is another one.
+    out: Option<PixelFormat>,
     /// For pictures of the size next to it.
     scaler: Option<((u32, u32), Scaler)>,
 }
 
 impl Resizer {
     pub fn new(size: (u32, u32), kernel: Kernel) -> Self {
-        Resizer { size, kernel, scaler: None }
+        Resizer { size, kernel, out: None, scaler: None }
     }
 
     /// Filters work on pictures of one size, but a stream may change it.
-    pub fn entry(size: (u32, u32)) -> impl Stage {
+    pub fn entry(size: (u32, u32)) -> Box<dyn Stage> {
         let resizers = [(); 2].map(|()| Resizer::new(size, BICUBIC));
-        Steps { steps: vec![Step::Scale(Box::new(resizers))], last: None }
+        Steps::stage(vec![Step::Scale(Box::new(resizers))])
     }
 
-    fn fit(&mut self, picture: &mut Picture) -> Result<(), Error> {
+    pub fn fit(&mut self, picture: &mut Picture) -> Result<(), Error> {
         let from = (picture.width, picture.height);
         if from == self.size {
             return Ok(());
@@ -1247,7 +1341,7 @@ impl Resizer {
                 let job = ScaleJob {
                     out_width: self.size.0,
                     out_height: self.size.1,
-                    out_format: picture.format,
+                    out_format: self.out.unwrap_or(picture.format),
                     kernel: self.kernel,
                     // Neither changes, so it does not matter which they are.
                     matrix: Matrix::Bt709,
@@ -1302,7 +1396,7 @@ mod tests {
 
     fn shape_from(size: (u32, u32), text: &str) -> Result<Made, String> {
         let from = Shape { size, pixels: Some(PixelAspect::SQUARE) };
-        let chain = Chain::new(&parse(text)?, from, UNKNOWN, None, (Duration::ZERO, Duration::ZERO));
+        let chain = Chain::new(&parse(text)?, from, UNKNOWN, None, (Duration::ZERO, Duration::ZERO), 1);
         let Shape { size, pixels } = chain.map_err(|e| e.message)?.shape();
         Ok((size, pixels.map_or((0, 1), |pixels| (pixels.width(), pixels.height()))))
     }
@@ -1415,7 +1509,7 @@ mod tests {
             ("setsar=16:11", &["`setsar` has no option for `11`"]),
             ("setsar=101", &["1/100 to 100"]),
             ("setdar=1/0", &["`1/0`"]),
-            ("format=rgb24", &["yuv420p"]),
+            ("format=rgb48", &["yuv420p"]),
             ("scale='2:2", &["a `'` is missing"]),
         ] {
             let error = parse(text).unwrap_err();
@@ -1482,7 +1576,7 @@ mod tests {
     fn run(text: &str, frames: impl IntoIterator<Item = Frame>) -> Result<Vec<Frame>, Failure> {
         let shape = Shape { size: (6, 4), pixels: None };
         let mut chain =
-            Chain::new(&parse(text).unwrap(), shape, UNKNOWN, None, (Duration::ZERO, Duration::ZERO))?;
+            Chain::new(&parse(text).unwrap(), shape, UNKNOWN, None, (Duration::ZERO, Duration::ZERO), 2)?;
         let mut made = Vec::new();
         let mut take = |frame| {
             made.push(frame);

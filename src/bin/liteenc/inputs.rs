@@ -13,7 +13,7 @@ use lite_encoder::media::{Metadata, Packet, Track, TrackId, TrackInfo, TrackKind
 use lite_encoder::probe::Container;
 use lite_encoder::Error;
 
-use crate::args::{InputArgs, Part, TranscodeArgs, STDIN};
+use crate::args::{scaled, InputArgs, Part, TranscodeArgs, STDIN};
 use crate::chain::{Chain, Link};
 use crate::cut::{extent, reach, Joined};
 use crate::filters;
@@ -553,6 +553,14 @@ impl<'a> File<'a> {
     }
 
     fn bare_demuxer(&self) -> Result<Box<dyn Demuxer>, Failure> {
+        let demuxer = self.unscaled_demuxer()?;
+        Ok(match self.args.second {
+            Some(second) => Box::new(ScaledDemuxer { demuxer, second }),
+            None => demuxer,
+        })
+    }
+
+    fn unscaled_demuxer(&self) -> Result<Box<dyn Demuxer>, Failure> {
         if let Some(chain) = &self.chain {
             return chain.demuxer();
         }
@@ -754,6 +762,56 @@ impl Demuxer for StartDemuxer {
 
     fn audible(&self, track: TrackId) -> Audible {
         self.demuxer.audible(track)
+    }
+}
+
+/// Plays an input faster or slower, by its times alone.
+struct ScaledDemuxer {
+    demuxer: Box<dyn Demuxer>,
+    /// How long a second of it is played.
+    second: Duration,
+}
+
+impl Demuxer for ScaledDemuxer {
+    fn tracks(&self) -> &[Track] {
+        self.demuxer.tracks()
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
+        self.read_packet_if(&mut |_| true)
+    }
+
+    fn read_packet_if(
+        &mut self,
+        wants: &mut dyn FnMut(&PacketInfo) -> bool,
+    ) -> Result<Option<Packet>, Error> {
+        let second = self.second;
+        let packet = self.demuxer.read_packet_if(&mut |info| {
+            wants(&PacketInfo { pts: scaled(info.pts, second), ..*info })
+        })?;
+        Ok(packet.map(|packet| Packet { pts: scaled(packet.pts, second), ..packet }))
+    }
+
+    fn skipped(&self) -> &[SkippedTrack] {
+        self.demuxer.skipped()
+    }
+
+    fn damage(&self) -> Option<&str> {
+        self.demuxer.damage()
+    }
+
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        let mut about = self.demuxer.metadata()?;
+        for chapter in &mut about.chapters {
+            chapter.start = scaled(chapter.start, self.second);
+            chapter.end = scaled(chapter.end, self.second);
+        }
+        Ok(about)
+    }
+
+    fn audible(&self, track: TrackId) -> Audible {
+        let Audible { from, to } = self.demuxer.audible(track);
+        Audible { from: scaled(from, self.second), to: to.map(|to| scaled(to, self.second)) }
     }
 }
 

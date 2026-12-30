@@ -11,6 +11,7 @@ use lite_encoder::probe::Container;
 
 use crate::args::TranscodeArgs;
 use crate::audio::target_codec;
+use crate::covers::{self, Placed};
 use crate::inputs::Inputs;
 use crate::maps::{self, Kind};
 use crate::run::{format_size, format_timestamp, Failure};
@@ -67,12 +68,14 @@ enum Flag {
     Default,
     Forced,
     Comment,
+    /// `attached_pic`.
+    Cover,
     /// One that nothing here writes.
     Other,
 }
 
 /// Those that ffmpeg has as well.
-const OTHER_FLAGS: [&str; 16] = [
+const OTHER_FLAGS: [&str; 15] = [
     "dub",
     "original",
     "lyrics",
@@ -80,7 +83,6 @@ const OTHER_FLAGS: [&str; 16] = [
     "hearing_impaired",
     "visual_impaired",
     "clean_effects",
-    "attached_pic",
     "timed_thumbnails",
     "non_diegetic",
     "captions",
@@ -149,6 +151,7 @@ impl Flags {
                 "default" => Flag::Default,
                 "forced" => Flag::Forced,
                 "comment" => Flag::Comment,
+                "attached_pic" => Flag::Cover,
                 name if OTHER_FLAGS.contains(&name) => Flag::Other,
                 name => return Err(format!("there is no `{name}`, but default, forced and comment")),
             };
@@ -167,7 +170,7 @@ impl Flags {
                 Flag::Default => info.is_default = is_on,
                 Flag::Forced => info.is_forced = is_on,
                 Flag::Comment => info.is_commentary = is_on,
-                Flag::Other => {}
+                Flag::Cover | Flag::Other => {}
             }
         }
     }
@@ -231,8 +234,15 @@ impl AboutArgs {
         Ok(())
     }
 
-    /// What the output says about itself. `tracks` are its streams, and `places`
-    /// their numbers among the tracks of all inputs.
+    /// Whether `-disposition` makes stream `n` of `kinds` a cover.
+    pub fn is_cover(&self, kinds: &[Kind], n: usize) -> bool {
+        let of_stream = self.flags.iter().filter(|(streams, _)| streams.has(kinds, n));
+        let mut changes = of_stream.flat_map(|(_, flags)| &flags.changes);
+        changes.rfind(|(flag, _)| *flag == Flag::Cover).is_some_and(|&(_, is_on)| is_on)
+    }
+
+    /// What the output says about itself. `tracks` are its streams, `places` their
+    /// numbers among the tracks of all inputs, and `covers` stand between them.
     ///
     /// The times of chapters are those of the packets that `inputs` gives.
     pub fn settle(
@@ -242,6 +252,7 @@ impl AboutArgs {
         tracks: &[Track],
         args: &TranscodeArgs,
         container: Container,
+        covers: Vec<Placed>,
     ) -> Result<Metadata, Failure> {
         let last = args.inputs.len() - 1;
         let input = |option: &str, number: usize| {
@@ -317,7 +328,26 @@ impl AboutArgs {
         if self.tags_from == Some(From::Nowhere) {
             about.chapters.iter_mut().for_each(|chapter| chapter.title.clear());
         }
+        for &(place, _) in &covers {
+            kinds.insert(place.min(kinds.len()), Kind::Video);
+            about.tracks.insert(place.min(about.tracks.len()), TrackInfo::default());
+        }
         self.change(&mut about, &kinds);
+        // From the last on, so that the places of the others stay right.
+        let first = about.covers.len();
+        for (place, cover) in covers.into_iter().rev() {
+            let place = place.min(about.tracks.len() - 1);
+            let title = about.tracks.remove(place).title;
+            let shows = self.texts.iter().rev().find_map(|(at, name, value)| match at {
+                Place::Streams(streams) if streams.has(&kinds, place) => {
+                    covers::kind(value).filter(|_| name.eq_ignore_ascii_case("comment"))
+                }
+                _ => None,
+            });
+            let description = title.unwrap_or_default();
+            let kind = shows.unwrap_or(cover.kind);
+            about.covers.insert(first, Cover { description, kind, ..cover });
+        }
         Ok(about)
     }
 

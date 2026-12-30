@@ -26,8 +26,9 @@ pub struct Transform {
     pub tx: u8,
     /// `PlaneTxType`.
     pub tx_type: u8,
-    /// Rows up to the last one with a coefficient.
+    /// Rows and columns with coefficients, or a few more.
     pub rows: u8,
+    pub cols: u8,
     /// Only the very first coefficient isn't 0.
     pub only_dc: bool,
     /// Which samples next to the block an intra prediction can use.
@@ -141,11 +142,16 @@ impl Records {
         self.coefficients.len()
     }
 
-    /// Puts `count` coefficients from `first` on into their places.
+    /// Puts `count` coefficients from `first` on into their places. Gives the
+    /// sum of their magnitudes.
     #[inline]
-    pub fn load_coefficients(&self, first: usize, count: usize, out: &mut [i32; 1024]) {
+    pub fn load_coefficients(&self, first: usize, count: usize, out: &mut [i32; 1024]) -> u32 {
+        let mut sum = 0;
         for &coefficient in &self.coefficients[first..first + count] {
-            out[coefficient.pos()] = coefficient.value();
+            let value = coefficient.value();
+            out[coefficient.pos()] = value;
+            sum += value.unsigned_abs();
         }
+        sum
     }
 }

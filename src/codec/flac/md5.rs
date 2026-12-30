@@ -56,13 +56,11 @@ impl Md5 {
                 return;
             }
             let block = self.buffer;
-            self.compress(&block);
+            self.compress(&[block]);
             self.buffered = 0;
         }
         let (blocks, rest) = data.as_chunks::<64>();
-        for block in blocks {
-            self.compress(block);
-        }
+        self.compress(blocks);
         self.buffer[..rest.len()].copy_from_slice(rest);
         self.buffered = rest.len();
     }
@@ -86,45 +84,57 @@ impl Md5 {
         out
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut words = [0u32; 16];
-        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_le_bytes(*bytes);
+    /// Takes in whole blocks.
+    ///
+    /// Every operation waits for the one before it, so the time is that of the
+    /// longest way through them. Only the function of the last result, a sum,
+    /// a rotation and another sum have to lie on it.
+    fn compress(&mut self, blocks: &[[u8; 64]]) {
+        for block in blocks {
+            // Behind this the compiler takes them for numbers it does not know.
+            // It would add known ones last of all, where they are in the way.
+            let sines = std::hint::black_box(&SINES);
+            let (words, _) = block.as_chunks::<4>();
+            let [mut a, mut b, mut c, mut d] = self.state;
+            // One operation of the RFC: `a = b + ((a + mix + X[k] + T[i]) <<< s)`,
+            // with a mix that is a sum of two parts.
+            macro_rules! step {
+                ($mix:expr, $a:ident $b:ident $c:ident $d:ident, $i:expr, $k:expr) => {
+                    let (early, late) = $mix($b, $c, $d);
+                    $a = $a
+                        .wrapping_add(u32::from_le_bytes(words[$k % 16]))
+                        .wrapping_add(sines[$i])
+                        .wrapping_add(early)
+                        .wrapping_add(late)
+                        .rotate_left(SHIFTS[$i])
+                        .wrapping_add($b);
+                };
+            }
+            // A round is 16 operations, with the four values in turn in each
+            // place. Written out, because a loop would move them round instead
+            // and look up what is known in advance.
+            macro_rules! round {
+                ($mix:expr, $first:literal, $k:expr) => {
+                    round!($mix, $first, $k, 0 4 8 12)
+                };
+                ($mix:expr, $first:literal, $k:expr, $($at:literal)*) => { $(
+                    step!($mix, a b c d, $first + $at, $k($at));
+                    step!($mix, d a b c, $first + $at + 1, $k($at + 1));
+                    step!($mix, c d a b, $first + $at + 2, $k($at + 2));
+                    step!($mix, b c d a, $first + $at + 3, $k($at + 3));
+                )* };
+            }
+            // `x` is the last result. In the second round no bit is in both
+            // parts, so that their sum is the same as the RFC's `or`.
+            round!(|x: u32, y: u32, z: u32| (0, z ^ (x & (y ^ z))), 0, |i: usize| i);
+            round!(|x: u32, y: u32, z: u32| (y & !z, x & z), 16, |i: usize| 5 * i + 1);
+            round!(|x: u32, y: u32, z: u32| (0, x ^ (y ^ z)), 32, |i: usize| 3 * i + 5);
+            round!(|x: u32, y: u32, z: u32| (0, y ^ (x | !z)), 48, |i: usize| 7 * i);
+            self.state[0] = self.state[0].wrapping_add(a);
+            self.state[1] = self.state[1].wrapping_add(b);
+            self.state[2] = self.state[2].wrapping_add(c);
+            self.state[3] = self.state[3].wrapping_add(d);
         }
-        let [mut a, mut b, mut c, mut d] = self.state;
-        // One operation of the RFC: `a = b + ((a + mix + X[k] + T[i]) <<< s)`.
-        macro_rules! step {
-            ($mix:expr, $a:ident $b:ident $c:ident $d:ident, $i:expr, $k:expr) => {
-                $a = $a
-                    .wrapping_add($mix($b, $c, $d))
-                    .wrapping_add(words[$k % 16])
-                    .wrapping_add(SINES[$i])
-                    .rotate_left(SHIFTS[$i])
-                    .wrapping_add($b);
-            };
-        }
-        // A round is 16 operations, with the four values in turn in each
-        // place. Written out, because a loop would move them round instead
-        // and look up what is known in advance.
-        macro_rules! round {
-            ($mix:expr, $first:literal, $k:expr) => {
-                round!($mix, $first, $k, 0 4 8 12)
-            };
-            ($mix:expr, $first:literal, $k:expr, $($at:literal)*) => { $(
-                step!($mix, a b c d, $first + $at, $k($at));
-                step!($mix, d a b c, $first + $at + 1, $k($at + 1));
-                step!($mix, c d a b, $first + $at + 2, $k($at + 2));
-                step!($mix, b c d a, $first + $at + 3, $k($at + 3));
-            )* };
-        }
-        round!(|x: u32, y: u32, z: u32| z ^ (x & (y ^ z)), 0, |i: usize| i);
-        round!(|x: u32, y: u32, z: u32| y ^ (z & (x ^ y)), 16, |i: usize| 5 * i + 1);
-        round!(|x: u32, y: u32, z: u32| x ^ y ^ z, 32, |i: usize| 3 * i + 5);
-        round!(|x: u32, y: u32, z: u32| y ^ (x | !z), 48, |i: usize| 7 * i);
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
     }
 }
 

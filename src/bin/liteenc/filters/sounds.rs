@@ -1,7 +1,7 @@
 //! Filters for sound that are more than a sum of its samples.
 
 use std::collections::VecDeque;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
 
 use lite_encoder::audio::{
     Biquad, ChannelLayout, Mixer, Resampler, Response, Tempo, Width, MAX_RATE, MIN_RATE,
@@ -73,9 +73,9 @@ const SETPTS_NAMES: [&str; 17] = [
 ];
 
 /// How loud sound is on its way from nothing to all, by the part of the way.
-type Curve = fn(f64) -> f64;
+pub type Curve = fn(f64) -> f64;
 
-const CURVES: [(&str, Curve); 17] = [
+const CURVES: [(&str, Curve); 24] = [
     ("tri", |way| way),
     ("qsin", |way| (way * FRAC_PI_2).sin()),
     ("hsin", |way| (1.0 - (way * PI).cos()) / 2.0),
@@ -92,8 +92,34 @@ const CURVES: [(&str, Curve); 17] = [
     ("quatr", |way| way.powf(0.25)),
     ("qsin2", |way| (way * FRAC_PI_2).sin().powi(2)),
     ("hsin2", |way| ((1.0 - (way * PI).cos()) / 2.0).powi(2)),
+    ("exp", |way| 10f64.powf(5.0 * way - 5.0)),
+    ("esin", |way| 1.0 - (FRAC_PI_4 * ((2.0 * way - 1.0).powi(3) + 1.0)).cos()),
+    ("dese", |way| both_ways(way, f64::cbrt)),
+    ("desi", |way| both_ways(way, |way| way.powi(3))),
+    ("losi", |way| {
+        // How steep it is was measured.
+        let at = |way: f64| 1.0 / (1.0 + (-7.389_671_361_502_348 * (way - 0.5)).exp());
+        (at(way) - at(0.0)) / (at(1.0) - at(0.0))
+    }),
+    ("sinc", |way| hump(1.0 - way)),
+    ("isinc", |way| 1.0 - hump(way)),
     ("nofade", |_| 1.0),
 ];
+
+/// A curve up to the middle, and the same turned around behind it.
+fn both_ways(way: f64, curve: impl Fn(f64) -> f64) -> f64 {
+    if way <= 0.5 { curve(2.0 * way) / 2.0 } else { 1.0 - curve(2.0 - 2.0 * way) / 2.0 }
+}
+
+/// sin(x) / x, from 1 in the middle to 0 at the first time that it is 0.
+fn hump(way: f64) -> f64 {
+    if way <= 0.0 { 1.0 } else { (way * PI).sin() / (way * PI) }
+}
+
+/// The curve that an option asks for.
+pub fn fade_curve(options: &Options, option: &str) -> Result<Curve, String> {
+    options.choice(option, CURVES[0].1, &CURVES)
+}
 
 /// One filter, as it was asked for.
 #[derive(Debug, Clone, PartialEq)]
@@ -445,7 +471,9 @@ impl SoundFilter {
                     .map_err(|e| e.to_string())?;
                 let mixer = mixer.map(|(mixer, _)| mixer);
                 let stream = Simple { mixer, mixed: Vec::new(), resampler };
-                (Streamed::stage(stream, to, f64::from(to.rate) / f64::from(link.rate)), to)
+                let ratio = f64::from(to.rate) / f64::from(link.rate);
+                let fills_start = filters.fills_start.then(|| link.channels());
+                (Streamed::filling(stream, to, ratio, fills_start), to)
             }
             SoundFilter::Tempo(tempo) => {
                 (Streamed::stage(Tempo::new(channels, link.rate, *tempo), link, 1.0), link)
@@ -573,11 +601,22 @@ pub struct Streamed<S> {
     ratio: f64,
     /// Where the next output starts.
     next: Option<i64>,
+    /// How many channels come in, if silence goes in front of a late start.
+    fills_start: Option<usize>,
 }
 
 impl<S: Stream + 'static> Streamed<S> {
     pub fn stage(stream: S, to: SoundLink, ratio: f64) -> Box<dyn Stage<Sound>> {
-        Box::new(Streamed { stream, channels: to.channels(), ratio, next: None })
+        Self::filling(stream, to, ratio, None)
+    }
+
+    fn filling(
+        stream: S,
+        to: SoundLink,
+        ratio: f64,
+        fills_start: Option<usize>,
+    ) -> Box<dyn Stage<Sound>> {
+        Box::new(Streamed { stream, channels: to.channels(), ratio, next: None, fills_start })
     }
 }
 
@@ -594,8 +633,18 @@ impl<S> Streamed<S> {
 impl<S: Stream> Stage<Sound> for Streamed<S> {
     fn push(&mut self, sound: Sound, out: &mut VecDeque<Sound>) -> Result<(), Failure> {
         let ratio = self.ratio;
-        self.next.get_or_insert_with(|| (sound.start as f64 * ratio).round() as i64);
         let mut samples = Vec::new();
+        if let (None, Some(channels), true) = (self.next, self.fills_start, sound.start > 0) {
+            self.next = Some(0);
+            let mut left = sound.start as usize * channels;
+            let silence = vec![0.0; left.min(4096 * channels)];
+            while left > 0 {
+                let part = left.min(silence.len());
+                self.stream.take(&silence[..part], &mut samples)?;
+                left -= part;
+            }
+        }
+        self.next.get_or_insert_with(|| (sound.start as f64 * ratio).round() as i64);
         self.stream.take(&sound.samples, &mut samples)?;
         self.give(samples, out);
         Ok(())
@@ -918,6 +967,44 @@ impl Stage<Sound> for SetPts {
 mod tests {
     use super::*;
     const LINK: SoundLink = SoundLink { layout: ChannelLayout::Stereo, rate: 1000 };
+
+    /// How loud ffmpeg makes 1 after a tenth, a quarter and seven tenths.
+    #[test]
+    fn curves_are_those_of_ffmpeg() {
+        let wanted = [
+            ("tri", [0.100_000, 0.250_000, 0.700_000]),
+            ("qsin", [0.156_434, 0.382_683, 0.891_007]),
+            ("hsin", [0.024_472, 0.146_447, 0.793_893]),
+            ("log", [0.800_000, 0.879_588, 0.969_020]),
+            ("ipar", [0.190_000, 0.437_500, 0.910_000]),
+            ("qua", [0.010_000, 0.062_500, 0.490_000]),
+            ("cub", [0.001_000, 0.015_625, 0.343_000]),
+            ("squ", [0.316_228, 0.500_000, 0.836_660]),
+            ("cbr", [0.464_159, 0.629_961, 0.887_904]),
+            ("par", [0.051_317, 0.133_975, 0.452_277]),
+            ("iqsin", [0.063_769, 0.160_861, 0.493_633]),
+            ("ihsin", [0.204_833, 0.333_333, 0.630_990]),
+            ("quat", [0.000_100, 0.003_906, 0.240_100]),
+            ("quatr", [0.562_341, FRAC_1_SQRT_2, 0.914_691]),
+            ("qsin2", [0.024_472, 0.146_447, 0.793_893]),
+            ("hsin2", [0.000_599, 0.021_447, 0.630_265]),
+            ("exp", [0.000_032, 0.000_178, 0.031_623]),
+            ("esin", [0.072_555, 0.226_990, 0.329_314]),
+            ("dese", [0.292_402, 0.396_850, 0.578_284]),
+            ("desi", [0.004_000, 0.062_500, 0.892_000]),
+            ("losi", [0.026_496, 0.117_632, 0.830_278]),
+            ("sinc", [0.109_292, 0.300_105, 0.858_394]),
+            ("isinc", [0.016_368, 0.099_684, 0.632_117]),
+            ("nofade", [1.0, 1.0, 1.0]),
+        ];
+        assert_eq!(wanted.map(|(name, _)| name), CURVES.map(|(name, _)| name));
+        for ((name, values), (_, curve)) in wanted.iter().zip(CURVES) {
+            for (way, value) in [0.1, 0.25, 0.7].into_iter().zip(values) {
+                let made = curve(way);
+                assert!((made - value).abs() < 2e-6, "{name} at {way}: {made}, not {value}");
+            }
+        }
+    }
 
     /// What a filter makes of stereo samples in pieces of 100, and where it
     /// starts and ends.

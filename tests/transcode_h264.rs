@@ -6,7 +6,7 @@ mod display_tools;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use lite_encoder::codec::av1_decode::Av1Decoder;
+use lite_encoder::codec::av1_decode::{Av1Decoder, Planes};
 use lite_encoder::codec::h264::{annexb, avcc};
 use lite_encoder::demux::{Demuxer, MkvDemuxer, Mp4Demuxer};
 use lite_encoder::media::{
@@ -217,7 +217,8 @@ fn ten_bit_pictures_become_eight_bit_without_steps() {
     let mut count = 0;
     for (frame, picture) in frames.zip(&pictures) {
         count += 1;
-        let rows = frame.planes[0].chunks(frame.strides[0]).take(144);
+        let Planes::Deep(planes) = &frame.planes else { panic!("10 bits") };
+        let rows = planes[0].chunks(frame.strides[0]).take(144);
         let fine: Vec<i32> = rows.flat_map(|row| &row[..176]).map(|&s| i32::from(s)).collect();
         let differences = fine.iter().zip(picture).map(|(&fine, &made)| 4 * i32::from(made) - fine);
         assert!(differences.clone().all(|difference| difference.abs() < 4));
@@ -314,7 +315,7 @@ fn what_cannot_be_done_is_refused_by_name() {
     for (input, args, output, code, reason) in [
         (AVC_AAC, &["-an", "-c:v", "h264"][..], "out.webm", 3, "cannot write h264 into webm"),
         (AVC_AAC, &["-c:v", "h264"], "out.wav", 3, "wav format only holds sound"),
-        (AVC_AAC, &["-c:v", "hevc"], "out.mp4", 3, "no hevc encoder"),
+        (AVC_AAC, &["-c:v", "mpeg2video"], "out.mp4", 3, "no mpeg2video encoder"),
         (
             AVC_AAC,
             &["-c:v", "h264", "-b:v", "2M", "-maxrate", "1M", "-bufsize", "1M"],

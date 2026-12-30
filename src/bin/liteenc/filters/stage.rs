@@ -1,17 +1,20 @@
 //! Pictures and sound on their way from one filter to the next.
 
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lite_encoder::audio::ChannelLayout;
+use lite_encoder::codec::gif::Palette;
 use lite_encoder::codec::jpeg::YuvKind;
 use lite_encoder::filter::Picture;
 use lite_encoder::media::{Colour, Frame};
 use lite_encoder::Error;
 
+use super::crew::Hands;
 use super::Shape;
 use crate::run::Failure;
+use crate::say::note;
 
 /// Times count nanoseconds, and can be negative between two filters.
 pub const SECOND: i64 = 1_000_000_000;
@@ -19,25 +22,58 @@ pub const SECOND: i64 = 1_000_000_000;
 /// How long a picture lasts that is the only one.
 pub const USUAL_STEP: i64 = SECOND / 25;
 
-/// A picture in yuv420p, and how much each of its samples covers.
+/// What the samples of the pictures between two filters are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Samples {
+    /// yuv420p.
+    Yuv,
+    /// gbrp.
+    Rgb,
+    /// gbrp too, and all the colours are those of the picture's palette.
+    Indexed,
+}
+
+/// A picture, and how much each of its samples covers.
 #[derive(Debug, Clone)]
 pub struct Layer {
+    /// In the format that [`Samples`] says.
     pub picture: Picture,
     /// As large as luma, 255 for all. Without it everything is covered.
     pub alpha: Option<Picture>,
+    /// Only of use with [`Samples::Indexed`].
+    pub palette: Option<Arc<Palette>>,
 }
+
+impl Layer {
+    pub fn new(picture: Picture, alpha: Option<Picture>) -> Self {
+        Layer { picture, alpha, palette: None }
+    }
+}
+
+/// What filters have found out about a picture, by the names of ffmpeg.
+pub type Tags = Option<Arc<Vec<(String, String)>>>;
 
 /// What is seen from some time on.
 #[derive(Debug, Clone)]
 pub struct Shot {
     pub time: i64,
     /// `None` while only the times are of interest: filters then do no work.
-    pub layer: Option<Rc<Layer>>,
+    pub layer: Option<Arc<Layer>>,
     /// Whether it needed no other picture to be decoded.
     pub is_key: bool,
+    pub tags: Tags,
 }
 
 impl Shot {
+    /// Put a finding next to the others, in the place of an older one.
+    pub fn tag(&mut self, name: &str, value: String) {
+        let tags = Arc::make_mut(self.tags.get_or_insert_default());
+        match tags.iter_mut().find(|(known, _)| known == name) {
+            Some((_, old)) => *old = value,
+            None => tags.push((name.to_string(), value)),
+        }
+    }
+
     pub fn seconds(&self) -> f64 {
         self.time as f64 / SECOND as f64
     }
@@ -47,7 +83,7 @@ impl Shot {
         let Some(layer) = self.layer else {
             return Ok(None);
         };
-        let frame = Frame::try_from(Rc::unwrap_or_clone(layer).picture)?;
+        let frame = Frame::try_from(Arc::unwrap_or_clone(layer).picture)?;
         Ok(Some(Frame { pts: Duration::from_nanos(self.time.max(0) as u64), ..frame }))
     }
 }
@@ -57,12 +93,19 @@ impl Shot {
 pub struct Link {
     pub shape: Shape,
     pub colour: Colour,
-    /// What the samples mean, going by the colour.
+    /// What the samples mean, going by the colour. With RGB it says what
+    /// becomes of them when a filter needs YUV again.
     pub kind: YuvKind,
+    pub samples: Samples,
+    /// Whether parts of the pictures can be transparent.
+    pub has_alpha: bool,
     /// Pictures per second, as far as it is known.
     pub rate: Option<(u32, u32)>,
     /// The unit of `PTS` and `TB` in expressions, in seconds.
     pub unit: f64,
+    /// The unit in which ffmpeg would count the times, as far as it is known,
+    /// for what is said about pictures.
+    pub tick: f64,
     /// Where a constant rate has a picture.
     pub origin: i64,
 }
@@ -73,6 +116,28 @@ impl Link {
         self.rate.map(|(pictures, seconds)| {
             (i128::from(seconds) * i128::from(SECOND) / i128::from(pictures.max(1))) as i64
         })
+    }
+}
+
+/// Where a filter stands, and what it is there for.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Spot {
+    /// Its number among the filters, as they were written.
+    pub number: usize,
+    /// Whether this is the reading in which it says what it finds.
+    pub speaks: bool,
+    /// Whether pictures are made, and not only their times.
+    pub is_real: bool,
+    /// Whether what comes next works on RGB.
+    pub gives_rgb: bool,
+}
+
+impl Spot {
+    /// Say what a filter of this name has found, as ffmpeg does it.
+    pub fn say(&self, filter: &str, text: std::fmt::Arguments) {
+        if self.speaks {
+            note!("[Parsed_{filter}_{}] {text}", self.number);
+        }
     }
 }
 
@@ -137,6 +202,11 @@ pub trait Stage<T = Shot> {
     /// Whether the number of pictures or their times depend on what is in them.
     fn looks_at_pictures(&self) -> bool {
         false
+    }
+
+    /// These threads are there for what can be done at the same time.
+    fn use_hands(&mut self, hands: &Hands) {
+        let _ = hands;
     }
 }
 

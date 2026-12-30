@@ -119,36 +119,42 @@ impl<'a> BitReader<'a> {
 
     /// Fills `out` with Rice codes of parameter `param`.
     pub fn read_rices(&mut self, param: u32, out: &mut [i32]) -> Result<(), Error> {
-        let mut out = out.iter_mut();
+        // As many codes from one window as nearly always fit into it, with
+        // three zeros in front of each. A number that is the same every time
+        // is one that the processor foresees, unlike how many do fit.
+        let group = (56 / (param + 4)).max(1) as usize;
+        let mut done = 0;
         let mut too_big = 0;
-        'window: while !out.as_slice().is_empty() {
-            // Take codes from one window for as long as whole ones are left
-            // in it. The bits behind its last one are 0, so a code that the
-            // window cuts off comes out longer than what is left.
-            let mut window = if self.bits_left() >= 64 + 8 { self.window() } else { 0 };
-            let mut left = 64 - (self.pos & 7) as u32;
-            loop {
-                let quotient = window.leading_zeros();
-                let length = quotient + 1 + param;
-                if length > left {
-                    break;
+        while done < out.len() {
+            let mut taken = 0;
+            if self.bits_left() >= 64 + 8 {
+                let mut window = self.window();
+                let start = 64 - (self.pos & 7) as u32;
+                let mut left = start;
+                for value in out[done..].iter_mut().take(group) {
+                    // The bits behind the last one of the window are 0, so a
+                    // code that it cuts off comes out longer than what is left.
+                    let quotient = window.leading_zeros();
+                    let length = quotient + 1 + param;
+                    if length > left {
+                        break;
+                    }
+                    // The top `length` bits: a 1 and `param` bits behind it.
+                    let code = window >> (64 - length);
+                    let folded = code + (u64::from(quotient) << param) - (1 << param);
+                    too_big |= folded >> 32;
+                    *value = ((folded >> 1) as i32) ^ -((folded & 1) as i32);
+                    window = (window << (length - 1)) << 1;
+                    left -= length;
+                    done += 1;
                 }
-                let Some(value) = out.next() else {
-                    break 'window;
-                };
-                // The top `length` bits: a 1 and `param` bits behind it.
-                let code = window >> (64 - length);
-                let folded = code + (u64::from(quotient) << param) - (1 << param);
-                too_big |= folded >> 32;
-                *value = ((folded >> 1) as i32) ^ -((folded & 1) as i32);
-                window = (window << (length - 1)) << 1;
-                left -= length;
-                self.pos += length as usize;
+                taken = start - left;
+                self.pos += taken as usize;
             }
-            // The code at the end of the window, one that is longer than a
-            // window, or one near the end of the data.
-            if let Some(value) = out.next() {
-                *value = self.read_rice(param)?;
+            // Longer than a window, or near the end of the data.
+            if taken == 0 {
+                out[done] = self.read_rice(param)?;
+                done += 1;
             }
         }
         if too_big != 0 {
@@ -166,12 +172,19 @@ impl<'a> BitReader<'a> {
 /// Writes fields into a growing byte vector, most significant bit first.
 #[derive(Default)]
 pub struct BitWriter {
+    /// What is written, and room behind it.
     bytes: Vec<u8>,
-    /// Bits not yet in `bytes`; only the low `pending` bits are meaningful.
-    /// They move over 32 at a time, so `pending` stays below 32.
-    acc: u64,
-    pending: u32,
+    /// The byte the next bit goes into.
+    at: usize,
+    /// The bits of that byte so far, from the top, and how many there are: up
+    /// to 7. They are stored already.
+    held: u64,
+    count: u32,
 }
+
+/// The most bits that can be written at once: with 7 that are held they leave
+/// one of 64 free, and so no shift is as long as that.
+const MOST: u32 = 56;
 
 impl BitWriter {
     pub fn new() -> Self {
@@ -181,29 +194,40 @@ impl BitWriter {
     /// A writer with room for `bytes` bytes before it has to grow.
     pub fn with_capacity(bytes: usize) -> Self {
         BitWriter {
-            bytes: Vec::with_capacity(bytes),
+            bytes: vec![0; bytes + 8],
             ..Self::default()
         }
     }
 
     /// Bits written so far.
     pub fn bit_len(&self) -> u64 {
-        self.bytes.len() as u64 * 8 + u64::from(self.pending)
+        self.at as u64 * 8 + u64::from(self.count)
+    }
+
+    /// `value`, which fits in `count` bits, 1 to [`MOST`] of them.
+    #[inline(always)]
+    fn put(&mut self, value: u64, count: u32) {
+        debug_assert!((1..=MOST).contains(&count) && value >> count == 0);
+        // All that is held is stored every time. That is more bytes, but no
+        // branch that depends on the number of bits.
+        self.held |= value << (64 - self.count - count);
+        self.count += count;
+        if self.bytes.len() < self.at + 8 {
+            self.bytes.resize(2 * self.bytes.len() + 64, 0);
+        }
+        if let Some(room) = self.bytes[self.at..].first_chunk_mut() {
+            *room = self.held.to_be_bytes();
+        }
+        self.at += (self.count / 8) as usize;
+        self.held <<= self.count & !7;
+        self.count %= 8;
     }
 
     /// The low `count` bits of `value`, `count` at most 32.
     pub fn write(&mut self, value: u32, count: u32) {
         debug_assert!(count <= 32);
-        if count == 0 {
-            return;
-        }
-        let mask = if count == 32 { u32::MAX } else { (1u32 << count) - 1 };
-        self.acc = (self.acc << count) | u64::from(value & mask);
-        self.pending += count;
-        if self.pending >= 32 {
-            self.pending -= 32;
-            let word = (self.acc >> self.pending) as u32;
-            self.bytes.extend_from_slice(&word.to_be_bytes());
+        if count > 0 {
+            self.put(u64::from(value) & ((1 << count) - 1), count);
         }
     }
 
@@ -224,32 +248,54 @@ impl BitWriter {
 
     /// `value` as a Rice code with parameter `param`.
     pub fn write_rice(&mut self, value: i32, param: u32) {
-        let folded = ((value << 1) ^ (value >> 31)) as u32;
-        let zeros = folded >> param;
-        if zeros + param < 32 {
+        let (code, length) = rice_code(value, param);
+        if length <= u64::from(MOST) {
             // The zeros, the 1 and the low part in one go.
-            let low = folded & ((1 << param) - 1);
-            self.write((1 << param) | low, zeros + 1 + param);
+            self.put(code, length as u32);
         } else {
-            self.write_unary(zeros);
-            self.write(folded, param);
+            self.write_unary((length - 1) as u32 - param);
+            self.write(code as u32, param);
+        }
+    }
+
+    /// Rice codes with parameter `param` for all `values`.
+    pub fn write_rices(&mut self, values: &[i32], param: u32) {
+        let (pairs, rest) = values.as_chunks::<2>();
+        for &[first, second] in pairs {
+            let (a, a_length) = rice_code(first, param);
+            let (b, b_length) = rice_code(second, param);
+            if a_length + b_length <= u64::from(MOST) {
+                self.put(a << b_length | b, (a_length + b_length) as u32);
+            } else {
+                self.write_rice(first, param);
+                self.write_rice(second, param);
+            }
+        }
+        for &value in rest {
+            self.write_rice(value, param);
         }
     }
 
     /// Pads with 0 bits to the next byte boundary.
     pub fn align(&mut self) {
-        self.write(0, self.pending.wrapping_neg() % 8);
+        self.write(0, self.count.wrapping_neg() % 8);
     }
 
     /// The bytes, after padding to a byte boundary.
     pub fn into_bytes(mut self) -> Vec<u8> {
         self.align();
-        while self.pending > 0 {
-            self.pending -= 8;
-            self.bytes.push((self.acc >> self.pending) as u8);
-        }
+        self.bytes.truncate(self.at);
         self.bytes
     }
+}
+
+/// The 1 of a Rice code and the `param` bits behind it, and the length of the
+/// code with the zeros in front.
+#[inline(always)]
+fn rice_code(value: i32, param: u32) -> (u64, u64) {
+    let folded = ((value << 1) ^ (value >> 31)) as u32;
+    let low = folded & ((1 << param) - 1);
+    (u64::from(1 << param | low), u64::from(folded >> param) + 1 + u64::from(param))
 }
 
 #[cfg(test)]

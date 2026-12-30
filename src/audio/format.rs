@@ -4,6 +4,7 @@
 //! An integer format's full scale, such as 32768 for 16 bits, is 1.0. Its
 //! highest value is one step below that, so 1.0 itself is clipped.
 
+use crate::avx2::{self, Kernel};
 use crate::{Error, Result};
 
 /// How a sample is stored.
@@ -78,6 +79,23 @@ fn read_each<const N: usize>(
     }));
 }
 
+/// The same for 16 bits in little-endian order, which most sound comes in.
+struct ReadShorts<'a> {
+    bytes: &'a [[u8; 2]],
+    output: &'a mut [f32],
+}
+
+impl Kernel for ReadShorts<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (output, &bytes) in self.output.iter_mut().zip(self.bytes) {
+            *output = f32::from(i16::from_le_bytes(bytes)) / 32768.0;
+        }
+    }
+}
+
 /// Read samples and append them to `output`. NaN is read as 0. What doesn't
 /// fit in 24 bits of precision is rounded.
 pub fn read(
@@ -95,6 +113,12 @@ pub fn read(
     }
     match format {
         SampleFormat::U8 => read_each(bytes, order, output, |[b]| (f64::from(b) - 128.0) / 128.0),
+        SampleFormat::S16 if order == ByteOrder::Little => {
+            let bytes = bytes.as_chunks().0;
+            let start = output.len();
+            output.resize(start + bytes.len(), 0.0);
+            avx2::run(ReadShorts { bytes, output: &mut output[start..] });
+        }
         SampleFormat::S16 => read_each(bytes, order, output, |b| {
             f64::from(i16::from_le_bytes(b)) / 32768.0
         }),
@@ -167,6 +191,48 @@ impl Quantizer {
         }
         value.round_ties_even().clamp(-self.scale, self.scale - 1.0) as i32
     }
+
+    /// The integers for all `samples`, in turn.
+    pub fn quantize_all(&mut self, samples: &[f32], output: &mut Vec<i32>) {
+        let start = output.len();
+        output.resize(start + samples.len(), 0);
+        let output = &mut output[start..];
+        if self.noise.is_none() {
+            avx2::run(Round { samples, scale: self.scale, output });
+        } else {
+            for (output, &sample) in output.iter_mut().zip(samples) {
+                *output = self.quantize(sample);
+            }
+        }
+    }
+}
+
+/// What [`Quantizer::quantize`] does without dither.
+struct Round<'a> {
+    samples: &'a [f32],
+    scale: f64,
+    output: &'a mut [i32],
+}
+
+impl Kernel for Round<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        // Adding 1.5 * 2^52 rounds to a whole number, to the even one between
+        // two, and leaves it in two's complement in the low bits. There is an
+        // instruction for rounding, but not on every processor.
+        const TO_WHOLE: f64 = 6_755_399_441_055_744.0;
+        let (low, high) = (-self.scale, self.scale - 1.0);
+        for (output, &sample) in self.output.iter_mut().zip(self.samples) {
+            let value = f64::from(sample) * self.scale;
+            let value = if value.is_nan() { 0.0 } else { value };
+            // Clipping between whole numbers gives the same before rounding.
+            let value = if value < low { low } else { value };
+            let value = if value > high { high } else { value };
+            *output = (value + TO_WHOLE).to_bits() as i32;
+        }
+    }
 }
 
 /// The next number between -1 and 1, near 0 more often than far from it.
@@ -208,6 +274,19 @@ impl SampleWriter {
         output.reserve(samples.len() * self.format.bytes());
         let order = self.order;
         let quantizer = &mut self.quantizer;
+        if self.format == SampleFormat::S16 && order == ByteOrder::Little {
+            // What most sound is written as, in steps that fit into the
+            // fastest cache.
+            let mut rounded = Vec::with_capacity(1024);
+            for samples in samples.chunks(1024) {
+                rounded.clear();
+                quantizer.quantize_all(samples, &mut rounded);
+                let start = output.len();
+                output.resize(start + 2 * samples.len(), 0);
+                avx2::run(WriteShorts { samples: &rounded, bytes: output[start..].as_chunks_mut().0 });
+            }
+            return;
+        }
         match self.format {
             SampleFormat::U8 => {
                 write_each(samples, order, output, |s| [(quantizer.quantize(s) + 128) as u8]);
@@ -228,6 +307,23 @@ impl SampleWriter {
             SampleFormat::F64 => {
                 write_each(samples, order, output, |s| number(f64::from(s)).to_le_bytes());
             }
+        }
+    }
+}
+
+/// Numbers of 16 bits as bytes, the lower one first.
+struct WriteShorts<'a> {
+    samples: &'a [i32],
+    bytes: &'a mut [[u8; 2]],
+}
+
+impl Kernel for WriteShorts<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (bytes, &sample) in self.bytes.iter_mut().zip(self.samples) {
+            *bytes = (sample as i16).to_le_bytes();
         }
     }
 }

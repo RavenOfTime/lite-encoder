@@ -1327,7 +1327,8 @@ ffprobe -v error -show_entries packet=stream_index,pts,size,flags,data_hash \
 
 # Still picture fixtures
 
-`png-*.png`, `jpeg-*.jpg` and `gif-*.gif` are for `tests/images.rs`. All show
+`png-*.png`, `jpeg-*.jpg`, `gif-*.gif` and `webp-*.webp` are for
+`tests/images.rs`. All show
 patterns that were computed for them, and none is a picture of something.
 
 | File | Contents | Made with |
@@ -1340,6 +1341,11 @@ patterns that were computed for them, and none is a picture of something.
 | `jpeg-cmyk-17x11.jpg` | CMYK as Adobe stores it | Pillow, mode `CMYK` |
 | `gif-interlaced-90x80.gif` | noise, interlaced, more than 4,096 codes in the picture | Pillow, `interlace=1` |
 | `gif-animation-60x46.gif` | six pictures with transparent pixels, plays three times | ffmpeg n8.1, see below |
+| `webp-photo-61x43.webp` | lossless: waves of colour with a little noise | Pillow (libwebp 1.6.0), `lossless=True, quality=100, method=6` |
+| `webp-alpha-61x43.webp` | the same with a round hole of alpha | Pillow, `exact=True` |
+| `webp-drawn-61x43.webp` | five colours, several to a byte | Pillow, `lossless=True` |
+| `webp-lossy-alpha-61x43.webp` | lossy, with lossless alpha next to it | Pillow, `quality=70` |
+| `webp-animation-61x43.webp` | six pictures, lossy and lossless, blended and not, plays three times | Pillow, `save_all=True, allow_mixed=True` |
 
 Regression coverage: the tests compare the decoded samples with the CRC-32 of
 what ffmpeg, Pillow or Chrome make of the same file. The other files in these
@@ -1788,3 +1794,106 @@ ffmpeg -f lavfi -i testsrc2=s=128x96:r=25 -frames:v 4 -c:v h263 -q:v 12 -ps 300 
 | `mpeg4-warp.m4v` | 8 029 bytes | Global motion compensation with quarter samples and B pictures |
 | `mpeg4-warp2.m4v` | 5 944 bytes | Global motion compensation with half samples and matrices |
 | `mpeg4-short.h263` | 3 466 bytes | Short headers, which is baseline H.263 |
+
+## Filters that grade, find and measure (`filters2.mp4`, `filters2.txt`)
+
+The film has six pictures of a test card, five black ones and six of a slow zoom, at
+12 pictures in a second. `filters2.txt` is what ffmpeg makes of it with each of the
+filter graphs in `tests/filters2_tools/graphs.txt`: the number of pictures and a coarse
+grid of the samples of some of them. The graphs marked `sound` draw a sound
+that they make themselves.
+
+```
+ffmpeg -f lavfi -i "testsrc2=s=96x64:r=12:d=0.5" -f lavfi -i "color=black:s=96x64:r=12:d=0.34" \
+  -f lavfi -i "mandelbrot=s=96x64:r=12:start_scale=0.4:end_scale=0.05:end_pts=40,trim=end_frame=6" \
+  -filter_complex "[0:v]format=yuv420p,setsar=1[a];[1:v]format=yuv420p,setsar=1[b];\
+[2:v]format=yuv420p,setsar=1[c];[a][b][c]concat=n=3" \
+  -c:v libx264 -preset veryslow -crf 16 -bf 0 -x264-params no-info=1 -movflags +faststart \
+  -map_metadata -1 -fflags +bitexact -flags:v +bitexact filters2.mp4
+python3 tests/filters2_tools/expect.py ffmpeg tests/fixtures
+```
+
+| File | Size |
+|---|---|
+| `filters2.mp4` | 12 690 bytes |
+| `filters2.txt` | 13 868 bytes |
+
+## ALAC (`alac-*`)
+
+| File | Contents | Packets | Size |
+|---|---|---|---|
+| `alac-s24-stereo.m4a` | 24-bit stereo, 44.1 kHz, 0.22 s | 3 | 30 089 bytes |
+| `alac-s16-51.mov` | 16-bit 5.1, 48 kHz, 0.1 s, the setup record inside QuickTime's boxes | 2 | 20 470 bytes |
+| `alac-s16-71wide.mka` | 16-bit 7.1(wide), 48 kHz, 0.1 s | 2 | 28 785 bytes |
+
+Every channel has a tone that rises, and a little noise. For channel N, from 0:
+`0.N3*sin(2*PI*(150+N*130)*t*(1+t))+0.0004*(random(N)-0.5)`, joined with `|`:
+
+```
+ffmpeg -f lavfi -i "aevalsrc=exprs='...':s=44100:d=0.22:c=stereo" -c:a alac -sample_fmt s32p \
+  -bitexact alac-s24-stereo.m4a
+ffmpeg -f lavfi -i "aevalsrc=exprs='...':s=48000:d=0.1:c=5.1" -c:a alac -sample_fmt s16p \
+  -bitexact alac-s16-51.mov
+ffmpeg -f lavfi -i "aevalsrc=exprs='...':s=48000:d=0.1:c=7.1(wide)" -c:a alac -sample_fmt s16p \
+  -bitexact alac-s16-71wide.mka
+```
+
+The checksums in `tests/alac.rs` are those of `ffmpeg -i FILE -c:a pcm_s24le -f md5 -`.
+
+## FFV1 (`ffv1-*`)
+
+All are 70x46 with 4 pictures.
+
+| File | Contents | Size |
+|---|---|---|
+| `ffv1-v0-rice.mkv` | version 0, 8-bit 4:2:0, Golomb-Rice, a key picture every 3 | 13 449 bytes |
+| `ffv1-v1-range.mkv` | version 1, 10-bit 4:2:2, range coder with its own table | 21 374 bytes |
+| `ffv1-v1-rice411.mkv` | version 1, 8-bit 4:1:1, Golomb-Rice, wide context | 12 987 bytes |
+| `ffv1-v3-rice.mkv` | version 3, 8-bit 4:2:0 with alpha, Golomb-Rice, 6 slices | 14 712 bytes |
+| `ffv1-v3-range.mkv` | version 3, 8-bit 4:2:0, range coder with its own table, wide context, 9 slices | 16 106 bytes |
+| `ffv1-v3-usual.mkv` | version 3, 8-bit 4:4:4, range coder with the usual table, slices without CRC | 23 207 bytes |
+| `ffv1-v3-bgra.mkv` | version 3, 8-bit RGB with alpha, Golomb-Rice | 20 577 bytes |
+| `ffv1-v3-gbrp10.mkv` | version 3, 10-bit RGB, range coder | 24 780 bytes |
+| `ffv1-v3-gbrap16.mkv` | version 3, 16-bit RGB with alpha, range coder, 2 pictures | 31 838 bytes |
+| `ffv1-v3-yuv16.mkv` | version 3, 16-bit 4:2:0, range coder | 14 800 bytes |
+| `ffv1-v3-grey12.mkv` | version 3, 12-bit grey, range coder | 17 898 bytes |
+| `ffv1-v3-states.mkv` | version 3, 8-bit 4:2:0, first states of the contexts in the record (from two passes) | 14 245 bytes |
+
+The source is `testsrc2=s=70x46:r=25,noise=alls=6:allf=t:all_seed=5`, or
+`mandelbrot=s=70x46:r=25` for the RGB files. The options of one of them:
+
+```
+ffmpeg -f lavfi -i "testsrc2=s=70x46:r=25,noise=alls=6:allf=t:all_seed=5" -frames:v 4 \
+  -pix_fmt yuv420p -c:v ffv1 -level 3 -coder 2 -context 1 -slices 9 -g 3 -strict -2 \
+  -threads 1 -map_metadata -1 -fflags +bitexact -flags:v +bitexact ffv1-v3-range.mkv
+```
+
+`-coder` is 0 for Golomb-Rice, 2 for the range coder with its own table and -2 for the
+usual one; `ffv1-v3-states.mkv` is the second of two passes (`-pass 1`, `-pass 2`). The
+checksums in `tests/ffv1.rs` are those of `ffmpeg -i FILE -f framehash -hash crc32 -`.
+
+## ProRes (`prores-*`)
+
+Each file has 2 frames, one after the other as they are in a MOV file. The `.raw` file next
+to it has the samples that ffmpeg decodes them to, 16 bits each, plane by plane.
+
+| File | Contents | Size | Samples |
+|---|---|---|---|
+| `prores-proxy.prores` | 422 Proxy, 50x38, from `prores_ks` | 1 259 bytes | 15 200 bytes |
+| `prores-lt-bff.prores` | 422 LT, 50x38, bottom field first, from `prores_aw` | 6 898 bytes | 15 200 bytes |
+| `prores-standard.prores` | 422, 50x38, 2 macroblocks to a slice, from `prores_ks` | 3 493 bytes | 15 200 bytes |
+| `prores-hq.prores` | 422 HQ, 50x38, from `prores_ks` | 4 832 bytes | 15 200 bytes |
+| `prores-hq-tff.prores` | 422 HQ, 49x37, top field first, from `prores_ks` | 6 285 bytes | 14 652 bytes |
+| `prores-4444.prores` | 4444 with alpha of 16 bits, 49x37, from `prores_ks` | 12 686 bytes | 29 008 bytes |
+| `prores-xq-tff.prores` | 4444 XQ, 50x38, top field first, from `prores_aw` | 17 854 bytes | 22 800 bytes |
+
+The source is `testsrc2=s=50x38:r=25,noise=alls=6:allf=t:all_seed=5`, cropped with
+`format=yuv444p10le,crop=49:37:0:0:exact=1` for the odd size, or `mandelbrot=s=50x38:r=25` for
+4444 XQ. Interlaced files have `setfield=tff` or `bff` and `-flags +ildct`. One of them:
+
+```
+ffmpeg -f lavfi -i "testsrc2=s=50x38:r=25,noise=alls=6:allf=t:all_seed=5" -frames:v 2 -threads 1 \
+  -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le -vendor abcd hq.mov
+ffmpeg -i hq.mov -c copy -f rawvideo prores-hq.prores
+ffmpeg -threads 1 -i hq.mov -f rawvideo prores-hq.raw
+```

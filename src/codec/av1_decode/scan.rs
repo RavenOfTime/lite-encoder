@@ -92,7 +92,7 @@ const SIG_COEF_CONTEXTS_2D: usize = 26;
 /// One coefficient of a scan with everything that follows from its place.
 #[derive(Debug, Clone, Copy)]
 pub struct Step {
-    /// `row * width + column`.
+    /// `column * height + row`: the transforms take one column after the other.
     pub pos: u16,
     /// Its place in the levels, which have `LEVEL_STRIDE` in a row.
     pub level_at: u16,
@@ -127,7 +127,7 @@ const fn steps<const N: usize>(
             TxClass::Vertical => (SIG_COEF_CONTEXTS_2D + 5 * min(row, 2), row == 0),
         };
         steps[n] = Step {
-            pos: pos as u16,
+            pos: (col * (N / w) + row) as u16,
             level_at: (row * LEVEL_STRIDE + col) as u16,
             base_ctx: base as u8,
             br_ctx: if pos == 0 { 0 } else if is_first { 7 } else { 14 },
@@ -204,11 +204,17 @@ pub fn scan(tx: usize, class: TxClass) -> &'static [Step] {
 mod tests {
     use super::*;
 
+    /// `row * width + column` for a place in a block.
+    fn by_rows(tx: usize, pos: u16) -> u16 {
+        let (w, h) = (1 << TX_WIDTH_LOG2[tx].min(5), 1 << TX_HEIGHT_LOG2[tx].min(5));
+        pos % h * w + pos / h
+    }
+
     #[test]
     fn small_scans_match_the_printed_tables() {
         // Default_Scan_4x4, _4x8 and _8x4, Mrow_Scan_4x4, Mcol_Scan_4x8 (9.3).
         let first = |tx, class| -> [u16; 10] {
-            std::array::from_fn(|n| scan(tx, class)[n].pos)
+            std::array::from_fn(|n| by_rows(tx, scan(tx, class)[n].pos))
         };
         assert_eq!(first(TX_4X4, TxClass::TwoD), [0, 1, 4, 8, 5, 2, 3, 6, 9, 12]);
         assert_eq!(first(TX_4X8, TxClass::TwoD), [0, 1, 4, 2, 5, 8, 3, 6, 9, 12]);
@@ -220,7 +226,8 @@ mod tests {
     #[test]
     fn steps_know_their_contexts() {
         let step = |tx, class, pos| {
-            let step = *scan(tx, class).iter().find(|step| step.pos == pos).unwrap();
+            let is_there = |step: &&Step| by_rows(tx, step.pos) == pos;
+            let step = *scan(tx, class).iter().find(is_there).unwrap();
             (step.level_at, step.base_ctx, step.br_ctx)
         };
         // Row 1, column 2 of a wide, a tall and a square block.

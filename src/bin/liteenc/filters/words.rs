@@ -1,7 +1,6 @@
 //! `drawtext`: letters on pictures.
 
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use lite_encoder::filter::{yuv_of, Picture};
@@ -292,7 +291,7 @@ impl Words {
         let yuv = move |colour: Colour| yuv_of(colour.rgb, kind.matrix, kind.range).map_err(|e| e.to_string());
         // An unknown colour is better found now than in the middle of a film.
         yuv(self.colour)?;
-        Ok(Writer { words: self.clone(), values, yuv: Box::new(yuv), zone: Zone::local(), set: None, drawn: None })
+        Ok(Writer { words: self.clone(), values, yuv: Arc::new(yuv), zone: Zone::local(), set: None, drawn: None })
     }
 }
 
@@ -527,22 +526,24 @@ impl Timecode {
 
 // --------------------------------------------------------------- the letters --
 
-type ToYuv = Box<dyn Fn(Colour) -> Result<[u8; 3], String>>;
+type ToYuv = Arc<dyn Fn(Colour) -> Result<[u8; 3], String> + Send + Sync>;
 
 /// Writes on one picture after the other.
+#[derive(Clone)]
 pub struct Writer {
     words: Words,
     values: [f64; NAMES.len()],
     yuv: ToYuv,
     zone: Zone,
     /// The text and the size that were set last, and how.
-    set: Option<(String, f32, Rc<Layout>)>,
+    set: Option<(String, f32, Arc<Layout>)>,
     drawn: Option<Drawn>,
 }
 
 /// Letters that can be put into more than one picture.
+#[derive(Clone)]
 struct Drawn {
-    layout: Rc<Layout>,
+    layout: Arc<Layout>,
     /// Where they are within a sample.
     part: [i64; 2],
     letters: Mask,
@@ -585,11 +586,11 @@ impl Writer {
             return Ok(());
         }
         let layout = match &self.set {
-            Some((before, known, layout)) if *before == text && *known == size as f32 => Rc::clone(layout),
+            Some((before, known, layout)) if *before == text && *known == size as f32 => Arc::clone(layout),
             _ => {
                 let setting = Setting { size: size as f32, tab: words.tab, joins: words.joins };
-                let layout = Rc::new(Layout::new(&words.font.font, &text, &setting));
-                self.set = Some((text, size as f32, Rc::clone(&layout)));
+                let layout = Arc::new(Layout::new(&words.font.font, &text, &setting));
+                self.set = Some((text, size as f32, Arc::clone(&layout)));
                 layout
             }
         };
@@ -640,7 +641,7 @@ impl Writer {
         y -= rise;
         let corner = [x.floor() as i32, y.floor() as i32];
         let part = [x, y].map(|place| ((place - place.floor()) * FINE) as i64);
-        if self.drawn.as_ref().is_none_or(|drawn| !Rc::ptr_eq(&drawn.layout, &layout) || drawn.part != part) {
+        if self.drawn.as_ref().is_none_or(|drawn| !Arc::ptr_eq(&drawn.layout, &layout) || drawn.part != part) {
             let (left, top) = (part[0] as f32 / FINE as f32, part[1] as f32 / FINE as f32);
             // Lines that stand between two rows would be blurred.
             let top = top + above + (words.align[1] * (room[1] - high)).floor();
@@ -652,7 +653,7 @@ impl Writer {
             }
             let letters = Mask::new(&whole);
             let edge = (words.border.0 > 0.0).then(|| Mask::with_edge(&whole, words.border.0));
-            self.drawn = Some(Drawn { layout: Rc::clone(&layout), part, letters, edge });
+            self.drawn = Some(Drawn { layout: Arc::clone(&layout), part, letters, edge });
         }
         let Some(Drawn { letters, edge, .. }) = &self.drawn else {
             return Ok(());

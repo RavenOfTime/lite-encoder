@@ -255,6 +255,9 @@ impl Output {
             caution!("the cover is left out: {container} files have no place for this one");
         }
         let about = if is_matroska { about.counted_from(output.origin) } else { about };
+        if let Writer::Mp3(muxer) = &mut output.writer {
+            muxer.set_tag_version(args.tag_version);
+        }
         output.muxer().set_metadata(about);
         Ok(output)
     }
@@ -331,7 +334,8 @@ impl Output {
             | Container::Y4m
             | Container::RawVideo
             | Container::Image
-            | Container::Gif => {
+            | Container::Gif
+            | Container::Webp => {
                 return Err(Failure::unsupported(format!(
                     "this build cannot write {container}; run `liteenc formats`"
                 )))

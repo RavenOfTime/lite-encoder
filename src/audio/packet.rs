@@ -29,6 +29,7 @@ pub fn packet_frames(track: &Track, packet: &[u8]) -> Option<u32> {
         Codec::Mp3 | Codec::Mp2 => FrameHeader::parse(packet).map(|header| header.samples),
         Codec::Ac3 | Codec::Eac3 => PacketInfo::read(packet).map(|info| info.samples),
         Codec::Flac => frame::parse_header(packet).ok().map(|header| header.block_size),
+        Codec::Alac => alac_frames(track, packet),
         Codec::Carried(codec) => carried_frames(codec, track, packet),
         codec => {
             let TrackKind::Audio { channels, .. } = track.kind else {
@@ -38,6 +39,15 @@ pub fn packet_frames(track: &Track, packet: &[u8]) -> Option<u32> {
             u32::try_from(packet.len().checked_div(width)?).ok()
         }
     }
+}
+
+/// What all packets have but those that say another number themselves, which is
+/// the last.
+fn alac_frames(track: &Track, packet: &[u8]) -> Option<u32> {
+    let start = u64::from_be_bytes(*packet.first_chunk()?);
+    let states_length = start >> 44 & 1 == 1;
+    let usual = track.extra_data.first_chunk().copied().map(u32::from_be_bytes);
+    if states_length { Some((start >> 9) as u32) } else { usual }
 }
 
 /// The same for codecs that are only copied.
@@ -55,14 +65,6 @@ fn carried_frames(codec: Carried, track: &Track, packet: &[u8]) -> Option<u32> {
             48_001..=96_000 => 80,
             _ => 160,
         }),
-        // What all have but those that say another number themselves, which is
-        // the last.
-        Carried::Alac => {
-            let start = u64::from_be_bytes(*packet.first_chunk()?);
-            let states_length = start >> 44 & 1 == 1;
-            let usual = track.extra_data.first_chunk().copied().map(u32::from_be_bytes);
-            if states_length { Some((start >> 9) as u32) } else { usual }
-        }
         _ => None,
     }
 }

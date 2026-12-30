@@ -12,7 +12,7 @@ pub const SYNC_WORD: [u8; 2] = [0x0b, 0x77];
 
 /// Nominal bit rates of AC-3 in kbit/s, by `frmsizecod / 2`. A frame has the
 /// bits of 1536 samples at that rate (table 4.13).
-const BIT_RATES: [u32; 19] =
+pub(super) const BIT_RATES: [u32; 19] =
     [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
 
 /// Sample rates by `fscod`.

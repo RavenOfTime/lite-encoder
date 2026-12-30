@@ -2,6 +2,7 @@
 //! frame that was coded narrower as long as they should be.
 
 use super::header::FrameSize;
+use super::sample::Sample;
 
 /// `SUPERRES_SCALE_BITS`, `SUPERRES_EXTRA_BITS` and `SUPERRES_FILTER_OFFSET`
 /// (3).
@@ -58,7 +59,7 @@ pub struct Upscaling {
     coded: usize,
     step: i64,
     start: i64,
-    max: i32,
+    max: i16,
     /// A row with its ends repeated, so that no filter tap needs a check.
     line: Vec<i32>,
 }
@@ -80,19 +81,19 @@ impl Upscaling {
             coded,
             step,
             start: (start & mask) - (1 << SUPERRES_SCALE_BITS),
-            max: (1 << bit_depth) - 1,
+            max: ((1u32 << bit_depth) - 1) as i16,
             line: vec![0; BEFORE + coded + 8],
         }
     }
 
-    pub fn row(&mut self, source: &[u16], out: &mut [u16]) {
+    pub fn row<S: Sample>(&mut self, source: &[S], out: &mut [S]) {
         let source = &source[..self.coded];
         let line = &mut self.line;
-        line[..BEFORE].fill(i32::from(source[0]));
+        line[..BEFORE].fill(source[0].to_i32());
         for (to, &sample) in line[BEFORE..].iter_mut().zip(source) {
-            *to = i32::from(sample);
+            *to = sample.to_i32();
         }
-        line[BEFORE + self.coded..].fill(i32::from(source[self.coded - 1]));
+        line[BEFORE + self.coded..].fill(source[self.coded - 1].to_i32());
         let mask = (1i64 << SUPERRES_SCALE_BITS) - 1;
         let mut at = self.start;
         for sample in &mut out[..self.width] {
@@ -102,7 +103,7 @@ impl Upscaling {
             let taps = &UPSCALE_FILTER[part];
             let samples = &line[whole..][..8];
             let sum: i32 = samples.iter().zip(taps).map(|(s, &t)| s * i32::from(t)).sum();
-            *sample = ((sum + 64) >> 7).clamp(0, self.max) as u16;
+            *sample = S::from_u16(((sum + 64) >> 7).clamp(0, i32::from(self.max)) as u16);
             at += self.step;
         }
     }
