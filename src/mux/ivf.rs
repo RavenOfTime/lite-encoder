@@ -72,7 +72,7 @@ impl<W: Write + Seek> IvfMuxer<W> {
             return Err(Error::Mux(format!("unknown track {:?}", packet.track)));
         }
         let parts = if self.track.codec == Codec::Av1 {
-            self.temporal_unit(packet)
+            temporal_unit(&self.track, packet, self.frames == 0)
         } else {
             [Bytes::new(), Bytes::new(), packet.data.clone()]
         };
@@ -90,20 +90,6 @@ impl<W: Write + Seek> IvfMuxer<W> {
         Ok(())
     }
 
-    /// A packet as a whole unit: with the delimiter, and with the sequence
-    /// header at the start of the file, both of which MP4 and Matroska may
-    /// leave out.
-    fn temporal_unit(&self, packet: &Packet) -> [Bytes; 3] {
-        let record = &self.track.extra_data;
-        let has_header = self.frames > 0 || av1::setup(&packet.data).is_some();
-        let header = if !has_header && is_record(record) { &record[4..] } else { &[] };
-        [
-            Bytes::from_static(&TEMPORAL_DELIMITER),
-            Bytes::copy_from_slice(header),
-            without_temporal_delimiters(&packet.data),
-        ]
-    }
-
     pub fn flush(&mut self) -> Result<(), Error> {
         self.out.flush()?;
         Ok(())
@@ -119,6 +105,19 @@ impl<W: Write + Seek> IvfMuxer<W> {
         self.out.flush()?;
         Ok(self.bytes_written)
     }
+}
+
+/// A packet of AV1 as a whole unit: with the delimiter, and with the sequence
+/// header if it `needs_header`, both of which MP4 and Matroska may leave out.
+pub(super) fn temporal_unit(track: &Track, packet: &Packet, needs_header: bool) -> [Bytes; 3] {
+    let record = &track.extra_data;
+    let is_missing = needs_header && is_record(record) && av1::setup(&packet.data).is_none();
+    let header = if is_missing { &record[4..] } else { &[] };
+    [
+        Bytes::from_static(&TEMPORAL_DELIMITER),
+        Bytes::copy_from_slice(header),
+        without_temporal_delimiters(&packet.data),
+    ]
 }
 
 #[cfg(test)]

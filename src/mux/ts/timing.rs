@@ -53,6 +53,9 @@ pub(crate) struct Unit {
     pub(crate) track: usize,
     pub(crate) pts: i64,
     pub(crate) dts: i64,
+    /// The presentation time that is in this place when all are put in rising
+    /// order. For sound that is its own.
+    pub(crate) sorted: i64,
     /// When it is over, if it is sound.
     pub(crate) end: i64,
     /// For a key picture, when the first of the pictures that follow it up to
@@ -124,6 +127,7 @@ impl Pictures {
             track,
             pts,
             dts,
+            sorted,
             end: pts,
             first_shown,
             padding: 0,
@@ -177,6 +181,7 @@ impl Sound {
             track: index,
             pts,
             dts: pts,
+            sorted: pts,
             end: self.start + samples_to_ticks(self.count, self.rate),
             first_shown: pts,
             padding,
@@ -208,9 +213,13 @@ impl Queue {
     }
 
     fn next_dts(&self) -> Option<i64> {
+        self.next().map(|unit| unit.dts)
+    }
+
+    fn next(&self) -> Option<&Unit> {
         match self {
-            Queue::Pictures(_, next) => next.as_ref().map(|unit| unit.dts),
-            Queue::Sound(sound) => sound.ready.front().map(|unit| unit.dts),
+            Queue::Pictures(_, next) => next.as_ref(),
+            Queue::Sound(sound) => sound.ready.front(),
         }
     }
 
@@ -281,6 +290,11 @@ impl Interleaver {
             }
         }
         Ok(())
+    }
+
+    /// The next packet of this track, if it is known by now.
+    pub(crate) fn next_of(&self, track: usize) -> Option<&Unit> {
+        self.queues.get(track)?.next()
     }
 
     /// The next packet to send, once it is known which one that is. After the

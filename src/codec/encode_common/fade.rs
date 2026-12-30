@@ -11,14 +11,13 @@
 
 use std::sync::Arc;
 
-use super::bits::{BitWriter, Sink};
 use super::scene::{Small, Sums};
 use crate::codec::h264::inter::apply_weight;
-pub(super) use crate::codec::h264::inter::Weight;
+pub(crate) use crate::codec::h264::inter::Weight;
 
 /// How one plane of a picture follows from that of another.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Shade {
+pub(crate) struct Shade {
     scale: f64,
     /// The means of both planes.
     before: f64,
@@ -28,16 +27,16 @@ pub(super) struct Shade {
 /// How a picture follows from another one, for those planes where knowing it
 /// helps.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(super) struct Fade {
+pub(crate) struct Fade {
     luma: Option<Shade>,
     chroma: [Option<Shade>; 2],
 }
 
 /// What a slice does to the samples of one reference picture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Weights {
-    pub(super) luma: Option<Weight>,
-    pub(super) chroma: Option<[Weight; 2]>,
+pub(crate) struct Weights {
+    pub(crate) luma: Option<Weight>,
+    pub(crate) chroma: Option<[Weight; 2]>,
 }
 
 /// Changes smaller than these are not worth a look: in a mean, and in a
@@ -58,17 +57,17 @@ const MOST_SCALE: f64 = 3.9;
 
 impl Shade {
     /// How many ways of fading [`Self::likely`] gives.
-    pub(super) const KINDS: usize = 2;
+    pub(crate) const KINDS: usize = 2;
 
     /// How the luma of the picture `now` may follow from that of `before`, the
     /// best guess first. `None` if they are about the same.
-    pub(super) fn likely(before: &Small, now: &Small) -> Option<[Shade; Self::KINDS]> {
+    pub(crate) fn likely(before: &Small, now: &Small) -> Option<[Shade; Self::KINDS]> {
         let shade = Shade::between(before.luma(), now.luma());
         (!shade.is_plain()).then_some([shade, Shade { scale: 1.0, ..shade }])
     }
 
     /// The luma of the small picture `before` as this makes it.
-    pub(super) fn apply(&self, before: &Small) -> Small {
+    pub(crate) fn apply(&self, before: &Small) -> Small {
         before.with_luma(weighed(before.luma(), self.weight(self.finest())))
     }
 
@@ -122,13 +121,13 @@ fn weighed(samples: &[u8], weight: Weight) -> Vec<u8> {
 impl Fade {
     /// Whether a fade is worth telling that leaves so much difference, where
     /// `plain` is how much there is without it.
-    pub(super) fn is_worth_it(left: Sums, plain: Sums) -> bool {
+    pub(crate) fn is_worth_it(left: Sums, plain: Sums) -> bool {
         left.pays_against(plain, WORTHWHILE)
     }
 
     /// The fade from the picture `before` to `now` with what is known about the
     /// luma. `None` if chroma does not change either.
-    pub(super) fn with(luma: Option<Shade>, before: &Small, now: &Small) -> Option<Fade> {
+    pub(crate) fn with(luma: Option<Shade>, before: &Small, now: &Small) -> Option<Fade> {
         let mut fade = Fade { luma, ..Fade::default() };
         let worthwhile = if fade.luma.is_some() { WORTHWHILE } else { WORTHWHILE_ALONE };
         for ((before, now), out) in before.chroma.iter().zip(&now.chroma).zip(&mut fade.chroma) {
@@ -146,7 +145,7 @@ impl Fade {
     }
 
     /// The luma of the small picture `before` as this makes it.
-    pub(super) fn apply(&self, before: &Arc<Small>) -> Arc<Small> {
+    pub(crate) fn apply(&self, before: &Arc<Small>) -> Arc<Small> {
         match self.luma {
             Some(shade) => Arc::new(shade.apply(before)),
             None => Arc::clone(before),
@@ -156,7 +155,7 @@ impl Fade {
 
 /// The weights of a slice, from how the picture follows from each of its
 /// reference pictures. All of them have the same denominators.
-pub(super) fn weights(fades: &[Option<Fade>]) -> Vec<Weights> {
+pub(crate) fn weights(fades: &[Option<Fade>]) -> Vec<Weights> {
     let lumas = fades.iter().flatten().filter_map(|fade| fade.luma);
     let luma = lumas.map(|shade| shade.finest()).min().unwrap_or(0);
     let chromas = fades.iter().flatten().flat_map(|fade| fade.chroma).flatten();
@@ -176,34 +175,16 @@ pub(super) fn weights(fades: &[Option<Fade>]) -> Vec<Weights> {
     fades.iter().map(of).collect()
 }
 
-/// `pred_weight_table`, spec 7.3.3.2, for a list of reference pictures.
-pub(super) fn write_weights(w: &mut BitWriter, weights: &[Weights]) {
-    let luma = weights.iter().find_map(|weights| weights.luma);
-    let chroma = weights.iter().find_map(|weights| weights.chroma);
-    w.ue(luma.map_or(0, |weight| weight.log2_denom.into()));
-    w.ue(chroma.map_or(0, |[weight, _]| weight.log2_denom.into()));
-    for Weights { luma, chroma } in weights {
-        for plane in [luma.as_slice(), chroma.as_ref().map_or(&[], |both| both)] {
-            w.put(u32::from(!plane.is_empty()), 1);
-            for weight in plane {
-                w.se(weight.weight);
-                w.se(weight.offset);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::crew::Work;
-    use super::super::decide::Scratch;
+    use super::super::crew::{Locker, Work};
     use super::super::look::{Compare, Promised};
-    use super::super::planes::Picture;
+    use super::super::plane::Picture;
     use super::*;
 
     /// Waves in all three planes that go through `change` first.
     fn small(shift: i32, change: impl Fn(f64) -> f64) -> Small {
-        let mut picture = Picture::new(12, 8);
+        let mut picture = Picture::new(192, 128, 0);
         let Picture { luma, chroma: [u, v] } = &mut picture;
         for (plane, length, middle) in [(luma, 11.0, 120.0), (u, 6.0, 100.0), (v, 7.0, 140.0)] {
             for y in 0..plane.height as i32 {
@@ -227,7 +208,7 @@ mod tests {
         let (now, before) = (promise(now), promise(before));
         let compare = Arc::new(Compare::new(&now, Some(&before), 8, true, Arc::default()));
         while let Some(piece) = Arc::clone(&compare).take() {
-            piece(&mut Scratch::default());
+            piece(&mut Locker::default());
         }
         compare.result().0
     }

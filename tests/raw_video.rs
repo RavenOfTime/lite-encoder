@@ -494,7 +494,7 @@ fn what_cannot_be_read_is_refused_before_the_output_exists() {
         "mkv",
         &raw_flags,
         "out.y4m",
-        "cannot decode mpeg4; this build decodes h264, h265, vp8, vp9, av1 and mjpeg",
+        "cannot decode mpeg2video; this build decodes h264, h265, vp8, vp9, mpeg4, av1 and mjpeg",
     );
 }
 
@@ -527,7 +527,7 @@ fn av1_and_vp9_decode_the_same_on_any_number_of_threads() {
 
 fn mpeg4_mkv() -> Vec<u8> {
     let (mut track, packets) = annexb_packets(HEVC_PB);
-    track.codec = Codec::Carried(Carried::Mpeg4Video);
+    track.codec = Codec::Carried(Carried::Mpeg2Video);
     track.extra_data = Vec::new();
     mkv(track, &packets)
 }

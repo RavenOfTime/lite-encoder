@@ -364,7 +364,7 @@ mod tests {
             ("hflip,,vflip", "without a filter"),
             ("[0:v]hflip[a", "not complete"),
             ("[0:v]hflip[a]vflip", "missing between"),
-            ("[0:v]drawtext=text=a", "no filter `drawtext`"),
+            ("[0:v]frei0r=glow", "no filter `frei0r`"),
             ("[b]hflip", "no filter has an output `[b]`"),
             ("[0:v][1:v]hflip", "takes 1 input and gets 2"),
             ("[0:v]hflip[a][b]", "has 1 output, and 2 names"),

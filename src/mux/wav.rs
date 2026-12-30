@@ -15,9 +15,10 @@
 use std::io::{Seek, SeekFrom, Write};
 use std::time::Duration;
 
+use crate::codec::g711::Law;
 use crate::demux::wav::{
-    FloatBlock, PcmBlock, WavFormat, FORMAT_EXTENSIBLE, FORMAT_IEEE_FLOAT, FORMAT_PCM,
-    SUBFORMAT_GUID_TAIL,
+    FloatBlock, PcmBlock, WavFormat, FORMAT_ALAW, FORMAT_EXTENSIBLE, FORMAT_IEEE_FLOAT,
+    FORMAT_MULAW, FORMAT_PCM, SUBFORMAT_GUID_TAIL,
 };
 use crate::media::tags::{id3, info};
 use crate::media::{Codec, Metadata, Packet, Track, TrackKind};
@@ -36,6 +37,70 @@ const DEFAULT_MASKS: [u32; 8] = [0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x70F, 0x63F];
 /// Body length of the `ds64` chunk this writer reserves: RIFF size, data
 /// size and sample count (8 bytes each), then an empty table (4 bytes).
 const DS64_LEN: u32 = 28;
+
+/// What a `fmt ` chunk says about samples in `format`: the plain form where
+/// that is enough, or else the longer one.
+pub(crate) fn describe(format: &WavFormat) -> Result<Vec<u8>, Error> {
+    let bits = format.bits_per_sample;
+    let block_align = u16::try_from(format.block_align())
+        .map_err(|_| bad("too many channels for a WAV block align"))?;
+    let extensible = format.law.is_none() && (format.channels > 2 || bits > 16 || format.float);
+    let mut fmt = Vec::with_capacity(40);
+    let tag = match format.law {
+        Some(Law::A) => FORMAT_ALAW,
+        Some(Law::Mu) => FORMAT_MULAW,
+        None if extensible => FORMAT_EXTENSIBLE,
+        None => FORMAT_PCM,
+    };
+    fmt.extend_from_slice(&tag.to_le_bytes());
+    fmt.extend_from_slice(&format.channels.to_le_bytes());
+    fmt.extend_from_slice(&format.sample_rate.to_le_bytes());
+    let byte_rate = u64::from(format.sample_rate) * u64::from(block_align);
+    fmt.extend_from_slice(&(byte_rate.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+    fmt.extend_from_slice(&block_align.to_le_bytes());
+    fmt.extend_from_slice(&bits.to_le_bytes());
+    if extensible {
+        let valid_bits = if format.valid_bits == 0 || format.valid_bits > bits {
+            bits
+        } else {
+            format.valid_bits
+        };
+        let mask = format.channel_mask.unwrap_or_else(|| {
+            DEFAULT_MASKS
+                .get(usize::from(format.channels) - 1)
+                .copied()
+                .unwrap_or(0)
+        });
+        fmt.extend_from_slice(&22u16.to_le_bytes());
+        fmt.extend_from_slice(&valid_bits.to_le_bytes());
+        fmt.extend_from_slice(&mask.to_le_bytes());
+        let subformat = if format.float { FORMAT_IEEE_FLOAT } else { FORMAT_PCM };
+        fmt.extend_from_slice(&subformat.to_le_bytes());
+        fmt.extend_from_slice(&SUBFORMAT_GUID_TAIL);
+    } else if format.law.is_some() {
+        // All but PCM say how much follows.
+        fmt.extend_from_slice(&0u16.to_le_bytes());
+    }
+    Ok(fmt)
+}
+
+/// The format of a track of raw samples. Its extra data is the speaker mask,
+/// or empty for the usual one.
+pub(crate) fn format_of(track: &Track) -> Option<WavFormat> {
+    let &TrackKind::Audio { sample_rate, channels } = &track.kind else {
+        return None;
+    };
+    let bits = track.codec.sample_bytes()? as u16 * 8;
+    Some(WavFormat {
+        channels: u16::from(channels),
+        sample_rate,
+        bits_per_sample: bits,
+        valid_bits: bits,
+        float: matches!(track.codec, Codec::Pcm(format) if format.is_float()),
+        channel_mask: track.extra_data.first_chunk().copied().map(u32::from_le_bytes),
+        law: Law::of(track.codec),
+    })
+}
 
 /// Writes a WAV file.
 pub struct WavWriter<W: Write + Seek> {
@@ -91,9 +156,7 @@ impl<W: Write + Seek> WavWriter<W> {
         if format.channels == 0 || format.sample_rate == 0 {
             return Err(bad("WAV needs at least one channel and a sample rate"));
         }
-        let block_align = u16::try_from(format.block_align())
-            .map_err(|_| bad("too many channels for a WAV block align"))?;
-        let extensible = format.channels > 2 || bits > 16 || format.float;
+        let fmt = describe(&format)?;
 
         let unknown_size = if is_stream { u32::MAX } else { 0 }.to_le_bytes();
         let mut header = Vec::with_capacity(80);
@@ -104,42 +167,8 @@ impl<W: Write + Seek> WavWriter<W> {
         header.extend_from_slice(&DS64_LEN.to_le_bytes());
         header.extend_from_slice(&[0; DS64_LEN as usize]);
         header.extend_from_slice(b"fmt ");
-        header.extend_from_slice(&(if extensible { 40u32 } else { 16 }).to_le_bytes());
-        let tag = if extensible {
-            FORMAT_EXTENSIBLE
-        } else {
-            FORMAT_PCM
-        };
-        header.extend_from_slice(&tag.to_le_bytes());
-        header.extend_from_slice(&format.channels.to_le_bytes());
-        header.extend_from_slice(&format.sample_rate.to_le_bytes());
-        let byte_rate = u64::from(format.sample_rate) * u64::from(block_align);
-        header.extend_from_slice(&(byte_rate.min(u64::from(u32::MAX)) as u32).to_le_bytes());
-        header.extend_from_slice(&block_align.to_le_bytes());
-        header.extend_from_slice(&bits.to_le_bytes());
-        if extensible {
-            let valid_bits = if format.valid_bits == 0 || format.valid_bits > bits {
-                bits
-            } else {
-                format.valid_bits
-            };
-            let mask = format.channel_mask.unwrap_or_else(|| {
-                DEFAULT_MASKS
-                    .get(usize::from(format.channels) - 1)
-                    .copied()
-                    .unwrap_or(0)
-            });
-            header.extend_from_slice(&22u16.to_le_bytes());
-            header.extend_from_slice(&valid_bits.to_le_bytes());
-            header.extend_from_slice(&mask.to_le_bytes());
-            let subformat = if format.float {
-                FORMAT_IEEE_FLOAT
-            } else {
-                FORMAT_PCM
-            };
-            header.extend_from_slice(&subformat.to_le_bytes());
-            header.extend_from_slice(&SUBFORMAT_GUID_TAIL);
-        }
+        header.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        header.extend_from_slice(&fmt);
         header.extend_from_slice(b"data");
         header.extend_from_slice(&unknown_size);
         Ok(WavWriter {
@@ -302,26 +331,8 @@ impl<W: Write + Seek> WavMuxer<W> {
     }
 
     fn format(tracks: Vec<Track>) -> Result<(Track, WavFormat), Error> {
-        let track = only_track(tracks, "a WAV file", |codec| matches!(codec, Codec::Pcm(_)))?;
-        let (
-            Codec::Pcm(sample_format),
-            &TrackKind::Audio {
-                sample_rate,
-                channels,
-            },
-        ) = (track.codec, &track.kind)
-        else {
-            return Err(bad("a WAV file needs a sound track"));
-        };
-        let bits = sample_format.bytes() as u16 * 8;
-        let format = WavFormat {
-            channels: u16::from(channels),
-            sample_rate,
-            bits_per_sample: bits,
-            valid_bits: bits,
-            float: sample_format.is_float(),
-            channel_mask: track.extra_data.first_chunk().copied().map(u32::from_le_bytes),
-        };
+        let track = only_track(tracks, "a WAV file", |codec| codec.sample_bytes().is_some())?;
+        let format = format_of(&track).ok_or_else(|| bad("a WAV file needs a sound track"))?;
         Ok((track, format))
     }
 
@@ -387,6 +398,7 @@ mod tests {
             valid_bits: bits,
             float,
             channel_mask: None,
+            law: None,
         }
     }
 

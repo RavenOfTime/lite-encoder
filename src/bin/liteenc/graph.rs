@@ -474,7 +474,13 @@ impl Graph {
         }
         let links = links.into_iter().map(|link| link.expect("every edge comes from a part"));
         let links: Vec<_> = links.collect();
-        Ok((Flow::new(nodes, links.len()), links))
+        let mut flow = Flow::new(nodes, links.len());
+        // With several output files, some of this can be for another one.
+        let is_unused = |edge: usize| self.outlets.iter().all(|outlet| outlet.edge != edge);
+        for edge in (0..links.len()).filter(|&edge| is_unused(edge)) {
+            flow.close_end(edge);
+        }
+        Ok((flow, links))
     }
 
     fn links(&self, inputs: &Inputs) -> Result<Vec<(AnyLink, bool)>, Failure> {

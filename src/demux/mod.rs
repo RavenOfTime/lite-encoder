@@ -12,6 +12,7 @@
 
 pub mod ac3;
 pub mod adts;
+pub mod aiff;
 pub mod annexb;
 pub mod avi;
 pub(crate) mod av1;
@@ -25,6 +26,7 @@ pub mod mp4;
 pub mod mpeg_audio;
 pub mod ogg;
 pub mod raw;
+pub(crate) mod samples;
 mod source;
 pub mod ts;
 pub mod wav;
@@ -32,6 +34,7 @@ pub mod wav;
 pub use ac3::Ac3Demuxer;
 pub use ivf::IvfReader;
 pub use adts::AdtsDemuxer;
+pub use aiff::AiffDemuxer;
 pub use annexb::AnnexBDemuxer;
 pub use avi::AviDemuxer;
 pub use flac::FlacDemuxer;
@@ -56,6 +59,7 @@ use crate::codec::h264::{
 };
 use crate::codec::h265;
 use crate::media::{Colour, Metadata, Packet, PixelAspect, Track, TrackId};
+use crate::subtitle::SubtitleTrack;
 use crate::Error;
 
 /// What kind of track a [`SkippedTrack`] is.
@@ -229,6 +233,24 @@ pub trait Demuxer {
     /// Tracks found in the input that this demuxer cannot carry.
     fn skipped(&self) -> &[SkippedTrack] {
         &[]
+    }
+
+    /// The subtitles in the input, without their cues. Neither [`Demuxer::tracks`]
+    /// nor [`Demuxer::skipped`] has them.
+    fn subtitle_tracks(&self) -> &[SubtitleTrack] {
+        &[]
+    }
+
+    /// The subtitles with this `id`, and their cues on the packets' own
+    /// timeline. They are read when this is called, which can be at any time.
+    fn read_subtitles(&mut self, id: u32) -> Result<SubtitleTrack, Error> {
+        Err(Error::Demux(format!("there are no subtitles with the number {id}")))
+    }
+
+    /// All of the subtitles.
+    fn subtitles(&mut self) -> Result<Vec<SubtitleTrack>, Error> {
+        let ids: Vec<u32> = self.subtitle_tracks().iter().map(|track| track.id).collect();
+        ids.into_iter().map(|id| self.read_subtitles(id)).collect()
     }
 
     /// What is wrong with the input, in words, if it is damaged or was cut

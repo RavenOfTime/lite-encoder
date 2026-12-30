@@ -12,6 +12,7 @@ use lite_encoder::Error;
 
 use super::colours::Colour;
 use super::stage::{Layer, Link, Pace, Shot, Stage, SECOND, USUAL_STEP};
+use super::words::{Words, Writer};
 use super::{Options, Shape};
 use crate::expression::Expression;
 use crate::run::Failure;
@@ -35,6 +36,7 @@ pub enum Look {
     /// The corner, the size and the width of the lines, which is `None` to fill
     /// the box. Without a colour luma is turned around.
     DrawBox(Box<[Expression; 4]>, Option<Box<Expression>>, Option<Colour>),
+    Text(Box<Words>),
     Rotate { angle: Box<Expression>, size: Box<[Expression; 2]>, colour: Option<Colour>, is_smooth: bool },
     /// New red, green and blue from the old ones, and what opacity is
     /// multiplied by.
@@ -259,6 +261,7 @@ impl Look {
             Look::Equalise(values, _) => values.iter().any(|value| value.uses(&["n"])),
             Look::Hue(values) => values.iter().any(|value| value.uses(&["n"])),
             Look::Rotate { angle, .. } => angle.uses(&["n"]),
+            Look::Text(words) => words.counts(),
             _ => false,
         }
     }
@@ -306,6 +309,7 @@ impl Look {
             Look::DrawBox(place, line, colour) => {
                 Work::DrawBox(draw_box(place, line.as_deref(), &shape, colour.map(|c| yuv(c).map(|yuv| (yuv, c.opacity))).transpose()?)?)
             }
+            Look::Text(words) => Work::Text(Box::new(words.at_work(link)?), words.is_steady()),
             Look::Rotate { angle, size, colour, is_smooth } => {
                 let sizes = |out: [f64; 2], n: f64, t: f64| {
                     [n, t, width, width, height, height, out[0], out[0], out[1], out[1], 1.0, 1.0]
@@ -397,6 +401,8 @@ enum Work {
     Unsharp(Unsharp),
     Denoise(Denoiser),
     DrawBox(DrawBox),
+    /// The flag is for the same letters on all pictures.
+    Text(Box<Writer>, bool),
     Rotate { angle: Box<Expression>, sizes: [f64; 12], rotate: Rotate, opacity: u8 },
     Channels(Option<Box<ChannelMixer>>, f64),
     Grey,
@@ -434,6 +440,7 @@ impl Work {
             Work::Equalise { is_each, .. } => !is_each,
             Work::Hue(values, _) => !values.iter().any(|value| value.uses(&HUE_NAMES)),
             Work::Rotate { angle, .. } => !angle.uses(&MOMENT),
+            Work::Text(_, is_steady) => *is_steady,
             _ => true,
         }
     }
@@ -483,6 +490,7 @@ impl Work {
             Work::Unsharp(unsharp) => unsharp.run(picture)?,
             Work::Denoise(denoiser) => denoiser.run(picture)?,
             Work::DrawBox(draw) => draw.run(picture)?,
+            Work::Text(writer, _) => writer.run(layer, count, time)?,
             Work::Rotate { angle, sizes, rotate, opacity } => {
                 (sizes[0], sizes[1]) = (count as f64, time);
                 let angle = angle.of(sizes);

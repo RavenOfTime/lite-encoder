@@ -1,9 +1,10 @@
 //! NAL units of H.264 and H.265 as a transport stream carries them: where
 //! they start, what they are, and the parameter sets that go in front of a
-//! key picture.
+//! key picture. MPEG-4 Part 2 has units behind the same start codes.
 
 use crate::codec::h264::{annexb::find_start_code, avcc};
 use crate::codec::h265::{hvcc, params, sps, vps};
+use crate::codec::mpeg4::header::start;
 use crate::media::Codec;
 use crate::Error;
 
@@ -57,11 +58,27 @@ impl NalKind {
 /// How many bytes of a NAL unit [`nal_kind`] looks at.
 pub(crate) const KIND_BYTES: usize = 3;
 
-/// What the NAL unit that starts with `nal` is. `codec` is H.264 or H.265.
+/// What the NAL unit that starts with `nal` is. `codec` is H.264, H.265 or
+/// MPEG-4 Part 2, whose headers count as parameter sets.
 pub(crate) fn nal_kind(codec: Codec, nal: &[u8]) -> NalKind {
     let Some(&first) = nal.first() else {
         return NalKind::Other;
     };
+    if codec == Codec::Mpeg4 {
+        return match first {
+            start::PICTURE => NalKind::Slice(Slice {
+                is_first: true,
+                is_key: nal.get(1).is_some_and(|byte| byte >> 6 == 0),
+                is_closed: false,
+                is_skipped_leading: false,
+            }),
+            0..=start::LAST_LAYER | start::SEQUENCE | start::USER_DATA | start::OBJECT => {
+                NalKind::ParameterSet(first)
+            }
+            start::GROUP => NalKind::Prefix,
+            _ => NalKind::Other,
+        };
+    }
     if codec == Codec::H264 {
         let kind = first & 0x1f;
         return match kind {

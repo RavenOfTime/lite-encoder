@@ -847,7 +847,7 @@ type Refusal = (&'static [u8], &'static [&'static str], &'static str, i32, &'sta
 #[test]
 fn what_cannot_be_done_is_refused_by_name() {
     let video_only = include_bytes!("fixtures/x264-352x288-bframes.mp4");
-    let cases: [Refusal; 30] = [
+    let cases: [Refusal; 31] = [
         // Copied sound can't be changed.
         (AV_MP4, &["-c:a", "copy", "-ar", "8000"], "out.mkv", 2, "-ar"),
         (AV_MP4, &["-c", "copy", "-ac", "1"], "out.mkv", 2, "-ac"),
@@ -865,7 +865,8 @@ fn what_cannot_be_done_is_refused_by_name() {
         (MP3, &["-c:a", "mp3"], "out.webm", 3, "cannot write mp3 into webm"),
         (MP3, &["-c:a", "vorbis"], "out.webm", 3, "no vorbis encoder"),
         (MP3, &["-c:a", "copy"], "out.webm", 3, "cannot write mp3 into webm"),
-        (MP3, &["-c:a", "pcm_s16le"], "out.mp4", 3, "cannot write pcm_s16le into mp4"),
+        (MP3, &["-c:a", "pcm_s16le"], "out.flv", 3, "cannot write pcm_s16le into flv"),
+        (MP3, &["-c:a", "pcm_u8"], "out.mp4", 3, "no samples of 8 bits; a .mov file does"),
         (MP3, &["-c:a", "flac"], "out.wav", 3, "cannot write flac into wav"),
         (AV_MP4, &["-vn", "-c:a", "copy"], "out.webm", 3, "WebM cannot hold aac"),
         // Outside what the converters can do.
@@ -921,14 +922,12 @@ fn sound_that_cannot_be_decoded_is_refused_by_name() {
     let message = refused(&mkv(Codec::Vorbis, &[], 2), &[], "out.wav", 1);
     assert!(message.contains("Vorbis setup data"), "{message}");
 
-    // A WAV file with mu-law samples, and one with nine channels.
+    // A WAV file with ADPCM samples, and one with nine channels.
     let format = 20 + WAV_F32.windows(4).position(|w| w == b"fmt ").unwrap() - 12;
-    let mut mu_law = WAV_F32.to_vec();
-    mu_law[format..format + 2].copy_from_slice(&7u16.to_le_bytes());
-    mu_law[format + 14..format + 16].copy_from_slice(&8u16.to_le_bytes());
-    mu_law[format + 12..format + 14].copy_from_slice(&1u16.to_le_bytes());
-    let message = refused(&mu_law, &["-c:a", "flac"], "out.flac", 3);
-    assert!(message.contains("mulaw"), "{message}");
+    let mut adpcm = WAV_F32.to_vec();
+    adpcm[format..format + 2].copy_from_slice(&2u16.to_le_bytes());
+    let message = refused(&adpcm, &["-c:a", "flac"], "out.flac", 3);
+    assert!(message.contains("adpcm_ms"), "{message}");
     let track = Track {
         id: TrackId(1),
         codec: Codec::Pcm(SampleFormat::U8),
@@ -1004,6 +1003,6 @@ fn probe_and_formats_know_the_sound_formats() {
     let line = |start: &str| formats.lines().find(|l| l.starts_with(start)).unwrap_or_default();
     assert!(line("wav        write").ends_with("pcm_f64le"), "{formats}");
     assert!(line("mp3        read").ends_with("mp3 mp2"), "{formats}");
-    assert!(line("decode:").contains("aac mp3 mp2 ac3 eac3 opus vorbis flac pcm_u8"), "{formats}");
-    assert!(line("encode:").contains("rawvideo aac mp3 opus flac pcm_u8"), "{formats}");
+    assert!(line("decode:").contains("aac mp3 mp2 ac3 eac3 opus vorbis flac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
+    assert!(line("encode:").contains("rawvideo aac mp3 opus flac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
 }

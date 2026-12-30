@@ -206,7 +206,7 @@ pub(super) struct Row {
 impl Row {
     /// A strip for pictures that are this many macroblocks wide.
     pub(super) fn strip(width: usize) -> Picture {
-        Picture::new(width, 2)
+        super::planes::blank(width, 2)
     }
 }
 

@@ -31,6 +31,11 @@ pub enum Kind {
 }
 
 impl Map {
+    /// The output of a filter that it chooses, if it isn't a stream.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
     pub fn new(text: &str) -> Result<Self, String> {
         let wrong = || {
             format!("`{text}` is not like 0, 0:2, 0:v, 0:a:1, with a `-` in front or a `?` behind")

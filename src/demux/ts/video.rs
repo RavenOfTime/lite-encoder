@@ -7,6 +7,7 @@ use bytes::{Bytes, BytesMut};
 
 use crate::codec::h264::annexb::{self, find_start_code};
 use crate::codec::h265::annexb as hevc_annexb;
+use crate::codec::mpeg4::stream as mpeg4;
 use crate::media::Codec;
 use crate::mux::ts::nal::{nal_kind, NalKind, Slice, KIND_BYTES};
 
@@ -38,37 +39,6 @@ pub(super) struct Unit {
 fn nal_at(data: &[u8], at: usize) -> &[u8] {
     let start = at + 3;
     &data[start..find_start_code(data, start).unwrap_or(data.len())]
-}
-
-/// Whether an H.264 SEI NAL unit says that decoding can start here
-/// (`recovery_point`, payload type 6: D.1.8).
-fn is_recovery_point(nal: &[u8]) -> bool {
-    let mut payload = Vec::with_capacity(nal.len());
-    for &byte in nal.iter().skip(1) {
-        // An emulation prevention byte.
-        if byte == 3 && payload.ends_with(&[0, 0]) {
-            continue;
-        }
-        payload.push(byte);
-    }
-    let mut rest = &payload[..];
-    // A message has at least two bytes, and the trailing bits are one.
-    while rest.len() > 2 {
-        let mut number = || {
-            let count = rest.iter().take_while(|&&byte| byte == 0xff).count();
-            let last = usize::from(*rest.get(count)?);
-            rest = &rest[count + 1..];
-            Some(count * 255 + last)
-        };
-        let (Some(kind), Some(size)) = (number(), number()) else {
-            return false;
-        };
-        if kind == 6 {
-            return true;
-        }
-        rest = rest.get(size..).unwrap_or_default();
-    }
-    false
 }
 
 /// What is known of the picture that is being gathered.
@@ -236,7 +206,7 @@ impl Splitter {
             return;
         }
         let is_recovery_point =
-            |&at: &usize| is_recovery_point(nal_at(&data, at));
+            |&at: &usize| annexb::is_recovery_point(nal_at(&data, at));
         let is_key = slice.is_key
             || self.codec == Codec::H264 && shape.messages.iter().any(is_recovery_point);
         out.push(Unit {
@@ -322,6 +292,7 @@ impl Spread {
         let units: Vec<&[u8]> = self.held.iter().map(|unit| &unit.data[..]).collect();
         let order = match codec {
             Codec::H265 => hevc_annexb::presentation_order(&units),
+            Codec::Mpeg4 => Ok(mpeg4::presentation_order(&units)),
             _ => annexb::presentation_order(&units),
         };
         // Damaged ones are taken to be shown in the order they come in.
@@ -504,6 +475,7 @@ impl Video {
     pub(super) fn parameter_sets(&self) -> Vec<u8> {
         match self.codec {
             Codec::H265 => hevc_annexb::parameter_sets(&self.setup.stream),
+            Codec::Mpeg4 => mpeg4::headers(&self.setup.stream).unwrap_or_default().to_vec(),
             _ => annexb::parameter_sets(&self.setup.stream),
         }
     }

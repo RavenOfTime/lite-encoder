@@ -1,6 +1,7 @@
 //! WAV reading: RIFF and RF64 (`ds64`) files, with a `fmt ` chunk of
-//! `WAVE_FORMAT_PCM`, `WAVE_FORMAT_IEEE_FLOAT` or `WAVE_FORMAT_EXTENSIBLE`
-//! (PCM or float subformat), then the `data` chunk's samples in blocks.
+//! `WAVE_FORMAT_PCM`, `WAVE_FORMAT_IEEE_FLOAT`, `WAVE_FORMAT_ALAW`,
+//! `WAVE_FORMAT_MULAW` or `WAVE_FORMAT_EXTENSIBLE` (with one of those as its
+//! subformat), then the `data` chunk's samples in blocks.
 //!
 //! Integer samples come out as [`PcmBlock`]s (8-bit, unsigned in the file,
 //! is made signed by subtracting 128). Float samples come out as
@@ -14,6 +15,7 @@ use std::time::Duration;
 use crate::audio::format::SampleFormat;
 use crate::audio::SampleClock;
 pub use crate::codec::flac::PcmBlock;
+use crate::codec::g711::Law;
 use crate::media::tags::{id3, info};
 use crate::media::{Codec, Metadata, Packet, Track, TrackId, TrackKind};
 use crate::Error;
@@ -23,6 +25,8 @@ use super::{no_usable_track, Demuxer, SkippedKind, SkippedTrack, Source};
 /// `fmt ` format tags.
 pub const FORMAT_PCM: u16 = 1;
 pub const FORMAT_IEEE_FLOAT: u16 = 3;
+pub const FORMAT_ALAW: u16 = 6;
+pub const FORMAT_MULAW: u16 = 7;
 pub const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 /// The last 14 bytes of the PCM and float subformat GUIDs; their first two
@@ -73,6 +77,8 @@ pub struct WavFormat {
     pub float: bool,
     /// EXTENSIBLE's speaker mask.
     pub channel_mask: Option<u32>,
+    /// For G.711, whose 8 bits stand for a sample of 16.
+    pub law: Option<Law>,
 }
 
 impl WavFormat {
@@ -82,15 +88,17 @@ impl WavFormat {
     }
 
     /// How the samples are stored.
-    pub fn sample_format(&self) -> SampleFormat {
-        match (self.float, self.bits_per_sample) {
-            (false, 8) => SampleFormat::U8,
-            (false, 16) => SampleFormat::S16,
-            (false, 24) => SampleFormat::S24,
-            (false, _) => SampleFormat::S32,
-            (true, 32) => SampleFormat::F32,
-            (true, _) => SampleFormat::F64,
-        }
+    pub fn codec(&self) -> Codec {
+        Codec::Pcm(match (self.law, self.float, self.bits_per_sample) {
+            (Some(Law::A), ..) => return Codec::Pcma,
+            (Some(Law::Mu), ..) => return Codec::Pcmu,
+            (_, false, 8) => SampleFormat::U8,
+            (_, false, 16) => SampleFormat::S16,
+            (_, false, 24) => SampleFormat::S24,
+            (_, false, _) => SampleFormat::S32,
+            (_, true, 32) => SampleFormat::F32,
+            (_, true, _) => SampleFormat::F64,
+        })
     }
 
     /// Sample frames in a block.
@@ -103,8 +111,6 @@ impl WavFormat {
 pub(super) fn format_name(tag: u16) -> String {
     match tag {
         0x02 => "adpcm_ms".into(),
-        0x06 => "pcm_alaw".into(),
-        0x07 => "pcm_mulaw".into(),
         0x11 => "adpcm_ima_wav".into(),
         0x55 => "mp3".into(),
         _ => format!("format {tag:#06x}"),
@@ -192,7 +198,18 @@ pub(super) fn parse_format(body: &[u8], chunk_len: u32) -> Result<(WavFormat, bo
             valid_bits = bits;
         }
     }
+    let law = match tag {
+        FORMAT_ALAW => Some(Law::A),
+        FORMAT_MULAW => Some(Law::Mu),
+        _ => None,
+    };
     let float = match tag {
+        _ if law.is_some() => {
+            if bits != 8 {
+                return Err(bad(format!("{bits}-bit G.711 WAV is not supported")));
+            }
+            false
+        }
         FORMAT_PCM => {
             if !matches!(bits, 8 | 16 | 24 | 32) {
                 return Err(bad(format!("{bits}-bit integer WAV is not supported")));
@@ -226,6 +243,7 @@ pub(super) fn parse_format(body: &[u8], chunk_len: u32) -> Result<(WavFormat, bo
         valid_bits,
         float,
         channel_mask,
+        law,
     };
     if usize::from(block_align) != format.block_align() {
         return Err(bad(format!(
@@ -366,6 +384,14 @@ impl<R: Read> WavReader<R> {
                 bits_per_sample: format.bits_per_sample as u8,
             });
         }
+        if let Some(law) = format.law {
+            return WavBlock::Int(PcmBlock {
+                samples: bytes.iter().map(|&byte| law.expand(byte).into()).collect(),
+                channels: format.channels,
+                sample_rate: format.sample_rate,
+                bits_per_sample: 16,
+            });
+        }
         let samples = match width {
             1 => chunks.map(|b| i32::from(b[0]) - 128).collect(),
             2 => chunks.map(|b| i32::from(i16::from_le_bytes([b[0], b[1]]))).collect(),
@@ -436,27 +462,29 @@ impl WavDemuxer {
     /// of the last one at the end is not read.
     pub fn bare(
         source: Source,
-        format: SampleFormat,
+        codec: Codec,
         channels: u8,
         sample_rate: u32,
     ) -> Result<Self, Error> {
         if channels == 0 || sample_rate == 0 {
             return Err(bad("sound needs at least one channel and a sample rate"));
         }
-        let bits = format.bytes() as u16 * 8;
+        let bytes = codec.sample_bytes().ok_or_else(|| bad("only raw samples need no header"))?;
+        let bits = bytes as u16 * 8;
         let format = WavFormat {
             channels: channels.into(),
             sample_rate,
             bits_per_sample: bits,
             valid_bits: bits,
-            float: format.is_float(),
+            float: matches!(codec, Codec::Pcm(format) if format.is_float()),
             channel_mask: None,
+            law: Law::of(codec),
         };
         let length = source.len() - source.len() % format.block_align() as u64;
         Self::with_format(source, 0..length, format)
     }
 
-    fn with_format(
+    pub(super) fn with_format(
         source: Source,
         samples: std::ops::Range<u64>,
         format: WavFormat,
@@ -469,7 +497,7 @@ impl WavDemuxer {
             source,
             tracks: vec![Track {
                 id: TrackId(1),
-                codec: Codec::Pcm(format.sample_format()),
+                codec: format.codec(),
                 kind: TrackKind::Audio {
                     sample_rate: format.sample_rate,
                     channels,
@@ -685,6 +713,8 @@ mod tests {
         assert_eq!(codec(FORMAT_PCM, 32), Codec::Pcm(SampleFormat::S32));
         assert_eq!(codec(FORMAT_IEEE_FLOAT, 32), Codec::Pcm(SampleFormat::F32));
         assert_eq!(codec(FORMAT_IEEE_FLOAT, 64), Codec::Pcm(SampleFormat::F64));
+        assert_eq!(codec(FORMAT_ALAW, 8), Codec::Pcma);
+        assert_eq!(codec(FORMAT_MULAW, 8), Codec::Pcmu);
 
         let file = include_bytes!("../../tests/fixtures/wav-s24-ext-stereo.wav");
         let demuxer = WavDemuxer::new(file).unwrap();
@@ -696,8 +726,8 @@ mod tests {
     #[test]
     fn the_demuxer_names_what_it_cannot_read() {
         let error = |file: &[u8]| WavDemuxer::new(file).err().unwrap().to_string();
-        let mu_law = wav(7, 1, 8, &[], &[0; 4]);
-        assert!(error(&mu_law).contains("no usable track (found pcm_mulaw audio)"));
+        let adpcm = wav(0x11, 1, 4, &[], &[0; 4]);
+        assert!(error(&adpcm).contains("no usable track (found adpcm_ima_wav audio)"));
     }
 
     #[test]

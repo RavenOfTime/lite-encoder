@@ -205,7 +205,9 @@ pub fn convert(
     let can_trim = container == Container::Mp4 && !args.fragmented;
     let trims_copies = !has_pictures || window.is_cut() || can_trim;
     let encodes = plans.iter().any(|plan| matches!(plan, Plan::Video(..)));
-    let surveys = if converts_sound || encodes || trims_copies {
+    // An AVI file has a fixed frame rate and says it first.
+    let is_avi = args.packet_container(container) == Container::Avi;
+    let surveys = if converts_sound || encodes || trims_copies || is_avi {
         let surveys = survey(&mut *demuxer, &plans)?;
         // The old demuxer goes before the new one comes: either can hold its
         // own copy of every packet.
@@ -238,6 +240,10 @@ pub fn convert(
             Plan::Copy(track, reframe) => {
                 if let (Some(seen), true) = (&seen, trims_copies) {
                     trims.push((id, seen.trim(audible)));
+                }
+                if let (Some(seen), true, true) = (&seen, is_avi, track.codec.is_video()) {
+                    let times = window.times(id).unwrap_or(&seen.times);
+                    frame_rate = Some(times.fixed_rate(Stated::of(&track).frame_rate));
                 }
                 (track, Route::Copy(reframe))
             }
@@ -396,7 +402,11 @@ fn plan(
         check_writable(holder, track.codec)?;
         if matches!(
             holder,
-            Container::MpegTs | Container::Flv | Container::AnnexB | Container::Ivf
+            Container::MpegTs
+                | Container::Flv
+                | Container::Avi
+                | Container::AnnexB
+                | Container::Ivf
         ) {
             warn_lost_rotation(&track, holder);
         }

@@ -432,7 +432,7 @@ impl<'a> File<'a> {
             }
         }
         let is_raw_video = container == Container::RawVideo;
-        let is_raw_sound = matches!(container, Container::Pcm(_));
+        let is_raw_sound = matches!(container, Container::Pcm(_) | Container::G711(_));
         let wrong = [
             (input.size.is_some() && !is_raw_video, "-s", "with -f rawvideo"),
             (input.pixel_format.is_some() && !is_raw_video, "-pix_fmt", "with -f rawvideo"),
@@ -594,7 +594,7 @@ impl Start {
     const MOST: u64 = 200_000_000;
 
     fn open(input: &InputArgs) -> Result<Self, Failure> {
-        match open_input(&input.path)? {
+        match open_input(input)? {
             Opened::File(source) => Ok(Start { source, is_start: false, pipe: None }),
             Opened::Pipe(pipe) => Self::of_pipe(pipe, Self::PIECE, input),
         }
@@ -625,7 +625,7 @@ impl Start {
     ) -> Result<Self, Failure> {
         let is_bare = matches!(
             container,
-            Container::Y4m | Container::RawVideo | Container::Wav | Container::Pcm(_)
+            Container::Y4m | Container::RawVideo | Container::Wav | Container::Aiff | Container::Pcm(_) | Container::G711(_)
         );
         let can_go_on = is_bare
             || matches!(

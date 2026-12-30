@@ -140,6 +140,11 @@ fn read_tracks(tracks: &[u8]) -> Vec<Entry> {
     entries.map(|(_, entry)| read_entry(entry)).collect()
 }
 
+/// The names, the language and the flags of one track.
+pub(super) fn read_info_of(entry: &[u8]) -> TrackInfo {
+    read_entry(entry).info
+}
+
 fn read_entry(entry: &[u8]) -> Entry {
     // A track is one to start with unless it says otherwise, and its language is
     // English.

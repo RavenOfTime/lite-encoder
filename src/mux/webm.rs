@@ -3,6 +3,7 @@
 
 use super::matroska::MatroskaMuxer;
 use crate::media::{Codec, Cover, Metadata, Packet, Track, TrackId};
+use crate::subtitle::{Format, SubtitleTrack};
 use crate::Error;
 use std::io::{Seek, Write};
 use std::time::Duration;
@@ -35,9 +36,25 @@ impl<W: Write> WebmMuxer<W> {
         )?))
     }
 
+    /// A file that has no tracks but the subtitles that are added to it.
+    pub fn only_subtitles(out: W) -> Result<Self, Error> {
+        let muxer = MatroskaMuxer::with_any(out, Vec::new(), Vec::new(), "webm", &|_| true)?;
+        Ok(WebmMuxer(muxer))
+    }
+
     /// What the file is to say about itself. Has to come before the first packet.
     pub fn set_metadata(&mut self, about: Metadata) {
-        self.0.set_metadata(&about);
+        self.0.set_metadata(about);
+    }
+
+    /// Whether the file can have subtitles in this format.
+    pub fn takes_subtitles(&self, format: &Format) -> bool {
+        self.0.takes_subtitles(format)
+    }
+
+    /// Adds a track of subtitles. Has to come before the first packet.
+    pub fn add_subtitles(&mut self, track: SubtitleTrack) -> Result<(), Error> {
+        self.0.add_subtitles(track)
     }
 
     /// Whether the file has a place for this cover.

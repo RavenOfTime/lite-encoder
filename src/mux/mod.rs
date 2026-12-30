@@ -1,4 +1,6 @@
 pub mod adts;
+pub mod aiff;
+pub mod avi;
 pub mod checksum;
 pub mod ebml;
 pub mod flac;
@@ -18,6 +20,8 @@ pub mod webm;
 pub mod y4m;
 
 pub use adts::AdtsMuxer;
+pub use aiff::AiffMuxer;
+pub use avi::AviMuxer;
 pub use checksum::{Checksum, ChecksumMuxer};
 pub use flac::FlacMuxer;
 pub use frames::FramesMuxer;
@@ -35,6 +39,7 @@ pub use y4m::Y4mWriter;
 
 use crate::media::tags::ilst;
 use crate::media::{Codec, Cover, Metadata, Packet, Track};
+use crate::subtitle::{Format, SubtitleTrack};
 use crate::Error;
 
 /// Samples per channel at the two ends of a sound track that are not meant
@@ -64,8 +69,8 @@ fn only_track(
 ///
 /// `WebmMuxer` and `MkvMuxer` share their cluster-writing core
 /// (`matroska::MatroskaMuxer`); `Mp4Muxer` and `FragmentedMp4Muxer` write
-/// ISOBMFF instead, and [`WavMuxer`], [`FlacMuxer`], [`Mp3Muxer`],
-/// [`AdtsMuxer`] and [`OggMuxer`] write files that are only sound. [`IvfMuxer`]
+/// ISOBMFF instead, and [`WavMuxer`], [`AiffMuxer`], [`FlacMuxer`],
+/// [`Mp3Muxer`], [`AdtsMuxer`] and [`OggMuxer`] write files that are only sound. [`IvfMuxer`]
 /// and [`FramesMuxer`] write one track with nothing around it. `finalize`
 /// stays an inherent method per muxer rather than part of this trait: it
 /// consumes the muxer to report a final byte count, which is not
@@ -78,6 +83,17 @@ pub trait Muxer {
     /// for most formats have it in front. What a format has no place for is left
     /// out.
     fn set_metadata(&mut self, _metadata: Metadata) {}
+
+    /// Whether the format has a place for subtitles stored like this.
+    fn takes_subtitles(&self, _format: &Format) -> bool {
+        false
+    }
+
+    /// Adds a track of subtitles with all its cues, before the first packet. The
+    /// muxer puts them between the packets where they belong.
+    fn add_subtitles(&mut self, track: SubtitleTrack) -> Result<(), Error> {
+        Err(Error::Mux(format!("this format has no place for {} subtitles", track.format.name())))
+    }
 
     /// Whether the format has a place for this picture.
     fn takes_cover(&self, _cover: &Cover) -> bool {
@@ -98,6 +114,14 @@ impl<W: std::io::Write> Muxer for WebmMuxer<W> {
         WebmMuxer::set_metadata(self, metadata);
     }
 
+    fn takes_subtitles(&self, format: &Format) -> bool {
+        WebmMuxer::takes_subtitles(self, format)
+    }
+
+    fn add_subtitles(&mut self, track: SubtitleTrack) -> Result<(), Error> {
+        WebmMuxer::add_subtitles(self, track)
+    }
+
     fn takes_cover(&self, cover: &Cover) -> bool {
         WebmMuxer::takes_cover(self, cover)
     }
@@ -114,6 +138,14 @@ impl<W: std::io::Write> Muxer for MkvMuxer<W> {
 
     fn set_metadata(&mut self, metadata: Metadata) {
         MkvMuxer::set_metadata(self, metadata);
+    }
+
+    fn takes_subtitles(&self, format: &Format) -> bool {
+        MkvMuxer::takes_subtitles(self, format)
+    }
+
+    fn add_subtitles(&mut self, track: SubtitleTrack) -> Result<(), Error> {
+        MkvMuxer::add_subtitles(self, track)
     }
 
     fn takes_cover(&self, cover: &Cover) -> bool {
@@ -140,6 +172,14 @@ impl<W: std::io::Write> Muxer for FragmentedMp4Muxer<W> {
 }
 
 impl<W: std::io::Write> Muxer for Mp4Muxer<W> {
+    fn takes_subtitles(&self, format: &Format) -> bool {
+        Mp4Muxer::takes_subtitles(self, format)
+    }
+
+    fn add_subtitles(&mut self, track: SubtitleTrack) -> Result<(), Error> {
+        Mp4Muxer::add_subtitles(self, track)
+    }
+
     fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
         Mp4Muxer::write_packet(self, pkt)
     }
@@ -154,6 +194,24 @@ impl<W: std::io::Write> Muxer for Mp4Muxer<W> {
 
     fn takes_cover(&self, cover: &Cover) -> bool {
         ilst::holds(cover)
+    }
+}
+
+impl<W: std::io::Write + std::io::Seek> Muxer for AiffMuxer<W> {
+    fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
+        AiffMuxer::write_packet(self, pkt)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        AiffMuxer::flush(self)
+    }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        AiffMuxer::set_metadata(self, metadata);
+    }
+
+    fn takes_cover(&self, _cover: &Cover) -> bool {
+        true
     }
 }
 
@@ -226,6 +284,20 @@ impl<W: std::io::Write> Muxer for OggMuxer<W> {
 
     fn takes_cover(&self, _cover: &Cover) -> bool {
         true
+    }
+}
+
+impl<W: std::io::Write + std::io::Seek> Muxer for AviMuxer<W> {
+    fn write_packet(&mut self, pkt: &Packet) -> Result<(), Error> {
+        AviMuxer::write_packet(self, pkt)
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        AviMuxer::flush(self)
+    }
+
+    fn set_metadata(&mut self, metadata: Metadata) {
+        AviMuxer::set_metadata(self, metadata);
     }
 }
 

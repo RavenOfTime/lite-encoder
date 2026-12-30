@@ -6,14 +6,14 @@
 
 use std::sync::OnceLock;
 
-use super::planes::{Picture, Plane};
+use super::plane::{Picture, Plane};
 use crate::avx2::{self, Kernel};
 
 /// A picture at a quarter of the size both ways, each sample the mean of
 /// sixteen. Noise mostly averages out, and a macroblock becomes a 4x4 block of
 /// luma.
 #[derive(Debug, Clone)]
-pub(super) struct Small {
+pub(crate) struct Small {
     /// With [`padding`].
     luma: Vec<u8>,
     /// For each sample the three below it as well, so that a block of 4x4
@@ -22,7 +22,7 @@ pub(super) struct Small {
     /// See [`Self::fill_between`]. Only pictures that others are predicted
     /// from need it.
     between: OnceLock<[Vec<u8>; 15]>,
-    pub(super) chroma: [Vec<u8>; 2],
+    pub(crate) chroma: [Vec<u8>; 2],
     /// Of the luma.
     width: usize,
     height: usize,
@@ -30,10 +30,10 @@ pub(super) struct Small {
 
 /// The part of a [`Small`] that one row of macroblocks makes: its luma, and
 /// both planes of chroma.
-pub(super) type SmallRow = (Vec<u8>, [Vec<u8>; 2]);
+pub(crate) type SmallRow = (Vec<u8>, [Vec<u8>; 2]);
 
 /// Side of a block in small samples.
-pub(super) const SIDE: usize = 4;
+pub(crate) const SIDE: usize = 4;
 
 /// Steps a block's search may take.
 const STEPS: usize = 12;
@@ -44,15 +44,15 @@ const LEAST_CHANGE: usize = 3;
 
 /// How two pictures in a row compare.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Change {
+pub(crate) struct Change {
     /// Whether another scene starts.
-    pub(super) is_cut: bool,
+    pub(crate) is_cut: bool,
     /// The mean difference between a small sample and its best prediction,
     /// from the picture before or from its neighbours. 0 without a picture
     /// before.
-    pub(super) inter: f32,
+    pub(crate) inter: f32,
     /// The same from its neighbours alone.
-    pub(super) intra: f32,
+    pub(crate) intra: f32,
 }
 
 /// Sixteen small samples, four columns of four: what is left of a macroblock.
@@ -109,7 +109,7 @@ impl Kernel for Shrink<'_> {
 impl Small {
     /// The part of it that row `y` of macroblocks makes. The picture's sizes
     /// are whole macroblocks.
-    pub(super) fn row(picture: &Picture, y: usize) -> SmallRow {
+    pub(crate) fn row(picture: &Picture, y: usize) -> SmallRow {
         let shrink = |plane: &Plane, rows: usize| {
             let mut out = vec![0; plane.width / 4 * rows / 4];
             avx2::run(Shrink { plane, from: y * rows, out: &mut out });
@@ -119,7 +119,7 @@ impl Small {
     }
 
     /// Puts it together from the rows of a picture `width` samples wide.
-    pub(super) fn new<'a>(rows: impl Iterator<Item = &'a SmallRow>, width: usize) -> Self {
+    pub(crate) fn new<'a>(rows: impl Iterator<Item = &'a SmallRow>, width: usize) -> Self {
         let width = width / 4;
         let mut all = Vec::with_capacity(rows.size_hint().0 * SIDE * width + padding(width));
         let mut both: [Vec<u8>; 2] = Default::default();
@@ -146,21 +146,21 @@ impl Small {
     }
 
     /// The same picture with other luma, and without chroma.
-    pub(super) fn with_luma(&self, luma: Vec<u8>) -> Self {
+    pub(crate) fn with_luma(&self, luma: Vec<u8>) -> Self {
         Small::of(luma, Default::default(), self.width)
     }
 
     /// How many samples of luma it has.
-    pub(super) fn samples(&self) -> usize {
+    pub(crate) fn samples(&self) -> usize {
         self.width * self.height
     }
 
-    pub(super) fn luma(&self) -> &[u8] {
+    pub(crate) fn luma(&self) -> &[u8] {
         &self.luma[..self.samples()]
     }
 
     /// The width and height of its luma.
-    pub(super) fn size(&self) -> (usize, usize) {
+    pub(crate) fn size(&self) -> (usize, usize) {
         (self.width, self.height)
     }
 
@@ -185,7 +185,7 @@ impl Small {
     /// The same with `mv` in quarters of a small sample, which lie on straight
     /// lines between the samples.
     #[inline(always)]
-    pub(super) fn off_by_quarters(&self, block: &Wide4, (x, y): (usize, usize), mv: Step) -> u32 {
+    pub(crate) fn off_by_quarters(&self, block: &Wide4, (x, y): (usize, usize), mv: Step) -> u32 {
         let (across, down) = ((mv.0 & 3) as usize, (mv.1 & 3) as usize);
         if (down, across) == (0, 0) {
             return self.off(&block.columns, (x, y), (mv.0 >> 2, mv.1 >> 2));
@@ -240,7 +240,7 @@ impl Kernel for Between<'_> {
 }
 
 /// A block of 4x4 samples, laid out to be compared with many places.
-pub(super) struct Wide4 {
+pub(crate) struct Wide4 {
     columns: Block4,
     /// Each row, followed by zeros.
     rows: [[u8; 16]; SIDE],
@@ -251,7 +251,7 @@ pub(super) struct Wide4 {
 impl Wide4 {
     /// The block at column `x` and row `y` of a picture.
     #[inline]
-    pub(super) fn new(picture: &Small, (x, y): (usize, usize)) -> Self {
+    pub(crate) fn new(picture: &Small, (x, y): (usize, usize)) -> Self {
         let columns = *picture.block(x, y);
         let row = |r| std::array::from_fn(|i| if i < SIDE { columns[i * SIDE + r] } else { 0 });
         let mask = std::array::from_fn(|i| if i < SIDE { 255 } else { 0 });
@@ -280,7 +280,7 @@ impl Wide4 {
 
 /// Differences to the best prediction, added up over a part of a picture.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Sums {
+pub(crate) struct Sums {
     /// From the picture before, from the neighbours, and the smaller of the
     /// two for each block.
     inter: u32,
@@ -291,7 +291,7 @@ pub(super) struct Sums {
 impl Sums {
     /// Row `y` of macroblocks of a picture against another one, or only against
     /// itself if there is none.
-    pub(super) fn of(now: &Small, y: usize, before: Option<&Small>) -> Self {
+    pub(crate) fn of(now: &Small, y: usize, before: Option<&Small>) -> Self {
         let y = y * SIDE;
         let above = y.checked_sub(1).map(|y| &now.luma[y * now.width..][..now.width]);
         let (mut sums, mut mv) = (Sums::default(), (0, 0));
@@ -314,11 +314,11 @@ impl Sums {
 
     /// Whether what is left with these is less than such a part of what is
     /// left with others.
-    pub(super) fn pays_against(&self, other: Sums, part: f64) -> bool {
+    pub(crate) fn pays_against(&self, other: Sums, part: f64) -> bool {
         f64::from(self.least) < f64::from(other.least) * part
     }
 
-    pub(super) fn add(&mut self, other: Sums) {
+    pub(crate) fn add(&mut self, other: Sums) {
         self.inter += other.inter;
         self.intra += other.intra;
         self.least += other.least;
@@ -328,7 +328,7 @@ impl Sums {
 impl Change {
     /// What the sums over a picture of so many small samples say.
     /// `has_before` is whether there is a picture before.
-    pub(super) fn new(sums: Sums, samples: usize, has_before: bool) -> Self {
+    pub(crate) fn new(sums: Sums, samples: usize, has_before: bool) -> Self {
         let Sums { inter, intra, least } = sums;
         // Predicting from the block's own neighbours working better means
         // that the pictures have little to do with each other.
@@ -366,12 +366,12 @@ fn difference(a: &Block4, b: &Block4) -> u32 {
 }
 
 /// A place in another picture, or how far away it is.
-pub(super) type Step = (i32, i32);
+pub(crate) type Step = (i32, i32);
 
 /// Goes from `best` to the best of the four places so many `apart` around it,
 /// again and again until none is better, but at most `steps` times.
 #[inline(always)]
-pub(super) fn walk(mut best: (u32, Step), apart: i32, steps: usize, cost: impl Fn(Step) -> u32) -> (u32, Step) {
+pub(crate) fn walk(mut best: (u32, Step), apart: i32, steps: usize, cost: impl Fn(Step) -> u32) -> (u32, Step) {
     let mut from = (i32::MAX, 0);
     for _ in 0..steps {
         let (x, y) = best.1;
@@ -410,7 +410,7 @@ mod tests {
     use super::*;
 
     fn picture(sample: impl Fn(i32, i32) -> i32) -> Small {
-        let mut picture = Picture::new(10, 6);
+        let mut picture = Picture::new(160, 96, 0);
         for y in 0..96 {
             for x in 0..160 {
                 let at = picture.luma.offset(x, y);
@@ -444,7 +444,7 @@ mod tests {
     fn blocks_are_compared_with_what_lies_between_samples() {
         let noise = |x: i32, y: i32| (x / 4 * 7919 + y / 4 * 104_729) % 251;
         for (width, height) in [(1, 1), (2, 1), (3, 2)] {
-            let mut picture = Picture::new(width, height);
+            let mut picture = Picture::new(16 * width, 16 * height, 0);
             let (width, height) = (width as i32 * 4, height as i32 * 4);
             for y in 0..height * 4 {
                 for x in 0..width * 4 {
@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn small_samples_are_means() {
-        let mut picture = Picture::new(1, 1);
+        let mut picture = Picture::new(16, 16, 0);
         let mut fill = |plane: usize, x: i32, y: i32, value: u8| {
             let Picture { luma, chroma: [u, v] } = &mut picture;
             let plane = [luma, u, v].into_iter().nth(plane).expect("three planes");

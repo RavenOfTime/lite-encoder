@@ -40,8 +40,11 @@ pub(super) struct RawPacket {
     pub(super) bytes: Range<u64>,
     /// Which frame of its block this is, and how many there are.
     pub(super) lace: (u16, u16),
+    /// How far behind the start of the frame the `BlockAdditions` are, which only
+    /// subtitles need. 0 if there are none.
+    pub(super) additions: u32,
     /// How long the block lasts in nanoseconds, if it says so.
-    duration: Option<u64>,
+    pub(super) duration: Option<u64>,
 }
 
 /// What was wrong with a file that could be read all the same.
@@ -143,7 +146,7 @@ pub(super) fn read_child(
             let clock = Clock { base: base_ticks("SimpleBlock")?, scale };
             let block = read_block(file, body.clone(), clock, "SimpleBlock")?;
             let keyframe = block.flags & 0x80 != 0;
-            packets.extend(block.packets(keyframe, 0, None));
+            packets.extend(block.packets(keyframe, 0, None, None));
         }
         id::BLOCK_GROUP => {
             let clock = Clock { base: base_ticks("BlockGroup")?, scale };
@@ -221,6 +224,7 @@ impl Block {
         keyframe: bool,
         discard: i64,
         duration: Option<u64>,
+        additions: Option<u64>,
     ) -> impl Iterator<Item = RawPacket> {
         let count = self.frames.len() as u16;
         self.frames.into_iter().zip(0..).map(move |(bytes, n)| RawPacket {
@@ -228,6 +232,9 @@ impl Block {
             time: self.time,
             keyframe,
             discard,
+            additions: additions
+                .and_then(|at| u32::try_from(at.checked_sub(bytes.start)?).ok())
+                .unwrap_or(0),
             bytes,
             lace: (n, count),
             duration,
@@ -246,8 +253,10 @@ fn read_block_group(
     let mut has_reference = false;
     let mut discard = 0;
     let mut duration = None;
+    let mut additions = None;
     let mut pos = group.start;
     while pos < group.end {
+        let start = pos;
         let (eid, body) = file_child(file, pos, group.end, "BlockGroup")?;
         pos = body.end;
         match eid {
@@ -262,12 +271,13 @@ fn read_block_group(
                 duration = read_uint(last_bytes(file, &body)?).checked_mul(clock.scale);
             }
             DISCARD_PADDING => discard = read_int(last_bytes(file, &body)?),
+            id::BLOCK_ADDITIONS => additions = Some(start),
             _ => {}
         }
     }
     let block = block.ok_or_else(|| Error::Demux("BlockGroup has no Block".into()))?;
     let block = read_block(file, block, clock, "Block")?;
-    Ok(block.packets(!has_reference, discard, duration))
+    Ok(block.packets(!has_reference, discard, duration, additions))
 }
 
 /// What a `Block` and a `SimpleBlock` have in common.

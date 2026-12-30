@@ -156,7 +156,7 @@ impl TsWriter {
         let sounds = entries.iter_mut().zip(&self.lanes).zip(&about.tracks);
         for ((entry, lane), info) in sounds {
             let code = info.language.as_deref().and_then(language::code);
-            if let (Some(code), false) = (code, matches!(lane.carriage, Carriage::Pictures(_))) {
+            if let (Some(code), false) = (code, lane.carriage.is_picture()) {
                 entry.descriptors.extend_from_slice(&[tables::LANGUAGE, 4]);
                 entry.descriptors.extend_from_slice(&code);
                 entry.descriptors.push(0); // sound for everybody
@@ -188,7 +188,7 @@ impl TsWriter {
                 self.send_group(i, out);
             }
         }
-        let is_picture = matches!(self.lanes[unit.track].carriage, Carriage::Pictures(_));
+        let is_picture = self.lanes[unit.track].carriage.is_picture();
         let has_clock = is_picture && unit.track == self.clock_lane;
         self.advance(now, has_clock, out);
         if !is_picture {

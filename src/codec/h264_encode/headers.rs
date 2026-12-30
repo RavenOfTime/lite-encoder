@@ -1,7 +1,7 @@
 //! Parameter sets, slice headers and the level, spec 7.3.2, 7.3.3 and annex A.
 
-use super::bits::{append_nal, BitWriter, Sink};
-use super::fade::{write_weights, Weights};
+use super::bits::{append_nal, aspect_terms, BitWriter, Sink};
+use super::fade::Weights;
 use super::macroblock::PictureType;
 use super::Profile;
 use crate::codec::h264::avcc;
@@ -336,8 +336,8 @@ impl StreamHeader {
 
     /// Both parameter sets as NAL units with 4-byte lengths.
     pub(super) fn append_parameter_sets(&self, out: &mut Vec<u8>) {
-        append_nal(out, NAL_SPS, &self.sps());
-        append_nal(out, NAL_PPS, &self.pps());
+        append_nal(out, &[NAL_SPS], &self.sps());
+        append_nal(out, &[NAL_PPS], &self.pps());
     }
 
     /// Both parameter sets as an `avcC` record.
@@ -354,18 +354,6 @@ impl StreamHeader {
         }
         record
     }
-}
-
-/// The terms of a pixel shape as 16-bit fields. A shape with larger terms is
-/// given as the nearest one that fits.
-fn aspect_terms(aspect: PixelAspect) -> (u32, u32) {
-    let (width, height) = (aspect.width(), aspect.height());
-    let largest = width.max(height);
-    if largest <= 0xffff {
-        return (width, height);
-    }
-    let scaled = |term: u32| ((u64::from(term) * 0xffff / u64::from(largest)) as u32).max(1);
-    (scaled(width), scaled(height))
 }
 
 /// What changes from one slice header to the next.
@@ -471,6 +459,23 @@ impl SliceHeader<'_> {
         }
         if !self.named.is_empty() {
             w.ue(3); // That was the last one.
+        }
+    }
+}
+
+/// `pred_weight_table`, spec 7.3.3.2, for a list of reference pictures.
+fn write_weights(w: &mut BitWriter, weights: &[Weights]) {
+    let luma = weights.iter().find_map(|weights| weights.luma);
+    let chroma = weights.iter().find_map(|weights| weights.chroma);
+    w.ue(luma.map_or(0, |weight| weight.log2_denom.into()));
+    w.ue(chroma.map_or(0, |[weight, _]| weight.log2_denom.into()));
+    for Weights { luma, chroma } in weights {
+        for plane in [luma.as_slice(), chroma.as_ref().map_or(&[], |both| both)] {
+            w.put(u32::from(!plane.is_empty()), 1);
+            for weight in plane {
+                w.se(weight.weight);
+                w.se(weight.offset);
+            }
         }
     }
 }

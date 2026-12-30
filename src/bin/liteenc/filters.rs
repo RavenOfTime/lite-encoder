@@ -15,6 +15,7 @@ pub mod looks;
 pub mod sounds;
 pub mod stage;
 pub mod timing;
+pub mod words;
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -35,6 +36,7 @@ pub use colours::Colour;
 use looks::Look;
 use stage::{Layer, Line, Link, Pace, Shot, Stage};
 use timing::{Constant, Timing};
+use words::Words;
 
 /// Names of one option.
 type Names = &'static [&'static str];
@@ -146,6 +148,18 @@ const FILTERS: &[(&str, &[Names])] = &[
         ],
     ),
     (
+        "drawtext",
+        &[
+            &["fontfile"], &["text"], &["textfile"], &["fontcolor"], &["fontcolor_expr"],
+            &["boxcolor"], &["bordercolor"], &["shadowcolor"], &["box"], &["boxborderw"],
+            &["line_spacing"], &["fontsize"], &["text_align"], &["x"], &["y"], &["boxw"],
+            &["boxh"], &["shadowx"], &["shadowy"], &["borderw"], &["tabsize"], &["basetime"],
+            &["font"], &["expansion"], &["y_align"], &["timecode"], &["tc24hmax"],
+            &["timecode_rate", "r", "rate"], &["reload"], &["alpha"], &["fix_bounds"],
+            &["start_number"], &["text_source"], &["text_shaping"], &["ft_load_flags"],
+        ],
+    ),
+    (
         "rotate",
         &[&["angle", "a"], &["out_w", "ow"], &["out_h", "oh"], &["fillcolor", "c"], &["bilinear"]],
     ),
@@ -176,7 +190,7 @@ const FILTERS: &[(&str, &[Names])] = &[
 /// Those that can be switched on and off with `enable`, as in ffmpeg.
 const WITH_ENABLE: &[&str] = &[
     "hflip", "vflip", "fade", "eq", "hue", "yadif", "bwdif", "boxblur", "gblur", "unsharp", "negate",
-    "hqdn3d", "drawbox", "rotate", "colorchannelmixer", "overlay",
+    "hqdn3d", "drawbox", "drawtext", "rotate", "colorchannelmixer", "overlay",
 ];
 
 
@@ -548,6 +562,7 @@ impl Filter {
             "negate" => Filter::Look(Look::negate(options)?),
             "hqdn3d" => Filter::Look(Look::denoise(options)?),
             "drawbox" => Filter::Look(Look::draw_box(options)?),
+            "drawtext" => Filter::Look(Look::Text(Box::new(Words::new(options)?))),
             "rotate" => Filter::Look(Look::rotate(options)?),
             "colorchannelmixer" => Filter::Look(Look::channels(options)?),
             "setpts" => Filter::Timing(Timing::set_pts(options)?),

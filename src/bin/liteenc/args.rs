@@ -26,6 +26,7 @@ use crate::filters::{self, Filter};
 use crate::maps::Map;
 use crate::say::Level;
 use crate::segments::{ListFormat, SegmentArgs};
+use crate::several::Share;
 use crate::sound_filters::SoundFilters;
 
 /// Frame rate assumed for an elementary Annex B input, which carries no
@@ -39,6 +40,10 @@ pub const DEFAULT_VIDEO_BITRATE: i32 = 1_000_000;
 
 /// ffmpeg's names for writing one file after the other.
 const SEGMENT_FORMATS: [&str; 3] = ["segment", "stream_segment", "ssegment"];
+
+/// Bitstream filters of ffmpeg whose work is done here wherever it is needed.
+const NEEDLESS_FILTERS: [&str; 4] =
+    ["h264_mp4toannexb", "hevc_mp4toannexb", "aac_adtstoasc", "mpeg4_unpack_bframes"];
 
 /// Options of ffmpeg's that take a value, for things that need no option here:
 /// how much of the input is looked at, how streams wait for each other, and
@@ -91,7 +96,8 @@ const NO_EFFECT_ALONE: [&str; 10] = [
 
 pub const USAGE: &str = "\
 usage:
-  liteenc [INPUT OPTIONS] -i INPUT [[INPUT OPTIONS] -i INPUT]... [OUTPUT OPTIONS] OUTPUT
+  liteenc [INPUT OPTIONS] -i INPUT [[INPUT OPTIONS] -i INPUT]...
+          [OUTPUT OPTIONS] OUTPUT [[OUTPUT OPTIONS] OUTPUT]...
   liteenc probe [-f FORMAT] INPUT
   liteenc formats
   liteenc --help | --version
@@ -109,7 +115,11 @@ transcode options:
                earlier with a minus
   -o PATH      output file; a trailing positional argument means the same.
                For both, `-` is standard input or output; name the output's
-               format with -f then
+               format with -f then. With several outputs, each has the options
+               in front of it, back to the one before: -i in.mov film.mp4
+               -s 640x360 small.mp4 -vn sound.mp3. They are written at the
+               same time, and an output of -filter_complex goes into the file
+               whose -map names it
   -f FORMAT    container format. Before -i it forces the input's, after -i the
                output's. By default the input is sniffed from its bytes and
                the output taken from its file extension.
@@ -126,7 +136,8 @@ transcode options:
                before -i: an input of nothing but pictures, of this size
   -f s16le [-ar RATE] [-ac N]
                before -i: an input of nothing but samples (default: 44100 Hz
-               and 1 channel). u8, s24le, s32le, f32le and f64le are others.
+               and 1 channel). u8, s24le, s32le, f32le and f64le are others,
+               and so are the alaw and mulaw of telephones.
                After -i this is an output of nothing but samples
   -start_number N
                the number of the first picture file. Before -i that of the
@@ -192,6 +203,10 @@ transcode options:
                                 softer, sharper, without noise, without the
                                 combs of interlaced pictures
                rotate=PI/6, drawbox=x=10:y=10:w=99:h=50:color=red@0.5
+               drawtext=text='Hello':x=(w-tw)/2:y=h-th-20:fontsize=48:fontcolor=white
+                                words, with fontfile=F.ttf or font=Arial, borderw,
+                                shadowx, box=1, and %{pts\\:hms}, %{n} or
+                                %{localtime} in the text
                Their options are those of ffmpeg, and most take
                enable='between(t,2,5)' to work for that long only
   -s WxH       the size of the pictures: a scale after all filters
@@ -202,16 +217,18 @@ transcode options:
   -fs SIZE     write no more once there are this many bytes, e.g. `10M`
   -frames:v N  stop after N pictures, and the sound with them
   -shortest    stop when the first of the streams ends
-  -q:v N       quality of .jpg files, from 1 (best) to 31 (default: 2)
+  -q:v N       quality of .jpg files and `mjpeg` video, from 1 (best) to 31
+               (default: 2 and 4)
   -c SPEC      codec for every stream; `-c copy` remuxes without decoding
-  -c:v SPEC    video codec: `copy`, `h264`, or `av1` on a build with --features
-               av1. .y4m and .yuv files get decoded pictures, `rawvideo`
+  -c:v SPEC    video codec: `copy`, `h264`, `mjpeg` (.avi and .mkv), `png`
+               (.avi), or `av1` on a build with --features av1. .y4m and .yuv files get decoded pictures, `rawvideo`
   -pix_fmt FMT how the pictures in a .yuv file or of -f rawvideo are stored:
                yuv420p (the default), rgb24, bgr24, rgba, bgra, gray, nv12,
                yuv422p, yuv444p or yuv420p10le. Before -i the same for an input
-  -c:a SPEC    audio codec: `copy`, `aac`, `opus`, `flac`, or for a .wav file
-               `pcm_u8`, `pcm_s16le`, `pcm_s24le`, `pcm_s32le`, `pcm_f32le`
-               or `pcm_f64le`
+  -c:a SPEC    audio codec: `copy`, `aac`, `mp3`, `opus`, `flac`, or for a
+               .wav, .aiff, .mov or .mkv file `pcm_u8`, `pcm_s16le`,
+               `pcm_s24le`, `pcm_s32le`, `pcm_f32le`, `pcm_f64le`, and
+               `pcm_alaw` or `pcm_mulaw` as telephones have it
   -map 0:N, -map 0:v, -map 0:a:1
                only these streams, in this order: number N as `liteenc probe`
                shows it, all video, the second sound track. `-map 0` is for
@@ -359,7 +376,8 @@ Streams are copied unless a codec is named, so `-i in.mp4 out.mkv` and
 `-i in.mp4 -c copy out.mkv` do the same thing. Pictures that the output cannot
 hold as they are, or that -vf, -s, -r, -b:v or -crf are to change, become `h264`, or `av1` in .webm and .ivf files. Sound that it
 cannot hold becomes `aac` in .mp4, .m4a, .ts, .m3u8 and .aac files, `opus` in
-.opus, .ogg, .oga and .webm, `flac` in .flac and `pcm_s16le` in .wav.
+.opus, .ogg, .oga and .webm, `mp3` in .mp3 and .avi, `flac` in .flac and
+`pcm_s16le` in .wav and .aiff.
 `liteenc formats` lists what this build can read and write.
 
 exit codes:
@@ -412,6 +430,8 @@ pub enum Command {
     Formats,
     Probe(ProbeArgs),
     Transcode(TranscodeArgs),
+    /// The same for each of several outputs.
+    Several(Vec<TranscodeArgs>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -479,6 +499,8 @@ pub struct InputArgs {
     pub stays_turned: bool,
     /// `-re`: read no faster than it plays.
     pub is_paced: bool,
+    /// What comes through a pipe that other outputs read as well.
+    pub share: Option<Share>,
 }
 
 /// `-force_key_frames`: where pictures start that need no other.
@@ -578,6 +600,8 @@ pub struct TranscodeArgs {
     pub inputs: Vec<InputArgs>,
     pub output: PathBuf,
     pub output_format: Option<Container>,
+    /// Whether an MP4 file is to be Apple's kind, `.mov`.
+    pub is_quicktime: bool,
     /// Whether somebody said what `video` is.
     pub is_video_named: bool,
     pub video: CodecSpec,
@@ -652,6 +676,8 @@ pub struct TranscodeArgs {
     pub about: AboutArgs,
     /// What there is to say about the options.
     pub notes: Vec<String>,
+    /// Which of the outputs of the command it is.
+    pub number: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -673,6 +699,11 @@ impl TranscodeArgs {
     pub fn output_name(&self) -> std::path::Display<'_> {
         let is_nowhere = self.is_to_stdout() || self.output_format == Some(Container::Null);
         if is_nowhere { Path::new("-") } else { &self.output }.display()
+    }
+
+    /// Whether nothing is written, or only into a device that keeps nothing.
+    pub fn is_to_nowhere(&self) -> bool {
+        self.output_format == Some(Container::Null) || self.output == Path::new("/dev/null")
     }
 
     /// Whether the output goes to whatever the shell connected.
@@ -816,7 +847,7 @@ pub fn parse(argv: &[String]) -> Result<Command, UsageError> {
             Ok(Command::Formats)
         }
         "probe" => parse_probe(&argv[1..]).map(Command::Probe),
-        _ => parse_transcode(argv).map(Command::Transcode),
+        _ => parse_jobs(argv),
     }
 }
 
@@ -854,12 +885,91 @@ fn parse_probe(argv: &[String]) -> Result<ProbeArgs, UsageError> {
     }
 }
 
-fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
+/// What a command line asks for.
+enum Parsed {
+    One(Box<TranscodeArgs>),
+    /// A command line for each output.
+    Several(Vec<Vec<String>>),
+}
+
+/// The jobs of a command line: one for each output.
+fn parse_jobs(argv: &[String]) -> Result<Command, UsageError> {
+    let lines = match parse_transcode(argv)? {
+        Parsed::One(args) => return Ok(Command::Transcode(*args)),
+        Parsed::Several(lines) => lines,
+    };
+    let mut jobs: Vec<TranscodeArgs> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let Parsed::One(mut args) = parse_transcode(line)? else {
+            unreachable!("each has one output")
+        };
+        // How far it is is said once.
+        if !jobs.is_empty() {
+            args.stats = Some(false);
+            args.progress = None;
+        }
+        jobs.push(*args);
+    }
+    Ok(Command::Several(jobs))
+}
+
+/// Options that are not for one file but for all, wherever they stand.
+const FOR_ALL: [&str; 14] = [
+    "-y",
+    "-n",
+    "-v",
+    "-loglevel",
+    "--verbose",
+    "-hide_banner",
+    "-stats",
+    "-nostats",
+    "-stats_period",
+    "-progress",
+    "-filter_complex",
+    "-lavfi",
+    "-filter_complex_threads",
+    "-shortest_buf_duration",
+];
+
+/// The command line of each output: all inputs, the options in front of the
+/// output, and those that are for all.
+///
+/// `options` says where each option starts, with its values up to the next one.
+/// `outputs` are those of them that name an output, and `inputs` how many go up
+/// to the last input.
+fn split(argv: &[String], options: &[usize], outputs: &[usize], inputs: usize) -> Vec<Vec<String>> {
+    let text = |option: usize| {
+        let end = options.get(option + 1).copied().unwrap_or(argv.len());
+        &argv[options[option]..end]
+    };
+    let mut from = inputs;
+    let last = outputs.last().copied();
+    let mut lines = Vec::with_capacity(outputs.len());
+    for &output in outputs {
+        // What stands behind the last one is for that.
+        let end = if Some(output) == last { options.len() } else { output + 1 };
+        let own = from..end;
+        let kept = (0..options.len()).filter(|option| {
+            let is_for_all = || FOR_ALL.contains(&argv[options[*option]].as_str());
+            *option < inputs || own.contains(option) || is_for_all()
+        });
+        lines.push(kept.flat_map(text).cloned().collect());
+        from = end;
+    }
+    lines
+}
+
+fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
+    // Where each option starts, and which of them name an output.
+    let mut options: Vec<usize> = Vec::new();
+    let mut outputs: Vec<usize> = Vec::new();
+    let mut input_count = 0;
     let mut inputs: Vec<InputArgs> = Vec::new();
     // What stands in front of the next `-i`.
     let mut input = InputArgs::default();
     let mut output: Option<PathBuf> = None;
     let mut output_format = None;
+    let mut is_quicktime = false;
     let mut video = None;
     let mut audio = None;
     let mut output_frame_rate = None;
@@ -909,6 +1019,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         // ffmpeg scopes an option to the next file on the command line. The
         // output comes last, so what no `-i` follows is for that.
         let for_output = !it.as_slice().iter().any(|arg| arg == "-i");
+        options.push(argv.len() - it.as_slice().len() - 1);
         if about::is_option(arg) {
             if !for_output {
                 return err(format!("`{arg}` goes after -i: it is for the output"));
@@ -940,8 +1051,12 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
             "-i" => {
                 input.path = input_file(value(&mut it, "-i")?);
                 inputs.push(std::mem::take(&mut input));
+                input_count = options.len();
             }
-            "-o" => set_output(&mut output, value(&mut it, "-o")?)?,
+            "-o" => {
+                output = Some(file(value(&mut it, "-o")?, ["-", "pipe:", "pipe:1"], STDOUT));
+                outputs.push(options.len() - 1);
+            }
             "-f" if !for_output && it.as_slice().first().is_some_and(|name| name == "concat") => {
                 it.next();
                 input.is_list = true;
@@ -991,7 +1106,11 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
                 whole(value(&mut it, arg)?, arg, 0, 1)?;
             }
             "-f" => {
-                let c = container(value(&mut it, "-f")?)?;
+                let name = value(&mut it, "-f")?;
+                let c = container(name)?;
+                if for_output {
+                    is_quicktime = name.eq_ignore_ascii_case("mov");
+                }
                 *if for_output {
                     &mut output_format
                 } else {
@@ -1359,7 +1478,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
             // What these do in ffmpeg happens here where it is needed.
             "-bsf" | "-bsf:v" | "-bsf:a" => {
                 for name in value(&mut it, arg)?.split(',') {
-                    if !["h264_mp4toannexb", "hevc_mp4toannexb", "aac_adtstoasc"].contains(&name) {
+                    if !NEEDLESS_FILTERS.contains(&name) {
                         return err(format!("there is no bitstream filter `{name}`"));
                     }
                 }
@@ -1418,8 +1537,17 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
             other if other.starts_with('-') && other != "-" => {
                 return err(format!("unknown option `{other}`"));
             }
-            other => set_output(&mut output, other)?,
+            other => {
+                output = Some(file(other, ["-", "pipe:", "pipe:1"], STDOUT));
+                outputs.push(options.len() - 1);
+            }
         }
+    }
+    if outputs.len() > 1 {
+        if outputs[0] < input_count {
+            return err("an output goes behind all inputs");
+        }
+        return Ok(Parsed::Several(split(argv, &options, &outputs, input_count)));
     }
 
     let is_moved = |input: &InputArgs| !(input.later + input.earlier).is_zero();
@@ -1462,6 +1590,9 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         output_format = Some(Container::AnnexB);
     }
     let output_container = output_format.or_else(|| container_from_path(&output));
+    if output_format.is_none() {
+        is_quicktime = output.extension().is_some_and(|name| name.eq_ignore_ascii_case("mov"));
+    }
     if segments.is_some() && !is_segmented {
         return err("the `-segment_` options are for `-f segment`");
     }
@@ -1496,6 +1627,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         inputs,
         output,
         output_format,
+        is_quicktime,
         // Copying is the default: it is the one thing every supported
         // container pair can do, and it never silently spends CPU. Raw
         // pictures can only be decoded ones.
@@ -1543,6 +1675,7 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
         says,
         about,
         notes,
+        number: 0,
     };
     let mut args = args;
     let is_empty = |range: Range<Duration>| range.start >= range.end;
@@ -1595,22 +1728,11 @@ fn parse_transcode(argv: &[String]) -> Result<TranscodeArgs, UsageError> {
     if args.audio_bitrate.is_some() && args.audio_quality.is_some() {
         return err("`-b:a` and `-q:a` are two ways to set the same thing; give one of them");
     }
-    Ok(args)
+    Ok(Parsed::One(Box::new(args)))
 }
 
 fn in_option(flag: &str, reason: &str) -> UsageError {
     UsageError(format!("`{flag}`: {reason}"))
-}
-
-fn set_output(slot: &mut Option<PathBuf>, path: &str) -> Result<(), UsageError> {
-    if let Some(existing) = slot {
-        return err(format!(
-            "two outputs given (`{}` and `{path}`); liteenc writes one file",
-            existing.display()
-        ));
-    }
-    *slot = Some(file(path, ["-", "pipe:", "pipe:1"], STDOUT));
-    Ok(())
 }
 
 /// What a shell connects, by the names that Linux has for it. `run` opens them
@@ -2586,6 +2708,39 @@ mod tests {
     }
 
     #[test]
+    fn every_output_takes_the_options_in_front_of_it() {
+        let several = |args: &str| {
+            let args: Vec<&str> = args.split(' ').collect();
+            match parse_args(&args).unwrap() {
+                Command::Several(jobs) => jobs,
+                other => panic!("expected several, got {other:?}"),
+            }
+        };
+        let jobs = several("-ss 1 -i a.mkv -i b.wav -t 2 -y -an c.mp4 -vn -c:a mp3 d.mp3 e.mp4 -ac 1");
+        assert_eq!(jobs.len(), 3);
+        for job in &jobs {
+            assert_eq!(job.inputs.len(), 2);
+            assert_eq!(job.inputs[0].part.start, Some(Duration::from_secs(1)));
+            assert!(job.overwrite);
+        }
+        let names: Vec<_> = jobs.iter().map(|job| job.output.to_str().unwrap()).collect();
+        assert_eq!(names, ["c.mp4", "d.mp3", "e.mp4"]);
+        let has = |job: &TranscodeArgs| (job.no_audio, job.no_video, job.channels);
+        assert_eq!(has(&jobs[0]), (true, false, None));
+        assert_eq!(has(&jobs[1]), (false, true, None));
+        // What stands behind the last one is for that.
+        assert_eq!(has(&jobs[2]), (false, false, Some(1)));
+        assert_ne!(jobs[0].output_part, jobs[2].output_part);
+        // Only one of them says how far it is.
+        assert_eq!([&jobs[0], &jobs[1], &jobs[2]].map(|job| job.stats), [None, Some(false), Some(false)]);
+
+        // A value that looks like an option of its own is still a value.
+        let jobs = several("-i a.mkv -metadata title=-y b.mp4 -o c.mp4");
+        assert!(jobs.iter().all(|job| !job.overwrite));
+        assert_eq!(jobs[1].about, AboutArgs::default());
+    }
+
+    #[test]
     fn bad_usage_is_rejected_rather_than_guessed_at() {
         // Every one of these has a plausible "did you mean" reading that
         // would silently do the wrong thing to someone's file.
@@ -2595,7 +2750,7 @@ mod tests {
         assert!(parse_args(&["-i"]).is_err(), "-i with no value");
         assert!(parse_args(&["-i", "a.h264", "-b:v"]).is_err(), "-b:v alone");
         assert!(parse_args(&["-i", "a.h264", "--turbo", "b.mkv"]).is_err());
-        assert!(parse_args(&["-i", "a.h264", "b.mkv", "c.mkv"]).is_err());
+        assert!(parse_args(&["-i", "a.h264", "b.mkv", "-i", "b.h264", "c.mkv"]).is_err());
         assert!(parse_args(&["-i", "a.h264", "-i", "b.mkv"]).is_err(), "two inputs, no output");
         assert!(parse_args(&["-i", "a.mkv", "a.mkv"]).is_err(), "in == out");
         assert!(parse_args(&["-i", "a.h264", "-c", "mp3", "b.mkv"]).is_err());

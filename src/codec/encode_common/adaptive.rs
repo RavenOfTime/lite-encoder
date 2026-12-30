@@ -12,8 +12,11 @@
 //! PSNR and leaves busy blocks smeared, so only a part of it is done.
 
 use super::cost::Block;
-use super::planes::Plane;
+use super::plane::Plane;
 use crate::avx2::{self, Kernel};
+
+/// The largest quantizer of 8-bit video.
+const MAX_QP: u8 = 51;
 
 /// The index's own constant: 0.03 of the range of samples, squared.
 const LEAST: f64 = 0.03 * 0.03 * 255.0 * 255.0;
@@ -33,7 +36,7 @@ const DARK_FINER: f64 = 2.0;
 
 /// What is in a picture, macroblock by macroblock.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Texture {
+pub(crate) struct Texture {
     /// What to add to the picture's quantizer. Their mean is 0.
     offsets: Vec<f32>,
 }
@@ -60,7 +63,7 @@ fn spread(block: Block<'_>) -> (f64, f64) {
 
 /// What to add to the quantizer of each macroblock in a row, before the mean
 /// of the picture is taken off. The plane's sizes are whole macroblocks.
-pub(super) fn measure_row(luma: &Plane, y: usize) -> Vec<f32> {
+pub(crate) fn measure_row(luma: &Plane, y: usize) -> Vec<f32> {
     avx2::run(MeasureRow { luma, y })
 }
 
@@ -97,7 +100,7 @@ impl Kernel for MeasureRow<'_> {
 
 impl Texture {
     /// Takes the results of [`measure_row`] for a whole picture.
-    pub(super) fn new<'a>(rows: impl Iterator<Item = &'a [f32]>) -> Self {
+    pub(crate) fn new<'a>(rows: impl Iterator<Item = &'a [f32]>) -> Self {
         let mut offsets: Vec<f32> = rows.flatten().copied().collect();
         let mean = offsets.iter().map(|&o| f64::from(o)).sum::<f64>() / offsets.len() as f64;
         for offset in &mut offsets {
@@ -107,8 +110,8 @@ impl Texture {
     }
 
     /// The quantizer of each macroblock in a picture whose own is `qp`.
-    pub(super) fn quantizers(&self, qp: f64) -> Vec<u8> {
-        let of = |&offset: &f32| (qp + f64::from(offset)).round().clamp(0.0, super::MAX_QP.into()) as u8;
+    pub(crate) fn quantizers(&self, qp: f64) -> Vec<u8> {
+        let of = |&offset: &f32| (qp + f64::from(offset)).round().clamp(0.0, MAX_QP.into()) as u8;
         self.offsets.iter().map(of).collect()
     }
 }

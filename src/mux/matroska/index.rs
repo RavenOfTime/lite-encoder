@@ -44,10 +44,23 @@ pub(super) struct Index {
     /// video track's pictures.
     duration: Option<u64>,
     rates: Vec<(u64, u64)>,
-    /// The time, the track and the place of each cluster to jump to.
-    cues: Vec<(u64, u64, u64)>,
+    /// The time, the track and the place of each cluster to jump to, or in which
+    /// there is a cue of subtitles. For those also how long they are seen.
+    cues: Vec<(u64, u64, u64, Option<u64>)>,
+    /// When the last subtitles end.
+    subtitles_end: Duration,
     /// Of each track.
     seen: Vec<(TrackId, Seen)>,
+}
+
+/// What the index says about a cue of subtitles.
+#[derive(Debug)]
+pub(super) struct Subtitle {
+    pub(super) track: u32,
+    pub(super) start: Duration,
+    pub(super) end: Duration,
+    /// How long it is seen, if it says so.
+    pub(super) ticks: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -119,7 +132,15 @@ impl Index {
     /// everything from there on can be decoded.
     pub(super) fn add_cue(&mut self, time: Duration, track: TrackId, position: u64) {
         let place = position.saturating_sub(self.origin);
-        self.cues.push((webm_ticks(time), u64::from(track.0), place));
+        self.cues.push((webm_ticks(time), u64::from(track.0), place, None));
+    }
+
+    /// The cluster at `position` has this cue of subtitles. A player that jumps to a time
+    /// while one is seen finds it here, although it is further ahead in the file.
+    pub(super) fn add_subtitle(&mut self, cue: &Subtitle, position: u64) {
+        let place = position.saturating_sub(self.origin);
+        self.cues.push((webm_ticks(cue.start), u64::from(cue.track), place, cue.ticks));
+        self.subtitles_end = self.subtitles_end.max(cue.end);
     }
 
     /// `discard` is how much of what the packet decodes to isn't heard.
@@ -154,10 +175,14 @@ impl Index {
         length: u64,
     ) -> Result<u64, Error> {
         let mut cues = Vec::new();
-        for &(time, track, place) in &self.cues {
+        self.cues.sort_by_key(|cue| cue.0);
+        for &(time, track, place, duration) in &self.cues {
             let mut positions = Vec::new();
             ebml::write_uint(&mut positions, id::CUE_TRACK, track);
             ebml::write_uint(&mut positions, id::CUE_CLUSTER_POSITION, place);
+            if let Some(duration) = duration {
+                ebml::write_uint(&mut positions, id::CUE_DURATION, duration);
+            }
             let mut point = Vec::new();
             ebml::write_uint(&mut point, id::CUE_TIME, time);
             ebml::write_master(&mut point, id::CUE_TRACK_POSITIONS, &positions);
@@ -227,7 +252,8 @@ impl Index {
             let steps = u32::try_from(seen.count.saturating_sub(1)).unwrap_or(u32::MAX).max(1);
             seen.last + (seen.last - seen.first) / steps
         };
-        self.seen.iter().map(|(_, seen)| end(seen)).max()
+        let subtitles = Some(self.subtitles_end).filter(|end| !end.is_zero());
+        self.seen.iter().map(|(_, seen)| end(seen)).chain(subtitles).max()
     }
 }
 

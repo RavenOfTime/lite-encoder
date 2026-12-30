@@ -1,4 +1,5 @@
-//! Elementary H.264 or H.265 in Annex B form as a [`Demuxer`].
+//! Elementary H.264 or H.265 in Annex B form as a [`Demuxer`], and MPEG-4
+//! Part 2, which has start codes too.
 //!
 //! Elementary streams carry no timestamps, so `frame_rate` is required to
 //! synthesize PTS on read — the same convention the benches and
@@ -13,6 +14,7 @@ use crate::codec::h264::annexb::{
 };
 use crate::codec::h265::annexb as hevc_annexb;
 use crate::codec::h265::info as hevc_info;
+use crate::codec::mpeg4;
 use crate::media::{Codec, Display, Packet, Rotation, Track, TrackId, TrackKind};
 use crate::Error;
 
@@ -37,6 +39,9 @@ impl AnnexBDemuxer {
     pub fn with_rate(data: &[u8], frame_rate: (u32, u32)) -> Result<Self, Error> {
         if frame_rate.0 == 0 || frame_rate.1 == 0 {
             return Err(Error::Demux("frame rate must be nonzero".into()));
+        }
+        if mpeg4::stream::is_stream(data) {
+            return Self::new_mpeg4(data, frame_rate);
         }
         if hevc_annexb::detect_codec(data) == Codec::H265 {
             return Self::new_h265(data, frame_rate);
@@ -75,6 +80,28 @@ impl AnnexBDemuxer {
 }
 
 impl AnnexBDemuxer {
+    fn new_mpeg4(data: &[u8], frame_rate: (u32, u32)) -> Result<Self, Error> {
+        let headers = mpeg4::stream::headers(data).unwrap_or_default();
+        let info = mpeg4::stream::Info::read(headers)
+            .ok_or_else(|| Error::Demux("no usable header in the MPEG-4 stream".into()))?;
+        let display = Display {
+            rotation: Rotation::None,
+            colour: info.colour,
+            pixel_aspect: info.pixel_aspect.unwrap_or_default(),
+        };
+        let units = mpeg4::units::access_units(data);
+        let order = mpeg4::stream::presentation_order(&units);
+        let units: Vec<Vec<u8>> = units.into_iter().map(<[u8]>::to_vec).collect();
+        let kind = TrackKind::Video { width: info.width, height: info.height, display };
+        Ok(AnnexBDemuxer {
+            track: Track { id: TRACK_ID, codec: Codec::Mpeg4, kind, extra_data: headers.to_vec() },
+            units: units.into_iter(),
+            frame_rate,
+            order,
+            index: 0,
+        })
+    }
+
     fn new_h265(data: &[u8], frame_rate: (u32, u32)) -> Result<Self, Error> {
         let extra_data = hevc_annexb::parameter_sets(data);
         let info = hevc_info::from_extra_data(&extra_data)
@@ -117,6 +144,8 @@ impl Demuxer for AnnexBDemuxer {
         };
         let keyframe = if self.track.codec == Codec::H265 {
             hevc_annexb::is_keyframe(&data)
+        } else if self.track.codec == Codec::Mpeg4 {
+            mpeg4::stream::is_key(&data)
         } else {
             nal_units(&data).any(|nal| nal.first().is_some_and(|b| b & 0x1f == 5))
         };

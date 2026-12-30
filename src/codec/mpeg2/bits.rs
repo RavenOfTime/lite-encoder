@@ -81,6 +81,12 @@ impl<'a> Bits<'a> {
         self.read(1) == 1
     }
 
+    /// How many bits were taken so far.
+    #[inline(always)]
+    pub fn position(&self) -> usize {
+        self.next * 8 - self.count as usize
+    }
+
     /// Whether more bits were taken than there are.
     pub fn is_overrun(&self) -> bool {
         self.next * 8 > self.data.len() * 8 + self.count as usize
@@ -99,6 +105,7 @@ mod tests {
             let mut bits = Bits::new(&data);
             for start in (0..8 * data.len() + 100).step_by(step) {
                 assert_eq!(bits.is_overrun(), start > 8 * data.len(), "{start} by {step}");
+                assert_eq!(bits.position(), start);
                 let expected =
                     (start..start + step).fold(0u64, |sum, at| sum << 1 | u64::from(bit(at)));
                 assert_eq!(u64::from(bits.read(step as u32)), expected, "{start} by {step}");

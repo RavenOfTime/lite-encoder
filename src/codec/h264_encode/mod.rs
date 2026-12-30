@@ -29,23 +29,16 @@
 //! The encoder always knows exactly what a decoder will show, see
 //! [`H264Encoder::reconstruction`].
 
-mod adaptive;
 mod arith;
-mod bits;
 mod cabac;
 mod cavlc;
 mod cells;
-mod cost;
-mod crew;
 mod deblock;
 mod decide;
-mod fade;
-mod guide;
 mod headers;
 mod intra;
 mod intra8;
 mod intra_blocks;
-mod look;
 mod macroblock;
 mod motion;
 mod plan;
@@ -54,7 +47,6 @@ mod planes;
 mod rate;
 mod residual;
 mod residual8;
-mod scene;
 mod slice;
 mod transform;
 mod transform8;
@@ -69,8 +61,8 @@ use bytes::Bytes;
 use self::arith::{zero_words, Contexts, Start};
 use self::bits::{append_padded_nal, BitWriter};
 use self::cells::{Cells, LEARNT_FROM};
-use self::crew::{reclaim, Crew};
-use self::decide::{bit_price, BitPrice, Mode, Rules, Scratch, Tools};
+use self::crew::{reclaim, Crew, Locker};
+use self::decide::{bit_price, BitPrice, Mode, Rules, Tools};
 use self::fade::{weights, Fade, Weights};
 use self::guide::Guide;
 use self::headers::{
@@ -86,6 +78,7 @@ use self::adaptive::Texture;
 use self::scene::{Change, Small, Sums};
 use self::slice::SliceWriter;
 use self::wave::{Cited, Common, Ingredients, Outcome, Wave};
+use crate::codec::encode_common::{adaptive, bits, cost, crew, fade, guide, look, scene};
 use crate::codec::frame_threads::Stash;
 use crate::media::{Codec, Colour, Encoder, Frame, Packet, PixelAspect, TrackId};
 use crate::Error;
@@ -368,7 +361,7 @@ pub struct H264Encoder {
     /// What a decoder shows for the last packet.
     shown: Canvas,
     spare: Spare,
-    scratch: Scratch,
+    locker: Locker,
     /// The last picture given, in small, and the last one that is arranged and
     /// not a B picture, with its place.
     small: Option<Promised>,
@@ -538,7 +531,7 @@ impl H264Encoder {
                 tapes: Stash::default(),
                 strips: Stash::default(),
             }),
-            crew: Crew::new(threads - 1),
+            crew: Crew::new(threads - 1, "h264-encode"),
             rate: Foresight::new(rate, if free { unknown_pictures(settings.rate) } else { 0 }),
             adaptive: !matches!(settings.rate, RateControl::Quantizer(_)),
             size: (width_mbs, height_mbs),
@@ -555,7 +548,7 @@ impl H264Encoder {
             window: Vec::new(),
             shown: Canvas::new(width_mbs, height_mbs),
             spare: Spare::default(),
-            scratch: Scratch::default(),
+            locker: Locker::default(),
             small: None,
             outer: None,
             looked: 0,
@@ -689,7 +682,7 @@ impl H264Encoder {
 
     /// What a comparison comes to. Helps until it is done.
     fn compared(&mut self, compare: &Arc<Compare>) -> (Option<Fade>, Sums) {
-        self.crew.help_until(&mut self.scratch, || compare.is_done());
+        self.crew.help_until(&mut self.locker, || compare.is_done());
         self.crew.drop_job(compare);
         compare.result()
     }
@@ -957,7 +950,7 @@ impl H264Encoder {
 
     /// Copies the input, filled up to whole macroblocks.
     fn load(&mut self, frame: &Frame) -> Arc<Picture> {
-        let blank = || Picture::new(self.size.0, self.size.1);
+        let blank = || planes::blank(self.size.0, self.size.1);
         let mut source = self.spare.sources.pop().unwrap_or_else(blank);
         load(&mut source.luma, &frame.planes[0], frame.strides[0], frame.width, frame.height);
         for (i, plane) in source.chroma.iter_mut().enumerate() {
@@ -1078,7 +1071,7 @@ impl H264Encoder {
     fn finish_attempt(&mut self, picture: &mut Pending) -> Coded {
         let attempt = picture.attempt.take().expect("every picture under way has one");
         let Attempt { wave, made } = attempt;
-        self.crew.help_until(&mut self.scratch, || wave.is_done());
+        self.crew.help_until(&mut self.locker, || wave.is_done());
         self.crew.drop_job(&wave);
         let Outcome { writer, canvas, statistics } = wave.outcome();
         drop(wave);
@@ -1095,7 +1088,7 @@ impl H264Encoder {
         }
         let legal = writer.legal;
         let (payload, bins) = writer.finish();
-        append_padded_nal(&mut data, kind, &payload, |bytes| {
+        append_padded_nal(&mut data, &[kind], &payload, |bytes| {
             zero_words(bins, bytes, self.macroblocks())
         });
         if !self.shelf.iter().any(|kept| kept.number == picture.number) {

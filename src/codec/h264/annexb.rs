@@ -657,6 +657,37 @@ pub(crate) mod test_sps {
     }
 }
 
+/// Whether an SEI NAL unit says that decoding can start here
+/// (`recovery_point`, payload type 6: D.1.8).
+pub(crate) fn is_recovery_point(nal: &[u8]) -> bool {
+    let mut payload = Vec::with_capacity(nal.len());
+    for &byte in nal.iter().skip(1) {
+        // An emulation prevention byte.
+        if byte == 3 && payload.ends_with(&[0, 0]) {
+            continue;
+        }
+        payload.push(byte);
+    }
+    let mut rest = &payload[..];
+    // A message has at least two bytes, and the trailing bits are one.
+    while rest.len() > 2 {
+        let mut number = || {
+            let count = rest.iter().take_while(|&&byte| byte == 0xff).count();
+            let last = usize::from(*rest.get(count)?);
+            rest = &rest[count + 1..];
+            Some(count * 255 + last)
+        };
+        let (Some(kind), Some(size)) = (number(), number()) else {
+            return false;
+        };
+        if kind == 6 {
+            return true;
+        }
+        rest = rest.get(size..).unwrap_or_default();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_sps::{p_stream, sps_stream, sps_stream_with_aspect};

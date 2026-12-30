@@ -19,7 +19,7 @@ use lite_encoder::codec::h265::frontend::{self, AnyFrame};
 use lite_encoder::codec::h265::nal::NalHeader;
 use lite_encoder::codec::h265::{hvcc, info as hevc_info};
 use lite_encoder::codec::jpeg::{MjpegDecoder, YuvKind};
-use lite_encoder::codec::{vp8, vp9};
+use lite_encoder::codec::{mpeg4, vp8, vp9};
 use lite_encoder::demux::images::{StillImage, FRAME_COLOUR};
 use lite_encoder::filter::{self, Picture, PixelFormat, ScaleJob, Scaler};
 use lite_encoder::media::{
@@ -40,6 +40,7 @@ pub enum VideoDecoder {
     H265(Box<frontend::Frontend>, SourceFraming),
     Vp8(Box<Vp8>),
     Vp9(Box<vp9::frontend::Frontend>),
+    Mpeg4(Box<mpeg4::decoder::Frontend>),
     Av1(Box<Av1Decoder>),
     /// Pictures as they are, and what makes 8-bit 4:2:0 of any others.
     Raw(PixelFormat, (u32, u32), Option<Box<Scaler>>),
@@ -145,6 +146,7 @@ impl VideoDecoder {
         Codec::H265,
         Codec::Vp8,
         Codec::Vp9,
+        Codec::Mpeg4,
         Codec::Av1,
         Codec::Mjpeg,
         Codec::Png,
@@ -157,6 +159,10 @@ impl VideoDecoder {
     pub fn check(track: &Track) -> Result<(), Failure> {
         match track.codec {
             Codec::H264 | Codec::Vp8 | Codec::Vp9 | Codec::RawVideo(_) => Ok(()),
+            Codec::Mpeg4 => match mpeg4::stream::unsupported(&track.extra_data) {
+                Some(what) => Err(Failure::unsupported(format!("cannot decode mpeg4 with {what}"))),
+                None => Ok(()),
+            },
             codec if codec.is_picture() => Ok(()),
             Codec::Av1 => match av1_sequence(track) {
                 // What the file leaves out shows with the first picture.
@@ -179,7 +185,7 @@ impl VideoDecoder {
                 Failure::unsupported(format!("cannot decode hevc{format}: {reason}"))
             }),
             other => Err(Failure::unsupported(format!(
-                "cannot decode {}; this build decodes h264, h265, vp8, vp9, av1 and mjpeg",
+                "cannot decode {}; this build decodes h264, h265, vp8, vp9, mpeg4, av1 and mjpeg",
                 other.name()
             ))),
         }
@@ -198,6 +204,11 @@ impl VideoDecoder {
             Codec::Vp8 => VideoDecoder::Vp8(Box::new(Vp8::new(threads))),
             Codec::Vp9 => {
                 VideoDecoder::Vp9(Box::new(vp9::frontend::Frontend::with_threads(threads)))
+            }
+            Codec::Mpeg4 => {
+                let mut decoder = mpeg4::decoder::Frontend::with_threads(threads);
+                decoder.configure(extra_data);
+                VideoDecoder::Mpeg4(Box::new(decoder))
             }
             Codec::Av1 => {
                 let mut decoder = Av1Decoder::with_threads(threads);
@@ -245,6 +256,7 @@ impl VideoDecoder {
             }
             VideoDecoder::Vp8(decoder) => decoder.decode(pkt),
             VideoDecoder::Vp9(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
+            VideoDecoder::Mpeg4(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
             VideoDecoder::Av1(decoder) => {
                 let frames = decoder.decode_packet(&pkt.data, pkt.pts)?;
                 frames.iter().map(av1_eight_bits).collect::<Result<_, _>>()?
@@ -290,6 +302,7 @@ impl VideoDecoder {
             }
             VideoDecoder::Vp8(decoder) => decoder.flush()?,
             VideoDecoder::Vp9(frontend) => frontend.flush()?,
+            VideoDecoder::Mpeg4(frontend) => frontend.flush()?,
             VideoDecoder::Av1(decoder) => {
                 decoder.flush()?.iter().map(av1_eight_bits).collect::<Result<_, _>>()?
             }

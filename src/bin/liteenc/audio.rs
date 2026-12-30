@@ -20,6 +20,7 @@ use lite_encoder::codec::flac::decoder::update_md5;
 use lite_encoder::codec::flac::encoder::BLOCK_SIZE;
 use lite_encoder::codec::flac::md5::Md5;
 use lite_encoder::codec::flac::{metadata, FlacReader, FrameEncoder, StreamInfo};
+use lite_encoder::codec::g711::Law;
 use lite_encoder::codec::mp3::encoder::{self as mp3, Mp3Encoder, Mp3Rate, Mp3Settings};
 use lite_encoder::codec::mp3::{FrameHeader, Mp3Decoder};
 use lite_encoder::codec::opus::encoder::{
@@ -44,6 +45,16 @@ const SILENCE_BLOCK: u64 = 4096;
 
 // ---------------------------------------------------------------- choosing --
 
+/// Refuse what the file can't hold, before there is a file.
+fn check_sound(args: &TranscodeArgs, container: Container, codec: Codec) -> Result<(), Failure> {
+    if container == Container::Mp4 && !args.is_quicktime && codec == Codec::Pcm(SampleFormat::U8) {
+        return Err(Failure::unsupported(
+            "an MP4 file has no samples of 8 bits; a .mov file does, and pcm_s16le has 16",
+        ));
+    }
+    check_writable(container, codec)
+}
+
 /// The codec that sound from `track` gets in `container`: `None` to copy it.
 pub fn target_codec(
     args: &TranscodeArgs,
@@ -53,12 +64,13 @@ pub fn target_codec(
     let container = args.packet_container(container);
     // What sound becomes when nothing is named but it can't stay as it is.
     let usual = match container {
-        Container::Wav | Container::Null | Container::Checksum(_) => {
+        Container::Wav | Container::Aiff | Container::Null | Container::Checksum(_) => {
             Some(Codec::Pcm(SampleFormat::S16))
         }
         Container::Flac => Some(Codec::Flac),
-        Container::Mp3 => Some(Codec::Mp3),
+        Container::Mp3 | Container::Avi => Some(Codec::Mp3),
         Container::Pcm(format) => Some(Codec::Pcm(format)),
+        Container::G711(law) => Some(law.codec()),
         Container::Mp4 | Container::MpegTs | Container::Flv | Container::Adts => {
             Some(Codec::Aac)
         },
@@ -68,8 +80,16 @@ pub fn target_codec(
     // Other sound in a file of this name would confuse players.
     let is_opus_file = container == Container::Ogg
         && args.output.extension().is_some_and(|name| name.eq_ignore_ascii_case("opus"));
-    // Not every player looks for these in an MP4, so they stay only if asked to.
-    let is_odd = container == Container::Mp4 && matches!(track.codec, Codec::Mp3 | Codec::Mp2);
+    // Not every player looks for these in such a file, so they stay only if asked
+    // to.
+    let is_odd = match container {
+        Container::Mp4 => {
+            matches!(track.codec, Codec::Mp3 | Codec::Mp2) || track.codec.sample_bytes().is_some()
+        }
+        Container::Avi => matches!(track.codec, Codec::Aac | Codec::Flac | Codec::Eac3),
+        Container::Wav | Container::Aiff => matches!(track.codec, Codec::Pcma | Codec::Pcmu),
+        _ => false,
+    };
     let stays =
         registry::can_write(container, track.codec) && !is_odd && !container.is_for_tests();
     let change = args.sound_change().or(graph::maker(track.id));
@@ -96,7 +116,7 @@ pub fn target_codec(
                      file to keep it, or add -an to leave it out",
                 ));
             }
-            check_writable(container, track.codec)?;
+            check_sound(args, container, track.codec)?;
             if is_opus_file && track.codec != Codec::Opus {
                 return Err(only_opus());
             }
@@ -111,7 +131,7 @@ pub fn target_codec(
             codec_names(SoundEncoder::CODECS)
         )));
     }
-    check_writable(container, codec)?;
+    check_sound(args, container, codec)?;
     if is_opus_file && codec != Codec::Opus {
         return Err(only_opus());
     }
@@ -199,6 +219,11 @@ pub enum SoundDecoder {
         layout: ChannelLayout,
         rate: u32,
     },
+    G711 {
+        law: Law,
+        layout: ChannelLayout,
+        rate: u32,
+    },
 }
 
 impl SoundDecoder {
@@ -212,6 +237,8 @@ impl SoundDecoder {
         Codec::Opus,
         Codec::Vorbis,
         Codec::Flac,
+        Codec::Pcma,
+        Codec::Pcmu,
         Codec::Pcm(SampleFormat::U8),
         Codec::Pcm(SampleFormat::S16),
         Codec::Pcm(SampleFormat::S24),
@@ -259,16 +286,20 @@ impl SoundDecoder {
                         .filter(|layout| layout.channels() == usize::from(info.channels)),
                 }
             }
-            Codec::Pcm(format) => SoundDecoder::Pcm {
-                format,
-                layout: match setup.first_chunk() {
+            Codec::Pcm(_) | Codec::Pcma | Codec::Pcmu => {
+                let layout = match setup.first_chunk() {
                     Some(&mask) => ChannelLayout::from_mask(u32::from_le_bytes(mask))
                         .filter(|layout| layout.channels() == usize::from(channels)),
                     None => None,
                 }
-                .map_or_else(|| layout_for(channels), Ok)?,
-                rate: sample_rate,
-            },
+                .map_or_else(|| layout_for(channels), Ok)?;
+                let rate = sample_rate;
+                match track.codec {
+                    Codec::Pcm(format) => SoundDecoder::Pcm { format, layout, rate },
+                    Codec::Pcma => SoundDecoder::G711 { law: Law::A, layout, rate },
+                    _ => SoundDecoder::G711 { law: Law::Mu, layout, rate },
+                }
+            }
             other => {
                 return Err(Failure::unsupported(format!(
                     "cannot decode {}; this build decodes {}",
@@ -340,10 +371,13 @@ impl SoundDecoder {
             } => {
                 let mut buffer = AudioBuffer::empty(*layout, *rate);
                 format::read(packet, *format, ByteOrder::Little, &mut buffer.samples)?;
-                if !buffer.samples.len().is_multiple_of(layout.channels()) {
-                    return Err(Error::Decode("a packet ends between two channels".into()));
-                }
-                Ok(buffer)
+                whole(buffer)
+            }
+            SoundDecoder::G711 { law, layout, rate } => {
+                let mut buffer = AudioBuffer::empty(*layout, *rate);
+                let sample = |&byte| f32::from(law.expand(byte)) / 32768.0;
+                buffer.samples.extend(packet.iter().map(sample));
+                whole(buffer)
             }
         }
     }
@@ -364,9 +398,18 @@ impl SoundDecoder {
             SoundDecoder::Pcm { format, .. } if !format.is_float() => {
                 Some(format.bytes() as u8 * 8)
             }
+            SoundDecoder::G711 { .. } => Some(16),
             _ => None,
         }
     }
+}
+
+/// Refuse sound with a sample for only some of its channels at the end.
+fn whole(buffer: AudioBuffer) -> Result<AudioBuffer, Error> {
+    if !buffer.samples.len().is_multiple_of(buffer.layout.channels()) {
+        return Err(Error::Decode("a packet ends between two channels".into()));
+    }
+    Ok(buffer)
 }
 
 /// Every Opus decoder's output rate.
@@ -473,7 +516,7 @@ pub enum SoundEncoder {
     Flac(Box<FlacPackets>),
     Opus(Box<OpusPackets>),
     Pcm {
-        format: SampleFormat,
+        codec: Codec,
         layout: ChannelLayout,
         writer: SampleWriter,
     },
@@ -486,6 +529,8 @@ impl SoundEncoder {
         Codec::Mp3,
         Codec::Opus,
         Codec::Flac,
+        Codec::Pcma,
+        Codec::Pcmu,
         Codec::Pcm(SampleFormat::U8),
         Codec::Pcm(SampleFormat::S16),
         Codec::Pcm(SampleFormat::S24),
@@ -507,11 +552,12 @@ impl SoundEncoder {
             Codec::Aac => SoundEncoder::Aac(Box::new(AacPackets::new(layout, rate, args)?)),
             Codec::Mp3 => SoundEncoder::Mp3(Box::new(Mp3Packets::new(layout, rate, args)?)),
             Codec::Opus => SoundEncoder::Opus(Box::new(OpusPackets::new(layout, args)?)),
-            Codec::Pcm(format) => SoundEncoder::Pcm {
-                format,
-                layout,
-                writer: SampleWriter::new(format, ByteOrder::Little, Dither::None),
-            },
+            Codec::Pcm(_) | Codec::Pcma | Codec::Pcmu => {
+                // G.711 is made out of 16-bit samples.
+                let format = if let Codec::Pcm(format) = codec { format } else { SampleFormat::S16 };
+                let writer = SampleWriter::new(format, ByteOrder::Little, Dither::None);
+                SoundEncoder::Pcm { codec, layout, writer }
+            }
             Codec::Flac => {
                 let bits = match (args.sample_size, source_bits) {
                     (Some(SampleSize::S16), _) | (None, Some(..=16)) => 16,
@@ -555,12 +601,14 @@ impl SoundEncoder {
             SoundEncoder::Mp3(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Flac(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Opus(encoder) => encoder.encode(samples, packets),
-            SoundEncoder::Pcm {
-                layout, writer, ..
-            } => {
+            SoundEncoder::Pcm { codec, layout, writer } => {
                 if !samples.is_empty() {
                     let mut data = Vec::new();
                     writer.write(samples, &mut data);
+                    if let Some(law) = Law::of(*codec) {
+                        let (samples, _) = data.as_chunks::<2>();
+                        data = samples.iter().map(|&s| law.compress(i16::from_le_bytes(s))).collect();
+                    }
                     packets.push(Encoded {
                         data,
                         samples: (samples.len() / layout.channels()) as u64,
@@ -588,7 +636,7 @@ impl SoundEncoder {
             SoundEncoder::Mp3(_) => Codec::Mp3,
             SoundEncoder::Flac(_) => Codec::Flac,
             SoundEncoder::Opus(_) => Codec::Opus,
-            SoundEncoder::Pcm { format, .. } => Codec::Pcm(*format),
+            SoundEncoder::Pcm { codec, .. } => *codec,
         }
     }
 

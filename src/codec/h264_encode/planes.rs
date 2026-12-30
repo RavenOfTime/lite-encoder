@@ -10,9 +10,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::cost::Block;
+use super::cost::{average, Block};
 use super::fade::Weights;
 use crate::codec::h264::inter;
+pub(super) use crate::codec::encode_common::plane::{Mv, Picture, Plane};
 
 /// Samples repeated around a luma plane. Vectors may point this far outside
 /// the picture, less what the filters need.
@@ -20,91 +21,9 @@ pub(super) const MARGIN: usize = 32;
 /// How far outside the picture a whole macroblock may start or end.
 pub(super) const REACH: i32 = 24;
 
-/// One plane with a margin on every side.
-#[derive(Debug, Clone)]
-pub(super) struct Plane {
-    pub(super) samples: Vec<u8>,
-    pub(super) stride: usize,
-    pub(super) width: usize,
-    pub(super) height: usize,
-    pub(super) margin: usize,
-}
-
-impl Plane {
-    pub(super) fn new(width: usize, height: usize, margin: usize) -> Self {
-        let stride = width + 2 * margin;
-        Plane { samples: vec![0; stride * (height + 2 * margin)], stride, width, height, margin }
-    }
-
-    /// Where the sample at column `x` and row `y` is in `samples`.
-    #[inline(always)]
-    pub(super) fn offset(&self, x: i32, y: i32) -> usize {
-        let margin = self.margin as i32;
-        (y + margin) as usize * self.stride + (x + margin) as usize
-    }
-
-    /// The samples from column `x` and row `y` on.
-    #[inline(always)]
-    pub(super) fn block(&self, x: i32, y: i32) -> Block<'_> {
-        Block::new(&self.samples[self.offset(x, y)..], self.stride)
-    }
-
-    /// Row `y` of the picture itself.
-    pub(super) fn row(&self, y: usize) -> &[u8] {
-        &self.samples[self.offset(0, y as i32)..][..self.width]
-    }
-
-    /// Overwrites a square block of samples given as rows.
-    #[inline(always)]
-    pub(super) fn write<const W: usize>(&mut self, x: usize, y: usize, rows: &[u8]) {
-        let start = self.offset(x as i32, y as i32);
-        let lines = self.samples[start..].chunks_mut(self.stride);
-        for (line, row) in lines.zip(rows.as_chunks::<W>().0) {
-            line[..W].copy_from_slice(row);
-        }
-    }
-
-    /// Fills the margin beside these rows, and above or below them where the
-    /// picture ends, with the nearest sample of the picture. That is what a
-    /// decoder sees outside it, spec 8.4.2.2.1.
-    fn extend(&mut self, rows: std::ops::Range<usize>) {
-        let (stride, margin, width) = (self.stride, self.margin, self.width);
-        for y in rows.clone() {
-            let line = &mut self.samples[(y + margin) * stride..][..stride];
-            let (first, last) = (line[margin], line[margin + width - 1]);
-            line[..margin].fill(first);
-            line[margin + width..].fill(last);
-        }
-        let mut spread = |from: usize, to: std::ops::Range<usize>| {
-            for y in to {
-                self.samples.copy_within(from * stride..(from + 1) * stride, y * stride);
-            }
-        };
-        if rows.start == 0 && rows.end > 0 {
-            spread(margin, 0..margin);
-        }
-        if rows.end == self.height && !rows.is_empty() {
-            let bottom = margin + self.height;
-            spread(bottom - 1, bottom..bottom + margin);
-        }
-    }
-}
-
-/// A picture's three planes. The sizes are whole macroblocks.
-#[derive(Debug, Clone)]
-pub(super) struct Picture {
-    pub(super) luma: Plane,
-    pub(super) chroma: [Plane; 2],
-}
-
-impl Picture {
-    pub(super) fn new(width_mbs: usize, height_mbs: usize) -> Self {
-        let chroma = Plane::new(width_mbs * 8, height_mbs * 8, MARGIN / 2);
-        Picture {
-            luma: Plane::new(width_mbs * 16, height_mbs * 16, MARGIN),
-            chroma: [chroma.clone(), chroma],
-        }
-    }
+/// A picture of so many macroblocks.
+pub(super) fn blank(width_mbs: usize, height_mbs: usize) -> Picture {
+    Picture::new(16 * width_mbs, 16 * height_mbs, MARGIN)
 }
 
 /// A picture on its way to being finished, row by row, by one thread at a
@@ -172,7 +91,7 @@ fn round(v: i16) -> u8 {
 
 impl Canvas {
     pub(super) fn new(width_mbs: usize, height_mbs: usize) -> Self {
-        let picture = Picture::new(width_mbs, height_mbs);
+        let picture = blank(width_mbs, height_mbs);
         let half = [picture.luma.clone(), picture.luma.clone(), picture.luma.clone()];
         let rows = vec![vec![0; picture.luma.stride]; 6];
         Canvas { picture, half, rows, ready: 0, given: 0 }
@@ -510,17 +429,6 @@ impl Lens<'_> {
     }
 }
 
-/// The average of two rows, rounding halves up, spec 8-249.
-#[inline(always)]
-pub(super) fn average<const W: usize>(a: &[u8; W], b: &[u8; W], out: &mut [u8; W]) {
-    // The same as `(a + b + 1) / 2`, but without a step to 16 bits. With one
-    // the compiler does not find the instruction for a sum of differences
-    // when it is asked for that of an average.
-    for i in 0..W {
-        out[i] = (a[i] | b[i]) - ((a[i] ^ b[i]) >> 1);
-    }
-}
-
 /// Half positions between columns, both unrounded and as samples.
 fn filter_across(line: &[u8], unrounded: &mut [i16], out: &mut [u8]) {
     let inner = line.len() - 5;
@@ -558,32 +466,6 @@ fn filter_both(s: [&[i16]; 6], out: &mut [u8]) {
         let quarter = ((outer - middle) >> 2).saturating_add(inner - middle);
         let sixteenth = (quarter >> 2) + inner;
         out[i] = ((sixteenth + 32) >> 6).clamp(0, 255) as u8;
-    }
-}
-
-/// A motion vector in quarter samples.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub(super) struct Mv {
-    pub(super) x: i16,
-    pub(super) y: i16,
-}
-
-impl Mv {
-    pub(super) const ZERO: Mv = Mv { x: 0, y: 0 };
-
-    #[inline(always)]
-    pub(super) fn new(x: i32, y: i32) -> Self {
-        Mv { x: x as i16, y: y as i16 }
-    }
-
-    /// What it becomes when the same movement goes on for `to` pictures
-    /// instead of `from`.
-    pub(super) fn stretched(self, to: i32, from: i32) -> Self {
-        if to == from || from == 0 {
-            return self;
-        }
-        let part = |v: i16| (i32::from(v) * to / from).clamp(-(1 << 14), 1 << 14);
-        Mv::new(part(self.x), part(self.y))
     }
 }
 
@@ -688,19 +570,5 @@ mod tests {
         }
         // Each row needs the four below it: the margin and 32 rows of reach.
         assert_eq!(early, (1..=7).sum());
-    }
-
-    #[test]
-    fn blocks_are_written_where_they_belong() {
-        let mut plane = Plane::new(32, 16, 4);
-        let rows: Vec<u8> = (1..=64).collect();
-        plane.write::<8>(16, 8, &rows);
-        assert_eq!(plane.row(8)[15..25], [0, 1, 2, 3, 4, 5, 6, 7, 8, 0]);
-        assert_eq!(plane.row(15)[16], 57);
-        assert_eq!(plane.row(7), [0; 32]);
-        plane.extend(0..plane.height);
-        let corner = plane.samples.len() - 1;
-        assert_eq!(plane.samples[corner], 0);
-        assert_eq!(plane.block(24, 12).row::<4>(0), &[0; 4]);
     }
 }

@@ -7,7 +7,7 @@
 //! in a recording that broke off, and the codecs say themselves which pictures
 //! are key pictures.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -22,9 +22,14 @@ use crate::codec::aac::AudioSpecificConfig;
 use crate::codec::flac::metadata::{self, StreamInfo};
 use crate::codec::h264::{annexb, avcc};
 use crate::codec::h265::{annexb as hevc_annexb, info as hevc_info};
+use crate::codec::mpeg4::header::{start, Maker};
+use crate::codec::mpeg4::stream::{self as mpeg4, Slots, Timed};
 use crate::codec::vp9::header::is_key_frame;
 use crate::filter::{Picture, PixelFormat};
-use crate::media::{Codec, Colour, Display, Packet, PixelAspect, Track, TrackId, TrackKind};
+use crate::media::tags::{info, Tags};
+use crate::media::{
+    Codec, Colour, Display, Metadata, Packet, PixelAspect, Track, TrackId, TrackKind,
+};
 use crate::Error;
 
 /// The most bytes that the description of the streams may have.
@@ -76,6 +81,8 @@ struct About {
     start: u32,
     fourcc: [u8; 4],
     format: Vec<u8>,
+    /// The shape of the whole picture, across and down, if it is stated.
+    shape: Option<(u16, u16)>,
 }
 
 /// How raw pictures are stored.
@@ -101,6 +108,9 @@ enum Reader {
         /// The times of those that `order` has, counted as `count`.
         shown: Vec<u32>,
     },
+    /// MPEG-4 Part 2, of which several pictures may share a chunk. `count` has
+    /// every chunk.
+    Slots { count: u64, slots: Box<Slots> },
     /// Samples of this many bytes.
     Samples { size: usize, count: u64 },
     /// Frames that have to be found, as chunks may end within one.
@@ -131,6 +141,8 @@ pub struct AviDemuxer {
     ready: VecDeque<Packet>,
     is_over: bool,
     damage: Option<String>,
+    /// Titles and the like.
+    tags: Tags,
 }
 
 impl AviDemuxer {
@@ -153,6 +165,7 @@ impl AviDemuxer {
             ready: VecDeque::new(),
             is_over: false,
             damage: None,
+            tags: Tags::new(),
         };
         let abouts = demuxer.read_header()?;
         let first = demuxer.position;
@@ -195,6 +208,11 @@ impl AviDemuxer {
                         }
                     }
                 }
+                (b"LIST", Some(b"INFO")) => {
+                    let list = self.source.read_up_to(body + 4, (end - body).min(MAX_HEADER))?;
+                    let size = (size as usize).saturating_sub(4).min(list.len());
+                    self.tags = info::read(&list[..size]);
+                }
                 _ => {}
             }
             self.position = end + (end & 1);
@@ -206,6 +224,8 @@ impl AviDemuxer {
         self.streams.resize_with(waiting.len(), || None);
         // Frames of sound may take several chunks before one can be read.
         let mut frames: Vec<Option<Frames>> = waiting.iter().map(|_| None).collect();
+        // MPEG-4 Part 2 without the headers that say how to read it.
+        let mut nameless = BTreeMap::new();
         for _ in 0..SEARCH_CHUNKS {
             if waiting.iter().all(Option::is_none) {
                 break;
@@ -223,7 +243,13 @@ impl AviDemuxer {
                 about.sound(&data, &mut frames[number])
             };
             let (track, reader) = match found {
-                Ok(None) => continue,
+                Ok(None) => {
+                    let name = about.name();
+                    if about.is_video && is_mpeg4(&name.to_ascii_uppercase()) {
+                        nameless.insert(number, name_of_video(&name));
+                    }
+                    continue;
+                }
                 Ok(Some(found)) => found,
                 Err(format) => {
                     let kind = if about.is_video { SkippedKind::Video } else { SkippedKind::Audio };
@@ -232,10 +258,15 @@ impl AviDemuxer {
                     continue;
                 }
             };
+            nameless.remove(&number);
             if let Some(about) = waiting[number].take() {
                 let track = Track { id: TrackId(number as u32 + 1), ..track };
                 self.streams[number] = Some(Stream { about, track, reader });
             }
+        }
+        for (number, format) in nameless {
+            let id = number as u32 + 1;
+            self.skipped.push(SkippedTrack { id, kind: SkippedKind::Video, format });
         }
         self.skipped.sort_by_key(|track| track.id);
         self.tracks = self.streams.iter().flatten().map(|stream| stream.track.clone()).collect();
@@ -404,6 +435,14 @@ impl AviDemuxer {
                 // front.
                 (pts, None)
             }
+            Reader::Slots { count, slots } => {
+                let time = about.time(*count);
+                *count += 1;
+                let mut out = Vec::new();
+                slots.push(time, self.source.read(chunk.data)?, &mut out);
+                self.ready.extend(out.into_iter().map(|picture| timed(picture, id)));
+                return Ok(());
+            }
             Reader::Samples { size: each, count } => {
                 let pts = about.start_time() + frames_to_time(*count, rate_of(&stream.track));
                 *count += size / *each as u64;
@@ -438,9 +477,15 @@ impl AviDemuxer {
         Ok(())
     }
 
-    /// Frames of sound that waited for more.
+    /// Frames of sound that waited for more, and pictures.
     fn finish(&mut self) {
         for stream in self.streams.iter_mut().flatten() {
+            if let Reader::Slots { slots, .. } = &mut stream.reader {
+                let mut out = Vec::new();
+                slots.finish(stream.about.time(1) - stream.about.time(0), &mut out);
+                let id = stream.track.id;
+                self.ready.extend(out.into_iter().map(|picture| timed(picture, id)));
+            }
             if let Reader::Frames { frames, .. } = &mut stream.reader {
                 let mut out = Vec::new();
                 frames.finish(&mut out);
@@ -457,6 +502,10 @@ fn rate_of(track: &Track) -> u32 {
         TrackKind::Audio { sample_rate, .. } => sample_rate,
         TrackKind::Video { .. } => 1,
     }
+}
+
+fn timed(picture: Timed, track: TrackId) -> Packet {
+    Packet { track, pts: picture.pts, keyframe: picture.is_key, data: picture.data }
 }
 
 fn packet(frame: Frame, track: TrackId, start: Duration, rate: u32) -> Packet {
@@ -479,7 +528,11 @@ fn stream_number(id: &[u8]) -> Option<usize> {
 fn is_key(codec: Codec, data: &[u8]) -> bool {
     match codec {
         Codec::H264 => {
-            let kinds = |nal: &[u8]| nal.first().is_some_and(|byte| byte & 0x1f == 5);
+            let kinds = |nal: &[u8]| match nal.first().map(|byte| byte & 0x1f) {
+                Some(5) => true,
+                Some(6) => annexb::is_recovery_point(nal),
+                _ => false,
+            };
             if starts_with_code(data) {
                 annexb::nal_units(data).any(kinds)
             } else {
@@ -490,6 +543,8 @@ fn is_key(codec: Codec, data: &[u8]) -> bool {
         }
         Codec::H265 => hevc_annexb::is_keyframe(data),
         Codec::Vp9 => is_key_frame(data),
+        // RFC 6386, 9.1: the first bit is 0 in a key frame.
+        Codec::Vp8 => data.first().is_some_and(|byte| byte & 1 == 0),
         Codec::Av1 => av1::is_key(data),
         _ => true,
     }
@@ -568,7 +623,25 @@ impl About {
             start: number(28),
             fourcc: number(4).to_le_bytes(),
             format: find(b"strf").to_vec(),
+            shape: u16_at(find(b"vprp"), 22).zip(u16_at(find(b"vprp"), 20)),
         }
+    }
+
+    /// What the file calls the codec of pictures.
+    fn name(&self) -> [u8; 4] {
+        match u32_at(&self.format, 16).unwrap_or(0).to_le_bytes() {
+            [0, 0, 0, 0] => self.fourcc,
+            name => name,
+        }
+    }
+
+    /// The shape of a pixel, if the file states that of the picture.
+    fn pixels(&self, (width, height): (u32, u32)) -> Option<PixelAspect> {
+        let (across, down) = self.shape?;
+        PixelAspect::new(
+            u64::from(across) * u64::from(height),
+            u64::from(down) * u64::from(width),
+        )
     }
 
     /// When unit `number` starts.
@@ -592,9 +665,8 @@ impl About {
         let (width, height) = (number(4), number(8) as i32);
         let mut size = (width, height.unsigned_abs());
         let bits = u16_at(format, 14).unwrap_or(0);
-        let compression = number(16).to_le_bytes();
         let extra = format.get(40..).unwrap_or(&[]);
-        let name = if compression == [0; 4] { self.fourcc } else { compression };
+        let name = self.name();
         let mut display = Display::default();
         let mut raw = None;
         let mut extra_data = Vec::new();
@@ -633,6 +705,8 @@ impl About {
             }
             b"MJPG" | b"JPEG" | b"LJPG" | b"MJPA" | b"DMB1" | b"AVRN" => Codec::Mjpeg,
             b"VP90" => Codec::Vp9,
+            b"VP80" => Codec::Vp8,
+            b"MPNG" | b"PNG " => Codec::Png,
             b"AV01" => {
                 let Some((sequence, record)) = av1::setup(data) else {
                     return Ok(None);
@@ -641,6 +715,25 @@ impl About {
                 describe(sequence.colour, None);
                 extra_data = record;
                 Codec::Av1
+            }
+            upper if is_mpeg4(upper) => {
+                let own = [extra, data].into_iter().find_map(|data| {
+                    let headers = mpeg4::headers(data)?;
+                    Some((headers, mpeg4::Info::read(headers)?))
+                });
+                let Some((headers, info)) = own else {
+                    return Ok(None);
+                };
+                size = (info.width, info.height);
+                describe(info.colour, info.pixel_aspect);
+                extra_data = headers.to_vec();
+                if upper == b"XVID" && info.maker == Maker::Unknown {
+                    // Only the first versions did not say who they are, and
+                    // decoders have to know.
+                    extra_data.extend([0, 0, 1, start::USER_DATA]);
+                    extra_data.extend(b"XviD0000");
+                }
+                Codec::Mpeg4
             }
             upper => {
                 let rows = Raw::Rows { is_upside_down: height > 0 };
@@ -663,8 +756,17 @@ impl About {
         if size.0 == 0 || size.1 == 0 {
             return Err(format!("{} of {}x{}", codec.name(), size.0, size.1));
         }
+        // What the codec says itself is exact.
+        let has_own = matches!(codec, Codec::H264 | Codec::H265);
+        if display.pixel_aspect.is_square() && !has_own {
+            display.pixel_aspect = self.pixels(size).unwrap_or_default();
+        }
         let kind = TrackKind::Video { width: size.0, height: size.1, display };
         let track = Track { id: TrackId(0), codec, kind, extra_data };
+        if codec == Codec::Mpeg4 {
+            let slots = Box::new(Slots::new(&track.extra_data));
+            return Ok(Some((track, Reader::Slots { count: 0, slots })));
+        }
         let reader = Reader::Pictures { count: 0, raw, order: None, coded: 0, shown: Vec::new() };
         Ok(Some((track, reader)))
     }
@@ -710,9 +812,10 @@ impl About {
             _ => {
                 let (wave, _) = parse_format(format, format.len() as u32).map_err(|_| format_name(tag))?;
                 let channels = u8::try_from(wave.channels).map_err(|_| "pcm of 256 channels")?;
-                let codec = Codec::Pcm(wave.sample_format());
+                let codec = wave.codec();
                 let reader = Reader::Samples { size: wave.block_align(), count: 0 };
-                return Ok(Some((track(codec, wave.sample_rate, channels, Vec::new()), reader)));
+                let speakers = wave.channel_mask.map_or(Vec::new(), |mask| mask.to_le_bytes().to_vec());
+                return Ok(Some((track(codec, wave.sample_rate, channels, speakers), reader)));
             }
         };
         let frames = frames.get_or_insert_with(|| Frames::new(kind, None));
@@ -731,10 +834,24 @@ impl About {
     }
 }
 
-fn name_of_video(name: &[u8; 4]) -> String {
+/// The names that encoders gave to their MPEG-4 Part 2, in capital letters.
+/// `name` can also be that in a Matroska file with an AVI header.
+pub(super) fn is_mpeg4(name: &[u8]) -> bool {
+    const NAMES: &[u8] = b"XVIDDIVXDX50FMP4MP4VMP4SM4S23IV2DIV1BLZ0UMP4WV1FSEDGRMP4WAWVFFDSFVFW\
+        DCODMVXMPM4VSMP4DXGMVIDMM4T3GEOXHDX4DM4VDMK2DYM4DIGIEPHVEM4AM4CCSN40VSPXULDXGEOV\
+        SIPPSM4VXVIXDREXQMP4PLV1GLV4GMP4MNM4GTM4ZMP4";
+    NAMES.chunks(4).any(|known| known == name)
+}
+
+pub(super) fn name_of_video(name: &[u8; 4]) -> String {
     let kind = match &name.to_ascii_uppercase()[..] {
-        b"XVID" | b"DIVX" | b"DX50" | b"MP4V" | b"FMP4" | b"3IVX" | b"M4S2" => "MPEG-4 Part 2",
-        b"DIV3" | b"DIV4" | b"MP43" | b"MP42" | b"MPG4" => "Microsoft MPEG-4",
+        upper if is_mpeg4(upper) => "MPEG-4 Part 2",
+        b"DIV3" | b"DIV4" | b"DIV5" | b"DIV6" | b"MP43" | b"COL0" | b"COL1" | b"AP41" => {
+            "Microsoft MPEG-4 version 3"
+        }
+        b"DIV2" | b"MP42" => "Microsoft MPEG-4 version 2",
+        b"MP41" | b"MPG4" => "Microsoft MPEG-4 version 1",
+        b"WMV1" | b"WMV2" | b"WMV3" | b"WVC1" => "Windows Media Video",
         b"DVSD" | b"DV25" | b"DV50" | b"DVC " => "DV",
         b"MPG1" | b"MPG2" | b"MPEG" => "MPEG-2",
         b"YUY2" | b"UYVY" | b"YVYU" => "raw 4:2:2",
@@ -779,5 +896,9 @@ impl Demuxer for AviDemuxer {
 
     fn damage(&self) -> Option<&str> {
         self.damage.as_deref()
+    }
+
+    fn metadata(&mut self) -> Result<Metadata, Error> {
+        Ok(Metadata { tags: self.tags.clone(), ..Metadata::default() })
     }
 }

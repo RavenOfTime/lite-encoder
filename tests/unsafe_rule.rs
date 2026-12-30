@@ -7,7 +7,8 @@
 use std::fs;
 use std::path::Path;
 
-/// The files below `folder` in which the code, not a comment, has `word`.
+/// The files below `folder` in which the code has `word`. A comment does not
+/// count, and neither does the word in quotes: an option of ffmpeg is called that.
 fn files_with(word: &str, folder: &Path, found: &mut Vec<String>) {
     for entry in fs::read_dir(folder).expect("a folder of the project") {
         let path = entry.expect("an entry").path();
@@ -16,7 +17,8 @@ fn files_with(word: &str, folder: &Path, found: &mut Vec<String>) {
         } else if path.extension().is_some_and(|ending| ending == "rs") {
             let text = fs::read_to_string(&path).expect("a source file");
             let code = text.lines().map(|line| line.split("//").next().unwrap_or_default());
-            if code.into_iter().any(|line| line.contains(word)) {
+            let name = format!("\"{word}\"");
+            if code.into_iter().any(|line| line.replace(&name, "").contains(word)) {
                 let root = Path::new(env!("CARGO_MANIFEST_DIR"));
                 found.push(path.strip_prefix(root).expect("inside").display().to_string());
             }

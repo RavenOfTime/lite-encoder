@@ -117,6 +117,7 @@ fn run() -> Result<(), String> {
         valid_bits: bits_per_sample,
         float: options.bits.is_none(),
         channel_mask: Some(options.layout.mask()),
+        law: None,
     };
     let mut writer = WavWriter::new(BufWriter::new(file), format).map_err(text)?;
 

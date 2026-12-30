@@ -1,8 +1,10 @@
 //! Writing bits: fixed-length and Exp-Golomb fields, and whole NAL units.
 
+use crate::media::PixelAspect;
+
 /// Somewhere to put syntax elements. Writing a block and counting its bits
 /// go through the same code, so a count can never differ from the real size.
-pub(super) trait Sink {
+pub(crate) trait Sink {
     /// The low `length` bits of `value`, most significant first. At most 32.
     fn put(&mut self, value: u32, length: u32);
 
@@ -45,19 +47,19 @@ fn se_code(value: i32) -> u32 {
 
 /// How many bits [`Sink::ue`] takes.
 #[inline]
-pub(super) fn ue_length(value: u32) -> u32 {
+pub(crate) fn ue_length(value: u32) -> u32 {
     2 * (value + 1).ilog2() + 1
 }
 
 /// How many bits [`Sink::se`] takes.
 #[inline]
-pub(super) fn se_length(value: i32) -> u32 {
+pub(crate) fn se_length(value: i32) -> u32 {
     ue_length(se_code(value))
 }
 
 /// A sink that only counts.
 #[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Counter(pub(super) u32);
+pub(crate) struct Counter(pub(crate) u32);
 
 impl Sink for Counter {
     #[inline(always)]
@@ -68,7 +70,7 @@ impl Sink for Counter {
 
 /// Collects the payload of one NAL unit.
 #[derive(Debug, Default)]
-pub(super) struct BitWriter {
+pub(crate) struct BitWriter {
     bytes: Vec<u8>,
     /// Bits not yet in `bytes`, right-aligned.
     pending: u64,
@@ -91,17 +93,17 @@ impl Sink for BitWriter {
 
 impl BitWriter {
     /// How many bits were written.
-    pub(super) fn length(&self) -> usize {
+    pub(crate) fn length(&self) -> usize {
         self.bytes.len() * 8 + self.held as usize
     }
 
     /// Zero bits up to the next byte boundary, as before raw samples.
-    pub(super) fn align(&mut self) {
+    pub(crate) fn align(&mut self) {
         self.put(0, (8 - self.held % 8) % 8);
     }
 
     /// Raw bytes. The position must be on a byte boundary.
-    pub(super) fn raw(&mut self, bytes: &[u8]) {
+    pub(crate) fn raw(&mut self, bytes: &[u8]) {
         debug_assert_eq!(self.held % 8, 0);
         while self.held > 0 {
             self.held -= 8;
@@ -112,7 +114,7 @@ impl BitWriter {
 
     /// The stop bit and the zeros after it, spec 7.3.2.11, and then the
     /// finished payload.
-    pub(super) fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         self.put(1, 1);
         self.align();
         self.raw(&[]);
@@ -121,7 +123,7 @@ impl BitWriter {
 
     /// Ones up to a byte boundary, as before the data of a CABAC slice, spec
     /// 7.3.4, and then the bytes so far.
-    pub(super) fn finish_with_ones(mut self) -> Vec<u8> {
+    pub(crate) fn finish_with_ones(mut self) -> Vec<u8> {
         let missing = (8 - self.held % 8) % 8;
         self.put((1 << missing) - 1, missing);
         self.raw(&[]);
@@ -129,27 +131,27 @@ impl BitWriter {
     }
 }
 
-/// Adds a NAL unit to `out`: a 4-byte length, the header byte, and the
+/// Adds a NAL unit to `out`: a 4-byte length, the bytes of the header, and the
 /// payload with emulation prevention, spec 7.4.1.
 ///
 /// Two zero bytes may not be followed by a byte below 4, because a start code
 /// could then be read inside the payload. A 3 goes in between, and also after
 /// a payload that ends in a zero byte.
-pub(super) fn append_nal(out: &mut Vec<u8>, header: u8, payload: &[u8]) {
+pub(crate) fn append_nal(out: &mut Vec<u8>, header: &[u8], payload: &[u8]) {
     append_padded_nal(out, header, payload, |_| 0);
 }
 
 /// The same with a number of `cabac_zero_word`s at the end, spec 7.3.2.10,
 /// which depends on the size of the NAL unit without them.
-pub(super) fn append_padded_nal(
+pub(crate) fn append_padded_nal(
     out: &mut Vec<u8>,
-    header: u8,
+    header: &[u8],
     payload: &[u8],
     zero_words: impl Fn(usize) -> usize,
 ) {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
-    out.push(header);
+    out.extend_from_slice(header);
     let mut zeros = 0;
     for &byte in payload {
         if zeros == 2 && byte <= 3 {
@@ -167,6 +169,18 @@ pub(super) fn append_padded_nal(
     }
     let length = (out.len() - start - 4) as u32;
     out[start..start + 4].copy_from_slice(&length.to_be_bytes());
+}
+
+/// The terms of a pixel shape as 16-bit fields. A shape with larger terms is
+/// given as the nearest one that fits.
+pub(crate) fn aspect_terms(aspect: PixelAspect) -> (u32, u32) {
+    let (width, height) = (aspect.width(), aspect.height());
+    let largest = width.max(height);
+    if largest <= 0xffff {
+        return (width, height);
+    }
+    let scaled = |term: u32| ((u64::from(term) * 0xffff / u64::from(largest)) as u32).max(1);
+    (scaled(width), scaled(height))
 }
 
 #[cfg(test)]
@@ -283,7 +297,7 @@ mod tests {
                 let payload: Vec<u8> =
                     (0..length).map(|i| alphabet[(number / 5u32.pow(i) % 5) as usize]).collect();
                 let mut out = Vec::new();
-                append_nal(&mut out, 0x65, &payload);
+                append_nal(&mut out, &[0x65], &payload);
                 assert_eq!(out[..4], ((out.len() - 4) as u32).to_be_bytes());
                 let nal = &out[4..];
                 assert_eq!(nal[0], 0x65);

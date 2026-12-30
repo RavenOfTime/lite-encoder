@@ -1,7 +1,9 @@
 //! What the program says next to its output, on stderr, and how much of it
 //! `-loglevel` lets through.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// How much is said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,12 +43,38 @@ pub fn new_line() {
     }
 }
 
+/// Why it failed.
+pub fn failure(reason: &str) {
+    if says(Level::Errors) {
+        new_line();
+        eprintln!("liteenc: {reason}");
+    }
+}
+
+/// What was said so far, if nothing is said again.
+static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// From now on leave out what was said before: several outputs of one input
+/// have the same to say about that.
+pub fn only_once() {
+    SAID.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default();
+}
+
+/// Says a line of its own.
+pub fn line(text: String) {
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    let is_new = said.as_mut().is_none_or(|said| said.insert(text.clone()));
+    if is_new {
+        new_line();
+        eprintln!("{text}");
+    }
+}
+
 /// Says something that is good to know.
 macro_rules! note {
     ($($text:tt)*) => {
         if $crate::say::says($crate::say::Level::Everything) {
-            $crate::say::new_line();
-            eprintln!($($text)*);
+            $crate::say::line(format!($($text)*));
         }
     };
 }
@@ -55,8 +83,7 @@ macro_rules! note {
 macro_rules! caution {
     ($($text:tt)*) => {
         if $crate::say::says($crate::say::Level::Warnings) {
-            $crate::say::new_line();
-            eprintln!($($text)*);
+            $crate::say::line(format!($($text)*));
         }
     };
 }

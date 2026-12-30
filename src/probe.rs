@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::audio::format::SampleFormat;
 use crate::codec::aac::adts::AdtsHeader;
+use crate::codec::g711::Law;
 use crate::codec::mp3::FrameHeader;
 use crate::demux::ac3::is_ac3;
 use crate::demux::id3v2_length;
@@ -27,7 +28,7 @@ pub enum Container {
     Matroska,
     Mp4,
     MpegTs,
-    /// Microsoft's old one. Only read.
+    /// Microsoft's old one.
     Avi,
     /// Flash video, which streaming programs still record.
     Flv,
@@ -39,6 +40,8 @@ pub enum Container {
     RawVideo,
     /// Uncompressed sound, in RIFF or RF64.
     Wav,
+    /// Apple's file for uncompressed sound, also as AIFF-C.
+    Aiff,
     /// FLAC's own file format.
     Flac,
     /// MPEG audio frames without a container: MP3 or MP2.
@@ -51,6 +54,8 @@ pub enum Container {
     Ac3,
     /// Samples and nothing else. A reader has to be told the rest.
     Pcm(SampleFormat),
+    /// The same for telephone sound, one byte a sample.
+    G711(Law),
     /// JPEG, PNG or BMP files, one or numbered ones.
     Image,
     /// A GIF file, still or moving.
@@ -77,6 +82,7 @@ impl Container {
         Container::Y4m,
         Container::RawVideo,
         Container::Wav,
+        Container::Aiff,
         Container::Flac,
         Container::Mp3,
         Container::Adts,
@@ -88,6 +94,8 @@ impl Container {
         Container::Pcm(SampleFormat::S32),
         Container::Pcm(SampleFormat::F32),
         Container::Pcm(SampleFormat::F64),
+        Container::G711(Law::A),
+        Container::G711(Law::Mu),
         Container::Image,
         Container::Gif,
         Container::Null,
@@ -111,6 +119,7 @@ impl Container {
             Container::Y4m => "y4m",
             Container::RawVideo => "rawvideo",
             Container::Wav => "wav",
+            Container::Aiff => "aiff",
             Container::Flac => "flac",
             Container::Mp3 => "mp3",
             Container::Adts => "adts",
@@ -122,6 +131,8 @@ impl Container {
             Container::Pcm(SampleFormat::S32) => "s32le",
             Container::Pcm(SampleFormat::F32) => "f32le",
             Container::Pcm(SampleFormat::F64) => "f64le",
+            Container::G711(Law::A) => "alaw",
+            Container::G711(Law::Mu) => "mulaw",
             Container::Image => "image2",
             Container::Gif => "gif",
             Container::Null => "null",
@@ -141,12 +152,14 @@ impl Container {
         matches!(
             self,
             Container::Wav
+                | Container::Aiff
                 | Container::Flac
                 | Container::Mp3
                 | Container::Adts
                 | Container::Ogg
                 | Container::Ac3
                 | Container::Pcm(_)
+                | Container::G711(_)
         )
     }
 
@@ -250,6 +263,9 @@ fn sniff_sound(data: &[u8]) -> Option<Container> {
     if is_riff && data.get(8..12) == Some(b"WAVE") {
         return Some(Container::Wav);
     }
+    if data.starts_with(b"FORM") && matches!(data.get(8..12), Some(b"AIFF" | b"AIFC")) {
+        return Some(Container::Aiff);
+    }
     if data.starts_with(b"fLaC") {
         return Some(Container::Flac);
     }
@@ -312,6 +328,9 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
         "y4m" => Some(Container::Y4m),
         "yuv" | "rgb" => Some(Container::RawVideo),
         "wav" => Some(Container::Wav),
+        "al" => Some(Container::G711(Law::A)),
+        "ul" | "ulaw" => Some(Container::G711(Law::Mu)),
+        "aif" | "aiff" | "aifc" | "afc" => Some(Container::Aiff),
         "flac" => Some(Container::Flac),
         "mp3" | "mp2" | "mp1" | "mpga" => Some(Container::Mp3),
         "aac" | "adts" => Some(Container::Adts),

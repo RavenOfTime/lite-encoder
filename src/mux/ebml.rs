@@ -62,6 +62,8 @@ pub mod id {
     pub const BLOCK: u32 = 0xA1;
     pub const BLOCK_DURATION: u32 = 0x9B;
     pub const REFERENCE_BLOCK: u32 = 0xFB;
+    pub const BLOCK_ADDITIONS: u32 = 0x75A1;
+    pub const BLOCK_ADDITIONAL: u32 = 0xA5;
 
     pub const CUES: u32 = 0x1C53_BB6B;
     pub const CUE_POINT: u32 = 0xBB;
@@ -69,6 +71,7 @@ pub mod id {
     pub const CUE_TRACK_POSITIONS: u32 = 0xB7;
     pub const CUE_TRACK: u32 = 0xF7;
     pub const CUE_CLUSTER_POSITION: u32 = 0xF1;
+    pub const CUE_DURATION: u32 = 0xB2;
 }
 
 /// An 8-byte "unknown size" VINT.

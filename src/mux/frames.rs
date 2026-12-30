@@ -1,5 +1,5 @@
 //! Writing files that are one track's frames and nothing else: H.264 and
-//! H.265 as Annex B (`.h264`, `.hevc`), sound whose frames say themselves what
+//! H.265 as Annex B (`.h264`, `.hevc`), MPEG-4 Part 2 as it is, sound whose frames say themselves what
 //! they are (`.mp2`, `.ac3`, `.eac3`), and samples of sound.
 
 use std::borrow::Cow;
@@ -7,6 +7,7 @@ use std::io::Write;
 
 use crate::codec::ac3::PacketInfo;
 use crate::codec::mp3::FrameHeader;
+use crate::codec::mpeg4::stream as mpeg4;
 use crate::media::{Codec, Packet, Track};
 use crate::Error;
 
@@ -32,10 +33,13 @@ impl<W: Write> FramesMuxer<W> {
                 codec,
                 Codec::H264
                     | Codec::H265
+                    | Codec::Mpeg4
                     | Codec::Mp2
                     | Codec::Ac3
                     | Codec::Eac3
                     | Codec::Pcm(_)
+                    | Codec::Pcmu
+                    | Codec::Pcma
             )
         })?;
         let pictures = match track.codec {
@@ -51,9 +55,12 @@ impl<W: Write> FramesMuxer<W> {
         }
         let data = match &mut self.pictures {
             Some(pictures) => Cow::Owned(pictures.bare_access_unit(packet)?),
+            None if self.track.codec == Codec::Mpeg4 => {
+                mpeg4::with_headers(&self.track.extra_data, &packet.data, packet.keyframe)
+            }
             None => {
                 let is_frame = match self.track.codec {
-                    Codec::Pcm(_) => true,
+                    Codec::Pcm(_) | Codec::Pcmu | Codec::Pcma => true,
                     Codec::Mp2 => FrameHeader::parse(&packet.data).is_some(),
                     _ => PacketInfo::read(&packet.data).is_some(),
                 };

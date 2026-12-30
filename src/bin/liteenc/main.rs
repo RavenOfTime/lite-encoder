@@ -15,6 +15,7 @@ mod about;
 mod args;
 mod audio;
 mod chain;
+mod clock;
 mod colours;
 mod complex;
 mod convert;
@@ -34,8 +35,10 @@ mod raw;
 mod run;
 mod say;
 mod segments;
+mod several;
 mod sources;
 mod sound_filters;
+mod stills;
 mod video;
 
 fn main() {
@@ -53,20 +56,22 @@ fn main() {
     if verbose(&command) {
         init_logging();
     }
-    if let args::Command::Transcode(args) = &command {
-        say::set_level(args.says);
-        for note in &args.notes {
-            say::note!("{note}");
-        }
+    let jobs = match &command {
+        args::Command::Transcode(args) => std::slice::from_ref(args),
+        args::Command::Several(jobs) => jobs,
+        _ => &[],
+    };
+    if let Some(first) = jobs.first() {
+        say::set_level(first.says);
+    }
+    for note in jobs.iter().flat_map(|args| &args.notes) {
+        say::note!("{note}");
     }
 
     let code = match run::run(command) {
         Ok(()) => run::EXIT_OK,
         Err(failure) => {
-            if say::says(say::Level::Errors) {
-                say::new_line();
-                eprintln!("liteenc: {}", failure.message);
-            }
+            say::failure(&failure.message);
             failure.code
         }
     };
@@ -81,6 +86,7 @@ fn verbose(command: &args::Command) -> bool {
     match command {
         args::Command::Probe(a) => a.verbose,
         args::Command::Transcode(a) => a.verbose,
+        args::Command::Several(jobs) => jobs.iter().any(|a| a.verbose),
         _ => false,
     }
 }
