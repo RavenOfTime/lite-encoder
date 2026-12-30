@@ -40,6 +40,11 @@ fn sound(codec: Carried, extra_data: &[u8]) -> Track {
     Track { id: TrackId(2), codec: Codec::Carried(codec), kind, extra_data: extra_data.to_vec() }
 }
 
+/// Of this one too.
+fn alac() -> Track {
+    Track { codec: Codec::Alac, ..sound(Carried::Dts, &alac_setup()) }
+}
+
 /// 4096 samples in a packet, 16 bits, two channels and 48 kHz.
 fn alac_setup() -> Vec<u8> {
     let mut setup = vec![0, 0, 0x10, 0, 0, 16, 40, 10, 14, 2, 0, 255];
@@ -89,11 +94,10 @@ fn check(demuxer: &mut dyn Demuxer, tracks: &[Track], sent: &[Packet]) {
 
 #[test]
 fn matroska_takes_all_of_them() {
-    let setup = alac_setup();
     for (video, sound, data) in [
         (video(Carried::Mpeg1Video, &[1]), sound(Carried::Dts, &[]), &DTS[..]),
         (video(Carried::Mpeg2Video, &[2; 30]), sound(Carried::TrueHd, &[]), &[0; 60]),
-        (mpeg4(&[3; 30]), sound(Carried::Alac, &setup), &[0; 60]),
+        (mpeg4(&[3; 30]), alac(), &[0; 60]),
         (video(Carried::Theora, &[4; 30]), sound(Carried::Dts, &[]), &DTS),
         (video(Carried::Ffv1, &[5; 30]), sound(Carried::Dts, &[]), &DTS),
     ] {
@@ -111,11 +115,10 @@ fn matroska_takes_all_of_them() {
 
 #[test]
 fn mp4_takes_those_that_have_a_name_there() {
-    let setup = alac_setup();
     for (video, sound, data) in [
         (video(Carried::Mpeg1Video, &[]), sound(Carried::Dts, &[]), &DTS[..]),
-        (video(Carried::Mpeg2Video, &[2; 30]), sound(Carried::Alac, &setup), &[0; 60]),
-        (mpeg4(&[3; 200]), sound(Carried::Alac, &setup), &[0; 60]),
+        (video(Carried::Mpeg2Video, &[2; 30]), alac(), &[0; 60]),
+        (mpeg4(&[3; 200]), alac(), &[0; 60]),
     ] {
         let sent = packets(&sound, data);
         let tracks = [video, sound];
@@ -148,7 +151,7 @@ fn packets_say_how_long_they_are() {
     assert_eq!(packet_frames(&truehd, &[0; 8]), Some(40));
     truehd.kind = TrackKind::Audio { sample_rate: 192_000, channels: 8 };
     assert_eq!(packet_frames(&truehd, &[0; 8]), Some(160));
-    let alac = sound(Carried::Alac, &alac_setup());
+    let alac = alac();
     assert_eq!(packet_frames(&alac, &[0x20, 0, 0, 0, 0, 0, 0, 0]), Some(4096));
     // The last packet says that it has 1000 samples: bit 19, and 32 bits from
     // bit 23 on.

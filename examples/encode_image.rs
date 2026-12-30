@@ -30,7 +30,11 @@ fn run() -> Result<(), String> {
             _ => Err(format!("{text} is not a number from 1 to {most}")),
         };
         match &arg[..] {
-            "--quality" => options.quality = Quality::Percent(number(value()?, 100)? as u8),
+            "--quality" => {
+                let percent = number(value()?, 100)? as u8;
+                options.quality = Quality::Percent(percent);
+                options.webp_quality = Some(percent.into());
+            }
             "--scale" => options.quality = Quality::Scale(number(value()?, 31)? as u8),
             "--repeat" => repeat = number(value()?, 1_000_000)?,
             "--effort" => {

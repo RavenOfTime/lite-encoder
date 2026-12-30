@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame};
+use lite_encoder::codec::av1_decode::{Av1Decoder, Av1Frame, Planes};
 use lite_encoder::Error;
 
 /// Inter frames with every tool libaom uses at 8 bits.
@@ -29,10 +29,12 @@ enum Event {
 }
 
 fn picture(frame: &Av1Frame) -> Event {
-    let samples = frame.planes.iter().flatten();
-    let fingerprint = samples.fold(0xcbf2_9ce4_8422_2325, |hash, &sample| {
-        (hash ^ u64::from(sample)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
+    let add = |hash: u64, sample: u64| (hash ^ sample).wrapping_mul(0x0000_0100_0000_01b3);
+    let start = 0xcbf2_9ce4_8422_2325;
+    let fingerprint = match &frame.planes {
+        Planes::Eight(planes) => planes.iter().flatten().fold(start, |h, &s| add(h, s.into())),
+        Planes::Deep(planes) => planes.iter().flatten().fold(start, |h, &s| add(h, s.into())),
+    };
     Event::Picture { size: (frame.width, frame.height), bit_depth: frame.bit_depth, fingerprint }
 }
 

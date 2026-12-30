@@ -11,19 +11,21 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use lite_encoder::codec::deflate;
 use lite_encoder::codec::h264_encode::{Effort, Profile};
+use lite_encoder::codec::prores;
 use lite_encoder::demux::images::NamePattern;
 use lite_encoder::filter::PixelFormat;
-use lite_encoder::media::{Codec, Colour, PixelAspect};
+use lite_encoder::media::{Codec, Colour, Id3Version, PixelAspect};
 use lite_encoder::mux::hls::{HlsOptions, PlaylistKind, SegmentFormat, SegmentNames};
 use lite_encoder::probe::{container_from_path, Container};
 use lite_encoder::registry;
 
 use crate::about::{self, AboutArgs};
 use crate::colours;
-use crate::complex::Complex;
+use crate::complex::{self, Complex};
 use crate::filters::{self, Filter};
-use crate::maps::Map;
+use crate::maps::{Kind, Map};
 use crate::say::Level;
 use crate::segments::{ListFormat, SegmentArgs};
 use crate::several::Share;
@@ -113,6 +115,8 @@ transcode options:
   -itsoffset S
                before -i: play this input S seconds later than the others, or
                earlier with a minus
+  -itsscale N  before -i: all its times are N times as long, so that 2 plays
+               it at half the speed. With `-c copy` nothing is converted
   -o PATH      output file; a trailing positional argument means the same.
                For both, `-` is standard input or output; name the output's
                format with -f then. With several outputs, each has the options
@@ -128,7 +132,11 @@ transcode options:
                when present, else 25). After -i, the rate of the output
                like `25`, `29.97` or `30000/1001`: pictures are left out or
                repeated for it, as with the filter `fps` behind all others
-               (default: the input's pictures at their own times).
+               (default: the input's pictures at their own times)
+  -fps_mode cfr|vfr
+               whether pictures that come unevenly are repeated or left out to
+               get an even rate, that of the input (default: cfr for numbered
+               pictures and other files that have no times, vfr for the rest)
   -framerate FPS
                before -i, for numbered picture files and raw video: how many
                pictures there are to a second (default: 25)
@@ -174,7 +182,8 @@ transcode options:
   -loop N      before -i, 1 shows the input's picture files over and over;
                -t, -frames:v or, next to other inputs, -shortest says how
                long. After -i, how often a .gif file starts
-               again: 0 for without end (the default), -1 for never
+               again: 0 for without end (the default), -1 for never; or how
+               often a .webp file plays: 0 for without end, 1 is the default
   -vf FILTERS  change the pictures, one filter after the other. They are separated
                by commas, and their options by colons, with or without names:
                scale=W:H        another size. W and H can be sums such as iw/2,
@@ -207,6 +216,28 @@ transcode options:
                                 words, with fontfile=F.ttf or font=Arial, borderw,
                                 shadowx, box=1, and %{pts\\:hms}, %{n} or
                                 %{localtime} in the text
+               curves=preset=vintage, lutyuv=y=negval, lutrgb, lut3d=LOOK.cube,
+               colorbalance=rs=.3, colorlevels=rimin=0.06, colortemperature=5000,
+               vibrance=0.5, exposure=1, colorhold=red:0.3, vignette, noise=alls=20
+                                a look for the film
+               colorkey=0x00ff00:0.3:0.1, chromakey=green:0.2
+                                one colour becomes transparent, for overlay
+               split[a][b];[a]palettegen[p];[b][p]paletteuse
+                                the best colours for a .gif file; stats_mode=diff,
+                                max_colors=64, dither=bayer:bayer_scale=3
+               thumbnail=100, select='gt(scene,0.4)'
+                                the best picture of so many, or the new scenes
+               blackdetect, blackframe, freezedetect, cropdetect, scdet, showinfo,
+               signalstats, idet, metadata=print:file=-
+                                say what they find, and change nothing
+               zoompan=z='min(zoom+0.0015,1.5)':d=125:s=hd720
+                                a slow move into a still picture
+               minterpolate=fps=60, framestep=5, tblend=all_mode=average
+                                more pictures, fewer, or each with the last one
+               avgblur=5, smartblur, deband, delogo=x=10:y=10:w=90:h=40,
+               perspective, lenscorrection=k1=-0.2, scroll=h=0.01, sobel,
+               edgedetect, random, shuffleframes=0 2 1
+                                other ways to work on pictures
                Their options are those of ffmpeg, and most take
                enable='between(t,2,5)' to work for that long only
   -s WxH       the size of the pictures: a scale after all filters
@@ -218,15 +249,23 @@ transcode options:
   -frames:v N  stop after N pictures, and the sound with them
   -shortest    stop when the first of the streams ends
   -q:v N       quality of .jpg files and `mjpeg` video, from 1 (best) to 31
-               (default: 2 and 4)
+               (default: 2 and 4), or of .webp files, from 0 to 100 (best;
+               default: 75)
+  -lossless 1  .webp files that keep every pixel as it is
+  -compression_level N
+               how long to look for smaller .png and .webp files, from 0 to 9
+               for the first and from 0 to 6 for the second
   -c SPEC      codec for every stream; `-c copy` remuxes without decoding
-  -c:v SPEC    video codec: `copy`, `h264`, `mjpeg` (.avi and .mkv), `png`
-               (.avi), or `av1` on a build with --features av1. .y4m and .yuv files get decoded pictures, `rawvideo`
+  -c:v SPEC    video codec: `copy`, `h264`, `hevc`, which takes longer and
+               makes smaller files, `vp9`, `mjpeg` (.avi and .mkv), `png`
+               (.avi), `ffv1` (.mkv, .avi and .mov), which loses nothing,
+               `prores` (.mov, .mkv and .avi), which cutting programs like,
+               or `av1` on a build with --features av1. .y4m and .yuv files get decoded pictures, `rawvideo`
   -pix_fmt FMT how the pictures in a .yuv file or of -f rawvideo are stored:
                yuv420p (the default), rgb24, bgr24, rgba, bgra, gray, nv12,
                yuv422p, yuv444p or yuv420p10le. Before -i the same for an input
-  -c:a SPEC    audio codec: `copy`, `aac`, `mp3`, `opus`, `flac`, or for a
-               .wav, .aiff, .mov or .mkv file `pcm_u8`, `pcm_s16le`,
+  -c:a SPEC    audio codec: `copy`, `aac`, `mp3`, `opus`, `ac3`, `flac`, `alac`,
+               or for a .wav, .aiff, .mov or .mkv file `pcm_u8`, `pcm_s16le`,
                `pcm_s24le`, `pcm_s32le`, `pcm_f32le`, `pcm_f64le`, and
                `pcm_alaw` or `pcm_mulaw` as telephones have it
   -map 0:N, -map 0:v, -map 0:a:1
@@ -247,6 +286,9 @@ transcode options:
   -disposition:a:1 default
                start with the second sound track; `forced` and `comment` are
                others, `+` in front adds one, and 0 is for none
+  -disposition:v:1 attached_pic
+               a picture file among the inputs is the cover, as it always is in
+               files that hold only sound
   -an          leave out every sound track
   -vn          leave out every video track
   -filter_complex GRAPH
@@ -263,6 +305,13 @@ transcode options:
                                  then its sound
                amix=inputs=2     sounds together; with duration=first, weights=1 2,
                                  normalize=0
+               xfade=transition=wipeleft:duration=1:offset=4, acrossfade=d=1
+                                from one film to the next, and from sound to sound
+               blend=all_mode=multiply, maskedmerge, alphamerge
+                                two pictures into one
+               showwaves=s=1280x240, showspectrum, showwavespic, showspectrumpic
+                                pictures of a sound: \"[0:a]showwaves[v]\"
+               psnr, ssim=f=FILE how near two films are to each other
                amerge, split, asplit
                                  channels side by side, and the same twice
   -af FILTERS  change the sound: `volume=0.5` or `volume=-6dB`; `aresample=RATE`
@@ -280,21 +329,33 @@ transcode options:
   -ar RATE     sample rate of converted sound, in Hz (default: the input's)
   -ac N        channels of converted sound, 1 to 8 (default: the input's)
   -sample_fmt s16|s32
-               how fine FLAC samples are: `s16` for 16 bits, `s32` for 24.
+               how fine FLAC and ALAC samples are: `s16` for 16 bits, `s32`
+               for 24.
                Default: 16 for a source of up to 16 bits, 24 for all others,
                compressed ones included
-  -crf N       the same quality for all H.264 pictures, from 0 (best) to 51
-               (smallest); 18 to 28 is usual. The default, with 23
+  -crf N       the same quality for all H.264 or H.265 pictures, from 0 (best)
+               to 51 (smallest); 18 to 28 is usual. The default, with 23 for
+               H.264 and 28 for H.265. For VP9 it goes to 63, with 32 as the
+               default and 24 to 40 as usual
   -b:v RATE    average video bitrate instead, e.g. `1M`, `800k` (for AV1 the
-               default, with 1M)
+               default, with 1M). For VP9 it may go with -crf, as the most the
+               video takes on average
   -maxrate RATE -bufsize SIZE
-               for either: H.264 that plays over a line of this rate, with a
+               for either: video that plays over a line of this rate, with a
                buffer of this many bits in the player
-  -qp N        the same quantizer for all of the H.264 video, 0 to 51
-  -preset NAME how long to look for a smaller H.264 result: `veryfast`,
-               `medium` (the default) or `slow`. ffmpeg's other names stand
-               for the nearest of these
-  -g N         at most N pictures from one H.264 key picture to the next
+  -qp N        the same quantizer for all of the video, 0 to 51
+  -preset NAME how long to look for a smaller H.264 or H.265 result:
+               `veryfast`, `medium` (the default) or `slow`. ffmpeg's other
+               names stand for the nearest of these. VP9 takes it too, or
+  -deadline good|best|realtime, -cpu-used N
+               as libvpx has them: `good` with 4 or more is `veryfast`, with 2
+               or 3 `medium`, with 0 or 1 `slow`, and so is `best`; `realtime`
+               is `veryfast`, and no picture waits for a later one
+  -lag-in-frames N, -tile-columns N
+               for VP9: at most N pictures wait for later ones (up to 16 help),
+               and 2 to the power of N columns that decoders can work on at the
+               same time
+  -g N         at most N pictures from one key picture to the next
                (default 250)
   -keyint_min N, -sc_threshold 0
                a change of scene only makes a key picture N pictures after the
@@ -305,18 +366,33 @@ transcode options:
   -profile:v NAME
                H.264 for decoders of this kind: `baseline`, `main` or `high`
                (the default)
-  -b:a RATE    bitrate of AAC, MP3 or Opus sound, all channels together, e.g.
-               `192k` (default: 64k per channel)
+  -b:a RATE    bitrate of AAC, MP3, Opus or AC-3 sound, all channels together,
+               e.g. `192k` (default: 64k per channel; of AC-3 96k for mono, 192k
+               for stereo, 448k for 5.1)
   -q:a N       quality in place of a bitrate: of MP3 from 0 (best) to 9
                (smallest) as ffmpeg has it, e.g. `2`; of AAC from 0 (smallest)
                to 1 (best), e.g. `0.5`
-  -bf N        at most N B pictures in a row in H.264, 0 to 3
-  -refs N      how many H.264 pictures one is predicted from, 1 to 4
-  -level L     say so if the H.264 needs a higher level than this one, such as
+  -dialnorm N  how loud speech is in AC-3 sound, from -31 to -1 dB below full
+               scale. Receivers play sound softer by what it is above -31, the
+               default
+  -bf N        at most N B pictures in a row, 0 to 3 in H.264 and to 7 in
+               H.265
+  -refs N      how many pictures one is predicted from, 1 to 4
+  -level L     say so if the video needs a higher level than this one, such as
                `4.1`. The file always states the lowest that is enough
+  -profile:v proxy|lt|standard|hq
+               of prores, also as 0 to 3: how large and how good (default:
+               standard). At 1080p25 they are about 40, 90, 130 and 195 Mbit/s;
+               -bits_per_mb N sets another size, and -q:v N, from 1 (best), how
+               coarse all of it is
+  -slices N, -context 1, -slicecrc 0
+               of ffv1: in how many parts pictures are encoded, one per CPU
+               core for a start (default: by their size); a little smaller and
+               slower; and without the checksums that find damage
+  -coder 0     of H.264: without CABAC, for old players
   -tune NAME   `zerolatency`: no B pictures; `fastdecode`: none, and no CABAC.
                The other names of x264 are taken and change nothing
-  -x264-params A=B:C=D
+  -x264-params A=B:C=D, -x265-params A=B:C=D
                those of x264's options that there are here: crf, qp, bitrate,
                vbv-maxrate, vbv-bufsize, keyint, bframes, ref, level, cabac.
                Others are named and left out
@@ -329,9 +405,9 @@ transcode options:
                one file after the other: each starts with the first key picture
                that is S seconds (default 2) after the last start, or more. The
                list is a .csv, .m3u8, .ffconcat or a plain one
-  -threads N   how many threads decode H.264, H.265, VP8, VP9 or AV1, and how
-               many encode. The output is the same for any number. 0, the default,
-               keeps all CPU cores busy.
+  -threads N   how many threads decode, scale, filter and encode, picture files
+               too. The output is the same for any number. 0, the default, keeps
+               all CPU cores busy.
   -jobs N      how many 2-second AV1 segments to encode at once. More is
                faster but takes more memory: 4 at 1080p30 use about 2.1 GB.
                1 encodes the video in one piece. Default: one per 4 CPU
@@ -342,6 +418,9 @@ transcode options:
   -movflags frag_keyframe
                write a fragmented MP4, which can be played while it is
                being written and needs no second pass
+  -id3v2_version 3
+               for MP3: tags of version 2.3, which Windows and old players
+               read (default 4)
   -hls_time S  for .m3u8 output: seconds that a segment lasts at least. It ends
                at the next key picture after that (default 6)
   -hls_segment_type mpegts|fmp4
@@ -374,10 +453,10 @@ them with a word about it.
 
 Streams are copied unless a codec is named, so `-i in.mp4 out.mkv` and
 `-i in.mp4 -c copy out.mkv` do the same thing. Pictures that the output cannot
-hold as they are, or that -vf, -s, -r, -b:v or -crf are to change, become `h264`, or `av1` in .webm and .ivf files. Sound that it
+hold as they are, or that -vf, -s, -r, -b:v or -crf are to change, become `h264`, or `vp9` in .webm and .ivf files. Sound that it
 cannot hold becomes `aac` in .mp4, .m4a, .ts, .m3u8 and .aac files, `opus` in
-.opus, .ogg, .oga and .webm, `mp3` in .mp3 and .avi, `flac` in .flac and
-`pcm_s16le` in .wav and .aiff.
+.opus, .ogg, .oga and .webm, `mp3` in .mp3 and .avi, `ac3` in .ac3, `flac` in
+.flac and `pcm_s16le` in .wav and .aiff.
 `liteenc formats` lists what this build can read and write.
 
 exit codes:
@@ -393,6 +472,7 @@ shot0002.png and so on. JPEG, PNG and BMP files are read and written that way.
 examples:
   liteenc -i clip.h264 -c copy clip.mkv
   liteenc -i clip.mkv -c:v h264 -crf 21 -c:a aac clip.mp4
+  liteenc -i clip.mp4 clip.webm
   liteenc -i clip.mp4 -c:v av1 -b:v 800k clip.webm
   liteenc -i clip.mp4 -c:v av1 -jobs 2 clip.webm
   liteenc -i clip.mp4 -c:v av1 -an clip.webm
@@ -404,17 +484,20 @@ examples:
   liteenc -i clip.mp4 -c:v h264 -hls_segment_type fmp4 clip.m3u8
   liteenc -i song.mp3 -ar 48000 -ac 1 song.wav
   liteenc -i song.flac -b:a 192k song.m4a
+  liteenc -i song.flac -c:a alac song.m4a
   liteenc -i song.flac -q:a 2 song.mp3
   liteenc -i song.flac -b:a 128k song.opus
   liteenc -framerate 24 -i shot%04d.png -c:v h264 shots.mp4
   liteenc -loop 1 -i cover.jpg -t 10 -c:v h264 cover.mp4
   liteenc -loop 1 -i cover.jpg -i song.mp3 -c:v h264 -shortest song.mp4
+  liteenc -i song.flac -i cover.jpg -b:a 320k song.mp3
   liteenc -i clip.mp4 -i voice.wav -map 0:v -map 1:a -c:v copy new.mp4
   liteenc -ss 1:30 -to 2:15.5 -i clip.mp4 -c:v h264 -c:a aac scene.mp4
   liteenc -i clip.mp4 -vf scale=1280:-2,fps=30 -c:v h264 small.mp4
   liteenc -i clip.mp4 -frames:v 1 cover.jpg
   liteenc -i clip.mp4 -r 1 frame%04d.png
   liteenc -i clip.mp4 -r 12 clip.gif
+  liteenc -i clip.mp4 -r 12 -loop 0 clip.webp
   liteenc -i - -c copy -f mpegts - < clip.mkv > clip.ts
   liteenc -i clip.mp4 -ar 16000 -ac 1 -f s16le - | other-program
   other-program | liteenc -f rawvideo -s 640x480 -pix_fmt bgr24 -r 30 -i - out.mp4
@@ -451,7 +534,7 @@ pub enum CodecSpec {
     RawVideo,
 }
 
-/// `-sample_fmt`: how fine the samples of a FLAC track are. ffmpeg's names,
+/// `-sample_fmt`: how fine the samples of a FLAC or ALAC track are. ffmpeg's names,
 /// where `s32` means 24 bits, because that is what its FLAC encoder makes of
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,6 +564,8 @@ pub struct InputArgs {
     /// much earlier. One of them is 0.
     pub later: Duration,
     pub earlier: Duration,
+    /// `-itsscale`: how long a second of it is played.
+    pub second: Option<Duration>,
     /// `-start_number`, for picture files.
     pub start_number: Option<u32>,
     /// `-loop 1`, for picture files.
@@ -517,12 +602,36 @@ pub struct PictureOptions {
     /// `-start_number`.
     pub output_start: Option<u32>,
     /// `-loop`: how often a GIF file starts again, -1 for never and
-    /// 0 for without end.
+    /// 0 for without end. For WebP it is how often it plays.
     pub repeats: Option<i32>,
     /// `-frames:v`.
     pub count: Option<u64>,
     /// `-q:v`.
     pub scale: Option<u8>,
+    /// `-quality`, which only WebP has.
+    pub quality: Option<u8>,
+    /// `-compression_level`.
+    pub level: Option<u8>,
+    /// `-lossless`.
+    pub lossless: Option<bool>,
+}
+
+impl PictureOptions {
+    /// The quality of WebP pictures, or nothing if they are to lose nothing. The
+    /// default is that of ffmpeg.
+    pub fn webp_quality(&self) -> Option<f32> {
+        (self.lossless != Some(true)).then(|| self.scale.or(self.quality).unwrap_or(75).into())
+    }
+
+    /// How long to look for a smaller file. `most` is the highest level that the
+    /// format has in ffmpeg.
+    pub fn effort(&self, most: u8) -> deflate::Effort {
+        match self.level {
+            Some(level) if level >= most => deflate::Effort::Slow,
+            Some(level) if level <= most / 4 => deflate::Effort::Fast,
+            _ => deflate::Effort::Normal,
+        }
+    }
 }
 
 /// `-ss`, `-t` and `-to` on one side of `-i`.
@@ -543,7 +652,41 @@ impl Part {
     }
 }
 
-/// The options that only our H.264 encoder takes.
+/// What our VP9 encoder takes besides [`H264Options`], by libvpx's names.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Vp9Options {
+    /// `-deadline`, or `-quality` with a word.
+    pub deadline: Option<Deadline>,
+    /// `-cpu-used` or `-speed`.
+    pub speed: Option<u8>,
+    /// `-tile-columns`, as a power of two.
+    pub tile_columns: Option<u8>,
+    /// `-lag-in-frames`: how many pictures may wait for later ones.
+    pub lag: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deadline {
+    Best,
+    Good,
+    Realtime,
+}
+
+impl Vp9Options {
+    /// The first of them that was given.
+    pub fn first(&self) -> Option<&'static str> {
+        [
+            (self.deadline.is_some(), "-deadline"),
+            (self.speed.is_some(), "-cpu-used"),
+            (self.tile_columns.is_some(), "-tile-columns"),
+            (self.lag.is_some(), "-lag-in-frames"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
+    }
+}
+
+/// The options that only our H.264, H.265 and VP9 encoders take.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct H264Options {
     /// `-crf`.
@@ -561,9 +704,9 @@ pub struct H264Options {
     /// `-keyint_min`, or `u32::MAX` for `-sc_threshold 0`: at least how far a
     /// change of scene is from the last key picture to make another.
     pub scene_distance: Option<u32>,
-    /// `-profile:v`.
+    /// `-profile:v`, of H.264. Our H.265 always has the Main profile.
     pub profile: Option<Profile>,
-    /// `-bf`: B pictures in a row.
+    /// `-bf`: B pictures in a row, which may be more than an encoder makes.
     pub b_pictures: Option<u8>,
     /// `-refs`.
     pub references: Option<u8>,
@@ -594,6 +737,38 @@ impl H264Options {
     }
 }
 
+/// The options that only our FFV1 and ProRes encoders take.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StudioOptions {
+    /// `-coder`: whether it is one of the numbers for Golomb-Rice codes. For H.264
+    /// it is CAVLC then.
+    pub has_plain_coder: Option<bool>,
+    /// `-context`: whether it is the larger one.
+    pub has_wide_context: Option<bool>,
+    /// `-slices`.
+    pub slices: Option<u32>,
+    /// `-slicecrc`.
+    pub has_crc: Option<bool>,
+    /// `-profile:v`, if it is one of ProRes. 0 is one of VP9 as well.
+    pub profile: Option<prores::Profile>,
+    /// `-bits_per_mb`, of ProRes.
+    pub bits_per_mb: Option<u32>,
+}
+
+impl StudioOptions {
+    /// The first of them that was given.
+    pub fn first(&self) -> Option<&'static str> {
+        [
+            (self.has_wide_context.is_some(), "-context"),
+            (self.slices.is_some(), "-slices"),
+            (self.has_crc.is_some(), "-slicecrc"),
+            (self.bits_per_mb.is_some(), "-bits_per_mb"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscodeArgs {
     /// At least one.
@@ -612,9 +787,15 @@ pub struct TranscodeArgs {
     pub audio: Option<CodecSpec>,
     /// `None` means "reuse the resolved input rate".
     pub output_frame_rate: Option<(u32, u32)>,
+    /// `-fps_mode`: whether pictures are shown twice or left out so that they come at
+    /// an even rate. Unless it says something, that is so where the output has no
+    /// times.
+    pub has_even_pictures: Option<bool>,
     /// `-b:v`, in bits per second.
     pub video_bitrate: Option<i32>,
     pub h264: H264Options,
+    pub vp9: Vp9Options,
+    pub studio: StudioOptions,
     pub pictures: PictureOptions,
     /// `-vf`, `-s` and `-aspect`.
     pub filters: Vec<Filter>,
@@ -651,6 +832,8 @@ pub struct TranscodeArgs {
     /// `-ac`.
     pub channels: Option<u8>,
     pub sample_size: Option<SampleSize>,
+    /// `-dialnorm`, as dB below full scale: from 1 to 31.
+    pub dialogue_level: Option<u8>,
     /// `-b:a`, in bits per second for all channels together.
     pub audio_bitrate: Option<u32>,
     /// `-q:a`, from 0 to 9. What it means and how far it goes depends on the
@@ -660,6 +843,8 @@ pub struct TranscodeArgs {
     pub fragmented: bool,
     /// `-movflags faststart`: put an MP4's index in front of its packets.
     pub index_first: bool,
+    /// `-id3v2_version`, of an MP3 file.
+    pub tag_version: Id3Version,
     /// The `-segment_` options, with `-f segment`.
     pub segments: Option<SegmentArgs>,
     /// The `-hls_` options, if there is any.
@@ -754,6 +939,15 @@ impl TranscodeArgs {
         self.is_video_named && self.video == CodecSpec::Copy
     }
 
+    /// Whether pictures that are converted become VP9.
+    fn makes_vp9(&self) -> bool {
+        let container = || self.output_format.or_else(|| container_from_path(&self.output));
+        match self.video {
+            CodecSpec::To(codec) => codec == Codec::Vp9,
+            _ => !self.is_video_named && matches!(container(), Some(Container::WebM | Container::Ivf)),
+        }
+    }
+
     /// The first option given that only converted pictures can follow.
     pub fn picture_change(&self) -> Option<&'static str> {
         [
@@ -805,6 +999,7 @@ impl TranscodeArgs {
             (self.sample_rate.is_some(), "-ar"),
             (self.channels.is_some(), "-ac"),
             (self.sample_size.is_some(), "-sample_fmt"),
+            (self.dialogue_level.is_some(), "-dialnorm"),
         ]
         .into_iter()
         .find_map(|(given, flag)| given.then_some(flag))
@@ -975,9 +1170,14 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     let mut output_frame_rate = None;
     let mut video_bitrate = None;
     let mut h264 = H264Options::default();
+    let mut vp9 = Vp9Options::default();
+    let mut studio = StudioOptions::default();
+    let mut wants_prores = None;
     let mut pictures = PictureOptions::default();
     let mut filters = Vec::new();
     let mut complex = None;
+    // The filters of -vf or -af, if they have names.
+    let mut alone: Option<(&str, &str, Kind)> = None;
     let mut output_pixels = None;
     let mut size = None;
     let mut maps = Vec::new();
@@ -987,6 +1187,7 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     let mut threads = 0;
     let mut no_audio = false;
     let mut fragmented = false;
+    let mut tag_version = Id3Version::default();
     let mut hls: Option<HlsArgs> = None;
     let mut segments: Option<SegmentArgs> = None;
     let mut is_segmented = false;
@@ -999,6 +1200,7 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     let mut sample_rate = None;
     let mut channels = None;
     let mut sample_size = None;
+    let mut dialogue_level = None;
     let mut audio_bitrate = None;
     let mut audio_quality = None;
     let mut overwrite = false;
@@ -1006,7 +1208,7 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     let mut says = Level::Everything;
     let mut about = AboutArgs::default();
     let mut notes = Vec::new();
-    let mut is_constant = false;
+    let mut has_even_pictures = None;
     let mut aspect = None;
     let mut colour = Colour::default();
     let mut key_times = None;
@@ -1050,6 +1252,14 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         match arg {
             "-i" => {
                 input.path = input_file(value(&mut it, "-i")?);
+                if let Some(second) = input.second {
+                    // As in ffmpeg: where it starts is a time in the file, and
+                    // how much of it there is counts as it is played.
+                    let part = &mut input.part;
+                    let start = part.start.unwrap_or_default();
+                    part.length = part.length.or(part.end.map(|end| end.saturating_sub(start)));
+                    part.start = part.start.map(|start| scaled(start, second));
+                }
                 inputs.push(std::mem::take(&mut input));
                 input_count = options.len();
             }
@@ -1131,6 +1341,10 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             "-s" | "-video_size" if !for_output => {
                 input.size = Some(picture_size(value(&mut it, arg)?, arg)?);
             }
+            // What ProRes always has.
+            "-pix_fmt" if for_output && it.clone().next().is_some_and(|name| name.starts_with("yuv422p10")) => {
+                wants_prores = Some(value(&mut it, arg)?);
+            }
             "-pix_fmt" | "-pixel_format" => {
                 let format = pixel_format(value(&mut it, arg)?, arg)?;
                 *if for_output {
@@ -1148,6 +1362,17 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                     Some(text) => (Duration::ZERO, time(text, arg)?),
                     None => (time(text, arg)?, Duration::ZERO),
                 };
+            }
+            "-itsscale" => {
+                if for_output {
+                    return err("`-itsscale` goes before the -i of the input that it changes");
+                }
+                let text = value(&mut it, arg)?;
+                let second = text.parse().ok().and_then(|n: f64| Duration::try_from_secs_f64(n).ok());
+                let limits = Duration::from_micros(1)..=Duration::from_secs(1_000_000);
+                input.second = Some(second.filter(|n| limits.contains(n)).ok_or_else(|| {
+                    UsageError(format!("`-itsscale` needs a number above 0, as in 0.5, got `{text}`"))
+                })?);
             }
             "-ss" | "-t" | "-to" => {
                 let time = Some(time(value(&mut it, arg)?, arg)?);
@@ -1224,13 +1449,23 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             }
             "-fs" => size_limit = Some(byte_count(value(&mut it, arg)?, arg)?),
             "-vf" | "-filter:v" => {
-                filters = filters::parse(value(&mut it, arg)?).map_err(|e| in_option(arg, &e))?;
+                let text = value(&mut it, arg)?;
+                if complex::is_graph(text) {
+                    alone = Some((text, arg, Kind::Video));
+                } else {
+                    filters = filters::parse(text).map_err(|e| in_option(arg, &e))?;
+                }
             }
             "-s" => {
                 size = Some(filters::scale_to(value(&mut it, "-s")?).map_err(|e| in_option(arg, &e))?);
             }
             "-af" | "-filter:a" => {
-                let filters = SoundFilters::new(value(&mut it, arg)?);
+                let text = value(&mut it, arg)?;
+                if complex::is_graph(text) {
+                    alone = Some((text, arg, Kind::Audio));
+                    continue;
+                }
+                let filters = SoundFilters::new(text);
                 sound_filters = Some(filters.map_err(|e| in_option(arg, &e))?);
             }
             "-filter_complex" | "-lavfi" => {
@@ -1244,7 +1479,17 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                 pictures.count = Some(positive(value(&mut it, arg)?, arg, "number of pictures")?);
             }
             "-q:v" | "-qscale:v" => {
-                pictures.scale = Some(whole(value(&mut it, arg)?, arg, 1, 31)? as u8);
+                pictures.scale = Some(whole(value(&mut it, arg)?, arg, 0, 100)? as u8);
+            }
+            "-compression_level" | "-compression_level:v" => {
+                pictures.level = Some(whole(value(&mut it, arg)?, arg, 0, 12)? as u8);
+            }
+            // Those of libvpx are words.
+            "-quality" | "-quality:v" if it.clone().next().is_some_and(|value| value.parse::<f32>().is_ok()) => {
+                pictures.quality = Some(whole(value(&mut it, arg)?, arg, 0, 100)? as u8);
+            }
+            "-lossless" | "-lossless:v" => {
+                pictures.lossless = Some(whole(value(&mut it, arg)?, arg, 0, 1)? == 1);
             }
             "-c" | "-codec" => {
                 let name = value(&mut it, arg)?;
@@ -1304,12 +1549,30 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             }
             "-sample_fmt" => {
                 sample_size = Some(match value(&mut it, "-sample_fmt")? {
-                    "s16" => SampleSize::S16,
-                    "s32" => SampleSize::S32,
+                    // ffmpeg's ALAC encoder has names of its own for the same.
+                    "s16" | "s16p" => SampleSize::S16,
+                    "s32" | "s32p" => SampleSize::S32,
                     other => {
                         return err(format!("`-sample_fmt` is s16 or s32, not `{other}`"));
                     }
                 });
+            }
+            "-dialnorm" => {
+                let level = whole(value(&mut it, arg)?, arg, -31, -1)?;
+                dialogue_level = Some(level.unsigned_abs() as u8);
+            }
+            "-id3v2_version" => {
+                tag_version = match value(&mut it, arg)? {
+                    "3" => Id3Version::V3,
+                    "4" => Id3Version::V4,
+                    other => return err(format!("`{arg}` is 3 or 4, not `{other}`")),
+                };
+            }
+            // The tag of 1996, of 128 bytes at the end.
+            "-write_id3v1" => {
+                if whole(value(&mut it, arg)?, arg, 0, 1)? == 1 {
+                    notes.push(format!("`{arg} 1` changes nothing here: the tag at the start has it all"));
+                }
             }
             "-movflags" => {
                 let flags = value(&mut it, "-movflags")?;
@@ -1440,16 +1703,39 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                      is as good on its own"
                 ));
             }
-            "-profile:v" => h264.profile = Some(profile(value(&mut it, "-profile:v")?)?),
+            // 0 is that of VP9 with 8 bits, the only one it is written with.
+            "-profile:v" => {
+                let name = value(&mut it, arg)?;
+                studio.profile = prores_profile(name)?;
+                h264.profile = if studio.profile.is_none() { Some(profile(name)?) } else { None };
+            }
+            "-bits_per_mb" => {
+                studio.bits_per_mb = Some(whole(value(&mut it, arg)?, arg, 1, 8192)?.unsigned_abs());
+            }
+            "-vendor" | "-quant_mat" | "-alpha_bits" => {
+                notes.push(format!("`{arg} {}` changes nothing here", value(&mut it, arg)?));
+            }
             "-level" | "-level:v" => h264.level = Some(h264_level(value(&mut it, arg)?)?),
             "-bf" | "-bf:v" => {
-                // Ours is at its best with 3, so more than that is as many as
-                // there can be.
-                h264.b_pictures = Some(whole(value(&mut it, arg)?, arg, 0, 16)?.min(3) as u8);
+                h264.b_pictures = Some(whole(value(&mut it, arg)?, arg, 0, 16)? as u8);
             }
             "-refs" | "-refs:v" => {
                 h264.references = Some(whole(value(&mut it, arg)?, arg, 1, 16)?.min(4) as u8);
             }
+            "-coder" | "-coder:v" => {
+                let is_plain = match value(&mut it, arg)? {
+                    "0" | "rice" | "vlc" | "cavlc" => true,
+                    "1" | "2" | "ac" | "cabac" | "range_def" | "range_tab" => false,
+                    other => return err(format!("`{arg}` is 0 or 1, not `{other}`")),
+                };
+                (studio.has_plain_coder, h264.no_cabac) = (Some(is_plain), is_plain);
+            }
+            "-context" => studio.has_wide_context = Some(whole(value(&mut it, arg)?, arg, 0, 1)? == 1),
+            "-slices" | "-slices:v" => {
+                studio.slices = Some(whole(value(&mut it, arg)?, arg, 1, 1024)?.unsigned_abs());
+            }
+            // -1 is what suits the version, and ours has them.
+            "-slicecrc" => studio.has_crc = Some(whole(value(&mut it, arg)?, arg, -1, 2)? != 0),
             "-tune" | "-tune:v" => {
                 let name = value(&mut it, arg)?;
                 for name in name.split(',') {
@@ -1463,7 +1749,7 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                     }
                 }
             }
-            "-x264-params" | "-x264opts" => {
+            "-x264-params" | "-x264opts" | "-x265-params" => {
                 let text = value(&mut it, arg)?;
                 let unknown = x264_params(text, arg, &mut h264, &mut video_bitrate)?;
                 if !unknown.is_empty() {
@@ -1471,8 +1757,9 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                 }
             }
             "-vsync" | "-fps_mode" => match value(&mut it, arg)? {
-                "vfr" | "passthrough" | "auto" | "0" | "2" | "-1" => {}
-                "cfr" | "1" => is_constant = true,
+                "auto" | "-1" => has_even_pictures = None,
+                "vfr" | "passthrough" | "0" | "2" => has_even_pictures = Some(false),
+                "cfr" | "1" => has_even_pictures = Some(true),
                 other => return err(format!("`{arg}` is cfr, vfr or passthrough, not `{other}`")),
             },
             // What these do in ffmpeg happens here where it is needed.
@@ -1525,13 +1812,40 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             "-stats_period" => {
                 value(&mut it, arg)?;
             }
-            "-qmin" | "-qmax" | "-qdiff" | "-qcomp" | "-trellis" | "-me_range" | "-subq" => {
+            "-qmin" | "-qmax" | "-qdiff" | "-qcomp" | "-trellis" | "-me_range" | "-subq"
+            // Of libvpx and libaom.
+            | "-tile-rows" | "-auto-alt-ref" => {
                 let value = value(&mut it, arg)?;
                 notes.push(format!("`{arg} {value}` changes nothing here"));
+            }
+            "-deadline" | "-quality" => {
+                vp9.deadline = Some(match value(&mut it, arg)? {
+                    "best" => Deadline::Best,
+                    "good" => Deadline::Good,
+                    "realtime" | "rt" => Deadline::Realtime,
+                    other => return err(format!("`{arg}` is best, good or realtime, not `{other}`")),
+                });
+            }
+            "-cpu-used" | "-speed" => {
+                // libvpx does not look at the sign either.
+                vp9.speed = Some(whole(value(&mut it, arg)?, arg, -16, 16)?.unsigned_abs() as u8);
+            }
+            // -1 leaves these two to the encoder.
+            "-tile-columns" => {
+                vp9.tile_columns = u8::try_from(whole(value(&mut it, arg)?, arg, -1, 6)?).ok();
+            }
+            "-lag-in-frames" => vp9.lag = u32::try_from(whole(value(&mut it, arg)?, arg, -1, i32::MAX)?).ok(),
+            // Several threads always share a tile here.
+            "-row-mt" => {
+                whole(value(&mut it, arg)?, arg, -1, 1)?;
             }
             "-report" => notes.push("`-report` writes no file here; --verbose says more".into()),
             "-copyts" | "-start_at_zero" => {
                 notes.push(format!("`{arg}` changes nothing here: every output starts at 0"));
+            }
+            // Gaps in the sound are always filled, which is all it does now.
+            "-async" => {
+                whole(value(&mut it, arg)?, arg, 0, i32::MAX)?;
             }
             name if NO_EFFECT_ALONE.contains(&name) => {}
             other if other.starts_with('-') && other != "-" => {
@@ -1550,6 +1864,22 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         return Ok(Parsed::Several(split(argv, &options, &outputs, input_count)));
     }
 
+    if let Some((text, arg, kind)) = alone {
+        if complex.is_some() {
+            return err(format!("this {arg} can't go with -filter_complex; write its filters into that"));
+        }
+        let mut graph = Complex::alone(text, kind).map_err(|e| in_option(arg, &e))?;
+        if !maps.is_empty() {
+            // What comes out goes where the stream itself would have gone.
+            let place = maps.iter().position(|map: &Map| map.is_first(kind));
+            let place = place.ok_or_else(|| {
+                UsageError(format!("{arg} with names needs `-map 0:v` or `-map 0:a` for its stream"))
+            })?;
+            maps[place] = Map::new(&format!("[{arg}]")).map_err(|e| in_option(arg, &e))?;
+            graph.exits[0].label = Some(arg.to_string());
+        }
+        complex = Some(graph);
+    }
     let is_moved = |input: &InputArgs| !(input.later + input.earlier).is_zero();
     match &inputs[..] {
         [] => return err("no input given; use -i PATH"),
@@ -1563,6 +1893,11 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     };
     if inputs.iter().any(|input| input.path == output) {
         return err("input and output are the same file");
+    }
+    // That of WebP is a quality from 0 to 100.
+    let is_webp = output.extension().is_some_and(|ending| ending.eq_ignore_ascii_case("webp"));
+    if let Some(scale) = pictures.scale.filter(|scale| !is_webp && !(1..=31).contains(scale)) {
+        return err(format!("`-q:v` is a number from 1 (best) to 31, not {scale}"));
     }
     if no_audio && audio_flag {
         return err("`-an` cannot be combined with `-c:a`");
@@ -1606,6 +1941,9 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     }
     let is_raw = output_container.is_some_and(registry::writes_raw_video);
     let is_for_tests = output_container.is_some_and(Container::is_for_tests);
+    if let Some(name) = wants_prores.filter(|_| video != Some(CodecSpec::To(Codec::ProRes))) {
+        return err(format!("`-pix_fmt {name}` is for `-c:v prores`; everything else gets yuv420p"));
+    }
     match output_pixels {
         None | Some(PixelFormat::Yuv420p) => {}
         Some(_) if output_container == Some(Container::RawVideo) => {}
@@ -1620,9 +1958,6 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
 
     filters.extend(size);
     let picture_shape = aspect;
-    if is_constant && output_frame_rate.is_none() {
-        notes.push("pictures keep their own times; -r gives them even ones".into());
-    }
     let args = TranscodeArgs {
         inputs,
         output,
@@ -1642,8 +1977,11 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         pixel_format: output_pixels.unwrap_or(PixelFormat::Yuv420p),
         audio,
         output_frame_rate,
+        has_even_pictures,
         video_bitrate,
         h264,
+        vp9,
+        studio,
         pictures,
         filters,
         complex,
@@ -1662,9 +2000,11 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         sound_filters,
         channels,
         sample_size,
+        dialogue_level,
         audio_bitrate,
         audio_quality,
         fragmented,
+        tag_version,
         segments,
         hls,
         index_first,
@@ -1683,20 +2023,27 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     if parts.any(|part| is_empty(part.range())) || args.cut().is_some_and(is_empty) {
         return err("`-ss`, `-t` and `-to` leave nothing: the end is not after the start");
     }
+    let is_vp9 = args.makes_vp9();
+    if let (true, Some(max_rate), None) = (is_vp9, args.h264.max_rate, args.h264.buffer) {
+        // As much as with libvpx.
+        args.h264.buffer = Some(max_rate.saturating_mul(6));
+    }
     let h264 = &args.h264;
-    if let (Some(flag), CodecSpec::Copy, true) = (h264.first(), args.video, args.is_video_named) {
+    let profile = args.studio.profile.map(|_| "-profile:v");
+    let flag = h264.first().or(args.vp9.first()).or(args.studio.first()).or(profile);
+    if let (Some(flag), CodecSpec::Copy, true) = (flag, args.video, args.is_video_named) {
         args.notes.push(format!("`{flag}` changes nothing: the pictures are copied"));
     }
-    if args.video == CodecSpec::To(Codec::H264) && h264.quality.is_some_and(|quality| quality > 51.0) {
-        return err(format!(
-            "`-crf` goes from 0 to 51 in H.264, got `{}`",
-            h264.quality.unwrap_or_default()
-        ));
+    if let (CodecSpec::To(codec @ (Codec::H264 | Codec::H265)), Some(quality)) = (args.video, h264.quality) {
+        if quality > 51.0 {
+            return err(format!("`-crf` goes from 0 to 51 in {}, got `{quality}`", codec.name()));
+        }
     }
     let sizes = [
         (h264.quality.is_some(), "-crf"),
         (h264.quantizer.is_some(), "-qp"),
-        (args.video_bitrate.is_some(), "-b:v"),
+        // With VP9 it is the most that `-crf` may take.
+        (args.video_bitrate.is_some() && !(is_vp9 && h264.quality.is_some()), "-b:v"),
     ];
     let sizes: Vec<&str> = sizes.iter().filter(|(given, _)| *given).map(|(_, f)| *f).collect();
     if let [first, second, ..] = sizes[..] {
@@ -1721,9 +2068,9 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         }
     }
     if args.sample_size.is_some()
-        && !matches!(args.audio, None | Some(CodecSpec::To(Codec::Flac)))
+        && !matches!(args.audio, None | Some(CodecSpec::To(Codec::Flac | Codec::Alac)))
     {
-        return err("`-sample_fmt` is for FLAC; a pcm_ codec has its sample size in its name");
+        return err("`-sample_fmt` is for FLAC and ALAC; a pcm_ codec has its sample size in its name");
     }
     if args.audio_bitrate.is_some() && args.audio_quality.is_some() {
         return err("`-b:a` and `-q:a` are two ways to set the same thing; give one of them");
@@ -1947,24 +2294,34 @@ fn thread_count(value: &str) -> Result<usize, UsageError> {
 /// not of two.
 fn bitrate(value: &str, flag: &str) -> Result<i32, UsageError> {
     let (digits, scale) = match value.as_bytes().last() {
-        Some(b'k') | Some(b'K') => (&value[..value.len() - 1], 1_000),
-        Some(b'm') | Some(b'M') => (&value[..value.len() - 1], 1_000_000),
-        _ => (value, 1),
+        Some(b'k') | Some(b'K') => (&value[..value.len() - 1], 1e3),
+        Some(b'm') | Some(b'M') => (&value[..value.len() - 1], 1e6),
+        _ => (value, 1.0),
     };
-    match digits.parse::<i32>() {
-        Ok(n) if n > 0 => n
-            .checked_mul(scale)
-            .ok_or_else(|| UsageError(format!("bitrate `{value}` is too large"))),
+    // Not `inf`, `1e3` and the like, which are numbers for `parse` too.
+    let is_plain = digits.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
+    match digits.parse::<f64>() {
+        Ok(n) if is_plain && n * scale >= 1.0 => match (n * scale).round() {
+            rate if rate <= f64::from(i32::MAX) => Ok(rate as i32),
+            _ => err(format!("bitrate `{value}` is too large")),
+        },
         _ => err(format!(
-            "`{flag}` needs a positive bitrate like `800k` or `1M`, got `{value}`"
+            "`{flag}` needs a positive bitrate like `800k` or `1.5M`, got `{value}`"
         )),
     }
+}
+
+/// How long this is played, if a second is played this long.
+pub fn scaled(time: Duration, second: Duration) -> Duration {
+    // No product of two times is too large for this.
+    let nanos = time.as_nanos().saturating_mul(second.as_nanos()) / 1_000_000_000;
+    u64::try_from(nanos).map_or(Duration::MAX, Duration::from_nanos)
 }
 
 fn quality(value: &str) -> Result<f32, UsageError> {
     match value.parse() {
         Ok(number) if (0.0..=63.0).contains(&number) => Ok(number),
-        _ => err(format!("`-crf` needs a number from 0 to 51, or for AV1 to 63, got `{value}`")),
+        _ => err(format!("`-crf` needs a number from 0 to 51, or for VP9 and AV1 to 63, got `{value}`")),
     }
 }
 
@@ -1975,7 +2332,7 @@ fn quantizer(value: &str) -> Result<u8, UsageError> {
     }
 }
 
-/// x264 has ten presets and NVENC seven, our encoder three.
+/// x264 and x265 have ten presets and NVENC seven, our encoders three.
 fn effort(name: &str) -> Result<Effort, UsageError> {
     match name {
         "ultrafast" | "superfast" | "veryfast" | "p1" | "p2" | "p3" => Ok(Effort::Fast),
@@ -1983,6 +2340,22 @@ fn effort(name: &str) -> Result<Effort, UsageError> {
         "slow" | "slower" | "veryslow" | "placebo" | "p6" | "p7" => Ok(Effort::Slow),
         _ => err(format!("`-preset` is veryfast, medium or slow, not `{name}`")),
     }
+}
+
+/// The profiles of ProRes, or `None` if it is none of them.
+fn prores_profile(name: &str) -> Result<Option<prores::Profile>, UsageError> {
+    Ok(Some(match name {
+        "proxy" | "0" => prores::Profile::Proxy,
+        "lt" | "1" => prores::Profile::Light,
+        "standard" | "2" => prores::Profile::Standard,
+        "hq" | "3" => prores::Profile::High,
+        "4444" | "4444xq" | "4" | "5" => {
+            return err(format!(
+                "there is no `-profile:v {name}`: our ProRes is proxy, lt, standard or hq, all with 4:2:2"
+            ));
+        }
+        _ => return Ok(None),
+    }))
 }
 
 fn profile(name: &str) -> Result<Profile, UsageError> {
@@ -1994,7 +2367,7 @@ fn profile(name: &str) -> Result<Profile, UsageError> {
     }
 }
 
-/// H.264 levels as in 4, 4.1 or 41.
+/// Levels of H.264 and H.265 as in 4, 4.1 or 41.
 fn h264_level(value: &str) -> Result<u8, UsageError> {
     let number = match value.split_once('.') {
         Some((whole, tenth)) if tenth.len() == 1 => format!("{whole}{tenth}").parse().ok(),
@@ -2002,11 +2375,12 @@ fn h264_level(value: &str) -> Result<u8, UsageError> {
         None => value.parse().ok().map(|n: u8| if n < 10 { n * 10 } else { n }),
     };
     number.filter(|number| (10..=62).contains(number)).ok_or_else(|| {
-        UsageError(format!("`-level` is an H.264 level such as 3.1 or 4.0, not `{value}`"))
+        UsageError(format!("`-level` is a level such as 3.1 or 4.0, not `{value}`"))
     })
 }
 
-/// What `key=value:key=value` for x264 has that our encoder can do as well.
+/// What `key=value:key=value` for x264 or x265 has that our encoders can do as
+/// well.
 /// Gives back the keys of the rest.
 fn x264_params(
     text: &str,
@@ -2033,9 +2407,9 @@ fn x264_params(
             "no-scenecut" if value != "0" => h264.scene_distance = Some(u32::MAX),
             "scenecut" | "no-scenecut" => {}
             "keyint" => h264.keyframe_interval = Some(positive(value, flag, "number of pictures")?),
-            "bframes" => h264.b_pictures = Some(whole(value, flag, 0, 16)?.min(3) as u8),
+            "bframes" => h264.b_pictures = Some(whole(value, flag, 0, 16)? as u8),
             "ref" => h264.references = Some(whole(value, flag, 0, 16)?.clamp(1, 4) as u8),
-            "level" => h264.level = Some(h264_level(value)?),
+            "level" | "level-idc" => h264.level = Some(h264_level(value)?),
             "cabac" => h264.no_cabac = value == "0",
             "no-cabac" => h264.no_cabac = value != "0",
             _ => unknown.push(key.to_string()),
@@ -2264,6 +2638,7 @@ mod tests {
             repeats: Some(-1),
             count: Some(9),
             scale: Some(5),
+            ..PictureOptions::default()
         };
         assert_eq!(t.pictures, expected);
         for wrong in [
@@ -2271,9 +2646,24 @@ mod tests {
             &["-loop", "2", "-i", "a.jpg", "b.mp4"],
             &["-i", "a.mp4", "-q:v", "32", "b.jpg"],
             &["-i", "a.mp4", "-frames:v", "0", "b.jpg"],
+            &["-i", "a.png", "-lossless", "2", "b.webp"],
         ] {
             assert!(parse_args(wrong).is_err(), "{wrong:?}");
         }
+        let webp = transcode(&["-i", "a.png", "-q:v", "80", "-lossless", "1", "b.webp"]).pictures;
+        assert_eq!((webp.scale, webp.lossless), (Some(80), Some(true)));
+    }
+
+    #[test]
+    fn a_compression_level_is_one_of_three_efforts() {
+        let of = |level: &str, most| {
+            let args = ["-i", "a.png", "-compression_level", level, "b.webp"];
+            transcode(&args).pictures.effort(most)
+        };
+        use deflate::Effort::{Fast, Normal, Slow};
+        assert_eq!([of("0", 6), of("1", 6), of("2", 6), of("6", 6)], [Fast, Fast, Normal, Slow]);
+        assert_eq!([of("2", 9), of("6", 9), of("8", 9), of("9", 9)], [Fast, Normal, Normal, Slow]);
+        assert_eq!(PictureOptions::default().effort(6), Normal);
     }
 
     #[test]
@@ -2372,7 +2762,11 @@ mod tests {
         assert_eq!(bitrate("1000", "-b:v").unwrap(), 1_000);
         assert_eq!(bitrate("800k", "-b:v").unwrap(), 800_000);
         assert_eq!(bitrate("2M", "-b:v").unwrap(), 2_000_000);
-        assert!(bitrate("0", "-b:v").is_err());
+        assert_eq!(bitrate("1.5M", "-b:v").unwrap(), 1_500_000);
+        assert_eq!(bitrate("12.2k", "-b:a").unwrap(), 12_200);
+        for bad in ["0", "0.0001k", ".", "1.2.3k", "1e3", "inf", "k", ""] {
+            assert!(bitrate(bad, "-b:v").is_err(), "{bad}");
+        }
         assert!(bitrate("-5", "-b:v").is_err());
         assert!(bitrate("fast", "-b:v").is_err());
         assert!(bitrate("9999M", "-b:v").is_err(), "must not wrap around i32");
@@ -2436,7 +2830,12 @@ mod tests {
         assert_eq!(t.audio, None);
         assert_eq!(t.sound_change(), Some("-ar"));
         assert_eq!(t.sample_size, Some(SampleSize::S16));
+        let t = transcode(&["-i", "in.wav", "-dialnorm", "-27", "out.ac3"]);
+        assert_eq!((t.dialogue_level, t.sound_change()), (Some(27), Some("-dialnorm")));
         for (flag, bad) in [
+            ("-dialnorm", "0"),
+            ("-dialnorm", "-32"),
+            ("-dialnorm", "27"),
             ("-ar", "0"),
             ("-ar", "44.1k"),
             ("-ac", "0"),
@@ -2481,6 +2880,10 @@ mod tests {
             ("-preset", "quick"),
             ("-g", "0"),
             ("-profile:v", "high10"),
+            ("-profile:v", "4444"),
+            ("-pix_fmt", "yuv422p10le"),
+            ("-coder", "3"),
+            ("-slices", "0"),
         ] {
             let error = usage_error(&["-c:v", "h264", flag, bad, "out.mp4"]);
             assert!(error.contains(flag) && error.contains(bad), "{error}");
@@ -2493,7 +2896,7 @@ mod tests {
             transcode(&[&["-i", "in.mp4", "-c:v", "libx264"], args, &["out.mp4"]].concat())
         };
         let t = h264(&["-bf", "5", "-refs", "2", "-level", "4.1", "-tune", "film"]).h264;
-        assert_eq!((t.b_pictures, t.references, t.level), (Some(3), Some(2), Some(41)));
+        assert_eq!((t.b_pictures, t.references, t.level), (Some(5), Some(2), Some(41)));
         assert_eq!(h264(&["-level:v", "4"]).h264.level, Some(40));
         assert_eq!(h264(&["-tune", "zerolatency"]).h264.b_pictures, Some(0));
         assert!(h264(&["-tune", "fastdecode"]).h264.no_cabac);
@@ -2515,6 +2918,17 @@ mod tests {
         assert_eq!(t.h264, expected);
         assert_eq!(t.notes, ["of `-x264-params`, aq-mode changes nothing here"]);
 
+        let hevc = ["-i", "in.mp4", "-c:v", "libx265", "-x265-params", "crf=20:bframes=6:level-idc=5.1", "out.mp4"];
+        let t = transcode(&hevc);
+        let expected = H264Options {
+            quality: Some(20.0),
+            b_pictures: Some(6),
+            level: Some(51),
+            ..Default::default()
+        };
+        assert_eq!((t.video, t.h264), (CodecSpec::To(Codec::H265), expected));
+        assert!(usage_error(&["-c:v", "hevc", "-crf", "52", "out.mp4"]).contains("51"));
+
         for (flag, bad) in [("-level", "4.15"), ("-level", "9.0"), ("-tune", "speed"), ("-bf", "x")]
         {
             let error = usage_error(&["-c:v", "h264", flag, bad, "out.mp4"]);
@@ -2532,6 +2946,7 @@ mod tests {
         assert_eq!(t.video, CodecSpec::Copy);
         assert_eq!(t.audio, Some(CodecSpec::To(Codec::Aac)));
         assert!(t.notes.is_empty());
+        assert_eq!(t.has_even_pictures, Some(false));
         assert!(transcode(&["-i", "in.mp4", "-tag:v", "divx", "o.mp4"]).notes[0].contains("divx"));
         for args in [&["-bsf:v", "noise"][..], &["-vsync", "often"]] {
             assert!(usage_error(&[args, &["out.ts"]].concat()).contains(args[1]));
@@ -2555,6 +2970,25 @@ mod tests {
         assert_eq!(video(&[]), CodecSpec::To(Codec::RawVideo(PixelFormat::Yuv420p)));
         assert_eq!(video(&["-c", "copy"]), CodecSpec::Copy);
         assert_eq!(video(&["-c:v", "h264"]), CodecSpec::To(Codec::H264));
+    }
+
+    #[test]
+    fn vp9_takes_a_quality_and_a_rate_together() {
+        let of = |options: &[&str], output: &str| transcode(&[&["-i", "in.mp4"], options, &[output]].concat());
+        let both = ["-crf", "30", "-b:v", "1M"];
+        let given = of(&both, "o.webm");
+        assert_eq!((given.h264.quality, given.video_bitrate), (Some(30.0), Some(1_000_000)));
+        of(&["-c:v", "vp9", "-crf", "30", "-b:v", "1M"], "o.mkv");
+        for (codec, output) in [("h264", "o.mkv"), ("av1", "o.webm")] {
+            let line = ["-i", "in.mp4", "-c:v", codec, "-crf", "30", "-b:v", "1M", output];
+            assert!(parse_args(&line).unwrap_err().to_string().contains("one of them"), "{codec}");
+        }
+        let given = of(&["-row-mt", "1", "-cpu-used", "4", "-profile:v", "0", "-tile-columns", "-1"], "o.webm");
+        assert_eq!((given.vp9.speed, given.vp9.tile_columns, given.h264.profile), (Some(4), None, None));
+        assert!(given.notes.is_empty(), "{:?}", given.notes);
+        for bad in [["-deadline", "soon"], ["-cpu-used", "fast"], ["-tile-columns", "7"], ["-lag-in-frames", "-2"]] {
+            assert!(parse_args(&["-i", "in.mp4", bad[0], bad[1], "o.webm"]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

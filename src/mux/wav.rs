@@ -20,7 +20,8 @@ use crate::demux::wav::{
     FloatBlock, PcmBlock, WavFormat, FORMAT_ALAW, FORMAT_EXTENSIBLE, FORMAT_IEEE_FLOAT,
     FORMAT_MULAW, FORMAT_PCM, SUBFORMAT_GUID_TAIL,
 };
-use crate::media::tags::{id3, info};
+use crate::media::tags::id3::{self, Id3Version};
+use crate::media::tags::info;
 use crate::media::{Codec, Metadata, Packet, Track, TrackKind};
 use crate::Error;
 
@@ -354,7 +355,7 @@ impl<W: Write + Seek> WavMuxer<W> {
         }
         let fits = metadata.tags.groups().iter().all(|(name, values)| info::holds(name) && values.len() == 1);
         if !fits || !metadata.covers.is_empty() || !metadata.chapters.is_empty() {
-            self.writer.add_chunk(b"id3 ", &id3::write(&metadata));
+            self.writer.add_chunk(b"id3 ", &id3::write(&metadata, Id3Version::V4));
         }
     }
 

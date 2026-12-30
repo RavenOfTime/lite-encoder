@@ -2,7 +2,7 @@
 //! time.
 
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use lite_encoder::filter::{
     self, yuv_of, BoxBlur, ChannelMixer, Denoiser, DrawBox, Equaliser, GaussBlur, Hue, Picture,
@@ -11,6 +11,7 @@ use lite_encoder::filter::{
 use lite_encoder::Error;
 
 use super::colours::Colour;
+use super::more::{alone, Moment};
 use super::stage::{Layer, Link, Pace, Shot, Stage, SECOND, USUAL_STEP};
 use super::words::{Words, Writer};
 use super::{Options, Shape};
@@ -268,7 +269,7 @@ impl Look {
 
     /// What it works like for pictures like those of `link`, and their size after
     /// it.
-    pub fn stage(&self, link: &Link) -> Result<(LookStage, Shape), String> {
+    pub fn stage(&self, link: &Link) -> Result<(Box<dyn Stage>, Shape), String> {
         let mut shape = link.shape;
         let kind = link.kind;
         let (width, height) = (f64::from(shape.size.0), f64::from(shape.size.1));
@@ -344,7 +345,15 @@ impl Look {
             Look::Grey => Work::Grey,
             Look::Transparent => Work::Transparent,
         };
-        Ok((LookStage { work, count: 0, pace: Pace::default(), step: link.step(), last: None }, shape))
+        if work.remembers() {
+            let (pace, step) = (Pace::default(), link.step());
+            return Ok((Box::new(LookStage { work, count: 0, pace, step, last: None }), shape));
+        }
+        let (is_steady, mut work) = (work.is_steady(), work);
+        let run = move |layer: &mut Layer, moment: Moment| {
+            work.run(layer, moment.count, moment.time, USUAL_STEP)
+        };
+        Ok((alone(is_steady, run), shape))
     }
 }
 
@@ -390,6 +399,7 @@ fn draw_box(
 }
 
 /// A [`Look`] with all that it needs from one picture to the next.
+#[derive(Clone)]
 enum Work {
     /// The number and the time of the first picture that is part of the fade.
     Fade { fade: Fade, yuv: [u8; 3], first: Option<u64> },
@@ -431,6 +441,18 @@ impl Work {
             *now = Some((equaliser, equaliser.tone()));
         }
         Ok(())
+    }
+
+    /// Whether what becomes of a picture depends on those before it. The letters
+    /// of a text don't, but they are drawn once for all pictures.
+    fn remembers(&self) -> bool {
+        match self {
+            Work::Fade { .. } | Work::Denoise(_) | Work::Text(..) => true,
+            Work::Equalise { values, .. } => values.iter().any(|value| value.changes(&[])),
+            Work::Hue(values, _) => values.iter().any(|value| value.changes(&[])),
+            Work::Rotate { angle, .. } => angle.changes(&[]),
+            _ => false,
+        }
     }
 
     /// Whether pictures come out different at another time.
@@ -556,7 +578,7 @@ pub struct LookStage {
     pace: Pace,
     step: Option<i64>,
     /// A picture that is shown several times is only changed once.
-    last: Option<(Rc<Layer>, Rc<Layer>)>,
+    last: Option<(Arc<Layer>, Arc<Layer>)>,
 }
 
 impl Stage for LookStage {
@@ -564,23 +586,23 @@ impl Stage for LookStage {
         self.pace.see(shot.time);
         let count = self.count;
         self.count += 1;
-        let Shot { time, layer: Some(layer), is_key } = shot else {
+        let Shot { time, layer: Some(layer), is_key, tags } = shot else {
             out.push_back(shot);
             return Ok(());
         };
-        if let Some((_, after)) = self.last.as_ref().filter(|(before, _)| Rc::ptr_eq(before, &layer)) {
-            out.push_back(Shot { time, layer: Some(Rc::clone(after)), is_key });
+        if let Some((_, after)) = self.last.as_ref().filter(|(before, _)| Arc::ptr_eq(before, &layer)) {
+            out.push_back(Shot { time, layer: Some(Arc::clone(after)), is_key, tags });
             return Ok(());
         }
         self.last = None;
-        let is_repeated = Rc::strong_count(&layer) > 1 && self.work.is_steady();
-        let before = is_repeated.then(|| Rc::clone(&layer));
-        let mut changed = Rc::unwrap_or_clone(layer);
+        let is_repeated = Arc::strong_count(&layer) > 1 && self.work.is_steady();
+        let before = is_repeated.then(|| Arc::clone(&layer));
+        let mut changed = Arc::unwrap_or_clone(layer);
         let step = self.step.or(self.pace.step()).unwrap_or(USUAL_STEP);
         self.work.run(&mut changed, count, time as f64 / SECOND as f64, step)?;
-        let after = Rc::new(changed);
-        self.last = before.map(|before| (before, Rc::clone(&after)));
-        out.push_back(Shot { time, layer: Some(after), is_key });
+        let after = Arc::new(changed);
+        self.last = before.map(|before| (before, Arc::clone(&after)));
+        out.push_back(Shot { time, layer: Some(after), is_key, tags });
         Ok(())
     }
 }

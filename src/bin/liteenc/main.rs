@@ -19,6 +19,7 @@ mod clock;
 mod colours;
 mod complex;
 mod convert;
+mod covers;
 mod cut;
 mod encode;
 mod expression;

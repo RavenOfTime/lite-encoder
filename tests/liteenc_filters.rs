@@ -248,6 +248,11 @@ fn sound_is_filtered() {
     let swapped: Vec<i16> = stereo.chunks(2).flat_map(|pair| [pair[1], pair[0]]).collect();
     let swapped_again = swapped.clone();
     assert!(samples("-af pan=stereo|c0=c1|c1=c0") == (2, swapped));
+    // A channel that the input lacks is silent, and it says so.
+    let left_only: Vec<i16> = left.iter().flat_map(|&sample| [sample, 0]).collect();
+    assert!(samples("-af pan=stereo|c0=c0|c1=LFE") == (2, left_only));
+    let (code, message) = folder.run("-i in.wav -y -af pan=stereo|c0=c0|c1=LFE out.wav");
+    assert!(code == 0 && message.contains("no channel LFE in stereo"), "{message}");
     // To one channel with `pan`, and then to two with `-ac`.
     let both: Vec<i16> = left.iter().flat_map(|&sample| [sample, sample]).collect();
     let (channels, made) = samples("-af pan=mono|c0=c0 -ac 2");
@@ -272,7 +277,7 @@ fn sound_is_filtered() {
         ("-i in.wav -af atempo=0.1 no.wav", "not a number from 0.5 to 100"),
         ("-i in.wav -af volume=2,lowpass=30000 no.wav", "not between 0 and half"),
         ("-i in.wav -af areverse -c:a copy no.wav", "`-af` changes the sound"),
-        ("-i in.wav -af pan=mono|c0=c2 no.wav", "no channel c2 in stereo"),
+        ("-i in.wav -af pan=mono|c1=c0 no.wav", "no channel c1 in mono"),
         ("-af volume=2 -i in.wav no.wav", "`-af` goes after -i"),
         ("-i in -an -af volume=2 -c:v copy no.mp4", "`-an` cannot"),
     ] {

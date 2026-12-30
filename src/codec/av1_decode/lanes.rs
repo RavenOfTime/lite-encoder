@@ -5,6 +5,79 @@
 //! compiler joins them with their surroundings and moves or multiplies every
 //! value on its own.
 
+/// The first `N` samples of each row, as long as there are rows. The
+/// iterators of the standard library would begin with a division.
+#[inline(always)]
+pub fn lines<T, const N: usize>(
+    mut data: &[T],
+    stride: usize,
+) -> impl Iterator<Item = &[T; N]> {
+    std::iter::from_fn(move || {
+        let line = data.first_chunk();
+        data = data.get(stride..).unwrap_or_default();
+        line
+    })
+}
+
+/// The same for rows to be written.
+#[inline(always)]
+pub fn lines_mut<T, const N: usize>(
+    mut data: &mut [T],
+    stride: usize,
+) -> impl Iterator<Item = &mut [T; N]> {
+    std::iter::from_fn(move || {
+        let all = std::mem::take(&mut data);
+        let (line, rest) = all.split_at_mut(stride.min(all.len()));
+        data = rest;
+        line.first_chunk_mut()
+    })
+}
+
+/// Belongs into a loop over rows whose bodies are to become vector
+/// instructions. Without it the compiler may make vectors out of one value of
+/// each of several rows, which it has to collect one by one. This costs no
+/// instruction.
+#[inline(always)]
+pub fn row_by_row() {
+    std::hint::black_box(());
+}
+
+/// Copies rows of `L` values, of which `left` or all count, to rows of
+/// `stride`.
+#[inline(always)]
+pub fn spread<V: Copy, const L: usize>(rows: &[[V; L]], out: &mut [V], stride: usize, left: usize) {
+    #[inline(always)]
+    fn columns<V: Copy, const L: usize, const W: usize>(
+        rows: &[[V; L]],
+        out: &mut [V],
+        stride: usize,
+    ) {
+        for (out, row) in lines_mut::<V, W>(out, stride).zip(rows) {
+            *out = *row.first_chunk().expect("there are at least W columns");
+        }
+    }
+    match left {
+        _ if left >= L => columns::<V, L, L>(rows, out, stride),
+        4 => columns::<V, L, 4>(rows, out, stride),
+        2 => columns::<V, L, 2>(rows, out, stride),
+        _ => {
+            for (out, row) in out.chunks_mut(stride).zip(rows) {
+                out[..left].copy_from_slice(&row[..left]);
+            }
+        }
+    }
+}
+
+/// The same as [`interleave_halves`] as a part of a kernel. The compiler
+/// makes vectors of it as long as `AREA` is 64 or more.
+#[inline(always)]
+pub fn interleave<T: Copy, const AREA: usize>(from: &[T; AREA], to: &mut [T; AREA]) {
+    let (first, second) = from.split_at(AREA / 2);
+    for (pair, (&a, &b)) in to.as_chunks_mut().0.iter_mut().zip(first.iter().zip(second)) {
+        *pair = [a, b];
+    }
+}
+
 /// Takes one value of the first half, one of the second half, and so on.
 ///
 /// This turns rows into columns: with as many rows and columns as powers of
@@ -26,6 +99,36 @@ pub fn transpose<T: Copy>(rows: &mut [T; 64]) {
     interleave_halves(&other, rows);
     interleave_halves(rows, &mut other);
     *rows = other;
+}
+
+/// The values of two rows side by side.
+#[inline(always)]
+pub fn in_pairs<const W: usize>(a: &[i16; W], b: &[i16; W]) -> [[i16; 2]; W] {
+    let mut pairs = [[0; 2]; W];
+    for i in 0..W {
+        pairs[i] = [a[i], b[i]];
+    }
+    pairs
+}
+
+/// `a * x + b * y` for each pair of values and of factors. In this form the
+/// compiler finds the instruction for sums of two products, as long as it knows
+/// nothing about the factors.
+#[inline(always)]
+pub fn sums_of_two<const W: usize>(
+    pairs: &[[i16; 2]; W],
+    factors: &[[i16; 2]; 16],
+) -> [i32; W] {
+    let mut products = [[0; 2]; W];
+    for i in 0..W {
+        products[i][0] = i32::from(pairs[i][0]) * i32::from(factors[i][0]);
+        products[i][1] = i32::from(pairs[i][1]) * i32::from(factors[i][1]);
+    }
+    let mut sums = [0; W];
+    for i in 0..W {
+        sums[i] = products[i][1] + products[i][0];
+    }
+    sums
 }
 
 /// The sum of eight products.

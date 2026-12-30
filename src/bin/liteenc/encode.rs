@@ -8,7 +8,10 @@ use std::time::Duration;
 
 #[cfg(feature = "av1")]
 use lite_encoder::codec::av1::Av1Settings;
-use lite_encoder::codec::h264_encode::{H264Encoder, H264Settings, Limit, RateControl};
+use lite_encoder::codec::{ffv1, prores};
+use lite_encoder::codec::h264_encode::{Effort, H264Encoder, H264Settings, Limit, Profile, RateControl};
+use lite_encoder::codec::h265_encode::{self, H265Encoder, H265Settings};
+use lite_encoder::codec::vp9_encode::{self, Vp9Encoder, Vp9Settings};
 use lite_encoder::filter::{Picture, PixelFormat};
 use lite_encoder::media::{
     Codec, Colour, Display, Encoder, Frame, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
@@ -16,7 +19,7 @@ use lite_encoder::media::{
 use lite_encoder::probe::Container;
 use lite_encoder::Error;
 
-use crate::args::{H264Options, KeyTimes, TranscodeArgs};
+use crate::args::{Deadline, H264Options, KeyTimes, StudioOptions, TranscodeArgs};
 use crate::colours;
 use crate::cut::Window;
 use crate::filters::{Resizer, BICUBIC};
@@ -66,9 +69,9 @@ impl Keys {
 impl VideoStage {
     /// The codecs [`VideoStage::new`] can make.
     pub const CODECS: &'static [Codec] = if cfg!(feature = "av1") {
-        &[Codec::H264, Codec::Av1, Codec::Mjpeg, Codec::Png]
+        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Av1, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes]
     } else {
-        &[Codec::H264, Codec::Mjpeg, Codec::Png]
+        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes]
     };
 
     /// Refuse what cannot be done, before any packet is read.
@@ -87,8 +90,30 @@ impl VideoStage {
             let others = H264Options { quality: None, ..args.h264 };
             let flag = others.first().or(args.key_times.as_ref().map(|_| "-force_key_frames"));
             if let Some(flag) = flag {
-                caution!("`{flag}` is for H.264 and changes nothing in {}", codec.name());
+                caution!("`{flag}` is for H.264 and H.265 and changes nothing in {}", codec.name());
             }
+        }
+        if let Some(flag) = args.vp9.first().filter(|_| codec != Codec::Vp9) {
+            caution!("`{flag}` is for VP9 and changes nothing in {}", codec.name());
+        }
+        if codec == Codec::Vp9 {
+            // What is left are those it does not have.
+            let others = H264Options {
+                quality: None,
+                quantizer: None,
+                max_rate: None,
+                buffer: None,
+                effort: None,
+                keyframe_interval: None,
+                scene_distance: None,
+                ..args.h264
+            };
+            if let Some(flag) = others.first() {
+                caution!("`{flag}` is for H.264 and H.265 and changes nothing in vp9");
+            }
+        }
+        if codec == Codec::H265 && args.h264.profile.is_some_and(|profile| profile != Profile::Main) {
+            caution!("our H.265 always has the main profile, whatever `-profile:v` says");
         }
         if Stills::CODECS.contains(&codec) {
             let flag = args.h264.first().or(args.video_bitrate.map(|_| "-b:v"));
@@ -96,6 +121,7 @@ impl VideoStage {
                 caution!("`{flag}` changes nothing in {}; its quality is `-q:v`", codec.name());
             }
         }
+        check_studio(codec, args)?;
         VideoDecoder::check(video)?;
         check_writable(container, codec)
     }
@@ -119,7 +145,12 @@ impl VideoStage {
         let display = Display {
             // The pictures themselves are turned, so players must not.
             rotation: Rotation::None,
-            colour: if is_still { Stills::colour(codec, colour) } else { colour },
+            colour: match codec {
+                _ if is_still => Stills::colour(codec, colour),
+                // Its files always have the range of video.
+                Codec::ProRes if colour.full_range == Some(true) => Colour { full_range: Some(false), ..colour },
+                _ => colour,
+            },
             pixel_aspect: shape.pixels.unwrap_or(PixelAspect::SQUARE),
         };
         let frame_rate = pictures.rate().unwrap_or(frame_rate);
@@ -237,21 +268,56 @@ fn encoder(
             _ => Box::new(Nothing { track }),
         });
     }
+    let (width, height) = target.size;
+    if codec == Codec::FFV1 {
+        let shape = target.shape.unwrap_or_default();
+        let mut encoder = ffv1::Ffv1Encoder::new(width, height, ffv1_settings(args, shape))?;
+        encoder.set_track(target.track);
+        return Ok(Box::new(encoder));
+    }
+    if codec == Codec::ProRes {
+        let settings = prores_settings(args, target.colour);
+        let mut encoder = prores::ProResEncoder::new(width, height, settings)?;
+        encoder.set_track(target.track);
+        return Ok(Box::new(encoder));
+    }
+    if codec == Codec::H265 {
+        let settings = H265Settings {
+            colour: target.display.colour,
+            pixel_aspect: target.shape,
+            ..h265_settings(args)
+        };
+        let mut encoder = H265Encoder::new(width, height, target.frame_rate, settings)?;
+        encoder.set_track(target.track);
+        // The record has thirty times the level.
+        say_level(args, encoder.extra_data().get(12).map(|level| level / 3));
+        return Ok(Box::new(encoder));
+    }
+    if codec == Codec::Vp9 {
+        let settings = Vp9Settings { colour: target.display.colour, ..vp9_settings(args) };
+        let mut encoder = Vp9Encoder::new(width, height, target.frame_rate, settings)?;
+        encoder.set_track(target.track);
+        return Ok(Box::new(encoder));
+    }
     let settings = H264Settings {
         colour: target.display.colour,
         pixel_aspect: target.shape,
         ..h264_settings(args)
     };
-    let (width, height) = target.size;
     let mut encoder = H264Encoder::new(width, height, target.frame_rate, settings)?;
     encoder.set_track(target.track);
-    // The lowest level that the pictures and the options go with.
-    let written = encoder.extra_data().get(3).copied().unwrap_or(0);
+    say_level(args, encoder.extra_data().get(3).copied());
+    Ok(Box::new(encoder))
+}
+
+/// Say so if the level that was asked for is lower than the one `written`, the
+/// lowest that the pictures and the options go with.
+fn say_level(args: &TranscodeArgs, written: Option<u8>) {
+    let written = written.unwrap_or(0);
     if let Some(level) = args.h264.level.filter(|&level| level < written) {
         let name = |level: u8| format!("{}.{}", level / 10, level % 10);
         caution!("these pictures need level {}, so -level {} is not kept", name(written), name(level));
     }
-    Ok(Box::new(encoder))
 }
 
 /// For checksums: every picture becomes a packet with its samples.
@@ -343,55 +409,200 @@ fn av1(_: Target, _: &TranscodeArgs) -> Result<Box<dyn Encoder>, Error> {
     unreachable!("refused by VideoStage::check")
 }
 
-/// The options as our H.264 encoder takes them; what isn't given is up to it.
-fn h264_settings(args: &TranscodeArgs) -> H264Settings {
+/// What decides how large the video becomes; `usual` if nothing was said.
+fn rate_control(args: &TranscodeArgs, usual: RateControl) -> RateControl {
     let options = &args.h264;
-    let usual = H264Settings::default();
     let limit = match (options.max_rate, options.buffer) {
         (Some(max_rate), Some(buffer)) => Some(Limit { max_rate, buffer }),
         _ => None,
     };
-    let rate = match (options.quantizer, args.video_bitrate) {
+    match (options.quantizer, args.video_bitrate) {
         (Some(qp), _) => RateControl::Quantizer(qp),
         (None, Some(rate)) => RateControl::Bitrate {
             average: u64::from(rate.unsigned_abs()),
             limit,
         },
-        (None, None) => match (options.quality, usual.rate) {
+        (None, None) => match (options.quality, usual) {
             (Some(number), _) | (None, RateControl::Quality { number, .. }) => {
                 RateControl::Quality { number, limit }
             }
             (None, other) => other,
         },
-    };
+    }
+}
+
+/// The options as our H.264 encoder takes them; what isn't given is up to it.
+fn h264_settings(args: &TranscodeArgs) -> H264Settings {
+    let options = &args.h264;
+    let usual = H264Settings::default();
     H264Settings {
-        rate,
+        rate: rate_control(args, usual.rate),
         effort: options.effort.unwrap_or(usual.effort),
         profile: options.profile.unwrap_or(usual.profile),
         keyframe_interval: options.keyframe_interval.unwrap_or(usual.keyframe_interval),
         scene_distance: options.scene_distance.unwrap_or(usual.scene_distance),
         threads: args.threads,
-        b_pictures: options.b_pictures,
+        // It is at its best with 3, so more than that is as many as there can
+        // be.
+        b_pictures: options.b_pictures.map(|count| count.min(3)),
         references: options.references,
         cabac: !options.no_cabac,
         ..usual
     }
 }
 
+/// The same for H.265.
+fn h265_settings(args: &TranscodeArgs) -> H265Settings {
+    let options = &args.h264;
+    let usual = H265Settings::default();
+    H265Settings {
+        rate: rate_control(args, usual.rate),
+        effort: match options.effort {
+            Some(Effort::Fast) => h265_encode::Effort::Fast,
+            Some(Effort::Normal) => h265_encode::Effort::Normal,
+            Some(Effort::Slow) => h265_encode::Effort::Slow,
+            None => usual.effort,
+        },
+        keyframe_interval: options.keyframe_interval.unwrap_or(usual.keyframe_interval),
+        scene_distance: options.scene_distance.unwrap_or(usual.scene_distance),
+        threads: args.threads,
+        b_pictures: options.b_pictures.map(|count| count.min(7)),
+        references: options.references,
+        // Every container has them in front of the pictures, or its writer
+        // puts them there. MP4 files are only `hvc1` without more of them.
+        repeats_parameter_sets: false,
+        ..usual
+    }
+}
+
+/// The same for VP9, which has libvpx's names for some of them.
+fn vp9_settings(args: &TranscodeArgs) -> Vp9Settings {
+    use vp9_encode::{Effort as Vp9Effort, Limit, RateControl};
+    let (options, own) = (&args.h264, &args.vp9);
+    let usual = Vp9Settings::default();
+    let limit = match (options.max_rate, options.buffer) {
+        (Some(max_rate), Some(buffer)) => Some(Limit { max_rate, buffer }),
+        _ => None,
+    };
+    let average = args.video_bitrate.map(|rate| u64::from(rate.unsigned_abs()));
+    let rate = match (options.quantizer, options.quality, average) {
+        (Some(quantizer), ..) => RateControl::Quantizer(quantizer),
+        (_, Some(number), most) => RateControl::Quality { number, most, limit },
+        (_, None, Some(average)) => RateControl::Bitrate { average, limit },
+        (_, None, None) => match usual.rate {
+            RateControl::Quality { number, most, .. } => RateControl::Quality { number, most, limit },
+            other => other,
+        },
+    };
+    let is_live = own.deadline == Some(Deadline::Realtime);
+    let effort = match (options.effort, own.deadline, own.speed) {
+        (Some(Effort::Fast), ..) | (_, Some(Deadline::Realtime), _) => Vp9Effort::Fast,
+        (Some(Effort::Normal), ..) => Vp9Effort::Normal,
+        (Some(Effort::Slow), ..) | (_, Some(Deadline::Best), _) | (_, _, Some(0 | 1)) => Vp9Effort::Slow,
+        (_, _, Some(2 | 3)) => Vp9Effort::Normal,
+        (_, _, Some(_)) => Vp9Effort::Fast,
+        (_, _, None) => usual.effort,
+    };
+    Vp9Settings {
+        rate,
+        effort,
+        keyframe_interval: options.keyframe_interval.unwrap_or(usual.keyframe_interval),
+        scene_distance: options.scene_distance.unwrap_or(usual.scene_distance),
+        group: own.lag.or(is_live.then_some(0)).map(|lag| lag.clamp(1, 16) as u8).or(usual.group),
+        tile_columns: own.tile_columns.or(usual.tile_columns),
+        threads: args.threads,
+        ..usual
+    }
+}
+
+/// Say which options do not matter to FFV1 and ProRes, and which of theirs do not
+/// matter to other codecs.
+fn check_studio(codec: Codec, args: &TranscodeArgs) -> Result<(), Failure> {
+    let name = codec.name();
+    let StudioOptions { profile, bits_per_mb, .. } = args.studio;
+    let for_ffv1 = StudioOptions { bits_per_mb: None, ..args.studio };
+    if let Some(flag) = for_ffv1.first().filter(|_| codec != Codec::FFV1) {
+        caution!("`{flag}` is for FFV1 and changes nothing in {name}");
+    }
+    if bits_per_mb.is_some() && codec != Codec::ProRes {
+        caution!("`-bits_per_mb` is for ProRes and changes nothing in {name}");
+    }
+    match codec {
+        Codec::H264 | Codec::H265 if profile.is_some() => {
+            return Err(Failure::unsupported("this `-profile:v` is one of ProRes; here it is baseline, main or high"));
+        }
+        Codec::Vp9 if profile.is_some_and(|profile| profile != prores::Profile::Proxy) => {
+            return Err(Failure::unsupported("our VP9 has 8 bits, which is `-profile:v 0`"));
+        }
+        Codec::ProRes if args.h264.profile.is_some() => {
+            return Err(Failure::unsupported("`-profile:v` is proxy, lt, standard or hq in prores"));
+        }
+        _ => {}
+    }
+
+    let mut others = H264Options { profile: None, ..args.h264 };
+    let rate = args.video_bitrate.map(|_| "-b:v");
+    if codec == Codec::FFV1 {
+        (others.keyframe_interval, others.level) = (None, None);
+        if let Some(flag) = others.first().or(rate).or(args.pictures.scale.map(|_| "-q:v")) {
+            caution!("`{flag}` changes nothing in ffv1, which keeps every sample as it is");
+        }
+        if args.h264.level.is_some_and(|level| level != 30) {
+            caution!("our FFV1 always has version 3, whatever `-level` says");
+        }
+        if args.studio.has_plain_coder == Some(true) {
+            caution!("our FFV1 always has the range coder, as with `-coder 1`");
+        }
+    }
+    if codec == Codec::ProRes {
+        // All its pictures are key pictures, whatever these say.
+        (others.keyframe_interval, others.b_pictures, others.scene_distance) = (None, None, None);
+        if let Some(flag) = others.first().or(rate) {
+            caution!("`{flag}` changes nothing in prores; its size goes with `-profile:v`");
+        }
+    }
+    Ok(())
+}
+
+/// `colour` is that of the pictures.
+fn prores_settings(args: &TranscodeArgs, colour: Colour) -> prores::Settings {
+    prores::Settings {
+        profile: args.studio.profile.unwrap_or_default(),
+        bits_per_mb: args.studio.bits_per_mb,
+        quantizer: args.pictures.scale.map(|scale| scale.max(1)),
+        colour,
+        threads: args.threads,
+    }
+}
+
+fn ffv1_settings(args: &TranscodeArgs, pixel_aspect: PixelAspect) -> ffv1::Settings {
+    let usual = ffv1::Settings::default();
+    ffv1::Settings {
+        wide_context: args.studio.has_wide_context.unwrap_or(usual.wide_context),
+        keyframe_interval: args.h264.keyframe_interval.unwrap_or(usual.keyframe_interval),
+        slices: args.studio.slices,
+        has_crc: args.studio.has_crc.unwrap_or(usual.has_crc),
+        pixel_aspect,
+        threads: args.threads,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use lite_encoder::codec::h264_encode::{Effort, Profile};
-
     use super::*;
     use crate::args::{parse, Command};
 
-    fn settings(options: &[&str]) -> H264Settings {
-        let line = [&["-i", "in.mp4", "-c:v", "h264"], options, &["out.mp4"]].concat();
+    fn arguments(codec: &str, options: &[&str]) -> TranscodeArgs {
+        let line = [&["-i", "in.mp4", "-c:v", codec], options, &["out.mp4"]].concat();
         let line: Vec<String> = line.into_iter().map(String::from).collect();
         match parse(&line) {
-            Ok(Command::Transcode(args)) => h264_settings(&args),
+            Ok(Command::Transcode(args)) => args,
             other => panic!("{options:?}: {other:?}"),
         }
+    }
+
+    fn settings(options: &[&str]) -> H264Settings {
+        h264_settings(&arguments("h264", options))
     }
 
     #[test]
@@ -418,5 +629,109 @@ mod tests {
         let given = settings(&line);
         assert_eq!(given.effort, Effort::Fast);
         assert_eq!((given.profile, given.keyframe_interval), (Profile::Main, 50));
+    }
+
+    #[test]
+    fn options_reach_the_h265_encoder() {
+        let settings = |options: &[&str]| h265_settings(&arguments("libx265", options));
+        let usual = settings(&[]);
+        assert_eq!(usual.rate, RateControl::Quality { number: 28.0, limit: None });
+        assert_eq!((usual.effort, usual.keyframe_interval), (h265_encode::Effort::Normal, 250));
+        assert_eq!((usual.b_pictures, usual.references), (None, None));
+        let given = settings(&["-preset", "slow", "-g", "50", "-bf", "5", "-refs", "2", "-threads", "3"]);
+        assert_eq!((given.effort, given.keyframe_interval), (h265_encode::Effort::Slow, 50));
+        assert_eq!((given.b_pictures, given.references, given.threads), (Some(5), Some(2), 3));
+        let limit = Some(Limit { max_rate: 2_000_000, buffer: 4_000_000 });
+        let given = settings(&["-b:v", "1500k", "-maxrate", "2M", "-bufsize", "4M"]);
+        assert_eq!(given.rate, RateControl::Bitrate { average: 1_500_000, limit });
+
+        // As many as each of them makes.
+        assert_eq!(settings(&["-bf", "16"]).b_pictures, Some(7));
+        assert_eq!(h264_settings(&arguments("h264", &["-bf", "16"])).b_pictures, Some(3));
+    }
+
+    #[test]
+    fn options_reach_the_vp9_encoder() {
+        use vp9_encode::{Effort, Limit, RateControl};
+        let settings = |options: &[&str]| vp9_settings(&arguments("libvpx-vp9", options));
+        let usual = settings(&[]);
+        assert_eq!(usual.rate, RateControl::Quality { number: 32.0, most: None, limit: None });
+        assert_eq!((usual.effort, usual.keyframe_interval, usual.group), (Effort::Normal, 250, None));
+
+        // The command that is recommended for libvpx.
+        let given = settings(&[
+            "-b:v", "1024k", "-minrate", "512k", "-maxrate", "1485k", "-tile-columns", "2", "-g", "240", "-threads", "8",
+            "-quality", "good", "-crf", "32", "-speed", "4",
+        ]);
+        let limit = Some(Limit { max_rate: 1_485_000, buffer: 6 * 1_485_000 });
+        assert_eq!(given.rate, RateControl::Quality { number: 32.0, most: Some(1_024_000), limit });
+        assert_eq!((given.effort, given.keyframe_interval, given.threads), (Effort::Fast, 240, 8));
+        assert_eq!((given.tile_columns, given.group), (Some(2), None));
+
+        let rate = |options: &[&str]| settings(options).rate;
+        assert_eq!(rate(&["-crf", "60", "-b:v", "0"]), RateControl::Quality { number: 60.0, most: None, limit: None });
+        assert_eq!(rate(&["-b:v", "2M"]), RateControl::Bitrate { average: 2_000_000, limit: None });
+        assert_eq!(rate(&["-qp", "40"]), RateControl::Quantizer(40));
+
+        let effort = |options: &[&str]| settings(options).effort;
+        for (options, wanted) in [
+            (&["-cpu-used", "0"][..], Effort::Slow),
+            (&["-deadline", "good", "-cpu-used", "-2"], Effort::Normal),
+            (&["-speed", "5"], Effort::Fast),
+            (&["-deadline", "best"], Effort::Slow),
+            (&["-preset", "slow", "-cpu-used", "8"], Effort::Slow),
+        ] {
+            assert_eq!(effort(options), wanted, "{options:?}");
+        }
+        let live = settings(&["-deadline", "realtime"]);
+        assert_eq!((live.effort, live.group), (Effort::Fast, Some(1)));
+        let group = |lag| settings(&["-lag-in-frames", lag]).group;
+        assert_eq!([group("0"), group("7"), group("25")], [Some(1), Some(7), Some(16)]);
+    }
+
+    #[test]
+    fn options_reach_the_ffv1_encoder() {
+        let settings = |options: &[&str]| {
+            ffv1_settings(&arguments("ffv1", options), PixelAspect::SQUARE)
+        };
+        assert_eq!(settings(&[]), ffv1::Settings::default());
+        // What archives take.
+        let line = ["-level", "3", "-coder", "1", "-context", "1", "-g", "1", "-slices", "24", "-slicecrc", "1"];
+        let expected = ffv1::Settings {
+            wide_context: true,
+            keyframe_interval: 1,
+            slices: Some(24),
+            ..ffv1::Settings::default()
+        };
+        assert_eq!(settings(&line), expected);
+        assert!(!settings(&["-slicecrc", "0"]).has_crc);
+        assert!(!h264_settings(&arguments("h264", &["-coder", "0"])).cabac);
+    }
+
+    #[test]
+    fn options_reach_the_prores_encoder() {
+        let settings = |options: &[&str]| {
+            prores_settings(&arguments("prores_ks", options), Colour::default())
+        };
+        assert_eq!(settings(&[]), prores::Settings::default());
+        // As one finds it everywhere.
+        let line = ["-profile:v", "3", "-vendor", "apl0", "-bits_per_mb", "8000", "-pix_fmt", "yuv422p10le"];
+        let expected = prores::Settings {
+            profile: prores::Profile::High,
+            bits_per_mb: Some(8000),
+            ..prores::Settings::default()
+        };
+        assert_eq!(settings(&line), expected);
+        for (name, number, profile) in [("proxy", "0", 0), ("lt", "1", 1), ("standard", "2", 2), ("hq", "3", 3)] {
+            for name in [name, number] {
+                assert_eq!(settings(&["-profile:v", name]).profile, prores::Profile::ALL[profile]);
+            }
+        }
+        assert_eq!(settings(&["-q:v", "9", "-threads", "3"]).quantizer, Some(9));
+
+        let check = |codec, options: &[&str]| check_studio(codec, &arguments("h264", options)).is_ok();
+        assert!(check(Codec::ProRes, &["-profile:v", "hq"]) && check(Codec::Vp9, &["-profile:v", "0"]));
+        assert!(!check(Codec::Vp9, &["-profile:v", "2"]) && !check(Codec::H264, &["-profile:v", "2"]));
+        assert!(!check(Codec::ProRes, &["-profile:v", "main"]) && check(Codec::H264, &["-profile:v", "main"]));
     }
 }

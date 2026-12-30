@@ -12,6 +12,10 @@ mod jpeg;
 mod png;
 #[path = "images/sequences.rs"]
 mod sequences;
+#[path = "images/webp.rs"]
+mod webp;
+#[path = "images/webp_lossy.rs"]
+mod webp_lossy;
 
 /// Small steps with a leap now and then, a little like a real picture.
 fn wavy(length: usize, seed: u32) -> Vec<u8> {

@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use super::{read_child, read_uint};
 use crate::codec::deflate::zlib_expand;
+use crate::codec::prores;
 use crate::demux::samples::Change;
 use crate::Error;
 
@@ -27,6 +28,9 @@ pub(super) enum Packing {
     Zlib,
     /// Raw samples of so many bytes, with the highest one first.
     HighestFirst(usize),
+    /// Frames of ProRes, which Matroska keeps without their size and the name
+    /// behind it, and what else was done to them.
+    ProRes(Option<Box<Packing>>),
 }
 
 /// What a `ContentEncodings` element says: how frames are packed, and whether
@@ -106,6 +110,13 @@ impl Packing {
                 let mut data = data.to_vec();
                 Change::Reverse(bytes).apply(&mut data);
                 data
+            }
+            Packing::ProRes(other) => {
+                let data = match other {
+                    Some(other) => other.unpack(data)?,
+                    None => Bytes::copy_from_slice(data),
+                };
+                prores::with_size(&data)
             }
         }
         .into())

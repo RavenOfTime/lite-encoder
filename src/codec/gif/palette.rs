@@ -12,6 +12,9 @@
 
 use std::collections::BTreeSet;
 
+use crate::filter::{Picture, PixelFormat};
+use crate::{Error, Result};
+
 /// The most colours a table of the file has room for.
 pub(super) const MOST_COLOURS: usize = 256;
 
@@ -28,6 +31,14 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// A palette of these colours, of which there can be 256.
+    pub fn new(colours: Vec<[u8; 3]>) -> Result<Self> {
+        if colours.len() > MOST_COLOURS {
+            return Err(Error::Spec(format!("{} colours are too many for a palette", colours.len())));
+        }
+        Ok(Palette { colours })
+    }
+
     /// The colours, 256 at most.
     pub fn colours(&self) -> &[[u8; 3]] {
         &self.colours
@@ -43,6 +54,9 @@ pub struct PaletteMaker {
     pub(super) pictures: usize,
     /// Some pixels are transparent.
     pub(super) has_clear: bool,
+    /// A bit for every colour there can be, if somebody asks how many there
+    /// were.
+    seen: Option<Vec<u64>>,
 }
 
 impl Default for PaletteMaker {
@@ -54,13 +68,65 @@ impl Default for PaletteMaker {
 impl PaletteMaker {
     pub fn new() -> Self {
         let exact = Some(BTreeSet::new());
-        Self { bins: vec![[0; 4]; BINS], exact, pictures: 0, has_clear: false }
+        Self { bins: vec![[0; 4]; BINS], exact, pictures: 0, has_clear: false, seen: None }
+    }
+
+    /// The same, but [`Self::colours`] can be asked for.
+    pub fn counting() -> Self {
+        Self { seen: Some(vec![0; 1 << 18]), ..Self::new() }
+    }
+
+    /// How many different colours there were, if that was counted.
+    pub fn colours(&self) -> Option<u32> {
+        self.seen.as_ref().map(|seen| seen.iter().map(|bits| bits.count_ones()).sum())
     }
 
     /// Forget all colours.
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.bins.fill([0; 4]);
         self.exact = Some(BTreeSet::new());
+        if let Some(seen) = &mut self.seen {
+            seen.fill(0);
+        }
+    }
+
+    /// Count the pixels of a gbrp picture that are at least half opaque, and
+    /// with `before` those that are another colour than there.
+    pub fn add_planar(
+        &mut self,
+        picture: &Picture,
+        alpha: Option<&Picture>,
+        before: Option<&Picture>,
+    ) -> Result<()> {
+        let size = (picture.width, picture.height);
+        for (picture, format) in std::iter::once((picture, PixelFormat::Gbrp))
+            .chain(before.map(|before| (before, PixelFormat::Gbrp)))
+            .chain(alpha.map(|alpha| (alpha, PixelFormat::Gray)))
+        {
+            picture.check()?;
+            if picture.format != format || (picture.width, picture.height) != size {
+                return Err(Error::Spec("the pictures of a palette have to be alike".into()));
+            }
+        }
+        for y in 0..picture.height as usize {
+            let rgb = |picture: &Picture, x: usize| {
+                [2, 0, 1].map(|plane| picture.row(plane, y)[x])
+            };
+            let columns = 0..picture.width as usize;
+            if alpha.is_none() && before.is_none() {
+                let [red, green, blue] = [2, 0, 1].map(|plane| picture.row(plane, y));
+                let row = red.iter().zip(green).zip(blue);
+                self.add(row.map(|((red, green), blue)| [*red, *green, *blue]));
+                continue;
+            }
+            self.add(columns.filter_map(|x| {
+                let is_shown = alpha.is_none_or(|alpha| alpha.row(0, y)[x] >= 128);
+                let colour = rgb(picture, x);
+                let is_new = before.is_none_or(|before| rgb(before, x) != colour);
+                (is_shown && is_new).then_some(colour)
+            }));
+        }
+        Ok(())
     }
 
     /// Count pixels.
@@ -74,6 +140,9 @@ impl PaletteMaker {
             }
             if last != Some(colour) {
                 last = Some(colour);
+                if let Some(seen) = &mut self.seen {
+                    seen[r << 10 | g << 2 | b >> 6] |= 1 << (b & 63);
+                }
                 if let Some(exact) = &mut self.exact {
                     exact.insert(colour);
                     if exact.len() > MOST_COLOURS {
@@ -85,7 +154,7 @@ impl PaletteMaker {
     }
 
     /// Choose at most `most` colours for all that was counted.
-    pub(super) fn choose(&self, most: usize) -> Palette {
+    pub fn choose(&self, most: usize) -> Palette {
         if let Some(exact) = self.exact.as_ref().filter(|exact| exact.len() <= most) {
             return Palette { colours: exact.iter().copied().collect() };
         }
@@ -268,7 +337,7 @@ impl Neighbours {
 }
 
 /// Finds the nearest colour of a palette.
-pub(super) struct Matcher {
+pub(crate) struct Matcher {
     neighbours: Neighbours,
     /// A good guess for every cube of 8 values a side, plus 1; 0 stands for
     /// one not known yet.
@@ -276,17 +345,22 @@ pub(super) struct Matcher {
 }
 
 impl Matcher {
-    pub(super) fn new(palette: &Palette) -> Self {
+    pub(crate) fn new(palette: &Palette) -> Self {
         Self { neighbours: Neighbours::new(&palette.colours), guesses: vec![0; 1 << 15] }
     }
 
+    pub(super) fn has_colours(&self) -> bool {
+        !self.neighbours.colours.is_empty()
+    }
+
     /// The colour at `index`.
-    pub(super) fn colour(&self, index: u8) -> [u8; 3] {
+    #[inline]
+    pub(crate) fn colour(&self, index: u8) -> [u8; 3] {
         self.neighbours.colours[usize::from(index)]
     }
 
     #[inline]
-    pub(super) fn nearest(&mut self, colour: [u8; 3]) -> u8 {
+    pub(crate) fn nearest(&mut self, colour: [u8; 3]) -> u8 {
         let [r, g, b] = colour.map(|value| usize::from(value >> 3));
         let guess = &mut self.guesses[(r << 10) | (g << 5) | b];
         if *guess == 0 {

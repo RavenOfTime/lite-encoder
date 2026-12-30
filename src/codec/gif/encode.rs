@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::ops::Range;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::lzw::{self, Choice};
@@ -16,10 +17,17 @@ use crate::{Error, Result};
 /// show pictures with a shorter one much too slowly.
 const LEAST_DELAY: u64 = 2;
 
+/// How much memory the pictures may take that are in work at the same time.
+const MOST_MEMORY: usize = 128 << 20;
+
+/// What a pixel of such a picture takes: its colour, whether it is drawn, with
+/// which index, and how it can be written.
+const BYTES_A_PIXEL: usize = 8;
+
 /// The ordered dither of B. Bayer ("An Optimum Method for Two-Level Rendition
 /// of Continuous-Tone Pictures", IEEE International Conference on
 /// Communications, 1973), 8 by 8.
-const BAYER: [[u8; 8]; 8] = [
+pub(crate) const BAYER: [[u8; 8]; 8] = [
     [0, 32, 8, 40, 2, 34, 10, 42],
     [48, 16, 56, 24, 50, 18, 58, 26],
     [12, 44, 4, 36, 14, 46, 6, 38],
@@ -56,6 +64,9 @@ pub struct GifOptions {
     pub tolerance: u8,
     /// How often the file plays. 0 stands for without end.
     pub plays: u32,
+    /// How many threads work on it. 0 stands for as many as there are cores.
+    /// The file is the same with any number.
+    pub threads: usize,
 }
 
 impl PaletteMaker {
@@ -100,19 +111,48 @@ fn read_pixels(picture: &Picture) -> Result<Vec<Option<[u8; 3]>>> {
 /// A picture that is not written yet.
 struct Waiting {
     pixels: Vec<Option<[u8; 3]>>,
+    /// The colours it is drawn with already.
+    palette: Option<Arc<Palette>>,
     /// In hundredths of a second.
     start: u64,
 }
 
-/// What a pixel of the canvas shows.
-#[derive(Clone, Copy)]
-struct Shown {
-    /// The colour of the palette.
-    colour: [u8; 3],
-    /// Its index in the palette of the file.
-    index: u8,
-    /// The colour that it stands for.
-    meant: [u8; 3],
+/// A picture of which all is known that it takes to write it.
+struct Due {
+    picture: Waiting,
+    /// In hundredths of a second.
+    delay: u64,
+    /// The pixels that are transparent in the next picture.
+    gaps: Vec<usize>,
+}
+
+/// Chooses the colours of one picture after the other.
+#[derive(Default)]
+struct Painter {
+    /// For the palette of the file.
+    matcher: Option<Matcher>,
+    maker: Option<PaletteMaker>,
+}
+
+/// A picture in the colours of a palette.
+struct Painted {
+    is_drawn: Vec<bool>,
+    /// The colours of the drawn pixels.
+    indices: Vec<u8>,
+    /// The palette, if it is not that of the file.
+    own: Option<Palette>,
+}
+
+/// The part of a picture that goes into the file.
+struct Piece {
+    area: Area,
+    samples: Vec<Choice>,
+    transparent: Option<u8>,
+    table: ColourTable,
+    is_own: bool,
+    delay: u64,
+    /// The area is empty when the next picture comes.
+    goes: bool,
 }
 
 /// Writes a GIF file, picture by picture.
@@ -121,10 +161,17 @@ pub struct GifWriter<W: Write> {
     width: usize,
     height: usize,
     options: GifOptions,
-    /// For the palette of the file.
-    matcher: Option<Matcher>,
-    maker: PaletteMaker,
-    canvas: Vec<Option<Shown>>,
+    /// One for each thread.
+    painters: Vec<Painter>,
+    /// What the canvas shows: the colours of the palettes, with their index in
+    /// the palette of the file.
+    canvas: Vec<Option<([u8; 3], u8)>>,
+    /// The colours that those stand for. It is ahead of `canvas` by the
+    /// pictures in work.
+    meant: Vec<Option<[u8; 3]>>,
+    /// How many pictures are drawn and compressed together.
+    most_due: usize,
+    due: Vec<Due>,
     /// The last two pictures. The next one decides how long a picture is shown
     /// and what happens to it afterwards, and as long as it is the last it may
     /// be replaced.
@@ -156,14 +203,22 @@ impl<W: Write> GifWriter<W> {
         }
         out.write_all(&head)?;
         let (width, height) = (width as usize, height as usize);
+        let threads = match options.threads {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            threads => threads,
+        };
+        // Two for each thread, as some take longer than others.
+        let most_due = if threads == 1 { 1 } else { 2 * threads };
         Ok(Self {
             out,
             width,
             height,
-            matcher: palette.map(Matcher::new),
             options,
-            maker: PaletteMaker::new(),
+            painters: (0..threads).map(|_| Painter::default()).collect(),
             canvas: vec![None; width * height],
+            meant: vec![None; width * height],
+            most_due: most_due.min(MOST_MEMORY / (BYTES_A_PIXEL * width * height)).max(1),
+            due: Vec::new(),
             before: None,
             last: None,
         })
@@ -173,23 +228,43 @@ impl<W: Write> GifWriter<W> {
     /// `start` on. The file counts in hundredths of a second, and of pictures
     /// closer than two of them only the last is kept.
     pub fn write(&mut self, picture: &Picture, start: Duration) -> Result<()> {
+        self.take(picture, start, None)
+    }
+
+    /// The same for a picture that has no other colours than those of a
+    /// palette, and is to be written with that.
+    pub fn write_drawn(
+        &mut self,
+        picture: &Picture,
+        start: Duration,
+        palette: Arc<Palette>,
+    ) -> Result<()> {
+        self.take(picture, start, Some(palette))
+    }
+
+    fn take(
+        &mut self,
+        picture: &Picture,
+        start: Duration,
+        palette: Option<Arc<Palette>>,
+    ) -> Result<()> {
         if [picture.width, picture.height].map(|side| side as usize) != [self.width, self.height] {
             return Err(Error::Encode("the pictures of a GIF have one size".into()));
         }
         let pixels = read_pixels(picture)?;
         let start = hundredths(start);
         let Some(last) = &mut self.last else {
-            self.last = Some(Waiting { pixels, start });
+            self.last = Some(Waiting { pixels, palette, start });
             return Ok(());
         };
         if start < last.start {
             return Err(Error::Encode("the pictures of a GIF come in the order of time".into()));
         }
         if start - last.start < LEAST_DELAY {
-            last.pixels = pixels;
+            (last.pixels, last.palette) = (pixels, palette);
         } else if last.pixels != pixels {
             self.put_before()?;
-            self.before = self.last.replace(Waiting { pixels, start });
+            self.before = self.last.replace(Waiting { pixels, palette, start });
         }
         Ok(())
     }
@@ -201,87 +276,112 @@ impl<W: Write> GifWriter<W> {
             return Err(Error::Encode("a GIF needs a picture".into()));
         };
         let delay = hundredths(end).saturating_sub(last.start).max(LEAST_DELAY);
-        self.put(&last, delay, &[])?;
+        self.due.push(Due { picture: last, delay, gaps: Vec::new() });
+        self.put_due()?;
         // 27: the trailer.
         self.out.write_all(&[0x3B])?;
         self.out.flush()?;
         Ok(self.out)
     }
 
-    /// Write the last picture but one.
+    /// All is known about the last picture but one.
     fn put_before(&mut self) -> Result<()> {
-        if let Some(before) = self.before.take() {
-            if let Some(last) = self.last.take() {
-                self.put(&before, last.start - before.start, &last.pixels)?;
-                self.last = Some(last);
+        if let (Some(picture), Some(last)) = (self.before.take(), &self.last) {
+            let delay = last.start - picture.start;
+            let next = last.pixels.iter().enumerate();
+            let gaps: Vec<_> = next.filter(|(_, pixel)| pixel.is_none()).map(|(at, _)| at).collect();
+            // How much such a picture takes away is only known once it is drawn.
+            let is_end = !gaps.is_empty();
+            self.due.push(Due { picture, delay, gaps });
+            if is_end || self.due.len() >= self.most_due {
+                self.put_due()?;
             }
         }
         Ok(())
     }
 
-    /// Write one picture. `next` has the pixels of the one after it.
-    fn put(&mut self, picture: &Waiting, delay: u64, next: &[Option<[u8; 3]>]) -> Result<()> {
+    /// Write the pictures that are due.
+    ///
+    /// What of a picture has to be drawn, and what it leaves on the canvas,
+    /// depends on the one before it. The long work in between and afterwards
+    /// does not, and is done for all of them at the same time.
+    fn put_due(&mut self) -> Result<()> {
+        let due = std::mem::take(&mut self.due);
+        let is_drawn: Vec<_> = due.iter().map(|due| self.changes(&due.picture.pixels)).collect();
+        let (width, options) = (self.width, &self.options);
+        let jobs = due.iter().zip(is_drawn).collect();
+        let painted = share(&mut self.painters, jobs, |painter, (due, is_drawn)| {
+            painter.paint(&due.picture, is_drawn, width, options)
+        })?;
+        let pieces = due.iter().zip(painted).map(|(due, painted)| self.place(due, painted?));
+        let pieces = pieces.collect::<Result<Vec<_>>>()?;
+        for bytes in share(&mut self.painters, pieces, |_, piece| piece.into_bytes())? {
+            self.out.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+
+    /// The pixels of a picture that the canvas does not show yet.
+    fn changes(&mut self, pixels: &[Option<[u8; 3]>]) -> Vec<bool> {
         // What the canvas shows already stays. It never shows anything where
         // the picture is transparent: the picture before saw to that.
-        let is_drawn: Vec<bool> = (self.canvas.iter().zip(&picture.pixels))
-            .map(|(shown, pixel)| match (shown, pixel) {
+        let tolerance = self.options.tolerance;
+        let change = |(meant, pixel): (&mut Option<[u8; 3]>, &Option<[u8; 3]>)| {
+            let is_drawn = match (&meant, pixel) {
                 (_, None) => false,
                 (None, _) => true,
-                (Some(shown), Some(pixel)) => {
-                    let mut changes = shown.meant.iter().zip(pixel).map(|(a, b)| a.abs_diff(*b));
-                    changes.any(|change| change > self.options.tolerance)
+                (Some(meant), Some(pixel)) => {
+                    let mut changes = meant.iter().zip(pixel).map(|(a, b)| a.abs_diff(*b));
+                    changes.any(|change| change > tolerance)
                 }
-            })
-            .collect();
-        let mut own = None;
-        if self.matcher.is_none() {
-            self.maker.clear();
-            let drawn = picture.pixels.iter().zip(&is_drawn).filter(|(_, &is_drawn)| is_drawn);
-            self.maker.add(drawn.filter_map(|(&pixel, _)| pixel));
-            let is_whole = is_drawn.iter().all(|&is_drawn| is_drawn);
-            let palette = self.maker.choose(MOST_COLOURS - usize::from(!is_whole));
-            own = Some((Matcher::new(&palette), palette));
-        }
-        let is_own = own.is_some();
-        let (matcher, colours) = match (&mut own, &mut self.matcher, &self.options.palette) {
-            (Some((matcher, palette)), ..) => (matcher, &palette.colours),
-            (None, Some(matcher), Some(palette)) => (matcher, &palette.colours),
-            _ => return Err(Error::Encode("a GIF needs a palette".into())),
+            };
+            if is_drawn {
+                *meant = *pixel;
+            }
+            is_drawn
         };
+        self.meant.iter_mut().zip(pixels).map(change).collect()
+    }
+
+    /// Put a picture on the canvas, and say what of it goes into the file.
+    fn place(&mut self, due: &Due, painted: Painted) -> Result<Piece> {
+        let Painted { is_drawn, indices, own } = painted;
+        let is_own = own.is_some();
+        let Some(palette) = own.as_ref().or(self.options.palette.as_ref()) else {
+            return Err(Error::Encode("a GIF needs a palette".into()));
+        };
+        let colours = &palette.colours;
+        if colours.is_empty() && is_drawn.contains(&true) {
+            return Err(Error::Encode("the palette has no colours".into()));
+        }
         let transparent = u8::try_from(colours.len()).ok();
-        if transparent.is_none() && picture.pixels.contains(&None) {
+        if transparent.is_none() && due.picture.pixels.contains(&None) {
             return Err(Error::Encode("the palette has no room for transparent pixels".into()));
         }
         let same = Choice { sample: transparent.unwrap_or(0), is_same: true };
         let mut choices = vec![same; is_drawn.len()];
         if !is_own {
             for (choice, shown) in choices.iter_mut().zip(&self.canvas) {
-                if let Some(shown) = shown {
-                    choice.sample = shown.index;
+                if let Some((_, index)) = shown {
+                    choice.sample = *index;
                 }
             }
         }
-        let mut indices = vec![0; is_drawn.len()];
-        if !colours.is_empty() {
-            let dither = self.options.dither;
-            choose_colours(dither, matcher, self.width, &picture.pixels, &is_drawn, &mut indices);
-        }
         // The rectangle around everything that changes.
         let mut area = Area { columns: self.width..0, rows: self.height..0 };
-        for (at, pixel) in picture.pixels.iter().enumerate().filter(|&(at, _)| is_drawn[at]) {
-            let Some(meant) = *pixel else { continue };
+        for (at, _) in is_drawn.iter().enumerate().filter(|(_, &is_drawn)| is_drawn) {
             let index = indices[at];
-            let colour = matcher.colour(index);
-            let is_same = self.canvas[at].is_some_and(|shown| shown.colour == colour);
+            let colour = colours[usize::from(index)];
+            let is_same = self.canvas[at].is_some_and(|(shown, _)| shown == colour);
             choices[at] = Choice { sample: index, is_same };
-            self.canvas[at] = Some(Shown { colour, index, meant });
+            self.canvas[at] = Some((colour, index));
             if !is_same {
                 area.add(at % self.width, at / self.width);
             }
         }
         // Where the next picture is transparent, this one must go.
         let mut goes = false;
-        for (at, _) in next.iter().enumerate().filter(|(_, next)| next.is_none()) {
+        for &at in &due.gaps {
             if self.canvas[at].is_some() {
                 goes = true;
                 area.add(at % self.width, at / self.width);
@@ -300,13 +400,60 @@ impl<W: Write> GifWriter<W> {
         if goes {
             for row in area.rows.clone() {
                 self.canvas[row * self.width..][area.columns.clone()].fill(None);
+                self.meant[row * self.width..][area.columns.clone()].fill(None);
             }
         }
+        let table = colour_table(colours);
+        Ok(Piece { area, samples, transparent, table, is_own, delay: due.delay, goes })
+    }
+}
 
-        // 23: the delay, the transparent index, and what happens afterwards:
-        // 1 leaves the picture, 2 takes it away. A time that the field cannot
-        // hold goes on with transparent pictures, and only the last one takes
-        // the area away.
+impl Painter {
+    /// Choose a colour for all pixels that have to be drawn.
+    fn paint(
+        &mut self,
+        picture: &Waiting,
+        is_drawn: Vec<bool>,
+        width: usize,
+        options: &GifOptions,
+    ) -> Result<Painted> {
+        let mut dither = options.dither;
+        let own = if let Some(palette) = &picture.palette {
+            dither = Dither::None;
+            (options.palette.as_ref() != Some(&**palette)).then(|| Palette::clone(palette))
+        } else if options.palette.is_none() {
+            let maker = self.maker.get_or_insert_with(PaletteMaker::new);
+            maker.clear();
+            let drawn = picture.pixels.iter().zip(&is_drawn).filter(|(_, &is_drawn)| is_drawn);
+            maker.add(drawn.filter_map(|(&pixel, _)| pixel));
+            let is_whole = is_drawn.iter().all(|&is_drawn| is_drawn);
+            Some(maker.choose(MOST_COLOURS - usize::from(!is_whole)))
+        } else {
+            None
+        };
+        let mut indices = vec![0; is_drawn.len()];
+        let mut of_own = own.as_ref().map(Matcher::new);
+        let matcher = match (&mut of_own, &options.palette) {
+            (Some(matcher), _) => Some(matcher),
+            (None, Some(palette)) => {
+                Some(self.matcher.get_or_insert_with(|| Matcher::new(palette)))
+            }
+            (None, None) => None,
+        };
+        if let Some(matcher) = matcher.filter(|matcher| matcher.has_colours()) {
+            choose_colours(dither, matcher, width, &picture.pixels, &is_drawn, &mut indices);
+        }
+        Ok(Painted { is_drawn, indices, own })
+    }
+}
+
+impl Piece {
+    /// 23: the delay, the transparent index, and what happens afterwards: 1
+    /// leaves the picture, 2 takes it away. A time that the field cannot hold
+    /// goes on with transparent pictures, and only the last one takes the area
+    /// away.
+    fn into_bytes(self) -> Vec<u8> {
+        let Piece { area, mut samples, transparent, table, is_own, delay, goes } = self;
         let mut out = Vec::new();
         let mut left = delay;
         let mut next_delay = || {
@@ -317,16 +464,47 @@ impl<W: Write> GifWriter<W> {
         };
         if let Some((part, disposal)) = next_delay() {
             put_control(&mut out, disposal, part, transparent);
-            put_image(&mut out, &area, &samples, transparent, &colour_table(colours), is_own);
+            put_image(&mut out, &area, &samples, transparent, &table, is_own);
         }
         samples.fill(Choice { sample: 0, is_same: true });
         while let Some((part, disposal)) = next_delay() {
             put_control(&mut out, disposal, part, Some(0));
             put_image(&mut out, &area, &samples, Some(0), &colour_table(&[]), true);
         }
-        self.out.write_all(&out)?;
-        Ok(())
+        out
     }
+}
+
+/// Do every job, with a thread for each of the workers, and give the results in
+/// the order of the jobs.
+fn share<S: Send, J: Send, T: Send>(
+    workers: &mut [S],
+    jobs: Vec<J>,
+    work: impl Fn(&mut S, J) -> T + Sync,
+) -> Result<Vec<T>> {
+    let threads = workers.len().min(jobs.len());
+    if threads <= 1 {
+        let worker = &mut workers[0];
+        return Ok(jobs.into_iter().map(|job| work(worker, job)).collect());
+    }
+    let jobs = Mutex::new(jobs.into_iter().enumerate());
+    let next = || jobs.lock().ok().and_then(|mut jobs| jobs.next());
+    let work = |worker: &mut S| {
+        let results = std::iter::from_fn(next).map(|(at, job)| (at, work(worker, job)));
+        results.collect::<Vec<_>>()
+    };
+    let mut done = std::thread::scope(|scope| {
+        let start = |worker| scope.spawn(|| work(worker));
+        let workers: Vec<_> = workers[..threads].iter_mut().map(start).collect();
+        let mut done = Vec::new();
+        for worker in workers {
+            let failed = |_| Error::Encode("a picture could not be encoded".into());
+            done.extend(worker.join().map_err(failed)?);
+        }
+        Ok::<_, Error>(done)
+    })?;
+    done.sort_unstable_by_key(|&(at, _)| at);
+    Ok(done.into_iter().map(|(_, result)| result).collect())
 }
 
 fn hundredths(time: Duration) -> u64 {

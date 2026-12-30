@@ -56,10 +56,15 @@ pub fn crc8(data: &[u8]) -> u8 {
 
 /// CRC-16 of a frame.
 pub fn crc16(data: &[u8]) -> u16 {
+    crc16_after(0, data)
+}
+
+/// CRC-16 of `data` behind something whose own is `before`.
+pub fn crc16_after(before: u16, data: &[u8]) -> u16 {
     // Eight bytes at a time: the CRC of a sum is the sum of the CRCs, so
     // each byte is looked up with the zeros that follow it in the group.
     let (groups, rest) = data.as_chunks::<8>();
-    let crc = groups.iter().fold(0u16, |crc, group| {
+    let crc = groups.iter().fold(before, |crc, group| {
         let mut group = *group;
         let [high, low] = crc.to_be_bytes();
         group[0] ^= high;
@@ -99,6 +104,8 @@ mod tests {
                 })
             });
             assert_eq!(crc16(&data[..len]), plain, "{len} bytes");
+            let (first, second) = data[..len].split_at(len / 3);
+            assert_eq!(crc16_after(crc16(first), second), plain, "{len} bytes in two parts");
         }
     }
 

@@ -14,7 +14,7 @@ use bytes::Bytes;
 use crate::audio::format::SampleFormat;
 use crate::demux::aiff::TEXTS;
 use crate::demux::samples::{apple_layout, Change, Recast};
-use crate::media::tags::id3;
+use crate::media::tags::id3::{self, Id3Version};
 use crate::media::{Codec, Metadata, Packet, Track, TrackKind};
 use crate::Error;
 
@@ -163,7 +163,7 @@ impl<W: Write + Seek> AiffMuxer<W> {
                 }
             }
             if !fits {
-                self.add_chunk(b"ID3 ", &id3::write(&metadata));
+                self.add_chunk(b"ID3 ", &id3::write(&metadata, Id3Version::V4));
             }
         }
         self.add_chunk(b"SSND", &[0; BEFORE_SAMPLES]);

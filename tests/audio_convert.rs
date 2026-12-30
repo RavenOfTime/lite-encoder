@@ -1003,6 +1003,6 @@ fn probe_and_formats_know_the_sound_formats() {
     let line = |start: &str| formats.lines().find(|l| l.starts_with(start)).unwrap_or_default();
     assert!(line("wav        write").ends_with("pcm_f64le"), "{formats}");
     assert!(line("mp3        read").ends_with("mp3 mp2"), "{formats}");
-    assert!(line("decode:").contains("aac mp3 mp2 ac3 eac3 opus vorbis flac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
-    assert!(line("encode:").contains("rawvideo aac mp3 opus flac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
+    assert!(line("decode:").contains("aac mp3 mp2 ac3 eac3 opus vorbis flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
+    assert!(line("encode:").contains("rawvideo aac mp3 opus ac3 flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
 }

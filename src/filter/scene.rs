@@ -19,6 +19,13 @@ impl SceneChange {
     /// From 0 to 1, for the next picture. Above 0.3 or 0.4 it is most likely a
     /// new scene.
     pub fn score(&mut self, picture: &Picture) -> Result<f64> {
+        let (mean, change) = self.measure(picture)?;
+        Ok((mean.min(change) / 100.0).clamp(0.0, 1.0))
+    }
+
+    /// The mean difference of luma to the picture before, and how much more or
+    /// less that is than the last time.
+    pub fn measure(&mut self, picture: &Picture) -> Result<(f64, f64)> {
         picture.check()?;
         if picture.format.bits() > 8 || picture.format.place(0).step != 1 {
             return Err(Error::Spec("scenes are told by 8-bit luma".into()));
@@ -32,7 +39,7 @@ impl SceneChange {
         let Some(before) = before.filter(|b| (b.width, b.height) == (picture.width, picture.height))
         else {
             self.difference = 0.0;
-            return Ok(0.0);
+            return Ok((0.0, 0.0));
         };
         let sum: u64 = (0..rows)
             .map(|y| avx2::run(Difference { a: before.row(0, y), b: picture.row(0, y) }))
@@ -41,7 +48,7 @@ impl SceneChange {
         let mean = sum as f64 / (width * rows) as f64;
         let change = (mean - self.difference).abs();
         self.difference = mean;
-        Ok((mean.min(change) / 100.0).clamp(0.0, 1.0))
+        Ok((mean, change))
     }
 }
 

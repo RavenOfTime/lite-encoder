@@ -44,7 +44,6 @@ mod motion;
 mod plan;
 mod plan_b;
 mod planes;
-mod rate;
 mod residual;
 mod residual8;
 mod slice;
@@ -72,13 +71,14 @@ use self::headers::{
 use self::look::{Compare, Look, Promised};
 use self::macroblock::{Kind, PictureType, Shape, MOST_BITS, MOST_REFERENCES};
 use self::planes::{Canvas, Picture, Plane, Reference};
-use self::rate::{Controller, Foresight, Verdict};
+use self::rate::{Between, Controller, Foresight, Mix, Tuning, Verdict};
+pub use self::rate::{Limit, RateControl};
 use self::residual::ResidualCoder;
 use self::adaptive::Texture;
 use self::scene::{Change, Small, Sums};
 use self::slice::SliceWriter;
 use self::wave::{Cited, Common, Ingredients, Outcome, Wave};
-use crate::codec::encode_common::{adaptive, bits, cost, crew, fade, guide, look, scene};
+use crate::codec::encode_common::{adaptive, bits, cost, crew, fade, guide, look, rate, scene};
 use crate::codec::frame_threads::Stash;
 use crate::media::{Codec, Colour, Encoder, Frame, Packet, PixelAspect, TrackId};
 use crate::Error;
@@ -110,37 +110,6 @@ pub enum Profile {
     /// Adds the 8x8 transform. Nearly every decoder has it.
     #[default]
     High,
-}
-
-/// What decides how large the stream becomes.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RateControl {
-    /// The same quantizer everywhere, 0 (nearly lossless) to 51 (smallest),
-    /// and up to 2 more in B pictures. For comparisons; the other two look
-    /// better at the same size.
-    Quantizer(u8),
-    /// The same visible quality everywhere, by a number from 0 to 51 in steps
-    /// as fine as you like. Lower is better and larger; 18 to 28 is usual.
-    Quality { number: f32, limit: Option<Limit> },
-    /// Bits per second over the whole stream. Hard scenes get more than easy
-    /// ones.
-    Bitrate { average: u64, limit: Option<Limit> },
-}
-
-/// How fast a player gets the stream, and how much it can keep.
-///
-/// The buffer is taken to be 90 % full when the first picture is due. It never
-/// runs empty: a picture that would do that is coded again with a coarser
-/// quantizer. In the worst case it only repeats the one before, or is grey if
-/// it is the first of a scene; [`Statistics::blank`] counts them. Not even
-/// that helps when the buffer holds less than the few bytes such a picture
-/// takes, see [`Statistics::too_large`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limit {
-    /// Bits per second.
-    pub max_rate: u64,
-    /// Bits.
-    pub buffer: u64,
 }
 
 /// What an [`H264Encoder`] is asked to do.
@@ -220,6 +189,16 @@ impl Role {
 
     fn is_between(self) -> bool {
         self.picture() == PictureType::B
+    }
+
+    /// The same for the rate control, see [`TUNING`].
+    fn for_rate(self) -> rate::Role {
+        match self {
+            Role::Key => rate::Role::Key,
+            Role::Outer => rate::Role::Outer,
+            Role::Middle => rate::Role::Between(0),
+            Role::Free => rate::Role::Between(1),
+        }
     }
 }
 
@@ -403,36 +382,10 @@ impl H264Encoder {
         if frame_rate.0 == 0 || frame_rate.1 == 0 {
             return refuse(format!("{}/{} is not a frame rate", frame_rate.0, frame_rate.1));
         }
-        let mut limit = None;
-        let mut bit_rate = 0;
-        match settings.rate {
-            RateControl::Quantizer(qp) if qp > MAX_QP => {
-                return refuse(format!("quantizer {qp} is above {MAX_QP}"));
-            }
-            RateControl::Quantizer(_) => {}
-            RateControl::Quality { number, limit: within } => {
-                if !(0.0..=f32::from(MAX_QP)).contains(&number) {
-                    return refuse(format!("quality {number} is not between 0 and {MAX_QP}"));
-                }
-                limit = within;
-            }
-            RateControl::Bitrate { average, limit: within } => {
-                if average == 0 {
-                    return refuse("a bit rate of 0 leaves nothing to code with".into());
-                }
-                (bit_rate, limit) = (average, within);
-            }
-        }
-        if let Some(Limit { max_rate, buffer }) = limit {
-            if max_rate == 0 || buffer == 0 {
-                return refuse(format!("nothing fits a buffer of {buffer} bits at {max_rate} per second"));
-            }
-            if bit_rate > max_rate {
-                return refuse(format!(
-                    "an average of {bit_rate} bits per second is above the limit of {max_rate}"
-                ));
-            }
-        }
+        let (bit_rate, limit) = match settings.rate.wishes() {
+            Ok(wishes) => wishes,
+            Err(why) => return refuse(why),
+        };
         if settings.keyframe_interval == 0 {
             return refuse("the keyframe interval must be at least 1".into());
         }
@@ -503,9 +456,11 @@ impl H264Encoder {
         let (threads, depth) = threads(settings.threads, width_mbs, height_mbs, free);
         let rate = Controller::new(
             settings.rate,
+            &TUNING,
             frame_rate,
             macroblocks,
-            b_pictures.into(),
+            // The middle ones count like the others.
+            Mix { count: b_pictures.into(), parts: [0.0, 1.0, 0.0] },
             (level.most_bytes(frame_rate) * 8.0, least_key as f64),
         );
         // By how much error a bit is worth, see `bit_price`.
@@ -836,7 +791,7 @@ impl H264Encoder {
             Some(Arc::new(Guide::new(Arc::clone(&small), before)))
         });
 
-        let qp = self.rate.plan(change, role, new_scene);
+        let qp = self.rate.plan(change, role.for_rate(), new_scene);
         self.count += 1;
         let number = self.count;
         let named = match role {
@@ -1255,6 +1210,21 @@ impl Spare {
         self.cells.extend(reclaim(cells));
     }
 }
+
+/// The quality numbers mean what people know from x264: measured on 15 clips,
+/// the same number gives the same PSNR as its `veryfast` preset, within about
+/// 1 dB on most of them. A picture weighs what the first pictures of 17 clips
+/// did, which was between half and three times as much.
+const TUNING: Tuning = Tuning {
+    key_finer: 5.0,
+    fixed_key_finer: 0.0,
+    // Those that only their neighbours are built on, and those that nothing is.
+    between: &[Between { coarser: 2.0, usual: 0.5 }, Between { coarser: 3.0, usual: 0.5 }],
+    shift: 6.0,
+    shift_between: 2.0,
+    plain_weight: 1200.0,
+    repay: 3.0,
+};
 
 /// Most B pictures in a row.
 const MOST_B_PICTURES: u8 = 3;

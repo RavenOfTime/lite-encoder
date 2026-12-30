@@ -31,6 +31,7 @@ use crate::audio::{decoded_rate, packet_frames};
 use crate::codec::aac::AudioSpecificConfig;
 use crate::codec::flac::metadata;
 use crate::codec::mpeg4::stream as mpeg4;
+use crate::codec::prores;
 use crate::media::{
     Carried, Codec, Colour, Display, Metadata, Packet, PixelAspect, Rotation, Track, TrackId,
     TrackKind,
@@ -626,7 +627,8 @@ fn read_trak(
                     | b"jpeg"
                     | b"mjpa"
                     | b"mp4v"
-            )
+                    | b"FFV1"
+            ) || prores::is_name(&fourcc)
         } else {
             pcm::is_name(&fourcc) || matches!(
                 &fourcc,
@@ -665,6 +667,14 @@ fn read_trak(
             Some((kind, extra_data)) => (Codec::Vp9, kind, extra_data),
             None => return skipped(skipped_kind, without("vpcC")),
         },
+        b"FFV1" => {
+            let (kind, record) = parse_studio(data, entry_body, entry_end)?;
+            (Codec::FFV1, kind, record)
+        }
+        name if prores::is_name(name) => {
+            let (kind, _) = parse_studio(data, entry_body, entry_end)?;
+            (Codec::ProRes, kind, name.to_vec())
+        }
         b"jpeg" | b"mjpa" | b"mp4v" => match parse_mjpeg(data, &fourcc, entry_body, entry_end)? {
             Ok((codec, kind, extra_data)) => (codec, kind, extra_data),
             Err(object_type) => {
@@ -680,7 +690,7 @@ fn read_trak(
             None => return skipped(skipped_kind, without("dfLa")),
         },
         b"alac" => match parse_alac(data, entry_body, entry_end)? {
-            Some((kind, extra_data)) => (Codec::Carried(Carried::Alac), kind, extra_data),
+            Some((kind, extra_data)) => (Codec::Alac, kind, extra_data),
             None => return skipped(skipped_kind, without("alac")),
         },
         name if pcm::is_name(name) => {
@@ -1073,6 +1083,15 @@ fn parse_mjpeg(
     let (colour, pixel_aspect) = stated.map_or_else(Default::default, |info| (info.colour, info.pixel_aspect));
     let display = video_display(data, children, entry_end, colour, pixel_aspect);
     Ok(Ok((codec, TrackKind::Video { width, height, display }, extra_data)))
+}
+
+/// Parse the sample entry of ProRes or FFV1. The setup data of a codec that has no
+/// box of its own is in `glbl`, and there may be none.
+fn parse_studio(data: &[u8], entry_body: usize, entry_end: usize) -> Result<(TrackKind, Vec<u8>), Error> {
+    let (width, height, children) = video_entry(data, entry_body, "ProRes or FFV1")?;
+    let display = video_display(data, children, entry_end, Colour::default(), None);
+    let setup = entry_child(data, children, entry_end, b"glbl").unwrap_or(&[]);
+    Ok((TrackKind::Video { width, height, display }, setup.to_vec()))
 }
 
 /// Parse an `alac` sample entry. `None` without the box of the same name,

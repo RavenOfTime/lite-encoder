@@ -14,7 +14,7 @@ use super::frame::Frame;
 use super::header::FrameHeader;
 use super::inter::References;
 use super::motion_field;
-use super::picture::{Band, Layout, Parsed, Picture};
+use super::picture::{Band, Layout, Parsed, Picture, SampleWriter, Samples, Stored};
 use super::reconstruct::{Buffers, Reconstructor, Window};
 use super::records::Records;
 use super::sequence::SequenceHeader;
@@ -47,26 +47,36 @@ pub struct Coded {
 /// The right to publish a picture. Dropping it publishes blank rows.
 pub struct Writers {
     parsed: BandWriter<Parsed>,
-    bands: BandWriter<Band>,
+    samples: SampleWriter,
 }
 
 #[cfg(test)]
 impl Writers {
     /// Publishes everything at once.
-    pub fn publish(mut self, parsed: Parsed, bands: impl Iterator<Item = Band>) {
+    pub fn publish(
+        mut self,
+        parsed: Parsed,
+        bands: usize,
+        sample: impl Fn(usize) -> (Band<u8>, Band<u16>),
+    ) {
         self.parsed.publish(parsed);
-        bands.for_each(|band| self.bands.publish(band));
+        for band in (0..bands).map(sample) {
+            match &mut self.samples {
+                SampleWriter::Small(bands) => bands.publish(band.0),
+                SampleWriter::Deep(bands) => bands.publish(band.1),
+            }
+        }
     }
 }
 
 /// A row of superblocks before the filters, and what they know of its blocks.
-type Row = (Arc<Frame>, Band);
+type Row<S> = (Arc<Frame>, Band<S>);
 
 /// Where rows go once they are reconstructed.
-enum Next<'a> {
-    Here(Box<Finisher<'a>>),
+enum Next<'a, S> {
+    Here(Box<Finisher<'a, S>>),
     /// To the job that finishes them.
-    There(mpsc::Sender<Row>),
+    There(mpsc::Sender<Row<S>>),
 }
 
 /// The jobs that decode one picture. Dropping it cancels them.
@@ -108,10 +118,43 @@ pub struct Factory {
 #[derive(Default)]
 struct Stashes {
     parsed: Arc<Stash<Parsed>>,
-    bands: Arc<Stash<Band>>,
     frames: Stash<Frame>,
-    workspaces: Stash<Box<Workspace>>,
-    finishing: Stash<Box<finish::Buffers>>,
+    small: SampleStashes<u8>,
+    deep: SampleStashes<u16>,
+}
+
+/// The buffers for one type of samples. A stream has no use for the other.
+struct SampleStashes<S> {
+    bands: Arc<Stash<Band<S>>>,
+    workspaces: Stash<Box<Workspace<S>>>,
+    finishing: Stash<Box<finish::Buffers<S>>>,
+}
+
+impl<S> Default for SampleStashes<S> {
+    fn default() -> Self {
+        SampleStashes {
+            bands: Arc::default(),
+            workspaces: Stash::default(),
+            finishing: Stash::default(),
+        }
+    }
+}
+
+/// A type of samples that there are stashes for.
+trait Stashed: Stored {
+    fn of(stashes: &Stashes) -> &SampleStashes<Self>;
+}
+
+impl Stashed for u8 {
+    fn of(stashes: &Stashes) -> &SampleStashes<u8> {
+        &stashes.small
+    }
+}
+
+impl Stashed for u16 {
+    fn of(stashes: &Stashes) -> &SampleStashes<u16> {
+        &stashes.deep
+    }
 }
 
 impl Factory {
@@ -146,14 +189,21 @@ impl Factory {
         header: &Arc<FrameHeader>,
     ) -> (Picture, Writers) {
         let layout = Layout::new(seq, header, true);
-        let blank = move |band| layout.blank(band);
-        let (bands, band_writer) = Bands::new(layout.count, self.stashes.bands.clone(), blank);
+        let (samples, sample_writer) = if seq.bit_depth == 8 {
+            let stash = self.stashes.small.bands.clone();
+            let (bands, writer) = Bands::new(layout.count, stash, move |band| layout.blank(band));
+            (Samples::Small(bands), SampleWriter::Small(writer))
+        } else {
+            let stash = self.stashes.deep.bands.clone();
+            let (bands, writer) = Bands::new(layout.count, stash, move |band| layout.blank(band));
+            (Samples::Deep(bands), SampleWriter::Deep(writer))
+        };
         // Whoever reads this finds a picture without vectors and segments.
         let blank = |_| Parsed::default();
         let (parsed, parsed_writer) = Bands::new(1, self.stashes.parsed.clone(), blank);
         let (seq, header, turns) = (seq.clone(), header.clone(), self.turns.clone());
-        let picture = Picture { seq, header, layout, bands, parsed, turns };
-        (picture, Writers { parsed: parsed_writer, bands: band_writer })
+        let picture = Picture { seq, header, layout, samples, parsed, turns };
+        (picture, Writers { parsed: parsed_writer, samples: sample_writer })
     }
 
     /// Starts to decode a picture.
@@ -163,7 +213,22 @@ impl Factory {
     /// reconstruction. [`crate::codec::frame_threads`] says why that is
     /// enough.
     pub fn decode(&self, job: Job) -> Running {
-        let Job { coded, writers: Writers { parsed, bands }, output } = job;
+        let Job { coded, writers: Writers { parsed, samples }, output } = job;
+        match samples {
+            SampleWriter::Small(bands) => self.decode_as(coded, parsed, bands, output),
+            SampleWriter::Deep(bands) => self.decode_as(coded, parsed, bands, output),
+        }
+    }
+
+    /// The same with the type of the samples known, which goes for everything
+    /// behind this.
+    fn decode_as<S: Stashed>(
+        &self,
+        coded: Coded,
+        parsed: BandWriter<Parsed>,
+        bands: BandWriter<Band<S>>,
+        output: Option<bool>,
+    ) -> Running {
         let (picture, stashes) = (coded.picture.clone(), self.stashes.clone());
         let is_sound = Arc::new(AtomicBool::new(false));
         let sound = is_sound.clone();
@@ -171,12 +236,12 @@ impl Factory {
         // are no filters then.
         if self.at_once() == 0 || picture.header.allow_intrabc {
             let task = self.run(move |stop| {
-                let mut buffers = stashes.finishing.take().unwrap_or_default();
-                let finisher =
-                    Finisher::new(&picture, output, bands, &stashes.bands, &mut buffers);
+                let own = S::of(&stashes);
+                let mut buffers = own.finishing.take().unwrap_or_default();
+                let finisher = Finisher::new(&picture, output, bands, &own.bands, &mut buffers);
                 let next = Next::Here(Box::new(finisher));
                 let result = stashes.reconstruct(coded, parsed, &sound, next, stop);
-                stashes.finishing.put(buffers);
+                own.finishing.put(buffers);
                 result
             });
             return Running { tasks: vec![task], is_sound };
@@ -187,9 +252,10 @@ impl Factory {
             move |stop| stashes.reconstruct(coded, parsed, &sound, Next::There(sender), stop)
         });
         let second = self.run(move |stop| {
-            let mut buffers = stashes.finishing.take().unwrap_or_default();
+            let own = S::of(&stashes);
+            let mut buffers = own.finishing.take().unwrap_or_default();
             let mut finisher =
-                Finisher::new(&picture, output, bands, &stashes.bands, &mut buffers);
+                Finisher::new(&picture, output, bands, &own.bands, &mut buffers);
             for _ in 0..picture.layout.count {
                 stop.check()?;
                 let row = rows.try_recv().or_else(|_| picture.turns.pause(|| rows.recv()));
@@ -200,7 +266,7 @@ impl Factory {
                 stashes.keep(frame);
             }
             let frame = finisher.finish();
-            stashes.finishing.put(buffers);
+            own.finishing.put(buffers);
             Ok(frame)
         });
         Running { tasks: vec![first, second], is_sound }
@@ -224,22 +290,22 @@ impl Factory {
 impl Stashes {
     /// Reconstructs a picture. Gives it if the rows are finished here and it
     /// is to be output.
-    fn reconstruct(
+    fn reconstruct<S: Stashed>(
         &self,
         coded: Coded,
         parsed: BandWriter<Parsed>,
         is_sound: &AtomicBool,
-        next: Next,
+        next: Next<S>,
         stop: &Stop,
     ) -> Result<Option<Av1Frame>, Error> {
-        let mut workspace = self.workspaces.take().unwrap_or_default();
+        let mut workspace = S::of(self).workspaces.take().unwrap_or_default();
         let result = workspace.parse(coded, parsed, self, stop).and_then(|picture| {
             is_sound.store(true, Ordering::Relaxed);
             workspace.reconstruct(&picture, next, self, stop)
         });
         // Lets go of the pictures, so that their buffers can be used again.
         workspace.refs.release();
-        self.workspaces.put(workspace);
+        S::of(self).workspaces.put(workspace);
         result
     }
 
@@ -255,8 +321,7 @@ impl Stashes {
 /// What reconstructing a picture works with. It lives on from picture to
 /// picture, so that none has to allocate anything once there were a few of its
 /// size.
-#[derive(Default)]
-struct Workspace {
+struct Workspace<S> {
     frame: Frame,
     refs: References,
     work: Work,
@@ -265,11 +330,26 @@ struct Workspace {
     /// The CDFs every tile starts with, and those of the current tile.
     cdfs: Box<Cdfs>,
     tile_cdfs: Box<Cdfs>,
-    window: Window,
-    buffers: Buffers,
+    window: Window<S>,
+    buffers: Buffers<S>,
 }
 
-impl Workspace {
+impl<S: Stored> Default for Workspace<S> {
+    fn default() -> Self {
+        Workspace {
+            frame: Frame::default(),
+            refs: References::default(),
+            work: Work::default(),
+            records: Vec::new(),
+            cdfs: Box::default(),
+            tile_cdfs: Box::default(),
+            window: Window::default(),
+            buffers: Buffers::default(),
+        }
+    }
+}
+
+impl<S: Stashed> Workspace<S> {
     /// Parses all tiles and publishes what later pictures use of that. Gives
     /// the picture, in which nothing can be wrong after this.
     fn parse(
@@ -331,7 +411,7 @@ impl Workspace {
     fn reconstruct(
         &mut self,
         picture: &Picture,
-        mut next: Next,
+        mut next: Next<S>,
         stashes: &Stashes,
         stop: &Stop,
     ) -> Result<Option<Av1Frame>, Error> {
@@ -347,7 +427,7 @@ impl Workspace {
                 tile_row += 1;
             }
             let first_row = tiles.row_starts[tile_row] as usize / sb_size4;
-            self.window.start(&coded, row, stashes.bands.take().unwrap_or_default());
+            self.window.start(&coded, row, S::of(stashes).bands.take().unwrap_or_default());
             if let Next::Here(finisher) = &next {
                 finisher.add_unfinished(&mut self.window.planes);
             }
@@ -407,7 +487,7 @@ mod tests {
             };
             let running = factory.decode(Job { coded, writers, output: None });
             assert_eq!(running.wait().unwrap(), None);
-            let workspace = factory.stashes.workspaces.take().unwrap();
+            let workspace = factory.stashes.small.workspaces.take().unwrap();
             (picture.parsed().cdfs.clone(), workspace.tile_cdfs)
         };
         // The CDFs after the last tile are those of tile 1.

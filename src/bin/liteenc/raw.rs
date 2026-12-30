@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::sync::Arc;
 
 use lite_encoder::demux::Demuxer;
 use lite_encoder::codec::jpeg::YuvKind;
@@ -14,8 +15,10 @@ use lite_encoder::Error;
 
 use crate::args::TranscodeArgs;
 use crate::cut::Window;
+use crate::filters::crew::Row;
 use crate::filters::BICUBIC;
 use crate::frame_rate::{stated_rate, Times};
+use crate::images;
 use crate::run::{create_output, format_size, warn_unsupported_rotation, Failure};
 use crate::say::{caution, note};
 use crate::video::{is_yuv, Pictures, Stated, VideoDecoder};
@@ -84,9 +87,19 @@ pub fn transcode_to_raw(
     } else {
         let (_, height) = pictures.shape().size;
         let kind = YuvKind::of_video(VideoDecoder::colour(video), height);
-        Output::Bare { file, format: args.pixel_format, kind, scaler: None, bytes: 0 }
+        let row = Row::new(args.threads);
+        Output::Bare { file, format: args.pixel_format, kind, scaler: None, row, bytes: 0 }
     };
     let mut frames = 0u64;
+    if let Output::Bare { file, format, bytes, .. } = &mut output {
+        if images::keeps_more(video, args, *format) {
+            images::each_in(*format, demuxer, video, args, window, |picture| {
+                frames += 1;
+                append(file, bytes, &picture.to_raw()?)
+            })?;
+            return report(output, frames, container, args, pictures.shape().size);
+        }
+    }
     while let Some(pkt) = demuxer.read_packet()? {
         if pkt.track != video.id {
             continue;
@@ -103,7 +116,18 @@ pub fn transcode_to_raw(
     if let Some(warning) = pictures.warning() {
         caution!("{warning}");
     }
-    let bytes = output.finalize(pictures.shape().size)?;
+    report(output, frames, container, args, pictures.shape().size)
+}
+
+/// Finish the output and say what is in it.
+fn report(
+    output: Output,
+    frames: u64,
+    container: Container,
+    args: &TranscodeArgs,
+    size: (u32, u32),
+) -> Result<(), Failure> {
+    let bytes = output.finalize(size)?;
     note!(
         "Output #0, {container}, to '{}': {frames} frames, {}",
         args.output_name(),
@@ -130,7 +154,9 @@ enum Output {
         /// What the samples of the decoded pictures mean.
         kind: YuvKind,
         /// What makes `format` of pictures of one size.
-        scaler: Option<((u32, u32), Box<Scaler>)>,
+        scaler: Option<((u32, u32), Arc<Scaler>)>,
+        /// The pictures that are being converted.
+        row: Row<Result<Vec<u8>, Error>>,
         bytes: u64,
     },
 }
@@ -142,20 +168,24 @@ impl Output {
             Output::Y4m { file, writer, format } => {
                 Ok(y4m_writer(file, writer, format, size)?.write_frame(frame)?)
             }
-            Output::Bare { file, format, kind, scaler, bytes } => {
-                let mut picture = Picture::from(frame.clone());
-                if *format != PixelFormat::Yuv420p {
-                    if scaler.as_ref().is_none_or(|(of, _)| *of != size) {
-                        let new = Scaler::new(size.0, size.1, picture.format, &job(*format, *kind, size))?;
-                        *scaler = Some((size, Box::new(new)));
-                    }
-                    let (_, scaler) = scaler.as_mut().expect("made above");
-                    picture = scaler.run(&picture)?;
+            Output::Bare { file, format, kind, scaler, row, bytes } => {
+                let picture = Picture::from(frame.clone());
+                if *format == PixelFormat::Yuv420p {
+                    return append(file, bytes, &picture.to_raw()?);
                 }
-                let raw = picture.to_raw()?;
-                file.write_all(&raw).map_err(Error::from)?;
-                *bytes += raw.len() as u64;
-                Ok(())
+                if scaler.as_ref().is_none_or(|(of, _)| *of != size) {
+                    let job = job(*format, *kind, size);
+                    let new = Scaler::new(size.0, size.1, picture.format, &job)?;
+                    *scaler = Some((size, Arc::new(new)));
+                }
+                let (_, scaler) = scaler.as_ref().expect("made above");
+                let scaler = scaler.clone();
+                // Up to four bytes for each pixel.
+                let weight = 4 * u64::from(size.0) * u64::from(size.1);
+                match row.push(weight, move || scaler.run(&picture)?.to_raw())? {
+                    Some(raw) => append(file, bytes, &raw?),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -168,12 +198,22 @@ impl Output {
                 y4m_writer(&mut file, &mut writer, &format, size)?;
                 Ok(writer.expect("made above").finalize()?)
             }
-            Output::Bare { mut file, bytes, .. } => {
+            Output::Bare { mut file, mut row, mut bytes, .. } => {
+                while let Some(raw) = row.next()? {
+                    append(&mut file, &mut bytes, &raw?)?;
+                }
                 file.flush().map_err(Error::from)?;
                 Ok(bytes)
             }
         }
     }
+}
+
+/// Write the samples of one picture, and count them.
+fn append(file: &mut BufWriter<File>, bytes: &mut u64, raw: &[u8]) -> Result<(), Failure> {
+    file.write_all(raw).map_err(Error::from)?;
+    *bytes += raw.len() as u64;
+    Ok(())
 }
 
 /// The writer, after writing the header if that is still to be done.

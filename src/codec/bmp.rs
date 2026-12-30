@@ -92,7 +92,12 @@ impl Header {
         let mut behind = size;
         let mut masks = if bits == 16 { [0x7C00, 0x3E0, 0x1F, 0] } else { [0xFF_0000, 0xFF00, 0xFF, 0] };
         let coding = match (compression, bits) {
-            (0, 1 | 4 | 8 | 16 | 24 | 32) => Coding::Plain,
+            (0, 32) => {
+                // Nothing says so, but many programs put alpha there.
+                masks[3] = 0xFF00_0000;
+                Coding::Plain
+            }
+            (0, 1 | 4 | 8 | 16 | 24) => Coding::Plain,
             (1, 8) | (2, 4) if is_bottom_up => Coding::Runs,
             // BI_BITFIELDS and BI_ALPHABITFIELDS: the masks are part of the
             // longer headers, and follow the short one.
@@ -175,8 +180,13 @@ pub fn decode(data: &[u8]) -> Result<Picture> {
             }
         }
     }
+    // Where nothing would be seen at all, it isn't alpha.
+    let is_unused = has_alpha && samples.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0);
+    if is_unused {
+        samples = samples.as_chunks::<4>().0.iter().flat_map(|&[red, green, blue, _]| [red, green, blue]).collect();
+    }
     Ok(Picture {
-        format: if has_alpha { PixelFormat::Rgba } else { PixelFormat::Rgb24 },
+        format: if has_alpha && !is_unused { PixelFormat::Rgba } else { PixelFormat::Rgb24 },
         width: width as u32,
         height: height as u32,
         planes: vec![samples],

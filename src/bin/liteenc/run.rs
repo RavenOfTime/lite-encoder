@@ -11,10 +11,12 @@ use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 
+use lite_encoder::codec::alac;
 use lite_encoder::codec::flac::metadata;
 use lite_encoder::codec::h264::annexb;
 use lite_encoder::codec::h265::{annexb as hevc_annexb, info as hevc_info};
 use lite_encoder::codec::mpeg4::stream as mpeg4;
+use lite_encoder::demux::images::ImageFormat;
 use lite_encoder::demux::{
     Ac3Demuxer, AdtsDemuxer, AiffDemuxer, AnnexBDemuxer, AviDemuxer, Demuxer, FlacDemuxer,
     FlvDemuxer, HlsDemuxer, IvfReader, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, OggDemuxer, PacketInfo, Pipe, RawVideoDemuxer,
@@ -31,19 +33,20 @@ use crate::args::{
 };
 use crate::audio::{codec_names, target_codec, SoundDecoder, SoundEncoder};
 use crate::convert::{convert, Target};
+use crate::covers;
 use crate::cut::{CutDemuxer, Limits, Use, Wanted, Window};
 use crate::inputs::{self, Inputs};
 use crate::encode::VideoStage;
 use crate::filters::{self, Filter};
 use crate::graph::{self, Graph, Outlet};
-use crate::images::{self, transcode_to_pictures, GifDemuxer};
+use crate::images::{self, transcode_to_pictures, GifDemuxer, WebpDemuxer};
 use crate::maps::{self, Choice, Kind};
 use crate::output::can_trim_sound;
 use crate::raw::transcode_to_raw;
-use crate::frame_rate::stated_rate;
+use crate::frame_rate::{stated_rate, Times};
 use crate::say::{caution, note};
 use crate::several;
-use crate::video::{h264_frame_rate, VideoDecoder};
+use crate::video::{h264_frame_rate, Stated, VideoDecoder};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
@@ -357,6 +360,7 @@ fn sample_bits(track: &Track) -> Option<usize> {
         Codec::Flac => metadata::read(&track.extra_data)
             .ok()
             .map(|metadata| usize::from(metadata.stream_info.bits_per_sample)),
+        Codec::Alac => alac::Setup::read(&track.extra_data).ok().map(|setup| setup.bits.into()),
         _ => None,
     }
 }
@@ -404,7 +408,7 @@ pub fn check(args: &TranscodeArgs) -> Result<Container, Failure> {
 
 pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     let out_container = check(&args)?;
-    let is_picture_output = matches!(out_container, Container::Image | Container::Gif);
+    let is_picture_output = out_container.is_for_pictures();
     let mut args = args;
     inputs::count_from_end(&mut args)?;
     let wants_covers = !args.no_video;
@@ -438,6 +442,7 @@ pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     if !needs_graph {
         args.filters.append(&mut last_filters);
     }
+    let args = args;
     let (mut inputs, mut demuxer) = Inputs::open(&args)?;
     let complex = args.complex.as_ref();
     let complex = complex.map(|c| Graph::of_complex(&inputs, demuxer.tracks(), c, &args));
@@ -471,6 +476,18 @@ pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
             note!("taking stream {}; -map chooses others", names.join(" and "));
         }
     }
+    let mut covers = Vec::new();
+    if let (true, Some(chosen)) = (wants_covers, &mut chosen) {
+        covers = covers::take(&inputs, demuxer.tracks(), chosen, out_container, &args)?;
+    }
+    // The inputs still look at those from before.
+    let mut args = args.clone();
+    if let (false, true, CodecSpec::To(_)) =
+        (covers.is_empty(), out_container.is_sound_only(), args.video)
+    {
+        note!("-c:v changes nothing: the cover stays as it is");
+        args.video = CodecSpec::Copy;
+    }
     check_skipped(&*demuxer, chosen.as_deref(), out_container, &args)?;
     let mut tracks = match &chosen {
         None => demuxer.tracks().to_vec(),
@@ -491,13 +508,12 @@ pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
         inputs.set_graph(Graph::of_tracks(&inputs, &all, &mut tracks, &args)?);
         demuxer = inputs.demuxer()?;
     }
-    let mut args = args.clone();
     if needs_graph {
         // The graph does the others.
         args.filters = last_filters;
         args.sound_filters = args.sound_filters.filter(|filters| filters.ordered.is_empty());
     }
-    let chosen = Chosen { tracks, container: out_container, wants_covers };
+    let chosen = Chosen { tracks, container: out_container, wants_covers, covers };
     let result = transcode_chosen(args, &inputs, demuxer, chosen);
     result.map_err(|failure| inputs.failure().unwrap_or(failure))
 }
@@ -573,6 +589,8 @@ struct Chosen {
     tracks: Vec<Track>,
     container: Container,
     wants_covers: bool,
+    /// Those that were picture files of their own.
+    covers: Vec<covers::Placed>,
 }
 
 /// The second half of [`transcode`]. Nobody has read from `demuxer` yet.
@@ -582,8 +600,8 @@ fn transcode_chosen(
     mut demuxer: Box<dyn Demuxer>,
     chosen: Chosen,
 ) -> Result<(), Failure> {
-    let Chosen { mut tracks, container: out_container, wants_covers } = chosen;
-    let is_picture_output = matches!(out_container, Container::Image | Container::Gif);
+    let Chosen { mut tracks, container: out_container, wants_covers, covers } = chosen;
+    let is_picture_output = out_container.is_for_pictures();
     let open = || inputs.demuxer();
     if !(is_picture_output || registry::writes_raw_video(out_container)) {
         if let Some(codec) = usual_video(&tracks, out_container, &args)? {
@@ -632,8 +650,15 @@ fn transcode_chosen(
     }
     inputs.check_end(&tracks)?;
 
-    let mut about = args.about.settle(inputs, &places, &tracks, args, out_container)?;
+    let mut about = args.about.settle(inputs, &places, &tracks, args, out_container, covers)?;
     about.covers.retain(|_| wants_covers);
+
+    let mut args = args.clone();
+    if is_converted {
+        let rate = rate_to_fill(&args, inputs, &tracks, &files, out_container)?;
+        args.filters.extend(rate.map(Filter::Fps));
+    }
+    let args = &args;
 
     let mut window = Window::default();
     // Picture files count for themselves.
@@ -737,6 +762,59 @@ fn transcode_chosen(
     }
 }
 
+/// A rate for pictures that don't come at an even one, if the output needs that: files
+/// of bare pictures have no times, so that a film would run too fast there.
+fn rate_to_fill(
+    args: &TranscodeArgs,
+    inputs: &Inputs,
+    tracks: &[Track],
+    files: &[usize],
+    container: Container,
+) -> Result<Option<(u32, u32)>, Failure> {
+    let has_no_times = matches!(
+        container,
+        Container::Image | Container::AnnexB | Container::Y4m | Container::RawVideo
+    );
+    let is_one = args.pictures.count == Some(1);
+    let is_wanted = args.has_even_pictures.unwrap_or(has_no_times && !is_one);
+    if !is_wanted || filters::rate_of(&args.filters).is_some() || args.output_frame_rate.is_some() {
+        return Ok(None);
+    }
+    let video = tracks.iter().zip(files);
+    let mut video = video.filter(|(track, _)| matches!(track.kind, TrackKind::Video { .. }));
+    let Some((video, &file)) = video.next() else {
+        return Ok(None);
+    };
+    // Animations have pictures of any length, and each of them counts.
+    let is_film = !matches!(
+        video.codec,
+        Codec::Gif | Codec::Png | Codec::Webp | Codec::Bmp | Codec::RawVideo(_)
+    );
+    if !is_film || graph::maker(video.id).is_some() || inputs.is_going_on() {
+        return Ok(None);
+    }
+    if !inputs.has_times(file) || inputs.container(file) == Container::Image {
+        return Ok(None);
+    }
+    let range = args.cut().unwrap_or(Duration::ZERO..Duration::MAX);
+    // Packets are not in the order of their times.
+    let enough = range.end.saturating_add(Duration::from_secs(2));
+    let mut times = Times::default();
+    let mut demuxer = inputs.demuxer()?;
+    while let Some(packet) = demuxer.read_packet_if(&mut |_| false)? {
+        if packet.track != video.id {
+            continue;
+        }
+        if packet.pts > enough {
+            break;
+        }
+        if range.contains(&packet.pts) {
+            times.add(packet.pts);
+        }
+    }
+    Ok(times.rate_to_fill(Stated::of(video).frame_rate))
+}
+
 /// What pictures become when nobody named a codec, and the output can't hold
 /// them as they are or an option says how they are to be changed.
 fn usual_video(
@@ -751,7 +829,13 @@ fn usual_video(
         return Ok(None);
     };
     let change = args.picture_change();
-    if change.is_none() && registry::can_write(holder, video.codec) {
+    // What cameras and archives keep in MOV files, few players know in an MP4.
+    let is_studio = matches!(video.codec, Codec::ProRes | Codec::FFV1);
+    let is_for_players = args.output.extension().is_some_and(|name| {
+        ["mp4", "m4v"].iter().any(|known| name.eq_ignore_ascii_case(known))
+    });
+    let is_kept = registry::can_write(holder, video.codec) && !(is_studio && is_for_players);
+    if change.is_none() && is_kept {
         return Ok(None);
     }
     let mut encoders = VideoStage::CODECS.iter().copied();
@@ -774,7 +858,7 @@ fn use_of(
     args: &TranscodeArgs,
 ) -> Result<Use, Failure> {
     let is_video = |track: &&Track| matches!(track.kind, TrackKind::Video { .. });
-    let is_copied = if matches!(container, Container::Image | Container::Gif)
+    let is_copied = if container.is_for_pictures()
         || registry::writes_raw_video(container)
     {
         false
@@ -790,7 +874,7 @@ fn use_of(
 
 /// Refuse filters where no picture is decoded.
 fn check_filters(args: &TranscodeArgs, output: Container) -> Result<(), Failure> {
-    let is_picture_output = matches!(output, Container::Image | Container::Gif);
+    let is_picture_output = output.is_for_pictures();
     let reason = if args.filters.is_empty() {
         return Ok(());
     } else if args.no_video {
@@ -815,7 +899,10 @@ fn check_picture_options(args: &TranscodeArgs, output: Container) -> Result<(), 
             output != Container::Image && pictures.output_start.is_some(),
             "`-start_number` is for picture files",
         ),
-        (output != Container::Gif && pictures.repeats.is_some(), "`-loop` after -i is for .gif"),
+        (
+            !matches!(output, Container::Gif | Container::Webp) && pictures.repeats.is_some(),
+            "`-loop` after -i is for .gif and .webp",
+        ),
         (
             (args.no_video || output.is_sound_only()) && pictures.count.is_some(),
             "`-frames:v` counts pictures, and there are none in the output",
@@ -823,6 +910,13 @@ fn check_picture_options(args: &TranscodeArgs, output: Container) -> Result<(), 
     ];
     if let Some((_, message)) = wrong.into_iter().find(|(is_wrong, _)| *is_wrong) {
         return Err(Failure::usage(message));
+    }
+    let format = ImageFormat::from_path(&args.output).filter(|_| output.is_for_pictures());
+    if output == Container::Webp || format == Some(ImageFormat::Webp) {
+        return Ok(());
+    }
+    if pictures.lossless == Some(true) {
+        note!("`-lossless` is for .webp files and changes nothing here");
     }
     let is_jpeg = output == Container::Image || args.video == CodecSpec::To(Codec::Mjpeg);
     if !is_jpeg && pictures.scale.is_some() {
@@ -852,7 +946,7 @@ fn choose_tracks(
         }));
     }
     // Pictures have no sound, and nobody expects any.
-    let holds_sound = !matches!(out_container, Container::Image | Container::Gif);
+    let holds_sound = !out_container.is_for_pictures();
     let mut chosen: Vec<Track> = tracks
         .iter()
         .filter(|track| if is_sound(track) { !args.no_audio && holds_sound } else { !args.no_video })
@@ -956,6 +1050,7 @@ pub fn open_demuxer(
         Container::Adts => all().and_then(AdtsDemuxer::from_bytes).map(boxed),
         Container::Ac3 => all().and_then(Ac3Demuxer::from_bytes).map(boxed),
         Container::Gif => all().and_then(|data| GifDemuxer::new(&data)).map(boxed),
+        Container::Webp => all().and_then(|data| WebpDemuxer::new(&data)).map(boxed),
         Container::Null | Container::Checksum(_) => {
             Err(Error::Demux(format!("nothing can be read from `{container}`")))
         }

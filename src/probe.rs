@@ -11,9 +11,10 @@ use crate::audio::format::SampleFormat;
 use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::g711::Law;
 use crate::codec::mp3::FrameHeader;
+use crate::codec::webp;
 use crate::demux::ac3::is_ac3;
 use crate::demux::id3v2_length;
-use crate::demux::images::ImageFormat;
+use crate::demux::images::{ImageFormat, NamePattern};
 use crate::mux::Checksum;
 use crate::demux::ts::packets;
 use crate::Error;
@@ -60,6 +61,8 @@ pub enum Container {
     Image,
     /// A GIF file, still or moving.
     Gif,
+    /// A WebP file with several pictures, or one that is to be written.
+    Webp,
     /// No file at all: whatever goes in is thrown away. For finding out whether
     /// an input can be read, and how fast.
     Null,
@@ -98,6 +101,7 @@ impl Container {
         Container::G711(Law::Mu),
         Container::Image,
         Container::Gif,
+        Container::Webp,
         Container::Null,
         Container::Checksum(Checksum::Md5),
         Container::Checksum(Checksum::FrameMd5),
@@ -135,6 +139,7 @@ impl Container {
             Container::G711(Law::Mu) => "mulaw",
             Container::Image => "image2",
             Container::Gif => "gif",
+            Container::Webp => "webp",
             Container::Null => "null",
             Container::Checksum(kind) => kind.name(),
         }
@@ -161,6 +166,12 @@ impl Container {
                 | Container::Pcm(_)
                 | Container::G711(_)
         )
+    }
+
+    /// Whether this crate writes files of this kind out of single pictures, which
+    /// need no codec to be named.
+    pub fn is_for_pictures(self) -> bool {
+        matches!(self, Container::Image | Container::Gif | Container::Webp)
     }
 
     /// Whether a file of this kind holds one video track and nothing else.
@@ -193,7 +204,12 @@ impl std::fmt::Display for Container {
 /// An output file has no bytes to sniff yet, so this is all the CLI has to go
 /// on when `-f` is absent.
 pub fn container_from_path(path: &Path) -> Option<Container> {
-    sniff_extension(path)
+    let container = sniff_extension(path)?;
+    // Numbered files have one picture each.
+    let is_numbered =
+        || path.to_str().and_then(|name| NamePattern::new(name).ok()).is_some_and(|name| name.is_numbered());
+    let is_moving = matches!(container, Container::Gif | Container::Webp);
+    Some(if is_moving && is_numbered() { Container::Image } else { container })
 }
 
 /// Identify `data`'s container.
@@ -242,6 +258,7 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
     }
     match ImageFormat::from_bytes(data) {
         Some(ImageFormat::Gif) => return Some(Container::Gif),
+        Some(ImageFormat::Webp) if webp::is_animated(data) => return Some(Container::Webp),
         Some(_) => return Some(Container::Image),
         None => {}
     }
@@ -338,6 +355,7 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
         "ac3" | "eac3" | "ec3" => Some(Container::Ac3),
         "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "bmp" | "dib" => Some(Container::Image),
         "gif" => Some(Container::Gif),
+        "webp" => Some(Container::Webp),
         _ => None,
     }
 }
@@ -352,8 +370,19 @@ mod tests {
         assert_eq!(first(&[0xFF, 0xD8, 0xFF, 0xE0]), Container::Image);
         assert_eq!(first(b"\x89PNG\r\n\x1a\n"), Container::Image);
         assert_eq!(first(b"GIF89a"), Container::Gif);
+        assert_eq!(first(b"RIFF\x1a\0\0\0WEBPVP8L\x0d\0\0\0/"), Container::Image);
+        let moving = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\0\0\0\0\0\0";
+        assert_eq!(first(moving), Container::Webp);
         let path = Path::new("shot%04d.png");
         assert_eq!(probe(&[], Some(path)).unwrap(), Container::Image);
+    }
+
+    #[test]
+    fn numbered_files_have_one_picture_each() {
+        let of = |name: &str| container_from_path(Path::new(name)).unwrap();
+        assert_eq!((of("a.gif"), of("a.webp")), (Container::Gif, Container::Webp));
+        assert_eq!((of("%03d.gif"), of("a%d.webp")), (Container::Image, Container::Image));
+        assert_eq!(of("50%.webp"), Container::Webp);
     }
 
     #[test]

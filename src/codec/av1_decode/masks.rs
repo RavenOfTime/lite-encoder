@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 use super::inter::BIAS;
 use super::inter_info::Wedge;
 use super::inter_tables::*;
+use super::lanes::{row_by_row, spread};
+use super::sample::{Depth, Sample};
 use super::tables::*;
 use crate::avx2::{self, Kernel};
 
@@ -94,8 +96,8 @@ fn master_masks() -> Vec<[[u8; MASTER]; MASTER]> {
 
 /// The difference weight mask process (7.11.3.12).
 pub fn difference_mask(
-    first: &[u16],
-    second: &[u16],
+    first: &[i16],
+    second: &[i16],
     bit_depth: u8,
     inverse: bool,
     mask: &mut [u8],
@@ -105,7 +107,7 @@ pub fn difference_mask(
     let round = (1 << shift) >> 1;
     for ((mask, &a), &b) in mask.iter_mut().zip(first).zip(second) {
         // Both have the same bias.
-        let difference = (i32::from(a as i16) - i32::from(b as i16)).abs();
+        let difference = (i32::from(a) - i32::from(b)).abs();
         let m = (38 + ((difference + round) >> shift) / 16).min(64) as u8;
         *mask = if inverse { 64 - m } else { m };
     }
@@ -174,117 +176,180 @@ fn post_round(bit_depth: u8) -> u32 {
 }
 
 /// How two predictions are put together into the picture. Both are in rows
-/// as wide as the block, in the form of [`super::inter::Rounding`].
+/// as wide as the block, in the form of [`super::filters::Rounding`].
 #[derive(Clone, Copy)]
-pub struct Blend {
-    pub bit_depth: u8,
+pub struct Blend<S> {
+    pub depth: Depth<S>,
     /// Samples in a row of the block.
     pub w: usize,
     /// Samples from one row of the picture to the next.
     pub out_stride: usize,
 }
 
-impl Blend {
+impl<S: Sample> Blend<S> {
     /// `COMPOUND_AVERAGE` (7.11.3.1).
-    pub fn average(self, first: &[u16], second: &[u16], out: &mut [u16]) {
-        let Blend { bit_depth, w, out_stride } = self;
-        let max = self.max();
-        match (bit_depth, w) {
-            (12, 16..) => avx2::run(Average::<16, 3> { w, out_stride, max, first, second, out }),
-            (12, 8..) => avx2::run(Average::<8, 3> { w, out_stride, max, first, second, out }),
-            (12, _) => avx2::run(Average::<4, 3> { w, out_stride, max, first, second, out }),
-            (_, 16..) => avx2::run(Average::<16, 5> { w, out_stride, max, first, second, out }),
-            (_, 8..) => avx2::run(Average::<8, 5> { w, out_stride, max, first, second, out }),
-            (_, _) => avx2::run(Average::<4, 5> { w, out_stride, max, first, second, out }),
+    pub fn average(self, first: &[i16], second: &[i16], out: &mut [S]) {
+        let blend = self;
+        match (self.depth.bits(), self.w) {
+            (12, 16..) => avx2::run(Average::<S, 16, 3> { blend, first, second, out }),
+            (12, 8..) => avx2::run(Average::<S, 8, 3> { blend, first, second, out }),
+            (12, _) => avx2::run(Average::<S, 4, 3> { blend, first, second, out }),
+            (_, 16..) => avx2::run(Average::<S, 16, 5> { blend, first, second, out }),
+            (_, 8..) => avx2::run(Average::<S, 8, 5> { blend, first, second, out }),
+            (_, _) => avx2::run(Average::<S, 4, 5> { blend, first, second, out }),
         }
     }
 
     /// `COMPOUND_DISTANCE` (7.11.3.1).
-    pub fn distance(self, first: &[u16], second: &[u16], weights: [i32; 2], out: &mut [u16]) {
+    pub fn distance(self, first: &[i16], second: &[i16], weights: [i32; 2], out: &mut [S]) {
         // Weights of 64 in all, as with a mask.
         self.weighted::<false>(first, second, &[4 * weights[0] as u8], out);
     }
 
     /// The mask blend process (7.11.3.14) for two references.
-    pub fn masked(self, first: &[u16], second: &[u16], mask: &[u8], out: &mut [u16]) {
+    pub fn masked(self, first: &[i16], second: &[i16], mask: &[u8], out: &mut [S]) {
         self.weighted::<true>(first, second, mask, out);
     }
 
     fn weighted<const MASK: bool>(
         self,
-        first: &[u16],
-        second: &[u16],
+        first: &[i16],
+        second: &[i16],
         weights: &[u8],
-        out: &mut [u16],
+        out: &mut [S],
     ) {
         let blend = self;
         match self.w {
-            16.. => avx2::run(Weighted::<16, MASK> { blend, first, second, weights, out }),
-            8.. => avx2::run(Weighted::<8, MASK> { blend, first, second, weights, out }),
-            _ => avx2::run(Weighted::<4, MASK> { blend, first, second, weights, out }),
+            16.. => avx2::run(Weighted::<S, 16, MASK> { blend, first, second, weights, out }),
+            8.. => avx2::run(Weighted::<S, 8, MASK> { blend, first, second, weights, out }),
+            _ => avx2::run(Weighted::<S, 4, MASK> { blend, first, second, weights, out }),
         }
-    }
-
-    /// The largest sample.
-    fn max(self) -> i16 {
-        ((1u32 << self.bit_depth) - 1) as i16
     }
 }
 
-/// The first `w` samples of each row of the picture for a block of `area`
-/// samples, with the place in the block. (The iterators of the standard library
-/// begin with a division for each slice, which takes longer than a small
-/// block.)
+/// Rows of a block in the picture, 16 samples at once from `mixed`, which goes
+/// through the whole block. Blocks are `L` samples wide, or a multiple of 16
+/// with `L` 16.
 #[inline(always)]
-fn rows_mut(
-    mut out: &mut [u16],
-    stride: usize,
-    area: usize,
-    w: usize,
-) -> impl Iterator<Item = (usize, &mut [u16])> {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        if at >= area {
-            return None;
+fn write<S: Sample, const L: usize>(
+    blend: Blend<S>,
+    out: &mut [S],
+    mut mixed: impl Iterator<Item = [S; 16]>,
+) {
+    if L < 16 {
+        // The rows of a prediction have nothing between them, so 16 samples
+        // are several rows. The largest narrow block has 8 by 32.
+        let mut samples = [[S::default(); 16]; 16];
+        let mut count = 0;
+        for (samples, mixed) in samples.iter_mut().zip(mixed) {
+            row_by_row();
+            *samples = mixed;
+            count += 1;
         }
-        let (row, more) = std::mem::take(&mut out).split_at_mut(w);
-        out = more.get_mut(stride - w..).unwrap_or_default();
-        at += w;
-        Some((at - w, row))
-    })
+        let samples = samples[..count].as_flattened().as_chunks().0;
+        spread::<S, L>(samples, out, blend.out_stride, L);
+        return;
+    }
+    let mut rest = out;
+    loop {
+        let (row, more) = rest.split_at_mut(blend.w);
+        for samples in row.as_chunks_mut().0 {
+            row_by_row();
+            let Some(mixed) = mixed.next() else { return };
+            *samples = mixed;
+        }
+        rest = match more.get_mut(blend.out_stride - blend.w..) {
+            Some(rest) if rest.len() >= blend.w => rest,
+            _ => return,
+        };
+    }
 }
 
-/// The mean of two predictions. Blocks are `L` samples wide, or a multiple of
-/// 16 with `L` 16.
-struct Average<'a, const L: usize, const SHIFT: u32> {
-    w: usize,
-    out_stride: usize,
-    max: i16,
-    first: &'a [u16],
-    second: &'a [u16],
-    out: &'a mut [u16],
+/// Two predictions, 16 samples of each at once.
+#[inline(always)]
+fn both<'a>(
+    first: &'a [i16],
+    second: &'a [i16],
+) -> impl Iterator<Item = (&'a [i16; 16], &'a [i16; 16])> {
+    first.as_chunks().0.iter().zip(second.as_chunks().0)
 }
 
-impl<const L: usize, const SHIFT: u32> Kernel for Average<'_, L, SHIFT> {
+/// The mean of two predictions.
+struct Average<'a, S, const L: usize, const SHIFT: u32> {
+    blend: Blend<S>,
+    first: &'a [i16],
+    second: &'a [i16],
+    out: &'a mut [S],
+}
+
+impl<S: Sample, const L: usize, const SHIFT: u32> Kernel for Average<'_, S, L, SHIFT> {
     type Output = ();
 
     #[inline(always)]
     fn run(self) {
-        let Self { w, out_stride, max, first, second, out } = self;
-        let w = if L < 16 { L } else { w };
+        let Self { blend, first, second, out } = self;
+        let depth = blend.depth;
         // Twice the bias, which is a multiple of what the shift takes away. If
         // a sum is too large for an `i16`, or too small, then so is the sample
         // for its range, and the limits below give the same.
-        let bias = if max > 255 { ((2 * BIAS) >> SHIFT) as i16 } else { 0 };
-        for (y, out) in rows_mut(out, out_stride, first.len(), w) {
-            let rows = first[y..][..w].as_chunks::<L>().0.iter();
-            let rows = rows.zip(second[y..][..w].as_chunks::<L>().0);
-            for (out, (a, b)) in out.as_chunks_mut::<L>().0.iter_mut().zip(rows) {
-                let mut row = [0; L];
+        let bias = if depth.bits() > 8 { ((2 * BIAS) >> SHIFT) as i16 } else { 0 };
+        let mixed = both(first, second).map(|(a, b)| {
+            let mut row = [S::default(); 16];
+            for i in 0..16 {
+                let sum = a[i].saturating_add(b[i]);
+                let mean = (sum.saturating_add(1 << (SHIFT - 1)) >> SHIFT) + bias;
+                row[i] = depth.clip(mean);
+            }
+            row
+        });
+        write::<S, L>(blend, out, mixed);
+    }
+}
+
+/// The mean of two references in a block of `size`, which is 16 samples wide or
+/// a multiple of 32: the same as [`Blend::average`] gives for predictions that
+/// are copies of them.
+pub fn mean<S: Sample>(
+    (first, first_stride): (&[S], usize),
+    (second, second_stride): (&[S], usize),
+    size: (usize, usize),
+    out: &mut [S],
+    out_stride: usize,
+) {
+    let strides = [first_stride, second_stride, out_stride];
+    if size.0 < 32 {
+        avx2::run(Mean::<S, 16> { first, second, strides, size, out });
+    } else {
+        avx2::run(Mean::<S, 32> { first, second, strides, size, out });
+    }
+}
+
+/// See [`mean`]. The width is a multiple of `L`.
+struct Mean<'a, S, const L: usize> {
+    first: &'a [S],
+    second: &'a [S],
+    /// From row to row in the references and in the result.
+    strides: [usize; 3],
+    size: (usize, usize),
+    out: &'a mut [S],
+}
+
+impl<S: Sample, const L: usize> Kernel for Mean<'_, S, L> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Self { first, second, strides, size: (w, h), out } = self;
+        debug_assert!(w.is_multiple_of(L));
+        for y in 0..h {
+            let first = first[y * strides[0]..][..w].as_chunks::<L>().0;
+            let second = second[y * strides[1]..][..w].as_chunks::<L>().0;
+            let out = out[y * strides[2]..][..w].as_chunks_mut::<L>().0;
+            for ((out, first), second) in out.iter_mut().zip(first).zip(second) {
+                row_by_row();
+                let mut row = [S::default(); L];
                 for i in 0..L {
-                    let sum = (a[i] as i16).saturating_add(b[i] as i16);
-                    let mean = (sum.saturating_add(1 << (SHIFT - 1)) >> SHIFT) + bias;
-                    row[i] = mean.max(0).min(max) as u16;
+                    row[i] = first[i].mean(second[i]);
                 }
                 *out = row;
             }
@@ -292,49 +357,44 @@ impl<const L: usize, const SHIFT: u32> Kernel for Average<'_, L, SHIFT> {
     }
 }
 
-/// The sum of two predictions with weights, for the same widths.
-struct Weighted<'a, const L: usize, const MASK: bool> {
-    blend: Blend,
-    first: &'a [u16],
-    second: &'a [u16],
+/// The sum of two predictions with weights.
+struct Weighted<'a, S, const L: usize, const MASK: bool> {
+    blend: Blend<S>,
+    first: &'a [i16],
+    second: &'a [i16],
     /// How much the first prediction counts, in 64ths: with `MASK` for each
     /// sample, otherwise once for all.
     weights: &'a [u8],
-    out: &'a mut [u16],
+    out: &'a mut [S],
 }
 
-impl<const L: usize, const MASK: bool> Kernel for Weighted<'_, L, MASK> {
+impl<S: Sample, const L: usize, const MASK: bool> Kernel for Weighted<'_, S, L, MASK> {
     type Output = ();
 
     #[inline(always)]
     fn run(self) {
         let Self { blend, first, second, weights, out } = self;
-        let w = if L < 16 { L } else { blend.w };
-        let shift = 6 + post_round(blend.bit_depth);
-        let bias = if blend.bit_depth > 8 { BIAS << 6 } else { 0 };
+        let depth = blend.depth;
+        let shift = 6 + post_round(depth.bits());
+        let bias = if depth.bits() > 8 { BIAS << 6 } else { 0 };
         let add = bias + (1 << (shift - 1));
-        let max = blend.max();
-        for (y, out) in rows_mut(out, blend.out_stride, first.len(), w) {
-            let rows = first[y..][..w].as_chunks::<L>().0.iter();
-            let rows = rows.zip(second[y..][..w].as_chunks::<L>().0);
-            for (x, (out, (a, b))) in out.as_chunks_mut::<L>().0.iter_mut().zip(rows).enumerate() {
-                let m = if MASK {
-                    let mask = weights[y + x * L..].first_chunk::<L>();
-                    *mask.expect("there is a weight for every sample")
-                } else {
-                    [weights[0]; L]
-                };
-                let mut row = [0; L];
-                for i in 0..L {
-                    let sum = i32::from(a[i] as i16) * i32::from(m[i])
-                        + i32::from(b[i] as i16) * i32::from(64 - m[i]);
-                    // The limits are those of the type, which there is an
-                    // instruction for.
-                    let value = ((sum + add) >> shift).clamp(-0x8000, 0x7fff) as i16;
-                    row[i] = value.max(0).min(max) as u16;
-                }
-                *out = row;
+        let mix = |((a, b), m): ((&[i16; 16], &[i16; 16]), &[u8; 16])| {
+            let mut row = [S::default(); 16];
+            for i in 0..16 {
+                let sum = i32::from(a[i]) * i32::from(m[i])
+                    + i32::from(b[i]) * i32::from(64 - m[i]);
+                // The limits are those of the type, which there is an
+                // instruction for.
+                let value = ((sum + add) >> shift).clamp(-0x8000, 0x7fff) as i16;
+                row[i] = depth.clip(value);
             }
+            row
+        };
+        if MASK {
+            write::<S, L>(blend, out, both(first, second).zip(weights.as_chunks().0).map(mix));
+        } else {
+            let same = [weights[0]; 16];
+            write::<S, L>(blend, out, both(first, second).zip(std::iter::repeat(&same)).map(mix));
         }
     }
 }
@@ -342,10 +402,10 @@ impl<const L: usize, const MASK: bool> Kernel for Weighted<'_, L, MASK> {
 /// `Round2( m * out + ( 64 - m ) * other, 6 )` for a row of samples of up to
 /// 12 bits, `m` being the mask at each place (7.11.3.10, 7.11.3.14).
 #[inline(always)]
-pub fn blend_samples(out: &mut [u16], other: &[u16], mask: impl Fn(usize) -> u8) {
+pub fn blend_samples<S: Sample>(out: &mut [S], other: &[S], mask: impl Fn(usize) -> u8) {
     for (i, (out, &other)) in out.iter_mut().zip(other).enumerate() {
         let m = u32::from(mask(i));
-        *out = ((m * u32::from(*out) + (64 - m) * u32::from(other) + 32) >> 6) as u16;
+        *out = S::from_u16(((m * out.to_u32() + (64 - m) * other.to_u32() + 32) >> 6) as u16);
     }
 }
 
@@ -416,8 +476,8 @@ mod tests {
         // below one of 12.
         for (bit_depth, one) in [(8, 16), (10, 64), (12, 64)] {
             let differences = [0, 16 * one - one / 2 - 1, 16 * one - one / 2, 100 * one, 500 * one];
-            let first = differences.map(|d| (d - 8000) as i16 as u16);
-            let second = [-8000i16 as u16; 5];
+            let first = differences.map(|d| (d - 8000) as i16);
+            let second = [-8000; 5];
             let mut mask = [0; 5];
             difference_mask(&first, &second, bit_depth, false, &mut mask);
             assert_eq!(mask, [38, 38, 39, 44, 64], "{bit_depth} bits");
@@ -478,45 +538,89 @@ mod tests {
 
     #[test]
     fn two_predictions_come_together_as_printed() {
+        check_blending::<u8>(&[8]);
+        check_blending::<u16>(&[10, 12]);
+    }
+
+    fn check_blending<S: Sample>(bit_depths: &[u8]) {
         // Anything an `i16` can hold, the ends of its range often.
         let mut state = 5u32;
         let mut noise = || {
             state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            let value = (state >> 16) as u16;
-            [value, 0x7fff, 0x8000, value][(state >> 13) as usize & 3]
+            let value = (state >> 16) as i16;
+            [value, i16::MAX, i16::MIN, value][(state >> 13) as usize & 3]
         };
-        let first: Vec<u16> = (0..32 * 8).map(|_| noise()).collect();
-        let second: Vec<u16> = (0..32 * 8).map(|_| noise()).collect();
-        let mask: Vec<u8> = (0..32 * 8).map(|_| (noise() % 65) as u8).collect();
-        for (bit_depth, w) in [8, 10, 12].into_iter().flat_map(|d| [4, 8, 16, 32].map(|w| (d, w)))
-        {
+        let first: Vec<i16> = (0..32 * 8).map(|_| noise()).collect();
+        let second: Vec<i16> = (0..32 * 8).map(|_| noise()).collect();
+        let mask: Vec<u8> = (0..32 * 8).map(|_| (noise() as u16 % 65) as u8).collect();
+        for (&bit_depth, w) in bit_depths.iter().flat_map(|d| [4, 8, 16, 32].map(|w| (d, w))) {
             let area = w * 8;
-            let blend = Blend { bit_depth, w, out_stride: 40 };
+            let blend = Blend { depth: Depth::<S>::new(bit_depth), w, out_stride: 40 };
             let bias = if bit_depth > 8 { BIAS } else { 0 };
             // `Clip1( Round2( ... ) )` of 7.11.3.1 and 7.11.3.14, for weights
             // of `1 << bits` in all.
             let expected = |at: usize, weights: [i32; 2], bits: u32| {
-                let [a, b] = [&first, &second].map(|p| i32::from(p[at] as i16) + bias);
+                let [a, b] = [&first, &second].map(|p| i32::from(p[at]) + bias);
                 let shift = bits + post_round(bit_depth);
                 let sum = a * weights[0] + b * weights[1];
                 ((sum + (1 << (shift - 1))) >> shift).clamp(0, (1 << bit_depth) - 1) as u16
             };
             let (a, b) = (&first[..area], &second[..area]);
-            let check = |out: &[u16], weights: &dyn Fn(usize) -> [i32; 2], bits: u32| {
+            let check = |out: &[S], weights: &dyn Fn(usize) -> [i32; 2], bits: u32| {
                 for at in 0..area {
                     let place = at / w * 40 + at % w;
                     let expected = expected(at, weights(at), bits);
-                    assert_eq!(out[place], expected, "{bit_depth} bits, {w} wide, sample {at}");
+                    let sample = out[place].to_u16();
+                    assert_eq!(sample, expected, "{bit_depth} bits, {w} wide, sample {at}");
                 }
-                assert!((0..8 * 40).all(|i| i % 40 < w || out[i] == 7), "{w} wide");
+                assert!((0..8 * 40).all(|i| i % 40 < w || out[i] == S::from_u16(7)), "{w} wide");
             };
-            let mut out = vec![7; 8 * 40];
+            let mut out = vec![S::from_u16(7); 8 * 40];
             blend.average(a, b, &mut out);
             check(&out, &|_| [1, 1], 1);
             blend.distance(a, b, [13, 3], &mut out);
             check(&out, &|_| [13, 3], 4);
             blend.masked(a, b, &mask[..area], &mut out);
             check(&out, &|at| [i32::from(mask[at]), 64 - i32::from(mask[at])], 6);
+        }
+    }
+
+    #[test]
+    fn means_of_references_are_those_of_their_copies() {
+        check_means::<u8>(&[8]);
+        check_means::<u16>(&[10, 12]);
+    }
+
+    fn check_means<S: Sample>(bit_depths: &[u8]) {
+        for (&bit_depth, w) in bit_depths.iter().flat_map(|d| [16, 32, 64, 128].map(|w| (d, w))) {
+            let most = (1u32 << bit_depth) - 1;
+            // The largest and the smallest sample often.
+            let mut state = 9u32;
+            let mut samples = |count: usize| -> Vec<S> {
+                let mut sample = || {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    let value = (state >> 14) & most;
+                    S::from_u16([value, 0, most, value][(state >> 28) as usize & 3] as u16)
+                };
+                (0..count).map(|_| sample()).collect()
+            };
+            let (first, second) = (samples(130 * 6), samples(140 * 6));
+            // A prediction without a filter (7.11.3.4): the sample times 128
+            // twice, less what the two roundings take away.
+            let bias = if bit_depth > 8 { BIAS } else { 0 };
+            let copy = |samples: &[S], stride: usize| -> Vec<i16> {
+                let rows = samples.chunks(stride).flat_map(|row| &row[..w]);
+                let shift = post_round(bit_depth);
+                rows.map(|s| ((i32::from(s.to_u16()) << shift) - bias) as i16).collect()
+            };
+            let blend = Blend { depth: Depth::<S>::new(bit_depth), w, out_stride: 136 };
+            let mut expected = vec![S::from_u16(7); 136 * 6];
+            blend.average(&copy(&first, 130), &copy(&second, 140), &mut expected);
+            let mut out = vec![S::from_u16(7); 136 * 6];
+            mean((&first, 130), (&second, 140), (w, 6), &mut out, 136);
+            let [out, expected] = [out, expected].map(|p| p.iter().map(|s| s.to_u16()).collect());
+            let (out, expected): (Vec<u16>, Vec<u16>) = (out, expected);
+            assert_eq!(out, expected, "{bit_depth} bits, {w} wide");
         }
     }
 }

@@ -13,4 +13,5 @@ pub(crate) mod guide;
 pub(crate) mod look;
 pub(crate) mod plane;
 pub(crate) mod range;
+pub(crate) mod rate;
 pub(crate) mod scene;

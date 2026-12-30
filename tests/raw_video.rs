@@ -362,15 +362,31 @@ fn the_frame_rate_is_the_inputs_own_unless_given() {
     }
 }
 
+/// There are no times in the output, so that the rate has to be even for the film to
+/// last as long. ffmpeg does the same.
 #[test]
-fn an_uneven_input_keeps_every_picture_once() {
+fn an_uneven_input_gets_an_even_rate() {
     let (track, mut packets) = record_packets(HEVC_PB, false);
     for packet in &mut packets {
         // 40 ms apart for the first half, then 200 ms.
         let position = packet.pts.as_millis() as u64 / 40;
         packet.pts = Duration::from_millis(position * 40 + position.saturating_sub(6) * 160);
     }
-    assert_eq!(raw(&mkv(track, &packets), "mkv").crcs(), HEVC_PB_CRCS);
+    let file = mkv(track, &packets);
+    let run = |how: &[&str]| {
+        let run = liteenc(&file, "mkv", &[], &[&["-an", "-c:v", "rawvideo"], how].concat(), "out.y4m");
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        Y4m::read(&run.output.expect("output file"))
+    };
+    assert_eq!(run(&["-fps_mode", "vfr"]).crcs(), HEVC_PB_CRCS);
+    let filled = run(&[]);
+    assert!(filled.header.contains(" F25:1"), "{}", filled.header);
+    let crcs = filled.crcs();
+    let times = |crc: &u32| crcs.iter().filter(|other| *other == crc).count();
+    let counts: Vec<usize> = HEVC_PB_CRCS.iter().map(times).collect();
+    // The last is shown for as long as the others are on average.
+    assert_eq!(counts[..11], [1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 5]);
+    assert!((1..=5).contains(&counts[11]), "{counts:?}");
 }
 
 /// Two streams with different parameter sets under the same ids, joined into

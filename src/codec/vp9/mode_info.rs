@@ -85,13 +85,13 @@ pub struct Neighbours {
 
 impl Neighbours {
     /// The context of `skip`.
-    fn skip_ctx(&self) -> usize {
+    pub(crate) fn skip_ctx(&self) -> usize {
         let skip = |block: Option<BlockInfo>| usize::from(block.is_some_and(|block| block.skip));
         skip(self.above) + skip(self.left)
     }
 
     /// The context of `tx_size`.
-    fn tx_size_ctx(&self, max_tx_size: u8) -> usize {
+    pub(crate) fn tx_size_ctx(&self, max_tx_size: u8) -> usize {
         // A skipped block says nothing about sizes, so it counts as the
         // largest one. A missing block counts as the other one.
         let size = |block: BlockInfo| if block.skip { max_tx_size } else { block.tx_size };
@@ -104,7 +104,7 @@ impl Neighbours {
     }
 
     /// The context of `is_inter`.
-    fn is_inter_ctx(&self) -> usize {
+    pub(crate) fn is_inter_ctx(&self) -> usize {
         match (self.above, self.left) {
             (Some(above), Some(left)) => match (above.is_inter(), left.is_inter()) {
                 (false, false) => 3,
@@ -118,7 +118,7 @@ impl Neighbours {
 
     /// The context of `interp_filter`: 3 stands for a neighbour that has no
     /// filter.
-    fn interp_filter_ctx(&self) -> usize {
+    pub(crate) fn interp_filter_ctx(&self) -> usize {
         let filter = |block: Option<BlockInfo>| match block {
             Some(block) if block.is_inter() => usize::from(block.interp_filter),
             _ => 3,
@@ -131,7 +131,7 @@ impl Neighbours {
     }
 
     /// The context of `comp_mode`.
-    fn comp_mode_ctx(&self, fixed_ref: u8) -> usize {
+    pub(crate) fn comp_mode_ctx(&self, fixed_ref: u8) -> usize {
         let is_fixed = |block: &BlockInfo| block.ref_frame[0] == fixed_ref;
         match (&self.above, &self.left) {
             (Some(above), Some(left)) => match (above.is_compound(), left.is_compound()) {
@@ -153,7 +153,7 @@ impl Neighbours {
 
     /// The context of `comp_ref`. `var_ref_idx` is VarRefIdx, the place of
     /// the variable reference in a compound block.
-    fn comp_ref_ctx(&self, refs: &CompoundRefs, var_ref_idx: usize) -> usize {
+    pub(crate) fn comp_ref_ctx(&self, refs: &CompoundRefs, var_ref_idx: usize) -> usize {
         let var = |block: &BlockInfo| {
             if block.is_compound() {
                 block.ref_frame[var_ref_idx]
@@ -217,7 +217,7 @@ impl Neighbours {
     }
 
     /// The context of `single_ref_p1`: LAST_FRAME or not.
-    fn single_ref_p1_ctx(&self) -> usize {
+    pub(crate) fn single_ref_p1_ctx(&self) -> usize {
         let last = |block: &BlockInfo| usize::from(block.uses(LAST_FRAME));
         let alone = |block: &BlockInfo| {
             if !block.is_inter() {
@@ -248,7 +248,7 @@ impl Neighbours {
     }
 
     /// The context of `single_ref_p2`: GOLDEN_FRAME or ALTREF_FRAME.
-    fn single_ref_p2_ctx(&self) -> usize {
+    pub(crate) fn single_ref_p2_ctx(&self) -> usize {
         let golden = |block: &BlockInfo| usize::from(block.uses(GOLDEN_FRAME));
         let is_last = |block: &BlockInfo| block.ref_frame[0] == LAST_FRAME;
         match (&self.above, &self.left) {

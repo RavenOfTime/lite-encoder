@@ -1,7 +1,7 @@
 //! Filters that change which pictures there are, and when.
 
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lite_encoder::filter::{deinterlace, Canvas, Field, Fps, PixelFormat, SceneChange, MAX_SIDE};
@@ -16,7 +16,7 @@ use crate::run::Failure;
 
 /// When a picture would be shown for longer than this, the times are taken to
 /// be wrong.
-const MAX_PAUSE: i64 = 3600 * SECOND;
+pub const MAX_PAUSE: i64 = 3600 * SECOND;
 
 /// Files count time in fractions that are cut off at a nanosecond. This is far
 /// more than what is lost, and far less than a step.
@@ -183,6 +183,15 @@ impl Timing {
         Ok(Timing::Deinterlace { is_double, is_top_first })
     }
 
+    /// Whether it looks at the pictures, or makes others of them.
+    pub fn draws(&self) -> bool {
+        match self {
+            Timing::Tile(_) | Timing::Deinterlace { .. } => true,
+            Timing::Select(expression) => expression.uses(&["scene"]),
+            _ => false,
+        }
+    }
+
     /// Whether pictures come out for ever, by whether they come in like that.
     pub fn is_endless(&self, before: bool) -> Result<bool, String> {
         Ok(match self {
@@ -205,7 +214,7 @@ impl Timing {
                 if !(1e-9..=1e6).contains(&unit) {
                     return Err(format!("`settb`: {unit} is not a time base"));
                 }
-                (Box::new(Rounded(unit)), Link { unit, ..link })
+                (Box::new(Rounded(unit)), Link { unit, tick: unit, ..link })
             }
             Timing::Trim(trim) => (Box::new(Trimmed::new(*trim, link.unit)), link),
             Timing::Select(expression) => {
@@ -357,7 +366,7 @@ impl Stage for Rounded {
 
 /// A constant rate.
 pub struct Constant {
-    fps: Fps<(Option<Rc<Layer>>, bool)>,
+    fps: Fps<Shot>,
     /// This much is added to all times, so that none is negative. It is a whole
     /// number of steps.
     room: i64,
@@ -378,7 +387,7 @@ impl Constant {
 
     fn give(
         &self,
-        given: Option<lite_encoder::filter::Repeated<(Option<Rc<Layer>>, bool)>>,
+        given: Option<lite_encoder::filter::Repeated<Shot>>,
         out: &mut VecDeque<Shot>,
     ) -> Result<(), Failure> {
         let Some(given) = given else {
@@ -392,9 +401,8 @@ impl Constant {
                 pause / SECOND
             ))));
         }
-        let (layer, is_key) = given.picture;
         for step in given.steps {
-            out.push_back(Shot { time: time(step), layer: layer.clone(), is_key });
+            out.push_back(Shot { time: time(step), ..given.picture.clone() });
         }
         Ok(())
     }
@@ -403,7 +411,7 @@ impl Constant {
 impl Stage for Constant {
     fn push(&mut self, shot: Shot, out: &mut VecDeque<Shot>) -> Result<(), Failure> {
         let time = self.time(shot.time);
-        let given = self.fps.push(time, (shot.layer, shot.is_key));
+        let given = self.fps.push(time, shot);
         self.give(given, out)
     }
 
@@ -495,13 +503,17 @@ struct Select {
 }
 
 impl Stage for Select {
-    fn push(&mut self, shot: Shot, out: &mut VecDeque<Shot>) -> Result<(), Failure> {
+    fn push(&mut self, mut shot: Shot, out: &mut VecDeque<Shot>) -> Result<(), Failure> {
         let (time, unit) = (shot.seconds(), self.unit);
         if self.count == 0 {
             self.before[0] = time;
         }
         let scene = match &shot.layer {
-            Some(layer) if self.uses_scene => self.scene.score(&layer.picture)?,
+            Some(layer) if self.uses_scene => {
+                let score = self.scene.score(&layer.picture)?;
+                shot.tag("lavfi.scene_score", format!("{score:.6}"));
+                score
+            }
             _ => f64::NAN,
         };
         let [first, last, chosen] = self.before;
@@ -724,7 +736,7 @@ impl Tile {
                     table.put(&layer.picture, x, y)?;
                 }
             }
-            layer = Some(Rc::new(Layer { picture: table.into_picture(), alpha: None }));
+            layer = Some(Arc::new(Layer::new(table.into_picture(), None)));
         }
         let kept = self.held.len().min(overlap as usize);
         self.held.drain(..self.held.len() - kept);
@@ -755,7 +767,7 @@ impl Stage for Tile {
 struct Deinterlace {
     is_double: bool,
     is_top_first: bool,
-    before: Option<Rc<Layer>>,
+    before: Option<Arc<Layer>>,
     now: Option<Shot>,
     step: i64,
 }
@@ -778,10 +790,11 @@ impl Deinterlace {
                 let after = after.and_then(|after| after.layer.as_ref()).unwrap_or(picture);
                 let field = Field { is_top: self.is_top_first != is_second, is_second };
                 let made = deinterlace([&before.picture, &picture.picture, &after.picture], field)?;
-                layer = Some(Rc::new(Layer { picture: made, alpha: picture.alpha.clone() }));
+                layer = Some(Arc::new(Layer::new(made, picture.alpha.clone())));
             }
             let time = if is_second { now.time.saturating_add(self.step / 2) } else { now.time };
-            out.push_back(Shot { time, layer, is_key: now.is_key && !is_second });
+            let tags = now.tags.clone();
+            out.push_back(Shot { time, layer, is_key: now.is_key && !is_second, tags });
         }
         self.before = now.layer;
         Ok(())

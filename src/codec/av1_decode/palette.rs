@@ -1,6 +1,7 @@
 //! Palette blocks: their colours (5.11.46), the index of each sample
 //! (5.11.49, 5.11.50) and the prediction (7.11.4).
 
+use super::picture::Stored;
 use super::reconstruct::Reconstructor;
 use super::records::Palette;
 use super::tables::*;
@@ -222,8 +223,7 @@ impl TileDecoder<'_> {
     }
 }
 
-impl Reconstructor<'_> {
-
+impl<S: Stored> Reconstructor<'_, S> {
     /// The palette prediction process (7.11.4) for a transform block at
     /// (`start_x`, `start_y`), which is (`x4`, `y4`) into the block.
     pub fn predict_palette(
@@ -242,7 +242,7 @@ impl Reconstructor<'_> {
             let from = (y4 * 4 + y) * stride + x4 * 4;
             let row = &mut self.window.planes[plane].row_mut(start_y + y)[start_x..start_x + w];
             for (sample, &index) in row.iter_mut().zip(&map[from..from + w]) {
-                *sample = colors[usize::from(index & 7)];
+                *sample = S::from_u16(colors[usize::from(index & 7)]);
             }
         }
     }

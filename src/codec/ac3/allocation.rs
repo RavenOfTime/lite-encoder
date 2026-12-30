@@ -5,18 +5,18 @@
 //! The levels are in units of 6.02 / 128 dB.
 
 /// Bands of about a sixth of an octave.
-const BANDS: usize = 50;
+pub(super) const BANDS: usize = 50;
 
 /// The first bin of each band, and the end of the last one (table 6.12).
 #[rustfmt::skip]
-const BAND_START: [u8; BANDS + 1] = [
+pub(super) const BAND_START: [u8; BANDS + 1] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 31, 34, 37, 40, 43,
     46, 49, 55, 61, 67, 73, 79, 85, 97, 109, 121, 133, 157, 181, 205, 229, 253,
 ];
 
 /// The band of each bin (table 6.13).
-const BAND_OF_BIN: [u8; 256] = {
+pub(super) const BAND_OF_BIN: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut band = 0;
     while band < BANDS {
@@ -170,7 +170,7 @@ impl Hearing {
 #[derive(Clone)]
 pub(super) struct Curves {
     level: [i32; BANDS],
-    mask: [i32; BANDS],
+    pub(super) mask: [i32; BANDS],
 }
 
 impl Default for Curves {

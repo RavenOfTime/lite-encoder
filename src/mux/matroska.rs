@@ -20,6 +20,7 @@ use crate::demux::{avcc_pixel_aspect, hvcc_pixel_aspect};
 use crate::media::time::{self, webm_block_offset, webm_ticks, MAX_CLUSTER_SPAN};
 use crate::audio::{decoded_rate, frames_to_time};
 use crate::codec::mp3::{FrameHeader, Layer};
+use crate::codec::prores;
 use crate::media::tags::{language, matroska};
 use crate::media::{
     Codec, Colour, Metadata, Packet, PixelAspect, Rotation, Track, TrackId, TrackInfo, TrackKind,
@@ -376,6 +377,7 @@ impl<W: Write> MatroskaMuxer<W> {
         // starts, and the rules for AV1 in Matroska want that left out.
         let data = match track.codec {
             Codec::Av1 => without_temporal_delimiters(&pkt.data),
+            Codec::ProRes => prores::without_size(&pkt.data),
             _ => pkt.data.clone(),
         };
 

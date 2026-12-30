@@ -26,26 +26,27 @@ use super::frame::{Frame, Plane};
 use super::header::{FrameHeader, RestorationType};
 use super::picture::{Band, Layout, UNFINISHED};
 use super::restoration::{self, has_units, restore, Stripe};
+use super::sample::{Depth, Sample};
 use super::superres::Upscaling;
 
 /// The buffers of the filters and what they keep from row to row.
 #[derive(Default)]
-pub struct PostFilter {
+pub struct PostFilter<S> {
     deblocking: Option<Deblocking>,
     has_cdef: bool,
-    cdef: Cdef,
+    cdef: Cdef<S>,
     /// One for each plane if the frame uses super-resolution.
     upscaling: Vec<Upscaling>,
     /// The two rows above the ones to be filtered next, deblocked only.
-    above: Band,
-    next_above: Band,
+    above: Band<S>,
+    next_above: Band<S>,
     /// The rows around a stripe after super-resolution: two above and two
     /// below.
-    borders: [Vec<u16>; 4],
-    restoration: restoration::Buffers,
+    borders: [Vec<S>; 4],
+    restoration: restoration::Buffers<S>,
 }
 
-impl PostFilter {
+impl<S: Sample> PostFilter<S> {
     /// Gets ready for a frame. `coded` is its layout before super-resolution.
     pub fn start(&mut self, header: &FrameHeader, coded: &Layout, bit_depth: u8) {
         self.deblocking = Deblocking::new(header, bit_depth);
@@ -71,8 +72,8 @@ impl PostFilter {
         bit_depth: u8,
         layout: &Layout,
         row: usize,
-        planes: &mut Band,
-        mut upscaled: Option<&mut Band>,
+        planes: &mut Band<S>,
+        mut upscaled: Option<&mut Band<S>>,
     ) {
         let end = frame.mi_rows * 4;
         let start = row * layout.sb_size();
@@ -110,16 +111,17 @@ impl PostFilter {
         bit_depth: u8,
         layout: &Layout,
         (number, luma_rows): (usize, Range<usize>),
-        planes: &mut Band,
-        mut upscaled: Option<&mut Band>,
+        planes: &mut Band<S>,
+        mut upscaled: Option<&mut Band<S>>,
     ) {
+        let depth = Depth::new(bit_depth);
         let (from, to) = (luma_rows.start, luma_rows.end);
         if to < frame.mi_rows * 4 {
             self.keep_rows(layout, planes, to);
         }
         if self.has_cdef {
             let rows = from / 4..to / 4;
-            self.cdef.filter_rows(frame, header, bit_depth, planes, &self.above, rows);
+            self.cdef.filter_rows(frame, header, depth, planes, &self.above, rows);
         }
         for i in 0..layout.plane_count {
             let sub_y = layout.subsampling(i).1;
@@ -144,14 +146,14 @@ impl PostFilter {
                 Some(upscaled) => &mut upscaled[i],
                 None => &mut planes[i],
             };
-            restore(target, units, unit_size, sub_y, bit_depth, &mut self.restoration);
+            restore(target, units, unit_size, sub_y, depth, &mut self.restoration);
         }
         std::mem::swap(&mut self.above, &mut self.next_above);
     }
 
     /// Keeps the two rows above luma row `end` for the filters of the rows
     /// below it.
-    fn keep_rows(&mut self, layout: &Layout, planes: &Band, end: usize) {
+    fn keep_rows(&mut self, layout: &Layout, planes: &Band<S>, end: usize) {
         for (i, from) in planes.iter().enumerate().take(layout.plane_count) {
             let to = &mut self.next_above[i];
             let top = (end >> layout.subsampling(i).1) - 2;
@@ -168,8 +170,8 @@ impl PostFilter {
         i: usize,
         number: usize,
         rows: (usize, usize),
-        coded: &Plane,
-        upscaled: Option<&Band>,
+        coded: &Plane<S>,
+        upscaled: Option<&Band<S>>,
     ) {
         let above = &self.above[i];
         // Nothing is looked at beyond the picture.
@@ -181,7 +183,7 @@ impl PostFilter {
         };
         let borders = above.iter().chain(&below);
         for (border, row) in self.borders.iter_mut().zip(borders).filter(|(_, r)| !r.is_empty()) {
-            border.resize(upscaled[i].stride, 0);
+            border.resize(upscaled[i].stride, S::default());
             self.upscaling[i].row(row, border);
         }
         let [a, b, c, d] = &self.borders;

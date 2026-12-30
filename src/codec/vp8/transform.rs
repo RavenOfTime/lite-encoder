@@ -32,14 +32,14 @@ pub fn inverse_y2(input: &[i16; 16]) -> [i16; 16] {
 
 /// `x * sqrt(2) * cos(pi / 8)`, as exact as section 14.4 wants it.
 #[inline(always)]
-fn times_cos(x: i16) -> i16 {
+pub fn times_cos(x: i16) -> i16 {
     x.wrapping_add(((i32::from(x) * 20091) >> 16) as i16)
 }
 
 /// `x * sqrt(2) * sin(pi / 8)`. The factor of 35468 has 17 bits with its sign, so
 /// 65536 is taken off it and `x` added.
 #[inline(always)]
-fn times_sin(x: i16) -> i16 {
+pub fn times_sin(x: i16) -> i16 {
     x.wrapping_add(((i32::from(x) * (35468 - 65536)) >> 16) as i16)
 }
 
@@ -62,7 +62,7 @@ fn pass<const N: usize>(rows: &[[i16; N]; 4]) -> [[i16; N]; 4] {
 
 /// Turns each 4x4 block in four lines on its side.
 #[inline(always)]
-fn turn<const N: usize>(rows: &[[i16; N]; 4]) -> [[i16; N]; 4] {
+pub fn turn<const N: usize>(rows: &[[i16; N]; 4]) -> [[i16; N]; 4] {
     let mut out = [[0; N]; 4];
     for block in (0..N).step_by(4) {
         for row in 0..4 {
@@ -76,7 +76,7 @@ fn turn<const N: usize>(rows: &[[i16; N]; 4]) -> [[i16; N]; 4] {
 
 /// The differences that the coefficients in four lines stand for.
 #[inline(always)]
-fn inverse_dct<const N: usize>(rows: &[[i16; N]; 4]) -> [[i16; N]; 4] {
+pub fn inverse_dct<const N: usize>(rows: &[[i16; N]; 4]) -> [[i16; N]; 4] {
     let rows = turn(&pass(rows));
     let mut sums = pass(&rows);
     for row in &mut sums {

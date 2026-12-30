@@ -9,6 +9,7 @@ use super::frame::{self, ChannelAssignment};
 use super::md5::Md5;
 use super::metadata::{self, StreamInfo};
 use super::{sample_range, subframe, PcmBlock};
+use crate::avx2::{self, Kernel};
 use crate::Error;
 
 fn bad(message: impl Into<String>) -> Error {
@@ -130,12 +131,14 @@ impl<'a> FlacReader<'a> {
     /// The first offset at or after `from` holding a frame header with a
     /// valid CRC-8.
     fn find_frame(&self, from: usize) -> Option<usize> {
-        let data = self.data.get(from..)?;
-        data.windows(2)
-            .enumerate()
-            .filter(|(_, pair)| frame::has_sync(pair))
-            .map(|(offset, _)| from + offset)
-            .find(|&at| frame::parse_header(&self.data[at..]).is_ok())
+        let mut at = from;
+        loop {
+            at += frame::find_sync(self.data.get(at..)?)?;
+            if frame::parse_header(&self.data[at..]).is_ok() {
+                return Some(at);
+            }
+            at += 1;
+        }
     }
 
     fn decode_frame(&mut self) -> Result<PcmBlock, Error> {
@@ -192,14 +195,8 @@ impl<'a> FlacReader<'a> {
         if let [first, second] = &mut self.channels[..] {
             frame::restore_stereo(header.channels, first, second);
             if header.channels != ChannelAssignment::Independent(2) {
-                let (low, high) = sample_range(u32::from(bits));
-                // Every sample is looked at, whatever the ones before it say:
-                // that way the compiler can look at several at once.
-                let outside = |channel: &[i32]| {
-                    let outside = |&s: &i32| i64::from(s) < low || i64::from(s) > high;
-                    channel.iter().fold(false, |any, s| any | outside(s))
-                };
-                if outside(first) || outside(second) {
+                let range = sample_range(u32::from(bits));
+                if avx2::run(Outside(first, range)) || avx2::run(Outside(second, range)) {
                     return Err(bad("FLAC stereo channel is outside the sample size"));
                 }
             }
@@ -222,13 +219,30 @@ impl<'a> FlacReader<'a> {
     }
 }
 
+/// Whether any of the samples is outside a range.
+struct Outside<'a>(&'a [i32], (i64, i64));
+
+impl Kernel for Outside<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn run(self) -> bool {
+        // Every sample is looked at, whatever the ones before it say: that way
+        // the compiler can look at several at once.
+        let (mut least, mut most) = (0, 0);
+        for &sample in self.0 {
+            least = sample.min(least);
+            most = sample.max(most);
+        }
+        let (low, high) = self.1;
+        i64::from(least) < low || i64::from(most) > high
+    }
+}
+
 /// Puts the channels' samples in turn into `out`.
 fn interleave(channels: &[Vec<i32>], out: &mut [i32]) {
     if let [first, second] = channels {
-        let pairs = out.as_chunks_mut::<2>().0.iter_mut();
-        for (pair, (&first, &second)) in pairs.zip(first.iter().zip(second)) {
-            *pair = [first, second];
-        }
+        avx2::run(Pairs { first, second, out: out.as_chunks_mut().0 });
     } else {
         for (index, channel) in channels.iter().enumerate() {
             let places = out.iter_mut().skip(index).step_by(channels.len());
@@ -239,23 +253,61 @@ fn interleave(channels: &[Vec<i32>], out: &mut [i32]) {
     }
 }
 
+struct Pairs<'a> {
+    first: &'a [i32],
+    second: &'a [i32],
+    out: &'a mut [[i32; 2]],
+}
+
+impl Kernel for Pairs<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (pair, (&first, &second)) in self.out.iter_mut().zip(self.first.iter().zip(self.second)) {
+            *pair = [first, second];
+        }
+    }
+}
+
 /// Adds interleaved samples to a stream MD5 the way the format defines it:
 /// each sample little-endian, in the fewest whole bytes that hold `bits`.
 pub fn update_md5(md5: &mut Md5, samples: &[i32], bits: u8) {
-    fn to_bytes<const WIDTH: usize>(samples: &[i32]) -> Vec<u8> {
-        let mut bytes = vec![0; samples.len() * WIDTH];
-        for (bytes, sample) in bytes.as_chunks_mut::<WIDTH>().0.iter_mut().zip(samples) {
-            bytes.copy_from_slice(&sample.to_le_bytes()[..WIDTH]);
+    fn add<const WIDTH: usize>(md5: &mut Md5, samples: &[i32]) {
+        // Not all at once, so that the bytes are still in the fastest cache
+        // when they are read again. Three times 1024 are whole blocks of MD5
+        // too.
+        let mut bytes = [[0; WIDTH]; 1024];
+        for samples in samples.chunks(bytes.len()) {
+            let bytes = &mut bytes[..samples.len()];
+            avx2::run(LowBytes { samples, bytes });
+            md5.update(bytes.as_flattened());
         }
-        bytes
     }
-    let bytes = match bits.div_ceil(8) {
-        1 => to_bytes::<1>(samples),
-        2 => to_bytes::<2>(samples),
-        3 => to_bytes::<3>(samples),
-        _ => to_bytes::<4>(samples),
-    };
-    md5.update(&bytes);
+    match bits.div_ceil(8) {
+        1 => add::<1>(md5, samples),
+        2 => add::<2>(md5, samples),
+        3 => add::<3>(md5, samples),
+        _ => add::<4>(md5, samples),
+    }
+}
+
+struct LowBytes<'a, const WIDTH: usize> {
+    samples: &'a [i32],
+    bytes: &'a mut [[u8; WIDTH]],
+}
+
+impl<const WIDTH: usize> Kernel for LowBytes<'_, WIDTH> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (bytes, sample) in self.bytes.iter_mut().zip(self.samples) {
+            if let Some(low) = sample.to_le_bytes().first_chunk() {
+                *bytes = *low;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

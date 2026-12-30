@@ -8,6 +8,7 @@ use super::inter::Source;
 use super::inter_tables::{DIV_LUT, WARPED_FILTERS};
 use super::lanes::{interleave_halves, weighted_sum};
 use super::mvpred::Mv;
+use super::sample::Sample;
 use super::tables::*;
 use super::tile::{Block, TileDecoder};
 
@@ -259,10 +260,10 @@ impl TileDecoder<'_> {
 pub fn predict<O: Output>(
     output: O,
     warp: &Warp,
-    source: &Source,
+    source: &Source<O::Sample>,
     (x, y): (usize, usize),
     (w, h): (usize, usize),
-    out: &mut [u16],
+    out: &mut [O::Value],
     out_stride: usize,
 ) {
     let [alpha, beta, gamma, delta] = warp.shear;
@@ -275,7 +276,7 @@ pub fn predict<O: Output>(
         let at = (position + (1 << (WARPEDDIFF_PREC_BITS - 1))) >> WARPEDDIFF_PREC_BITS;
         &WARPED_FILTERS[((at + WARPEDPIXEL_PREC_SHIFTS) as usize).min(WARPED_FILTERS.len() - 1)]
     };
-    let mut edge = [0u16; 15 * 16];
+    let mut edge = [O::Sample::default(); 15 * 16];
     // Rows of 8 values after the first filter, and the same as columns of
     // 16. The last row is never used.
     let mut rows = [0i16; 128];
@@ -293,8 +294,8 @@ pub fn predict<O: Output>(
             let (samples, stride) =
                 source.area(whole(x4) - 7, whole(y4) - 7, 15, 15, &mut edge, 16);
             for (i, row) in rows.as_chunks_mut::<8>().0.iter_mut().take(15).enumerate() {
-                let line: &[u16; 15] = window(samples, i * stride);
-                let line = line.map(|s| s as i16);
+                let line: &[O::Sample; 15] = window(samples, i * stride);
+                let line = line.map(O::Sample::to_i16);
                 let start = fraction(x4) + beta * (i as i32 - 7) - alpha * 4;
                 for (j, value) in row.iter_mut().enumerate() {
                     let sum = weighted_sum(window(&line, j), filter(start + alpha * j as i32));

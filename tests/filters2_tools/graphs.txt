@@ -1,0 +1,58 @@
+# What expect.py asks ffmpeg for: yuv, rgb or sound, the numbers of the pictures to
+# look at, and the filters. Fine lines of colour are made soft before RGB, for
+# there is more than one good way to put pixels between them.
+yuv 3 thumbnail=4
+rgb 3 gblur=2,curves=preset=vintage
+rgb 3 gblur=2,curves=r='0/0.11 .42/.51 1/0.95':b='0/0.22 .49/.44 1/0.8':master='0/0 0.5/0.4 1/1'
+rgb 3 gblur=2,curves=all='0/0 0.4/0.7 1/1':interp=pchip
+yuv 3 lutyuv=y=negval:u=val*0.5+64:v=maxval+minval-val
+yuv 3 lut=c0=gammaval(0.6)
+rgb 3 gblur=2,lutrgb=r=negval:g=val*0.8:b=gammaval(1.5)
+rgb 3 gblur=2,colorhold=red:0.3:0.1
+rgb 3 gblur=2,colorbalance=rs=.3:gm=-.2:bh=.4
+rgb 3 gblur=2,colorlevels=rimin=0.1:gimax=0.8:bomin=0.1:romax=0.9
+rgb 3 gblur=2,colortemperature=4500:mix=0.8:pl=0.3
+rgb 3 gblur=2,vibrance=intensity=0.7:rbal=1.5
+rgb 3 gblur=2,exposure=0.6:black=0.05
+yuv 3 vignette=dither=0
+yuv 3 vignette=PI/3:x0=30:y0=20:mode=backward:dither=0
+yuv 3 vignette=angle='PI/5+n*0.05':eval=frame:aspect=2:dither=0
+rgb 3 gblur=2,split[a][b];[b]colorkey=0xff0000:0.3:0.2[c];[a]negate[d];[d][c]overlay
+yuv 3 split[a][b];[b]chromakey=green:0.2:0.1[c];[a]negate[d];[d][c]overlay
+yuv 3 split[a][b];[b]chromakey=0x70de77:0.1:0:yuv=1[c];[a]negate[d];[d][c]overlay
+yuv 3,8 tblend=all_mode=average
+yuv 3,14 tblend=c0_mode=difference128:c1_mode=normal:c2_mode=grainmerge:all_opacity=0.7
+yuv 3 split[a][b];[b]negate[c];[a][c]blend=all_mode=overlay:all_opacity=0.6
+yuv 3 split[a][b];[b]hflip[c];[a][c]blend=all_expr='if(gte(X,W/2),A,(A+B)/2)'
+yuv 5,9 gblur=2,split[a][b];[b]negate[c];[a][c]xfade=transition=wipeleft:duration=0.4:offset=0.1
+yuv 5,9 gblur=2,split[a][b];[b]negate[c];[a][c]xfade=transition=smoothup:duration=0.4:offset=0.1
+yuv 5,9 gblur=2,split[a][b];[b]negate[c];[a][c]xfade=transition=radial:duration=0.4:offset=0.1
+yuv 5,9 gblur=2,split[a][b];[b]negate[c];[a][c]xfade=transition=zoomin:duration=0.4:offset=0.1
+yuv 2,40 gblur=2,zoompan=z='min(zoom+0.02,1.5)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=3:s=120x80
+yuv 14 gblur=2,zoompan=z='if(eq(on,0),1,pzoom+0.05)':d=1:s=96x64:fps=10
+yuv 3 split=3[a][b][c];[b]negate[d];[c]avgblur=4[m];[a][d][m]maskedmerge
+yuv 3 split=3[a][b][c];[b]hflip[m];[a][m]alphamerge[k];[c]negate[d];[d][k]overlay
+yuv 3 delogo=x=20:y=10:w=30:h=20
+yuv 3 deband=1thr=0.1:2thr=0.1:3thr=0.1:range=8:direction=0:blur=0
+yuv 3 perspective=x0=10:y0=5:x1=W-8:y1=9:x2=3:y2=H-6:x3=W:y3=H
+yuv 3 perspective=x0=10:y0=5:x1=W-8:y1=9:x2=3:y2=H-6:x3=W:y3=H:interpolation=cubic:sense=1
+yuv 3 lenscorrection=k1=-0.227:k2=-0.022:i=bilinear
+yuv 5,14 scroll=h=0.013:v=-0.021:hpos=0.2
+yuv 3 smartblur=lr=2:ls=-0.5:lt=5
+yuv 3 avgblur=sizeX=3:sizeY=5
+yuv 3 sobel=scale=1.5:delta=5
+yuv 3 edgedetect=mode=wires
+yuv 2,3 shuffleframes=0 2 1
+yuv 1,4 framestep=3
+yuv 3,20 minterpolate=fps=40:mi_mode=blend
+yuv 5 minterpolate=fps=40:mi_mode=dup
+yuv 4,9 gblur=6,split[a][b];[b]vibrance=0.6[c];[a][c]blend=all_mode=average
+yuv 4,9 gblur=6,split[a][b];[b]vibrance=0.6[c];[c][a]blend=all_mode=multiply
+yuv 3 gblur=6,split[a][b];[b]curves=vintage[c];[a][c]xfade=duration=0.4:offset=0.1
+sound 3,9 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showwaves=s=100x64:mode=line:rate=20:colors=white|white
+sound 5 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showwaves=s=100x64:mode=cline:rate=20:split_channels=1:colors=gray|white
+sound 0 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showwavespic=s=96x64
+sound 0 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showspectrumpic=s=96x64:legend=0
+sound 0 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showspectrumpic=s=64x64:legend=0:mode=separate:color=fire:scale=sqrt:orientation=horizontal
+sound 20,36 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showspectrum=s=48x64:slide=scroll:color=magma:scale=log
+sound 0,6 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showspectrum=s=48x64:win_func=flattop:overlap=1:saturation=0

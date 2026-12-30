@@ -4,6 +4,7 @@
 //! assignment names.
 
 use super::crc::crc8;
+use crate::avx2::{self, Kernel};
 use crate::Error;
 
 fn bad(message: impl Into<String>) -> Error {
@@ -58,27 +59,40 @@ impl ChannelAssignment {
 pub fn restore_stereo(assignment: ChannelAssignment, first: &mut [i32], second: &mut [i32]) {
     match assignment {
         ChannelAssignment::Independent(_) => {}
-        ChannelAssignment::LeftSide => {
-            for (left, side) in first.iter_mut().zip(second.iter_mut()) {
-                *side = *left - *side;
-            }
-        }
-        ChannelAssignment::RightSide => {
-            for (side, right) in first.iter_mut().zip(second.iter_mut()) {
-                *side += *right;
-            }
-        }
-        ChannelAssignment::MidSide => {
-            for (mid, side) in first.iter_mut().zip(second.iter_mut()) {
-                // The mid channel lost its low bit when halved; it equals the
-                // side channel's low bit, since left + right and left - right
-                // are both odd or both even.
-                let sum = (*mid << 1) | (*side & 1);
-                let left = (sum + *side) >> 1;
-                let right = (sum - *side) >> 1;
-                *mid = left;
-                *side = right;
-            }
+        ChannelAssignment::LeftSide => avx2::run(Restore::<LEFT_SIDE> { first, second }),
+        ChannelAssignment::RightSide => avx2::run(Restore::<RIGHT_SIDE> { first, second }),
+        ChannelAssignment::MidSide => avx2::run(Restore::<MID_SIDE> { first, second }),
+    }
+}
+
+const LEFT_SIDE: u8 = 0;
+const RIGHT_SIDE: u8 = 1;
+const MID_SIDE: u8 = 2;
+
+/// Works on both channels in place, for one of the assignments above.
+struct Restore<'a, const ASSIGNMENT: u8> {
+    first: &'a mut [i32],
+    second: &'a mut [i32],
+}
+
+impl<const ASSIGNMENT: u8> Kernel for Restore<'_, ASSIGNMENT> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for (first, second) in self.first.iter_mut().zip(self.second) {
+            let (a, b) = (*first, *second);
+            [*first, *second] = match ASSIGNMENT {
+                LEFT_SIDE => [a, a - b],
+                RIGHT_SIDE => [a + b, b],
+                _ => {
+                    // The mid channel lost its low bit when halved; it equals
+                    // the side channel's low bit, since left + right and left -
+                    // right are both odd or both even.
+                    let sum = (a << 1) | (b & 1);
+                    [(sum + b) >> 1, (sum - b) >> 1]
+                }
+            };
         }
     }
 }
@@ -154,6 +168,48 @@ pub fn write_coded_number(value: u64, out: &mut Vec<u8>) {
 /// 0 reserved bit).
 pub fn has_sync(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] == 0xFF && data[1] & 0xFE == 0xF8
+}
+
+/// The first place in `data` with a frame sync code.
+pub fn find_sync(data: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    while from < data.len() {
+        let near = from + avx2::run(NearSync(&data[from..]));
+        // One is among the next `SPAN` places, or this is near the end.
+        let end = data.len().min(near + SPAN);
+        if let Some(at) = (near..end).find(|&at| has_sync(&data[at..])) {
+            return Some(at);
+        }
+        from = end;
+    }
+    None
+}
+
+/// Places that are looked at together.
+const SPAN: usize = 64;
+
+/// Skips groups of [`SPAN`] places without a sync code, as long as there are
+/// whole ones, and says how many places that were.
+struct NearSync<'a>(&'a [u8]);
+
+impl Kernel for NearSync<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn run(self) -> usize {
+        let mut at = 0;
+        while let Some(group) = self.0[at..].first_chunk::<{ SPAN + 1 }>() {
+            let mut any = false;
+            for i in 0..SPAN {
+                any |= (group[i] == 0xFF) & (group[i + 1] & 0xFE == 0xF8);
+            }
+            if any {
+                break;
+            }
+            at += SPAN;
+        }
+        at
+    }
 }
 
 /// Reads the frame header at the start of `data` and checks its CRC-8.
@@ -385,6 +441,23 @@ mod tests {
             let mut bad = out.clone();
             bad[byte] ^= 0x10;
             assert!(parse_header(&bad).is_err(), "byte {byte}");
+        }
+    }
+
+    #[test]
+    fn sync_codes_are_found_anywhere() {
+        for length in [0, 1, 2, 63, 64, 65, 66, 130, 200] {
+            // Halves of codes and a wrong one all over the place.
+            let plain: Vec<u8> = (0..length).map(|i| [0xFF, 0xFF, 0xFA, 0xF8, 0xF9][i % 5]).collect();
+            let plain: Vec<u8> = plain.iter().map(|&byte| if byte == 0xFA { 0xFB } else { byte }).collect();
+            assert_eq!(find_sync(&plain), None, "{length} bytes");
+            for at in 0..usize::saturating_sub(length, 1) {
+                for second in [0xF8, 0xF9] {
+                    let mut data = plain.clone();
+                    data[at..at + 2].copy_from_slice(&[0xFF, second]);
+                    assert_eq!(find_sync(&data), Some(at), "{length} bytes");
+                }
+            }
         }
     }
 

@@ -33,10 +33,11 @@ pub fn support(container: Container, codec: Codec) -> Support {
         Container::Matroska => both(codec.matroska_id().is_some()),
         // H.264, H.265, AV1 or VP9 video and AAC, Opus, FLAC, AC-3, E-AC-3, MP3
         // or MP2 audio and raw samples, both directions, and Motion JPEG for
-        // reading; see `mux::Mp4Muxer` and `demux::Mp4Demuxer`.
+        // reading; see `mux::Mp4Muxer` and `demux::Mp4Demuxer`. ProRes and FFV1
+        // are for files only, not for streaming.
         Container::Mp4 => Support {
-            read: is_in_mp4(codec) || is_samples(codec) || codec == Codec::Mjpeg,
-            write: is_in_mp4(codec) || is_samples(codec),
+            read: is_in_mp4(codec) || is_samples(codec) || is_studio(codec) || codec == Codec::Mjpeg,
+            write: is_in_mp4(codec) || is_samples(codec) || is_studio(codec),
         },
         // Both directions; see `demux::TsDemuxer` and `mux::ts::TsMuxer`.
         Container::MpegTs => both(is_in_mpeg_ts(codec)),
@@ -75,9 +76,11 @@ pub fn support(container: Container, codec: Codec) -> Support {
         // MP2 has frames of the same kind.
         Container::Mp3 => both(matches!(codec, Codec::Mp3 | Codec::Mp2)),
         // Files of one picture each; see `demux::images` and `mux::images`.
-        Container::Image => both(matches!(codec, Codec::Mjpeg | Codec::Png | Codec::Bmp)),
+        Container::Image => both(matches!(codec, Codec::Mjpeg | Codec::Png | Codec::Bmp | Codec::Webp)),
         // See `codec::gif`.
         Container::Gif => both(codec == Codec::Gif),
+        // See `codec::webp`.
+        Container::Webp => both(codec == Codec::Webp),
         Container::Null | Container::Checksum(_) => Support { read: false, write: true },
     }
 }
@@ -87,9 +90,15 @@ fn is_samples(codec: Codec) -> bool {
     codec.sample_bytes().is_some()
 }
 
+/// What pictures are cut and kept in.
+fn is_studio(codec: Codec) -> bool {
+    matches!(codec, Codec::ProRes | Codec::FFV1)
+}
+
 fn is_in_avi(codec: Codec) -> bool {
     use Codec::{Aac, Ac3, Av1, Eac3, Flac, Mjpeg, Mp2, Mp3, Mpeg4, Png, Vp8, Vp9, H264, H265};
     is_samples(codec)
+        || is_studio(codec)
         || matches!(codec, H264 | H265 | Av1 | Vp9 | Vp8 | Mpeg4 | Mjpeg | Png)
         || matches!(codec, Aac | Mp3 | Mp2 | Flac | Ac3 | Eac3)
 }
@@ -148,12 +157,8 @@ fn is_in_mp4(codec: Codec) -> bool {
             | Codec::Flac
             | Codec::Ac3
             | Codec::Eac3
-            | Codec::Carried(
-                Carried::Mpeg1Video
-                    | Carried::Mpeg2Video
-                    | Carried::Dts
-                    | Carried::Alac
-            )
+            | Codec::Alac
+            | Codec::Carried(Carried::Mpeg1Video | Carried::Mpeg2Video | Carried::Dts)
             | Codec::Mp3
             | Codec::Mp2
     )
@@ -177,11 +182,12 @@ mod tests {
 
     #[test]
     fn pictures_are_files_of_their_own() {
-        for codec in [Codec::Mjpeg, Codec::Png, Codec::Bmp] {
+        for codec in [Codec::Mjpeg, Codec::Png, Codec::Bmp, Codec::Webp] {
             assert!(can_read(Container::Image, codec) && can_write(Container::Image, codec));
             assert!(!can_write(Container::Mp4, codec) && !can_write(Container::WebM, codec));
         }
         assert!(can_read(Container::Gif, Codec::Gif) && can_write(Container::Gif, Codec::Gif));
+        assert!(can_read(Container::Webp, Codec::Webp) && can_write(Container::Webp, Codec::Webp));
         // Motion JPEG.
         assert!(can_read(Container::Mp4, Codec::Mjpeg));
         assert!(can_read(Container::Matroska, Codec::Mjpeg));

@@ -8,7 +8,8 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::audio::frames_to_time;
-use crate::codec::flac::frame::{has_sync, parse_header, FrameHeader};
+use crate::codec::flac::crc::crc16_after;
+use crate::codec::flac::frame::{find_sync, has_sync, parse_header, FrameHeader};
 use crate::codec::flac::metadata::{self, StreamInfo, BLOCK_STREAMINFO, MARKER};
 use crate::media::tags::{comments, id3};
 use crate::media::{Codec, Metadata, Packet, Track, TrackId, TrackKind};
@@ -204,63 +205,55 @@ impl FlacDemuxer {
         let channel = 8 + u64::from(header.block_size) * bits / 8;
         let longest = 32 + u64::from(self.info.channels) * channel;
 
-        let mut crc = Crc16::default();
+        // Behind this place a later header is good enough.
+        let limit = start.saturating_add(usize::try_from(longest).unwrap_or(usize::MAX)).saturating_add(1);
+
+        let mut crc = Crc16 { value: 0, end: start };
         let mut later = None;
-        for at in start..self.data.len() {
-            if at > start && has_sync(&self.data[at..]) {
-                if let Some(found) = self.header_at(at) {
-                    let sample = self.first_sample(&found);
-                    if crc.fits() || sample == next {
-                        return at;
-                    }
-                    if sample > first && later.is_none() {
-                        later = Some(at);
-                    }
+        let mut from = start + 1;
+        while let Some(at) = find_sync(self.data.get(from..).unwrap_or(&[])).map(|found| from + found) {
+            if later.is_some() && at > limit {
+                break;
+            }
+            if let Some(found) = self.header_at(at) {
+                let sample = self.first_sample(&found);
+                // The number first: it nearly always fits, and then nothing
+                // has to be added up.
+                if sample == next || crc.fits(&self.data, at) {
+                    return at;
+                }
+                if sample > first && later.is_none() {
+                    later = Some(at);
                 }
             }
-            if let Some(later) = later.filter(|_| (at - start) as u64 > longest) {
-                return later;
+            if later.is_some() && at >= limit {
+                break;
             }
-            crc.add(self.data[at]);
+            from = at + 1;
         }
+        let end = self.data.len();
         match later {
-            Some(later) if !crc.fits() => later,
-            _ => self.data.len(),
+            Some(later) if limit < end || !crc.fits(&self.data, end) => later,
+            _ => end,
         }
     }
 }
 
-/// The CRC-16 of a FLAC frame, one byte at a time.
-#[derive(Default)]
-struct Crc16(u16);
+/// The CRC-16 of a FLAC frame up to a place that moves on.
+struct Crc16 {
+    value: u16,
+    end: usize,
+}
 
 impl Crc16 {
-    fn add(&mut self, byte: u8) {
-        self.0 = (self.0 << 8) ^ CRC16_TABLE[usize::from((self.0 >> 8) as u8 ^ byte)];
-    }
-
-    /// Whether the last two bytes are the checksum of those before them.
-    fn fits(&self) -> bool {
-        self.0 == 0
+    /// Whether the last two bytes before `end` are the checksum of those
+    /// before them.
+    fn fits(&mut self, data: &[u8], end: usize) -> bool {
+        self.value = crc16_after(self.value, &data[self.end..end]);
+        self.end = end;
+        self.value == 0
     }
 }
-
-/// Polynomial x^16 + x^15 + x^2 + 1, highest bit first.
-static CRC16_TABLE: [u16; 256] = {
-    let mut table = [0u16; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = (i as u16) << 8;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
 
 impl Demuxer for FlacDemuxer {
     fn tracks(&self) -> &[Track] {
@@ -388,6 +381,45 @@ mod tests {
         assert_eq!(times, expected);
         // Frame 4 is still there, with the lost one behind it.
         assert!(damaged[4].data.starts_with(&plain[4].data));
+    }
+
+    #[test]
+    fn headers_inside_a_frame_do_not_end_it() {
+        let plain = packets(SHORT_BLOCKS);
+        let frames = frames(SHORT_BLOCKS);
+        let lengths = |data: &[u8]| packets(data).iter().map(|p| p.data.len()).collect::<Vec<_>>();
+        let whole: Vec<usize> = plain.iter().map(|packet| packet.data.len()).collect();
+        // A copy of an earlier header in frame 3, and of a later one. The
+        // checksum does not fit any more, but the next frame's number does.
+        for copied in [1, 9] {
+            let mut data = SHORT_BLOCKS.to_vec();
+            data.copy_within(frames[copied].0..frames[copied].0 + 6, frames[3].0 + 30);
+            assert_eq!(lengths(&data), whole, "header {copied}");
+            // Without the next frame's header a later number has to do, but
+            // an earlier one does not.
+            data[frames[4].0] = 0;
+            let ends = lengths(&data);
+            assert_eq!(ends[3], if copied == 9 { 30 } else { whole[3] + whole[4] });
+        }
+        // A file with another one's frames behind it, whose numbers start again,
+        // and two false headers in the last frame of its own. Nothing but the
+        // checksum tells where that ends.
+        let mut data = SHORT_BLOCKS.to_vec();
+        let last = frames[15];
+        for at in [last.0 + 30, last.1 - 12] {
+            data.copy_within(frames[1].0..frames[1].0 + 6, at);
+        }
+        let checksum = crc16_after(0, &data[last.0..last.1 - 2]);
+        data[last.1 - 2..last.1].copy_from_slice(&checksum.to_be_bytes());
+        data.extend(&SHORT_BLOCKS[frames[0].0..]);
+        assert_eq!(lengths(&data), whole);
+        // Frame 4 is missing.
+        let data = [&SHORT_BLOCKS[..frames[4].0], &SHORT_BLOCKS[frames[5].0..]].concat();
+        let mut expected = plain;
+        expected.remove(4);
+        let cut = packets(&data);
+        assert_eq!(cut.len(), expected.len());
+        assert!(cut.iter().zip(&expected).all(|(a, b)| a.data == b.data && a.pts == b.pts));
     }
 
     #[test]

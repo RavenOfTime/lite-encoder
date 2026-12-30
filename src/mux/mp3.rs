@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::audio::frames_to_time;
 use crate::codec::mp3::{FrameHeader, Layer};
 use crate::demux::mpeg_audio::LAYER3_DECODER_DELAY;
-use crate::media::tags::id3;
+use crate::media::tags::id3::{self, Id3Version};
 use crate::media::{Codec, Metadata, Packet, Track};
 use crate::Error;
 
@@ -37,6 +37,7 @@ pub struct Mp3Muxer<W: Write + Seek> {
     /// What the tag in front of them is to say, as long as it isn't written, and
     /// then how long that is.
     about: Metadata,
+    tag_version: Id3Version,
     tag_length: u64,
     trim: Trim,
     /// The Info frame's header, once the first packet is there, and how long
@@ -75,6 +76,7 @@ impl<W: Write + Seek> Mp3Muxer<W> {
         Ok(Mp3Muxer {
             origin,
             about: Metadata::default(),
+            tag_version: Id3Version::default(),
             tag_length: 0,
             out,
             track,
@@ -97,8 +99,13 @@ impl<W: Write + Seek> Mp3Muxer<W> {
             && trim.end <= MAX_FIELD - LAYER3_DECODER_DELAY
     }
 
-    /// What the file is to say about itself: an ID3 tag of version 2.4, if there
-    /// is anything to say. Nothing happens once there is a packet.
+    /// The version of the ID3 tag, which is 2.4 without this.
+    pub fn set_tag_version(&mut self, version: Id3Version) {
+        self.tag_version = version;
+    }
+
+    /// What the file is to say about itself: an ID3 tag, if there is anything to
+    /// say. Nothing happens once there is a packet.
     pub fn set_metadata(&mut self, metadata: Metadata) {
         if self.offsets.is_empty() {
             self.about = metadata;
@@ -107,7 +114,8 @@ impl<W: Write + Seek> Mp3Muxer<W> {
 
     /// The tag of a file that is heard from `start` on.
     fn write_tag(&mut self, start: Duration) -> Result<(), Error> {
-        let tag = id3::write(&std::mem::take(&mut self.about).counted_from(start));
+        let about = std::mem::take(&mut self.about).counted_from(start);
+        let tag = id3::write(&about, self.tag_version);
         self.out.write_all(&tag)?;
         self.tag_length += tag.len() as u64;
         // The Info frame counts from itself on.

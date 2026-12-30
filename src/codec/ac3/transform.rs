@@ -190,7 +190,7 @@ struct Tables {
 
 /// The window of table 6.33. That table has five digits; this is what it was
 /// made from, the Kaiser-Bessel-derived window with alpha = 5.
-fn window() -> [f64; BLOCK] {
+pub(super) fn window() -> [f64; BLOCK] {
     let bessel = |x: f64| {
         let (mut sum, mut term) = (1.0, 1.0);
         for k in 1..60 {

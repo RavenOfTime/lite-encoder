@@ -558,6 +558,7 @@ fn read_track_entry(entry: &[u8]) -> Result<Entry, Error> {
         .flatten();
     let codec = match &wave {
         _ if fourcc.is_some_and(|name| is_mpeg4(&name.to_ascii_uppercase())) => Some(Codec::Mpeg4),
+        _ if fourcc == Some(*b"FFV1") => Some(Codec::FFV1),
         _ if fourcc.is_some() => {
             return skip(name_of_video(&fourcc.unwrap_or_default()));
         }
@@ -585,8 +586,11 @@ fn read_track_entry(entry: &[u8]) -> Result<Entry, Error> {
         (None, None) => return skip(codec_id),
     };
     extras.packing = packed.frames;
+    if codec == Codec::ProRes {
+        extras.packing = Some(Packing::ProRes(extras.packing.map(Box::new)));
+    }
     if fourcc.is_some() {
-        extras.has_slots = true;
+        extras.has_slots = codec == Codec::Mpeg4;
         extra_data = extra_data.split_off(extra_data.len().min(40));
     }
     if let ("A_PCM/INT/BIG", None, Some(bytes)) = (&codec_id[..], &extras.packing, codec.sample_bytes()) {
@@ -782,12 +786,14 @@ fn codec_from_matroska_id(codec_id: &str, bit_depth: Option<u64>) -> Option<Code
         "V_AV1" => Codec::Av1,
         "V_VP9" => Codec::Vp9,
         "V_MJPEG" => Codec::Mjpeg,
+        "V_PRORES" => Codec::ProRes,
         "V_VP8" => Codec::Vp8,
         "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => Codec::Mpeg4,
         "A_AAC" => Codec::Aac,
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
         "A_FLAC" => Codec::Flac,
+        "A_ALAC" => Codec::Alac,
         "A_MPEG/L3" => Codec::Mp3,
         "A_MPEG/L2" | "A_MPEG/L1" => Codec::Mp2,
         // Older files name the version of the format as well.

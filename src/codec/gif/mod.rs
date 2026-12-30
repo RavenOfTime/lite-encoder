@@ -13,6 +13,9 @@ pub use decode::GifReader;
 pub use encode::{Dither, GifOptions, GifWriter};
 pub use palette::{Palette, PaletteMaker};
 
+pub(crate) use encode::BAYER;
+pub(crate) use palette::Matcher;
+
 use std::time::Duration;
 
 use crate::filter::Picture;

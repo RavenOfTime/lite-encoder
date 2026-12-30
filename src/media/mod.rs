@@ -6,7 +6,7 @@
 pub mod tags;
 pub mod time;
 
-pub use tags::{Chapter, Cover, Metadata, Tags, TrackInfo};
+pub use tags::{Chapter, Cover, Id3Version, Metadata, Tags, TrackInfo};
 
 use std::time::Duration;
 
@@ -35,6 +35,7 @@ pub enum Codec {
     Png,
     Gif,
     Bmp,
+    Webp,
     // Ingest-side audio.
     Aac,
     /// G.711 mu-law.
@@ -47,6 +48,9 @@ pub enum Codec {
     /// `extra_data` is the `fLaC` marker and the metadata blocks, STREAMINFO
     /// first, which is also what Matroska keeps. A packet is one frame.
     Flac,
+    /// Apple Lossless. `extra_data` is its setup record, see
+    /// [`Setup`](crate::codec::alac::Setup).
+    Alac,
     /// MPEG audio Layer III. A packet is one frame, header included.
     Mp3,
     /// MPEG audio Layers I and II.
@@ -63,12 +67,16 @@ pub enum Codec {
     /// Pictures as they are, in ffmpeg's raw layout: the planes in order,
     /// without padding.
     RawVideo(PixelFormat),
-    /// One that can be copied, and nothing else.
+    /// ProRes, of any kind. `extra_data` is the four letters that QuickTime calls
+    /// the kind by, as `apch` for 422 HQ. A packet is a whole frame, beginning
+    /// with its size.
+    ProRes,
+    /// One that can be copied, and nothing else but [`Codec::FFV1`].
     Carried(Carried),
 }
 
-/// Codecs without a decoder here. Their packets go from one file into another
-/// as they are. `extra_data` is what Matroska has as `CodecPrivate`.
+/// Codecs whose packets go from one file into another as they are. Only FFV1 has
+/// a decoder. `extra_data` is what Matroska has as `CodecPrivate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Carried {
     Mpeg1Video,
@@ -79,23 +87,20 @@ pub enum Carried {
     /// DTS, with all its extensions.
     Dts,
     TrueHd,
-    /// Apple Lossless.
-    Alac,
 }
 
 impl Carried {
-    const ALL: [Carried; 7] = [
+    const ALL: [Carried; 6] = [
         Carried::Mpeg1Video,
         Carried::Mpeg2Video,
         Carried::Theora,
         Carried::Ffv1,
         Carried::Dts,
         Carried::TrueHd,
-        Carried::Alac,
     ];
 
     fn is_video(self) -> bool {
-        !matches!(self, Carried::Dts | Carried::TrueHd | Carried::Alac)
+        !matches!(self, Carried::Dts | Carried::TrueHd)
     }
 
     fn name(self) -> &'static str {
@@ -106,7 +111,6 @@ impl Carried {
             Carried::Ffv1 => "ffv1",
             Carried::Dts => "dts",
             Carried::TrueHd => "truehd",
-            Carried::Alac => "alac",
         }
     }
 
@@ -118,7 +122,6 @@ impl Carried {
             Carried::Ffv1 => "V_FFV1",
             Carried::Dts => "A_DTS",
             Carried::TrueHd => "A_TRUEHD",
-            Carried::Alac => "A_ALAC",
         }
     }
 
@@ -132,6 +135,10 @@ impl Carried {
 }
 
 impl Codec {
+    /// The one of the copied codecs that can be decoded as well. `extra_data` is
+    /// its setup record, which versions before 3 don't have.
+    pub const FFV1: Codec = Codec::Carried(Carried::Ffv1);
+
     /// Whether a WebM (Matroska subset) file may legally contain this codec.
     ///
     /// This is the constraint that forces transcoding on the RTSP path: no
@@ -152,6 +159,7 @@ impl Codec {
                 | Codec::Vp9
                 | Codec::Vp8
                 | Codec::Mpeg4
+                | Codec::ProRes
                 | Codec::RawVideo(_)
         ) || self.is_picture()
             || matches!(self, Codec::Carried(codec) if codec.is_video())
@@ -168,7 +176,7 @@ impl Codec {
 
     /// Whether each packet is a whole picture file, or a JPEG of a stream.
     pub fn is_picture(self) -> bool {
-        matches!(self, Codec::Mjpeg | Codec::Png | Codec::Gif | Codec::Bmp)
+        matches!(self, Codec::Mjpeg | Codec::Png | Codec::Gif | Codec::Bmp | Codec::Webp)
     }
 
     /// The codec of an AC-3 packet, by whether any of its frames is E-AC-3.
@@ -188,14 +196,17 @@ impl Codec {
         Codec::Vp9,
         Codec::Vp8,
         Codec::Mpeg4,
+        Codec::ProRes,
         Codec::Mjpeg,
         Codec::Png,
         Codec::Gif,
         Codec::Bmp,
+        Codec::Webp,
         Codec::Aac,
         Codec::Opus,
         Codec::Vorbis,
         Codec::Flac,
+        Codec::Alac,
         Codec::Mp3,
         Codec::Mp2,
         Codec::Ac3,
@@ -214,7 +225,6 @@ impl Codec {
         Codec::Carried(Carried::Ffv1),
         Codec::Carried(Carried::Dts),
         Codec::Carried(Carried::TrueHd),
-        Codec::Carried(Carried::Alac),
     ];
 
     /// The CLI's name for this codec. ffmpeg's spelling wherever one exists,
@@ -227,16 +237,19 @@ impl Codec {
             Codec::Vp9 => "vp9",
             Codec::Vp8 => "vp8",
             Codec::Mpeg4 => "mpeg4",
+            Codec::ProRes => "prores",
             Codec::Mjpeg => "mjpeg",
             Codec::Png => "png",
             Codec::Gif => "gif",
             Codec::Bmp => "bmp",
+            Codec::Webp => "webp",
             Codec::Aac => "aac",
             Codec::Pcmu => "pcm_mulaw",
             Codec::Pcma => "pcm_alaw",
             Codec::Opus => "opus",
             Codec::Vorbis => "vorbis",
             Codec::Flac => "flac",
+            Codec::Alac => "alac",
             Codec::Mp3 => "mp3",
             Codec::Mp2 => "mp2",
             Codec::Ac3 => "ac3",
@@ -270,6 +283,8 @@ impl Codec {
             "av1_nvenc" | "av1_qsv" | "av1_vaapi" | "av1_amf" => Codec::Av1,
             "libvpx" => Codec::Vp8,
             "libxvid" => Codec::Mpeg4,
+            "prores_aw" | "prores_ks" | "prores_videotoolbox" => Codec::ProRes,
+            "libwebp" | "libwebp_anim" => Codec::Webp,
             "libvpx-vp9" => Codec::Vp9,
             "libfdk_aac" => Codec::Aac,
             "libmp3lame" => Codec::Mp3,
@@ -300,11 +315,13 @@ impl Codec {
             Codec::Vp9 => "V_VP9",
             Codec::Vp8 => "V_VP8",
             Codec::Mpeg4 => "V_MPEG4/ISO/ASP",
+            Codec::ProRes => "V_PRORES",
             Codec::Mjpeg => "V_MJPEG",
             Codec::Aac => "A_AAC",
             Codec::Opus => "A_OPUS",
             Codec::Vorbis => "A_VORBIS",
             Codec::Flac => "A_FLAC",
+            Codec::Alac => "A_ALAC",
             Codec::Mp3 => "A_MPEG/L3",
             Codec::Mp2 => "A_MPEG/L2",
             Codec::Ac3 => "A_AC3",
@@ -317,7 +334,7 @@ impl Codec {
             Codec::Pcm(SampleFormat::F32 | SampleFormat::F64) => "A_PCM/FLOAT/IEEE",
             Codec::Pcm(_) => "A_PCM/INT/LIT",
             // Only as files of their own.
-            Codec::Png | Codec::Gif | Codec::Bmp | Codec::RawVideo(_) => return None,
+            Codec::Png | Codec::Gif | Codec::Bmp | Codec::Webp | Codec::RawVideo(_) => return None,
         })
     }
 }

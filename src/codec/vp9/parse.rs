@@ -96,7 +96,7 @@ fn scans() -> &'static [[Vec<ScanStep>; 4]; 4] {
 
 /// Token probabilities for the tree nodes 2 to 9: pareto( node, prob ) of
 /// 9.3.2 for every probability value.
-fn pareto_probs() -> &'static [[u8; 8]; 256] {
+pub(crate) fn pareto_probs() -> &'static [[u8; 8]; 256] {
     static TABLE: OnceLock<[[u8; 8]; 256]> = OnceLock::new();
     TABLE.get_or_init(|| {
         std::array::from_fn(|prob| {

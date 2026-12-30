@@ -15,26 +15,26 @@ const COUNT: usize = LINE * 24;
 /// Which coefficient comes at which place, for blocks [`LINE`] apart (13).
 const ZIGZAG: [u8; 16] = [0, 1, 16, 32, 17, 2, 3, 18, 33, 48, 49, 34, 19, 35, 50, 51];
 /// The same for a block on its own.
-const ZIGZAG_Y2: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+pub const ZIGZAG_Y2: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 /// The band each coefficient belongs to (13.3).
-const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
+pub const BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
 
 /// The probabilities of the extra bits of the large values (13.2).
-const EXTRA_3: [u8; 3] = [173, 148, 140];
-const EXTRA_4: [u8; 4] = [176, 155, 140, 135];
-const EXTRA_5: [u8; 5] = [180, 157, 141, 134, 130];
-const EXTRA_6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
+pub const EXTRA_3: [u8; 3] = [173, 148, 140];
+pub const EXTRA_4: [u8; 4] = [176, 155, 140, 135];
+pub const EXTRA_5: [u8; 5] = [180, 157, 141, 134, 130];
+pub const EXTRA_6: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
 
 /// The token probabilities of a kind of block by coefficient instead of band.
 /// There is one more than there are coefficients, for what follows the last.
 type ByPlace = [[[u8; 11]; 3]; 17];
 
 /// The kinds of block (13.3).
-const AFTER_Y2: usize = 0;
-const Y2: usize = 1;
-const CHROMA: usize = 2;
-const LUMA: usize = 3;
+pub const AFTER_Y2: usize = 0;
+pub const Y2: usize = 1;
+pub const CHROMA: usize = 2;
+pub const LUMA: usize = 3;
 
 /// The probabilities of a frame, ready for [`read`].
 pub struct TokenTable([ByPlace; 4]);

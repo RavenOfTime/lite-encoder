@@ -368,7 +368,7 @@ fn extreme_rates_and_samples_do_no_harm() {
 ///
 /// These were measured from ffmpeg 8.1 with one impulse per input channel
 /// (`-af aresample=ochl=...`), but for the two groups of lines marked below.
-const MATRICES: [(&str, [&str; 11]); 11] = [
+const MATRICES: [(&str, [&str; 12]); 12] = [
     (
         "mono",
         [
@@ -384,6 +384,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             ". . 1 . . .",
             ". . 1 . . .",
             ". . 1 . . . .",
+            ". . 1 . . . . .",
             ". . 1 . . . . .",
         ],
     ),
@@ -401,6 +402,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             "1. .1 .. .. .. ..",
             "1. .1 .. .. .. .. ..",
             "1. .1 .. .. .. .. .. ..",
+            "1. .1 .. .. .. .. .. ..",
         ],
     ),
     (
@@ -416,6 +418,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             "1.. .1. ... ..1 ... ...",
             "1.. .1. ... ..1 ... ...",
             "1.. .1. ... ..1 ... ... ...",
+            "1.. .1. ... ..1 ... ... ... ...",
             "1.. .1. ... ..1 ... ... ... ...",
         ],
     ),
@@ -433,6 +436,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             "1.. .1. ..1 ... ... ...",
             "1.. .1. ..1 ... ... ... ...",
             "1.. .1. ..1 ... ... ... ... ...",
+            "1.. .1. ..1 ... ... ... ... ...",
         ],
     ),
     (
@@ -448,6 +452,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             "1... .1.. ..1. .... ...h ...h",
             "1... .1.. ..1. .... ...h ...h",
             "1... .1.. ..1. .... ...1 .... ....",
+            "1... .1.. ..1. .... ...h ...h .... ....",
             "1... .1.. ..1. .... ...h ...h .... ....",
         ],
     ),
@@ -467,6 +472,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             // and leaves the side speakers of 6.1 silent.
             "1... .1.. .... .... .... ..1. ...1",
             "1... .1.. .... .... ..1. ...1 .... ....",
+            "1... .1.. .... .... ..1. ...1 .... ....",
         ],
     ),
     (
@@ -483,6 +489,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             "1.... .1... ..1.. ..... ...1. ....1",
             // Likewise.
             "1.... .1... ..1.. ..... ..... ...1. ....1",
+            "1.... .1... ..1.. ..... ...1. ....1 ..... .....",
             "1.... .1... ..1.. ..... ...1. ....1 ..... .....",
         ],
     ),
@@ -501,6 +508,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             // Likewise.
             "1..... .1.... ..1... ...1.. ...... ....1. .....1",
             "1..... .1.... ..1... ...1.. ....1. .....1 ...... ......",
+            "1..... .1.... ..1... ...1.. ....1. .....1 ...... ......",
         ],
     ),
     (
@@ -517,6 +525,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             "1..... .1.... ..1... ...1.. ....1. .....1",
             "1..... .1.... ..1... ...1.. ...... ....1. .....1",
             "1..... .1.... ..1... ...1.. ...... ...... ....1. .....1",
+            "1..... .1.... ..1... ...1.. ....1. .....1 ...... ......",
         ],
     ),
     (
@@ -533,6 +542,7 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             "1...... .1..... ..1.... ...1... ....h1. ....h.1",
             "1...... .1..... ..1.... ...1... ....1.. .....1. ......1",
             "1...... .1..... ..1.... ...1... ....h.. ....h.. .....1. ......1",
+            "1...... .1..... ..1.... ...1... ....h1. ....h.1 ....... .......",
         ],
     ),
     (
@@ -548,6 +558,25 @@ const MATRICES: [(&str, [&str; 11]); 11] = [
             "1....... .1...... ..1..... ...1.... ....1.h. .....1.h",
             "1....... .1...... ..1..... ...1.... ....h.1. .....h.1",
             "1....... .1...... ..1..... ...1.... ....hh.. ......1. .......1",
+            "1....... .1...... ..1..... ...1.... ....1... .....1.. ......1. .......1",
+            "1....... .1...... ..1..... ...1.... ....1.h. .....1.h ........ ........",
+        ],
+    ),
+    (
+        "7.1(wide)",
+        [
+            "hh1.qqhh",
+            "1.h.h.1. .1h..h.1",
+            "1.h.h.1. .1h..h.1 ...1....",
+            "1...h.1. .1...h.1 ..1.....",
+            "1.....1. .1.....1 ..1..... ....hh..",
+            "1.h...1. .1h....1 ....1... .....1..",
+            "1.....1. .1.....1 ..1..... ....1... .....1..",
+            "1.....1. .1.....1 ..1..... ...1.... ....1... .....1..",
+            "1.....1. .1.....1 ..1..... ...1.... ....1... .....1..",
+            // Likewise.
+            "1.....1. .1.....1 ..1..... ...1.... ........ ....1... .....1..",
+            "1.....1. .1.....1 ..1..... ...1.... ....1... .....1.. ........ ........",
             "1....... .1...... ..1..... ...1.... ....1... .....1.. ......1. .......1",
         ],
     ),
@@ -654,7 +683,7 @@ fn a_callers_own_matrix() {
 #[test]
 fn layouts_have_names_masks_and_counts() {
     // WAVE_FORMAT_EXTENSIBLE speaker masks.
-    let masks = [0x4, 0x3, 0xb, 0x7, 0x107, 0x33, 0x37, 0x3f, 0x60f, 0x70f, 0x63f];
+    let masks = [0x4, 0x3, 0xb, 0x7, 0x107, 0x33, 0x37, 0x3f, 0x60f, 0x70f, 0x63f, 0xff];
     for (layout, mask) in ChannelLayout::ALL.into_iter().zip(masks) {
         assert_eq!(layout.mask(), mask, "{}", layout.name());
         assert_eq!(ChannelLayout::from_mask(mask), Some(layout));
@@ -850,6 +879,40 @@ fn halves_round_to_even() {
             let got = quantizer.quantize((value / scale) as f32);
             assert_eq!(got, expected, "{value} in {bits} bits");
         }
+    }
+}
+
+#[test]
+fn many_samples_at_once_become_what_each_becomes() {
+    let mut random = Random(9);
+    // Any bits at all, sound of all levels, and what lies between two steps.
+    let mut samples = vec![0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0, -1.0];
+    samples.extend((0..20_000).map(|_| f32::from_bits(random.next() as u32)));
+    samples.extend((0..20_000).map(|_| random.next() as u16 as f32 / 32768.0 - 1.0));
+    samples.extend((-70_000..70_000).map(|half| half as f32 / 65536.0));
+    for bits in [1, 8, 16, 24, 32] {
+        for dither in [Dither::None, Dither::Triangular { seed: 3 }] {
+            let mut quantizer = Quantizer::new(bits, dither).unwrap();
+            let one_by_one: Vec<i32> = samples.iter().map(|&s| quantizer.quantize(s)).collect();
+            // What is there already stays, and dither goes on from call to call.
+            let mut quantizer = Quantizer::new(bits, dither).unwrap();
+            let mut together = vec![7];
+            quantizer.quantize_all(&samples[..1001], &mut together);
+            quantizer.quantize_all(&samples[1001..], &mut together);
+            assert_eq!(together[0], 7);
+            assert!(together[1..] == one_by_one, "{bits} bits, {dither:?}");
+        }
+    }
+    // Bytes in the usual order go another way than those in the other one.
+    for dither in [Dither::None, Dither::Triangular { seed: 3 }] {
+        let [little, mut big] = [ByteOrder::Little, ByteOrder::Big].map(|order| {
+            let mut bytes = vec![1, 2, 3, 4];
+            SampleWriter::new(SampleFormat::S16, order, dither).write(&samples, &mut bytes);
+            bytes
+        });
+        assert_eq!(little[..4], [1, 2, 3, 4]);
+        big[4..].as_chunks_mut::<2>().0.iter_mut().for_each(|sample| sample.reverse());
+        assert!(little == big, "{dither:?}");
     }
 }
 

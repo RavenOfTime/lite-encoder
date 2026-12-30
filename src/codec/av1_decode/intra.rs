@@ -4,7 +4,9 @@
 //! after that works on those and on the rows of the block.
 
 use super::frame::Plane;
+use super::picture::Stored;
 use super::reconstruct::Reconstructor;
+use super::sample::{Depth, Sample};
 use super::tables::*;
 use super::tile::Block;
 
@@ -107,10 +109,13 @@ const DR_INTRA_DERIVATIVE: [u16; 30] = [
 /// before it.
 const ORIGIN: usize = 16;
 
+/// Room for `AboveRow` or `LeftCol`.
+type Edge<S> = [S; ORIGIN + 144];
+
 /// `AboveRow` and `LeftCol`.
-pub struct Edges {
-    above: [u16; ORIGIN + 144],
-    left: [u16; ORIGIN + 144],
+pub struct Edges<S> {
+    above: Edge<S>,
+    left: Edge<S>,
     have_above: bool,
     have_left: bool,
 }
@@ -130,18 +135,17 @@ struct Direction {
 }
 
 /// The block of samples to be predicted.
-struct Target<'a> {
+struct Target<'a, S> {
     /// From the block's top left sample on.
-    samples: &'a mut [u16],
+    samples: &'a mut [S],
     stride: usize,
     w: usize,
     h: usize,
-    /// The largest sample value.
-    max: i32,
+    depth: Depth<S>,
 }
 
-impl Target<'_> {
-    fn rows(&mut self) -> impl Iterator<Item = &mut [u16]> {
+impl<S: Sample> Target<'_, S> {
+    fn rows(&mut self) -> impl Iterator<Item = &mut [S]> {
         let w = self.w;
         self.samples.chunks_mut(self.stride).take(self.h).map(move |row| &mut row[..w])
     }
@@ -170,25 +174,25 @@ pub struct Position {
     pub have_below_left: bool,
 }
 
-impl Edges {
+impl<S: Sample> Edges<S> {
     /// Collects the edges of a block of `w` by `h` samples (7.11.2.1).
     /// `row` is the one above the block, if there is one. `max_x` and `max_y`
     /// are the last samples of the plane.
     fn load(
-        plane: &Plane,
-        row: &[u16],
+        plane: &Plane<S>,
+        row: &[S],
         at: &Position,
         (w, h): (usize, usize),
         (max_x, max_y): (usize, usize),
-        bit_depth: u8,
-    ) -> Edges {
-        let half = 1 << (bit_depth - 1);
+        depth: Depth<S>,
+    ) -> Self {
+        let half = 1u16 << (depth.bits() - 1);
         let (x, y, stride) = (at.x, at.y, plane.stride);
         let to_left = |y: usize| plane.data[plane.at(x - 1, y)];
         let (have_above, have_left) = (at.have_above, at.have_left);
         let mut edges = Edges {
-            above: [0; ORIGIN + 144],
-            left: [0; ORIGIN + 144],
+            above: [S::default(); ORIGIN + 144],
+            left: [S::default(); ORIGIN + 144],
             have_above,
             have_left,
         };
@@ -201,7 +205,7 @@ impl Edges {
         } else if have_left {
             above.fill(to_left(y));
         } else {
-            above.fill(half - 1);
+            above.fill(S::from_u16(half - 1));
         }
         let left = &mut edges.left[ORIGIN..ORIGIN + w + h];
         if have_left {
@@ -215,13 +219,13 @@ impl Edges {
         } else if have_above {
             left.fill(row[x]);
         } else {
-            left.fill(half + 1);
+            left.fill(S::from_u16(half + 1));
         }
         let corner = match (have_above, have_left) {
             (true, true) => row[x - 1],
             (true, false) => row[x],
             (false, true) => to_left(y),
-            (false, false) => half,
+            (false, false) => S::from_u16(half),
         };
         edges.above[ORIGIN - 1] = corner;
         edges.left[ORIGIN - 1] = corner;
@@ -229,28 +233,28 @@ impl Edges {
     }
 
     /// `AboveRow` from index 0 on.
-    fn above(&self) -> &[u16] {
+    fn above(&self) -> &[S] {
         &self.above[ORIGIN..]
     }
 
-    fn left(&self) -> &[u16] {
+    fn left(&self) -> &[S] {
         &self.left[ORIGIN..]
     }
 
     /// `AboveRow[ -1 ]`.
     fn corner(&self) -> i32 {
-        i32::from(self.above[ORIGIN - 1])
+        self.above[ORIGIN - 1].to_i32()
     }
 
     /// The basic intra prediction process (7.11.2.2), for `PAETH_PRED`: the
     /// neighbour that is nearest to left + above - corner. When two are as
     /// near, left comes before above and above before the corner.
-    fn paeth(&self, target: &mut Target) {
+    fn paeth(&self, target: &mut Target<S>) {
         let corner = self.corner();
         for (row, &left) in target.rows().zip(self.left()) {
-            let left = i32::from(left);
+            let left = left.to_i32();
             for (sample, &above) in row.iter_mut().zip(self.above()) {
-                let above = i32::from(above);
+                let above = above.to_i32();
                 let to_left = (above - corner).abs();
                 let to_above = (left - corner).abs();
                 let to_corner = (above + left - 2 * corner).abs();
@@ -261,49 +265,51 @@ impl Edges {
                 } else {
                     corner
                 };
-                *sample = nearest as u16;
+                *sample = S::from_u16(nearest as u16);
             }
         }
     }
 
     /// The recursive intra prediction process (7.11.2.3): blocks of 4x2
     /// samples, each from the 7 samples around it.
-    fn recursive(&self, target: &mut Target, mode: u8) {
+    fn recursive(&self, target: &mut Target<S>, mode: u8) {
         let taps = &INTRA_FILTER_TAPS[usize::from(mode)];
-        let (stride, max) = (target.stride, target.max);
+        let (stride, depth) = (target.stride, target.depth);
         for y in (0..target.h).step_by(2) {
             for x in (0..target.w).step_by(4) {
                 let mut p = [0i32; 7];
                 for (i, p) in p[..5].iter_mut().enumerate() {
-                    *p = i32::from(if y == 0 {
+                    let sample = if y == 0 {
                         self.above[ORIGIN + x + i - 1]
                     } else if x + i == 0 {
                         self.left[ORIGIN + y - 1]
                     } else {
                         target.samples[(y - 1) * stride + x + i - 1]
-                    });
+                    };
+                    *p = sample.to_i32();
                 }
                 for (i, p) in p[5..].iter_mut().enumerate() {
-                    *p = i32::from(if x == 0 {
+                    let sample = if x == 0 {
                         self.left[ORIGIN + y + i]
                     } else {
                         target.samples[(y + i) * stride + x - 1]
-                    });
+                    };
+                    *p = sample.to_i32();
                 }
                 for (i, taps) in taps.iter().enumerate() {
                     let sum = taps.iter().zip(&p).map(|(&t, p)| i32::from(t) * p).sum();
                     target.samples[(y + (i >> 2)) * stride + x + (i & 3)] =
-                        round2_signed(sum, 4).clamp(0, max) as u16;
+                        depth.clip_wide(round2_signed(sum, 4));
                 }
             }
         }
     }
 
     /// The DC intra prediction process (7.11.2.5).
-    fn dc(&self, target: &mut Target) {
+    fn dc(&self, target: &mut Target<S>) {
         let (w, h) = (target.w as u32, target.h as u32);
-        let sum = |edge: &[u16], n: u32| -> u32 {
-            edge[..n as usize].iter().map(|&s| u32::from(s)).sum()
+        let sum = |edge: &[S], n: u32| -> u32 {
+            edge[..n as usize].iter().map(|s| s.to_u32()).sum()
         };
         let average = match (self.have_left, self.have_above) {
             (true, true) => {
@@ -311,42 +317,43 @@ impl Edges {
             }
             (true, false) => (sum(self.left(), h) + (h >> 1)) / h,
             (false, true) => (sum(self.above(), w) + (w >> 1)) / w,
-            (false, false) => (target.max as u32 + 1) >> 1,
+            (false, false) => 1 << (target.depth.bits() - 1),
         };
-        target.rows().for_each(|row| row.fill(average as u16));
+        target.rows().for_each(|row| row.fill(S::from_u16(average as u16)));
     }
 
     /// The smooth intra prediction process (7.11.2.6).
-    fn smooth(&self, target: &mut Target, mode: u8) {
+    fn smooth(&self, target: &mut Target<S>, mode: u8) {
         let (w, h) = (target.w, target.h);
         let (weights_x, weights_y) = (smooth_weights(w), smooth_weights(h));
         let (above, left) = (&self.above()[..w], &self.left()[..h]);
-        let (last_above, last_left) = (u32::from(above[w - 1]), u32::from(left[h - 1]));
+        let (last_above, last_left) = (above[w - 1].to_u32(), left[h - 1].to_u32());
         for ((row, &left), &weight_y) in target.rows().zip(left).zip(weights_y) {
-            let (left, weight_y) = (u32::from(left), u32::from(weight_y));
+            let (left, weight_y) = (left.to_u32(), u32::from(weight_y));
             let below = (256 - weight_y) * last_left;
             let samples = row.iter_mut().zip(above).zip(weights_x);
             match mode {
                 SMOOTH_PRED => {
                     for ((sample, &above), &weight_x) in samples {
                         let weight_x = u32::from(weight_x);
-                        let sum = weight_y * u32::from(above)
+                        let sum = weight_y * above.to_u32()
                             + below
                             + weight_x * left
                             + (256 - weight_x) * last_above;
-                        *sample = ((sum + 256) >> 9) as u16;
+                        *sample = S::from_u16(((sum + 256) >> 9) as u16);
                     }
                 }
                 SMOOTH_V_PRED => {
                     for ((sample, &above), _) in samples {
-                        *sample = ((weight_y * u32::from(above) + below + 128) >> 8) as u16;
+                        let sum = weight_y * above.to_u32() + below;
+                        *sample = S::from_u16(((sum + 128) >> 8) as u16);
                     }
                 }
                 _ => {
                     for ((sample, _), &weight_x) in samples {
                         let weight_x = u32::from(weight_x);
                         let sum = weight_x * left + (256 - weight_x) * last_above;
-                        *sample = ((sum + 128) >> 8) as u16;
+                        *sample = S::from_u16(((sum + 128) >> 8) as u16);
                     }
                 }
             }
@@ -354,7 +361,7 @@ impl Edges {
     }
 
     /// The directional intra prediction process (7.11.2.4).
-    fn directional(&mut self, target: &mut Target, direction: Direction) {
+    fn directional(&mut self, target: &mut Target<S>, direction: Direction) {
         let angle = direction.angle;
         let (w, h) = (target.w, target.h);
         if angle == 90 {
@@ -371,10 +378,10 @@ impl Edges {
             let smooth = direction.smooth_neighbour;
             if angle > 90 && angle < 180 && w + h >= 24 {
                 // The filter corner process (7.11.2.7).
-                let sum = u32::from(self.left[ORIGIN]) * 5
-                    + u32::from(self.above[ORIGIN - 1]) * 6
-                    + u32::from(self.above[ORIGIN]) * 5;
-                let corner = ((sum + 8) >> 4) as u16;
+                let sum = self.left[ORIGIN].to_u32() * 5
+                    + self.above[ORIGIN - 1].to_u32() * 6
+                    + self.above[ORIGIN].to_u32() * 5;
+                let corner = S::from_u16(((sum + 8) >> 4) as u16);
                 self.above[ORIGIN - 1] = corner;
                 self.left[ORIGIN - 1] = corner;
             }
@@ -390,11 +397,11 @@ impl Edges {
                 filter_edge(&mut self.left, direction.inside.1 + more_left + 1, strength);
             }
             if use_upsampling(w + h, smooth, angle - 90) {
-                upsample_edge(&mut self.above, w + more_above, target.max);
+                upsample_edge(&mut self.above, w + more_above, target.depth);
                 upsample_above = 1;
             }
             if use_upsampling(w + h, smooth, angle - 180) {
-                upsample_edge(&mut self.left, h + more_left, target.max);
+                upsample_edge(&mut self.left, h + more_left, target.depth);
                 upsample_left = 1;
             }
         }
@@ -410,7 +417,7 @@ impl Edges {
     }
 
     /// Step 7 of 7.11.2.4: up and to the right.
-    fn predict_from_above(&self, target: &mut Target, dx: usize, upsample: usize) {
+    fn predict_from_above(&self, target: &mut Target<S>, dx: usize, upsample: usize) {
         let (w, last) = (target.w, (target.w + target.h - 1) << upsample);
         let above = self.above();
         for (y, row) in target.rows().enumerate() {
@@ -426,10 +433,10 @@ impl Edges {
 
     /// Step 9 of 7.11.2.4: down and to the left. The samples of one column
     /// lie next to each other along the edge.
-    fn predict_from_left(&self, target: &mut Target, dy: usize, upsample: usize) {
+    fn predict_from_left(&self, target: &mut Target<S>, dy: usize, upsample: usize) {
         let (h, stride) = (target.h, target.stride);
         let left = self.left();
-        let mut column = [0; 64];
+        let mut column = [S::default(); 64];
         for x in 0..target.w {
             let idx = (x + 1) * dy;
             let base = idx >> (6 - upsample);
@@ -445,7 +452,7 @@ impl Edges {
     /// comes from the left edge and the rest from the one above.
     fn predict_from_both(
         &self,
-        target: &mut Target,
+        target: &mut Target<S>,
         (dx, dy): (usize, usize),
         (upsample_above, upsample_left): (usize, usize),
     ) {
@@ -475,13 +482,13 @@ impl Edges {
 
 /// `Round2( a * ( 32 - shift ) + b * shift, 5 )`.
 #[inline(always)]
-fn blend(a: u16, b: u16, shift: u32) -> u16 {
-    ((u32::from(a) * (32 - shift) + u32::from(b) * shift + 16) >> 5) as u16
+fn blend<S: Sample>(a: S, b: S, shift: u32) -> S {
+    S::from_u16(((a.to_u32() * (32 - shift) + b.to_u32() * shift + 16) >> 5) as u16)
 }
 
 /// A run of samples at the same distance between two samples of an edge.
 #[inline]
-fn interpolate(row: &mut [u16], edge: &[u16], upsample: usize, shift: u32) {
+fn interpolate<S: Sample>(row: &mut [S], edge: &[S], upsample: usize, shift: u32) {
     if upsample == 0 {
         for (sample, pair) in row.iter_mut().zip(edge.windows(2)) {
             *sample = blend(pair[0], pair[1], shift);
@@ -531,41 +538,41 @@ fn use_upsampling(size: usize, smooth_neighbour: bool, delta: i32) -> bool {
 
 /// The intra edge filter process (7.11.2.12) for `size` samples from index
 /// -1 on. The first one stays as it is.
-fn filter_edge(edge: &mut [u16; ORIGIN + 144], size: usize, strength: usize) {
+fn filter_edge<S: Sample>(edge: &mut Edge<S>, size: usize, strength: usize) {
     if strength == 0 {
         return;
     }
     let kernel = &INTRA_EDGE_KERNEL[strength - 1];
     // The samples with two copies of the first and last one around them.
-    let mut source = [0; 129 + 4];
+    let mut source = [S::default(); 129 + 4];
     let samples = &mut edge[ORIGIN - 1..][..size];
     source[..2].fill(samples[0]);
     source[2..size + 2].copy_from_slice(samples);
     source[size + 2..size + 4].fill(samples[size - 1]);
     for (sample, window) in samples[1..].iter_mut().zip(source[1..].windows(5)) {
-        let sum: u32 = window.iter().zip(kernel).map(|(&s, k)| u32::from(s) * k).sum();
-        *sample = ((sum + 8) >> 4) as u16;
+        let sum: u32 = window.iter().zip(kernel).map(|(s, k)| s.to_u32() * k).sum();
+        *sample = S::from_u16(((sum + 8) >> 4) as u16);
     }
 }
 
 /// The intra edge upsample process (7.11.2.11): `count` samples from index 0
 /// on and the one before them become twice as many.
-fn upsample_edge(edge: &mut [u16; ORIGIN + 144], count: usize, max: i32) {
+fn upsample_edge<S: Sample>(edge: &mut Edge<S>, count: usize, depth: Depth<S>) {
     let mut dup = [0i32; 16 + 3];
-    dup[0] = i32::from(edge[ORIGIN - 1]);
+    dup[0] = edge[ORIGIN - 1].to_i32();
     for (to, &from) in dup[1..].iter_mut().zip(&edge[ORIGIN - 1..ORIGIN + count]) {
-        *to = i32::from(from);
+        *to = from.to_i32();
     }
-    dup[count + 2] = i32::from(edge[ORIGIN + count - 1]);
-    edge[ORIGIN - 2] = dup[0] as u16;
+    dup[count + 2] = edge[ORIGIN + count - 1].to_i32();
+    edge[ORIGIN - 2] = edge[ORIGIN - 1];
     for (i, d) in dup.windows(4).take(count).enumerate() {
         let sum = -d[0] + 9 * d[1] + 9 * d[2] - d[3];
-        edge[ORIGIN + 2 * i - 1] = ((sum + 8) >> 4).clamp(0, max) as u16;
-        edge[ORIGIN + 2 * i] = d[2] as u16;
+        edge[ORIGIN + 2 * i - 1] = depth.clip_wide((sum + 8) >> 4);
+        edge[ORIGIN + 2 * i] = S::from_u16(d[2] as u16);
     }
 }
 
-impl Reconstructor<'_> {
+impl<S: Stored> Reconstructor<'_, S> {
     /// The intra prediction process (7.11.2) for a transform block of the
     /// block `b`.
     pub fn predict_intra(&mut self, b: &Block, at: Position, mode: u8, tx: usize) {
@@ -574,10 +581,10 @@ impl Reconstructor<'_> {
         let (sx, sy) = self.frame.subsampling(plane);
         let max_x = ((self.frame.mi_cols * 4) >> sx) - 1;
         let max_y = ((self.frame.mi_rows * 4) >> sy) - 1;
-        let bit_depth = self.seq.bit_depth;
+        let depth = self.depth();
         let samples = &self.window.planes[plane];
         let row = self.window.row_above(plane, y);
-        let mut edges = Edges::load(samples, row, &at, (w, h), (max_x, max_y), bit_depth);
+        let mut edges = Edges::load(samples, row, &at, (w, h), (max_x, max_y), depth);
         let filter_intra = b.filter_intra.filter(|_| plane == 0);
         let direction = is_directional_mode(mode).then(|| {
             let delta = b.angle_delta[plane.min(1)];
@@ -597,7 +604,7 @@ impl Reconstructor<'_> {
             samples: &mut samples.data[from..],
             w,
             h,
-            max: (1 << bit_depth) - 1,
+            depth,
         };
         if let Some(mode) = filter_intra {
             edges.recursive(&mut target, mode);
@@ -662,13 +669,13 @@ impl Reconstructor<'_> {
         let bits = u32::from(log2_w + log2_h);
         let average = (sum + (1 << (bits - 1))) >> bits;
         let alpha = b.cfl_alpha[plane - 1];
-        let max = (1 << self.seq.bit_depth) - 1;
+        let depth = self.depth();
         let target = &mut self.window.planes[plane];
         for (i, line) in luma.chunks_exact(w).enumerate() {
             let row = &mut target.row_mut(y + i)[x..][..w];
             for (sample, &luma) in row.iter_mut().zip(line) {
                 let scaled = round2_signed(alpha * (i32::from(luma) - average as i32), 6);
-                *sample = (i32::from(*sample) + scaled).clamp(0, max) as u16;
+                *sample = depth.clip_wide(sample.to_i32() + scaled);
             }
         }
     }
@@ -676,18 +683,19 @@ impl Reconstructor<'_> {
 
 /// One row of `L` (7.11.5): luma brought to the size of chroma, with 3 bits
 /// of fraction.
-fn luma_row(line: &mut [u16], row: &[u16], below: &[u16], sub: (usize, usize)) {
+fn luma_row<S: Sample>(line: &mut [u16], row: &[S], below: &[S], sub: (usize, usize)) {
+    let two = |[a, b]: &[S; 2]| a.to_u16() + b.to_u16();
     match sub {
-        (0, 0) => line.iter_mut().zip(row).for_each(|(to, &a)| *to = a << 3),
+        (0, 0) => line.iter_mut().zip(row).for_each(|(to, a)| *to = a.to_u16() << 3),
         (_, 0) => {
             for (to, a) in line.iter_mut().zip(row.as_chunks::<2>().0) {
-                *to = (a[0] + a[1]) << 2;
+                *to = two(a) << 2;
             }
         }
         _ => {
             let pairs = row.as_chunks::<2>().0.iter().zip(below.as_chunks::<2>().0);
             for (to, (a, b)) in line.iter_mut().zip(pairs) {
-                *to = (a[0] + a[1] + b[0] + b[1]) << 1;
+                *to = (two(a) + two(b)) << 1;
             }
         }
     }
@@ -700,8 +708,8 @@ mod tests {
     use super::*;
 
     /// Edges with the values of `above` and `left` from index 0 on.
-    fn edges(above: &[u16], left: &[u16], corner: u16) -> Edges {
-        let edge = |samples: &[u16]| {
+    fn edges(above: &[u8], left: &[u8], corner: u8) -> Edges<u8> {
+        let edge = |samples: &[u8]| {
             let mut edge = [0; ORIGIN + 144];
             edge[ORIGIN - 1] = corner;
             edge[ORIGIN..ORIGIN + samples.len()].copy_from_slice(samples);
@@ -711,10 +719,10 @@ mod tests {
     }
 
     /// A predicted block of 4x4 samples of 8 bits.
-    fn predict_4x4(predict: impl FnOnce(&mut Target)) -> [[u16; 4]; 4] {
+    fn predict_4x4(predict: impl FnOnce(&mut Target<u8>)) -> [[u8; 4]; 4] {
         let mut samples = [[0; 4]; 4];
         let target = samples.as_flattened_mut();
-        predict(&mut Target { samples: target, stride: 4, w: 4, h: 4, max: 255 });
+        predict(&mut Target { samples: target, stride: 4, w: 4, h: 4, depth: Depth::new(8) });
         samples
     }
 
@@ -827,13 +835,13 @@ mod tests {
         assert_eq!(edge[ORIGIN - 1..ORIGIN + 4], [0, 25, 45, 63, 75]);
         // The samples in between have the weights -1, 9, 9, -1.
         let mut edge = edges(&[20, 40, 80, 255], &[], 0).above;
-        upsample_edge(&mut edge, 4, 255);
+        upsample_edge(&mut edge, 4, Depth::new(8));
         assert_eq!(edge[ORIGIN - 2..ORIGIN + 7], [0, 9, 20, 29, 40, 50, 80, 170, 255]);
     }
 
     #[test]
     fn paeth_prefers_left_then_above_when_the_corner_is_as_near() {
-        let paeth = |above: u16, left: u16| {
+        let paeth = |above: u8, left: u8| {
             let edges = edges(&[above; 4], &[left; 4], 100);
             predict_4x4(|target| edges.paeth(target))[0][0]
         };
@@ -884,7 +892,7 @@ mod tests {
     fn edges_reach_past_the_block_only_where_samples_exist() {
         let mut plane = Plane::new(16, 16, (16, 16));
         for (i, sample) in plane.data.iter_mut().enumerate() {
-            *sample = i as u16;
+            *sample = i as u8;
         }
         let load = |x, y, have_above_right, have_below_left| {
             let at = Position {
@@ -897,8 +905,8 @@ mod tests {
                 have_below_left,
             };
             let row = if y > 0 { plane.row(y - 1) } else { &[] };
-            let edges = Edges::load(&plane, row, &at, (4, 4), (15, 15), 8);
-            let eight = |edge: &[u16]| <[u16; 8]>::try_from(&edge[..8]).unwrap();
+            let edges = Edges::load(&plane, row, &at, (4, 4), (15, 15), Depth::new(8));
+            let eight = |edge: &[u8]| <[u8; 8]>::try_from(&edge[..8]).unwrap();
             (eight(edges.above()), eight(edges.left()), edges.corner())
         };
         let (above, left, corner) = load(4, 4, true, true);

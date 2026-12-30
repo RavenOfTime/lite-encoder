@@ -463,7 +463,7 @@ fn pictures_whose_times_do_not_grow_are_left_out() {
     write("bad", &packets);
     let kept = |n: &usize| ![5, 10].contains(n);
     let expected: Vec<_> = (0..16).filter(kept).map(|n| all[n].clone()).collect();
-    assert!(folder.pictures("-i bad") == expected, "other pictures");
+    assert!(folder.pictures("-i bad -fps_mode vfr") == expected, "other pictures");
 
     for output in ["out.mp4", "out.y4m", "out%02d.bmp", "out.gif"] {
         let codec = match output {
@@ -471,7 +471,7 @@ fn pictures_whose_times_do_not_grow_are_left_out() {
             "out.y4m" => "-c:v rawvideo",
             _ => "",
         };
-        let (code, message) = folder.run(&format!("-y -i bad {codec} {output}"));
+        let (code, message) = folder.run(&format!("-y -i bad {codec} -fps_mode vfr {output}"));
         assert_eq!(code, 0, "{message}");
         let warning = "2 pictures were left out: their times are not after those before";
         assert_eq!(message.matches(warning).count(), 1, "{output}: {message}");
@@ -495,7 +495,7 @@ fn pictures_whose_times_do_not_grow_are_left_out() {
     let made = sorted_times(&streams(Mp4Demuxer::new(&made).unwrap())[0]);
     assert!((13..=16).contains(&made.len()), "{made:?}");
     assert!(made.windows(2).all(|pair| pair[0] < pair[1]), "{made:?}");
-    let kept = folder.pictures("-i order");
+    let kept = folder.pictures("-i order -fps_mode vfr");
     let mut rest = all.iter();
     assert!(kept.iter().all(|picture| rest.any(|other| other == picture)), "another order");
 }

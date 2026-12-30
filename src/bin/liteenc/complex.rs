@@ -38,6 +38,8 @@ pub struct Step {
     pub piece: Piece,
     /// The filter without its options.
     pub name: String,
+    /// Which one it is in the text.
+    pub number: usize,
     pub inputs: Vec<Origin>,
 }
 
@@ -179,8 +181,55 @@ enum Given {
     Unused(Kind),
 }
 
+/// Whether filters are written with names or in several rows, so that no plain
+/// list can hold them.
+pub fn is_graph(text: &str) -> bool {
+    let mut is_quoted = false;
+    let mut is_plain = false;
+    text.chars().any(|c| {
+        let is_sign = matches!(c, '[' | ';') && !is_quoted && !is_plain;
+        is_quoted ^= c == '\'' && !is_plain;
+        is_plain = c == '\\' && !is_quoted && !is_plain;
+        is_sign
+    })
+}
+
 impl Complex {
     pub fn new(text: &str) -> Result<Self, String> {
+        Complex::of(read(text)?)
+    }
+
+    /// The filters of -vf or -af, which have one stream coming in and one going
+    /// out. Those can have the names `[in]` and `[out]`.
+    pub fn alone(text: &str, kind: Kind) -> Result<Self, String> {
+        let mut all = read(text)?;
+        let is_made = all.iter().any(|written| written.outputs.iter().any(|name| name == "in"));
+        for written in &mut all {
+            // An input without a name is what comes in.
+            written.inputs.retain(|name| is_made || name != "in");
+        }
+        let mut complex = Complex::of(all)?;
+        let open = complex.steps.iter().flat_map(|step| &step.inputs);
+        let open: Vec<bool> = open
+            .filter(|origin| !matches!(origin, Origin::Step(..)))
+            .map(|origin| matches!(origin, Origin::Unused(own) if *own == kind))
+            .collect();
+        if open != [true] && !open.is_empty() || complex.exits.len() != 1 {
+            return Err(format!(
+                "one stream comes in and one goes out here, not {} and {}; -filter_complex can \
+                 have others",
+                open.len(),
+                complex.exits.len()
+            ));
+        }
+        if complex.kinds().any(|own| own != kind) {
+            return Err("something else comes out than goes in".into());
+        }
+        complex.exits[0].label = None;
+        Ok(complex)
+    }
+
+    fn of(all: Vec<Written>) -> Result<Self, String> {
         let mut pieces = Vec::new();
         let mut given: Vec<Vec<Given>> = Vec::new();
         // Each output by its name.
@@ -189,7 +238,7 @@ impl Complex {
         let mut exits: Vec<Exit> = Vec::new();
         // Outputs without a name, for the next filter behind a comma.
         let mut loose: Vec<(usize, usize)> = Vec::new();
-        for (number, written) in read(text)?.into_iter().enumerate() {
+        for (number, written) in all.into_iter().enumerate() {
             let (name, piece) = Piece::new(written.text.trim())?;
             if !written.is_next {
                 loose.clear();
@@ -262,7 +311,9 @@ impl Complex {
             inputs.push(origins);
         }
         let steps = pieces.into_iter().zip(inputs);
-        let steps = steps.map(|((name, piece), inputs)| Step { piece, name, inputs }).collect();
+        let steps = steps.enumerate();
+        let steps = steps.map(|(number, ((name, piece), inputs))| Step { piece, name, number, inputs });
+        let steps = steps.collect();
         Complex { steps, exits }.in_order()
     }
 

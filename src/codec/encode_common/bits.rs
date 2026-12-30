@@ -152,6 +152,20 @@ pub(crate) fn append_padded_nal(
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(header);
+    append_escaped(out, payload);
+    if payload.last() == Some(&0) {
+        out.push(3);
+    }
+    for _ in 0..zero_words(out.len() - start - 4) {
+        out.extend_from_slice(&[0, 0, 3]);
+    }
+    let length = (out.len() - start - 4) as u32;
+    out[start..start + 4].copy_from_slice(&length.to_be_bytes());
+}
+
+/// Adds bytes to a NAL unit in which the last byte so far is not 0, with
+/// emulation prevention.
+pub(crate) fn append_escaped(out: &mut Vec<u8>, payload: &[u8]) {
     let mut zeros = 0;
     for &byte in payload {
         if zeros == 2 && byte <= 3 {
@@ -161,14 +175,6 @@ pub(crate) fn append_padded_nal(
         out.push(byte);
         zeros = if byte == 0 { zeros + 1 } else { 0 };
     }
-    if payload.last() == Some(&0) {
-        out.push(3);
-    }
-    for _ in 0..zero_words(out.len() - start - 4) {
-        out.extend_from_slice(&[0, 0, 3]);
-    }
-    let length = (out.len() - start - 4) as u32;
-    out[start..start + 4].copy_from_slice(&length.to_be_bytes());
 }
 
 /// The terms of a pixel shape as 16-bit fields. A shape with larger terms is

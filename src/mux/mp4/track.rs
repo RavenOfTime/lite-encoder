@@ -8,10 +8,12 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::alac;
 use crate::codec::flac::frame;
 use crate::codec::flac::metadata::{self, StreamInfo};
 use crate::codec::h265::hvcc;
 use crate::codec::mp3::FrameHeader;
+use crate::codec::prores;
 use crate::audio::packet_frames;
 use crate::media::{Carried, Codec, Packet, Track, TrackKind};
 use crate::mux::Trim;
@@ -35,9 +37,14 @@ pub(super) enum Setup {
     Av1,
     Vp9,
     Mpeg4,
+    /// With the name of its kind.
+    ProRes(&'static [u8; 4]),
+    Ffv1,
     Aac(AudioSpecificConfig),
     Opus(opus::OpusConfig),
     Flac(StreamInfo),
+    /// How long the packets are that don't say so.
+    Alac(u32),
     Ac3(Ac3Track),
     /// Samples as they are, and how many bytes one takes over all channels.
     Samples(usize),
@@ -83,6 +90,8 @@ impl TrackWriter {
             Codec::Av1 => ("AV1", true),
             Codec::Vp9 => ("VP9", true),
             Codec::Mpeg4 => ("MPEG-4 Part 2", true),
+            Codec::ProRes => ("ProRes", true),
+            Codec::FFV1 => ("FFV1", true),
             Codec::Aac => ("AAC", false),
             Codec::Opus => ("Opus", false),
             Codec::Flac => ("FLAC", false),
@@ -94,7 +103,8 @@ impl TrackWriter {
             Codec::Carried(Carried::Mpeg1Video | Carried::Mpeg2Video) => {
                 (track.codec.name(), true)
             }
-            Codec::Carried(Carried::Dts | Carried::Alac) => (track.codec.name(), false),
+            Codec::Alac => ("ALAC", false),
+            Codec::Carried(Carried::Dts) => (track.codec.name(), false),
             other => {
                 return Err(Error::Mux(format!(
                     "{other:?} is not carried by this MP4 muxer (H.264, H.265, AV1 or VP9 video and AAC, Opus, FLAC, AC-3, E-AC-3, MP3 or MP2 audio only)"
@@ -145,6 +155,13 @@ impl TrackWriter {
             }
             Codec::Vp9 => (Setup::Vp9, VIDEO_TIMESCALE),
             Codec::Mpeg4 => (Setup::Mpeg4, VIDEO_TIMESCALE),
+            Codec::ProRes => {
+                let name = prores::name(&track.extra_data).ok_or_else(|| {
+                    Error::Mux("ProRes track requires the name of its kind in extra_data".into())
+                })?;
+                (Setup::ProRes(name), VIDEO_TIMESCALE)
+            }
+            Codec::FFV1 => (Setup::Ffv1, VIDEO_TIMESCALE),
             Codec::Aac => {
                 let config = AudioSpecificConfig::parse(&track.extra_data)
                     .map_err(|e| Error::Mux(format!("invalid AAC AudioSpecificConfig: {e}")))?;
@@ -157,6 +174,14 @@ impl TrackWriter {
                 let info = flac_info(&track.extra_data)?;
                 let rate = info.sample_rate;
                 (Setup::Flac(info), rate)
+            }
+            Codec::Alac => {
+                let setup = alac::Setup::read(&track.extra_data)
+                    .map_err(|e| Error::Mux(format!("invalid ALAC setup record: {e}")))?;
+                if setup.sample_rate == 0 {
+                    return Err(Error::Mux("ALAC sample rate is zero".into()));
+                }
+                (Setup::Alac(setup.frame_length), setup.sample_rate)
             }
             Codec::Ac3 | Codec::Eac3 => {
                 let rate = match track.kind {
@@ -187,9 +212,6 @@ impl TrackWriter {
                     }
                     TrackKind::Audio { sample_rate, .. } => sample_rate,
                 };
-                if codec == Carried::Alac && track.extra_data.len() < 24 {
-                    return Err(Error::Mux("ALAC track without its setup record".into()));
-                }
                 (Setup::Carried(codec, 0), rate)
             }
             _ => {
@@ -263,7 +285,7 @@ impl TrackWriter {
         let mut data = pkt.data.clone();
         let mut length = 0;
         match &mut self.setup {
-            Setup::H264 | Setup::Mpeg4 => {}
+            Setup::H264 | Setup::Mpeg4 | Setup::ProRes(_) | Setup::Ffv1 => {}
             Setup::H265 { length_size } => {
                 if hvcc::sample_has_parameter_sets(&data, *length_size) {
                     self.has_in_band_sets = true;
@@ -276,6 +298,9 @@ impl TrackWriter {
                 }
             }
             Setup::Aac(config) => length = config.samples_per_packet,
+            Setup::Alac(usual) => {
+                length = packet_frames(&self.track, &data).unwrap_or(*usual);
+            }
             Setup::Carried(_, usual) => {
                 if let Some(samples) = packet_frames(&self.track, &data) {
                     *usual = samples;
