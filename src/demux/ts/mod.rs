@@ -31,6 +31,7 @@ use bytes::Bytes;
 use crate::audio::frames_to_time;
 use crate::codec::h264::annexb::{sps_colour, sps_dimensions, sps_pixel_aspect};
 use crate::codec::h265::info as hevc_info;
+use crate::codec::mpeg4::stream as mpeg4;
 use crate::media::time::mpegts_pts_to_duration;
 use crate::media::{
     Codec, Display, Metadata, Packet, Rotation, Track, TrackId, TrackInfo, TrackKind,
@@ -525,6 +526,7 @@ fn survey(source: &Source, parts: &[Range<usize>], program: &Program) -> Result<
             Some(match stream.format {
                 Format::H264 => Reader::Video(Box::new(Video::new(Codec::H264, usual))),
                 Format::H265 => Reader::Video(Box::new(Video::new(Codec::H265, usual))),
+                Format::Mpeg4 => Reader::Video(Box::new(Video::new(Codec::Mpeg4, usual))),
                 Format::Adts => Reader::Frames(Frames::new(Kind::Adts, None)),
                 Format::MpegAudio => Reader::Frames(Frames::new(Kind::Mpeg, None)),
                 Format::Ac3 => Reader::Frames(Frames::new(Kind::Ac3, None)),
@@ -647,6 +649,9 @@ fn describe_video(video: &Video) -> Result<Track, String> {
     let missing = || format!("{} without usable parameter sets", video.codec.name());
     let (width, height, colour, pixel_aspect) = if video.codec == Codec::H265 {
         let info = hevc_info::from_extra_data(&extra_data).ok_or_else(missing)?;
+        (info.width, info.height, info.colour, info.pixel_aspect)
+    } else if video.codec == Codec::Mpeg4 {
+        let info = mpeg4::Info::read(&extra_data).ok_or_else(missing)?;
         (info.width, info.height, info.colour, info.pixel_aspect)
     } else {
         let (width, height) = sps_dimensions(&extra_data).ok_or_else(missing)?;

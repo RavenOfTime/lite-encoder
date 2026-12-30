@@ -463,8 +463,8 @@ fn sound(head: &[u8]) -> Option<Content> {
         }
         1 => Content::Unknown("Flash ADPCM".into()),
         4..=6 => Content::Unknown("Nellymoser".into()),
-        7 => Content::Unknown("G.711 A-law".into()),
-        8 => Content::Unknown("G.711 mu-law".into()),
+        7 => plain(Codec::Pcma),
+        8 => plain(Codec::Pcmu),
         11 => Content::Unknown("Speex".into()),
         other => Content::Unknown(format!("codec {other}")),
     })
@@ -574,7 +574,11 @@ fn describe(codec: Codec, record: &[u8], data: &[u8], tag: &Tag) -> Result<Optio
         },
         _ => {
             let about = tag.head[0];
-            let rate = [5_512, 11_025, 22_050, 44_100][usize::from(about >> 2 & 3)];
+            let rate = match codec {
+                // Always that of a telephone, for which there is no number.
+                Codec::Pcma | Codec::Pcmu => 8_000,
+                _ => [5_512, 11_025, 22_050, 44_100][usize::from(about >> 2 & 3)],
+            };
             (sound(rate, 1 + (about & 1)), Vec::new())
         }
     };

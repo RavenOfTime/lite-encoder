@@ -18,7 +18,7 @@ use crate::mux::Trim;
 use crate::Error;
 
 use super::ac3::Ac3Track;
-use super::{av1, opus, vp9};
+use super::{av1, opus, pcm, vp9};
 
 /// The video track timescale. Pictures at 24, 25, 30, 50, 60 or 120 a second,
 /// and at 1000/1001 of those rates, all last a whole number of ticks, and so
@@ -34,10 +34,13 @@ pub(super) enum Setup {
     },
     Av1,
     Vp9,
+    Mpeg4,
     Aac(AudioSpecificConfig),
     Opus(opus::OpusConfig),
     Flac(StreamInfo),
     Ac3(Ac3Track),
+    /// Samples as they are, and how many bytes one takes over all channels.
+    Samples(usize),
     /// MP3 or MP2, which says everything in its frames.
     MpegAudio,
     /// A codec that is only copied. Of sound, how long the last packet was that
@@ -79,6 +82,7 @@ impl TrackWriter {
             Codec::H265 => ("H.265", true),
             Codec::Av1 => ("AV1", true),
             Codec::Vp9 => ("VP9", true),
+            Codec::Mpeg4 => ("MPEG-4 Part 2", true),
             Codec::Aac => ("AAC", false),
             Codec::Opus => ("Opus", false),
             Codec::Flac => ("FLAC", false),
@@ -86,9 +90,10 @@ impl TrackWriter {
             Codec::Eac3 => ("E-AC-3", false),
             Codec::Mp3 => ("MP3", false),
             Codec::Mp2 => ("MP2", false),
-            Codec::Carried(
-                Carried::Mpeg1Video | Carried::Mpeg2Video | Carried::Mpeg4Video,
-            ) => (track.codec.name(), true),
+            Codec::Pcm(_) | Codec::Pcmu | Codec::Pcma => (track.codec.name(), false),
+            Codec::Carried(Carried::Mpeg1Video | Carried::Mpeg2Video) => {
+                (track.codec.name(), true)
+            }
             Codec::Carried(Carried::Dts | Carried::Alac) => (track.codec.name(), false),
             other => {
                 return Err(Error::Mux(format!(
@@ -139,6 +144,7 @@ impl TrackWriter {
                 (Setup::Av1, VIDEO_TIMESCALE)
             }
             Codec::Vp9 => (Setup::Vp9, VIDEO_TIMESCALE),
+            Codec::Mpeg4 => (Setup::Mpeg4, VIDEO_TIMESCALE),
             Codec::Aac => {
                 let config = AudioSpecificConfig::parse(&track.extra_data)
                     .map_err(|e| Error::Mux(format!("invalid AAC AudioSpecificConfig: {e}")))?;
@@ -165,6 +171,13 @@ impl TrackWriter {
                     _ => return Err(Error::Mux(format!("{name} sample rate is zero"))),
                 };
                 (Setup::MpegAudio, rate)
+            }
+            Codec::Pcm(_) | Codec::Pcmu | Codec::Pcma => {
+                let rate = match track.kind {
+                    TrackKind::Audio { sample_rate, .. } if sample_rate > 0 => sample_rate,
+                    _ => return Err(Error::Mux(format!("{name} sample rate is zero"))),
+                };
+                (Setup::Samples(pcm::width(&track).unwrap_or(1)), rate)
             }
             Codec::Carried(codec) => {
                 let rate = match track.kind {
@@ -250,7 +263,7 @@ impl TrackWriter {
         let mut data = pkt.data.clone();
         let mut length = 0;
         match &mut self.setup {
-            Setup::H264 => {}
+            Setup::H264 | Setup::Mpeg4 => {}
             Setup::H265 { length_size } => {
                 if hvcc::sample_has_parameter_sets(&data, *length_size) {
                     self.has_in_band_sets = true;
@@ -268,6 +281,15 @@ impl TrackWriter {
                     *usual = samples;
                 }
                 length = *usual;
+            }
+            Setup::Samples(width) => {
+                if !data.len().is_multiple_of(*width) {
+                    return Err(Error::Mux(format!(
+                        "the packet at {:?} ends inside a sample",
+                        pkt.pts
+                    )));
+                }
+                length = u32::try_from(data.len() / *width).unwrap_or(u32::MAX);
             }
             Setup::Ac3(track) => length = track.note(pkt)?,
             Setup::Flac(_) => {

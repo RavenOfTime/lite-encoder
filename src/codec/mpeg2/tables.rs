@@ -15,7 +15,8 @@ impl<const SIZE: usize> Codes<SIZE> {
     /// How many bits [`Self::find`] looks at.
     pub const BITS: u32 = SIZE.trailing_zeros();
 
-    const fn new(codes: &[(&str, u8)]) -> Self {
+    /// The codes as zeros and ones, 15 at most, with their values.
+    pub const fn new(codes: &[(&str, u8)]) -> Self {
         let mut entries = [0; SIZE];
         let mut i = 0;
         while i < codes.len() {
@@ -43,7 +44,7 @@ impl<const SIZE: usize> Codes<SIZE> {
 }
 
 /// The value of a code written in zeros and ones.
-const fn number(code: &str) -> usize {
+pub const fn number(code: &str) -> usize {
     let digits = code.as_bytes();
     let mut value = 0;
     let mut i = 0;

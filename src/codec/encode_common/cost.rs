@@ -9,26 +9,25 @@
 //! All of them run over rows of known width, so that the compiler can use
 //! vector instructions.
 
-use super::planes::average;
 use crate::avx2::{self, Kernel};
 
 /// A block of samples inside a larger area: it starts at the first sample,
 /// and each row is `stride` after the one before.
 #[derive(Clone, Copy)]
-pub(super) struct Block<'a> {
-    pub(super) samples: &'a [u8],
-    pub(super) stride: usize,
+pub(crate) struct Block<'a> {
+    pub(crate) samples: &'a [u8],
+    pub(crate) stride: usize,
 }
 
 impl<'a> Block<'a> {
     #[inline(always)]
-    pub(super) fn new(samples: &'a [u8], stride: usize) -> Self {
+    pub(crate) fn new(samples: &'a [u8], stride: usize) -> Self {
         Block { samples, stride }
     }
 
     /// The first `W` samples of row `y`.
     #[inline(always)]
-    pub(super) fn row<const W: usize>(&self, y: usize) -> &'a [u8; W] {
+    pub(crate) fn row<const W: usize>(&self, y: usize) -> &'a [u8; W] {
         self.samples[y * self.stride..].first_chunk().expect("the block lies inside its plane")
     }
 
@@ -44,14 +43,14 @@ impl<'a> Block<'a> {
 
     /// The same area from column `x` and row `y` on.
     #[inline(always)]
-    pub(super) fn at(&self, x: usize, y: usize) -> Block<'a> {
+    pub(crate) fn at(&self, x: usize, y: usize) -> Block<'a> {
         Block { samples: &self.samples[y * self.stride + x..], stride: self.stride }
     }
 }
 
 /// Sum of absolute differences of `W` by `height` samples.
 #[inline]
-pub(super) fn sad<const W: usize>(a: Block<'_>, b: Block<'_>, height: usize) -> u32 {
+pub(crate) fn sad<const W: usize>(a: Block<'_>, b: Block<'_>, height: usize) -> u32 {
     let mut sum = 0;
     for y in 0..height {
         let (a, b) = (a.row::<W>(y), b.row::<W>(y));
@@ -70,7 +69,7 @@ pub(super) fn sad<const W: usize>(a: Block<'_>, b: Block<'_>, height: usize) -> 
 /// parts of them around, and then cannot use the instruction that sums up
 /// sixteen differences.
 #[inline(never)]
-pub(super) fn sad_up_to(a: &[u8; 256], b: Block<'_>, most: u32) -> u32 {
+pub(crate) fn sad_up_to(a: &[u8; 256], b: Block<'_>, most: u32) -> u32 {
     let mut rest = b.rows();
     let mut sum = 0;
     for half in a.as_chunks::<128>().0 {
@@ -86,7 +85,7 @@ pub(super) fn sad_up_to(a: &[u8; 256], b: Block<'_>, most: u32) -> u32 {
 
 /// The same against the mean of two blocks.
 #[inline(never)]
-pub(super) fn sad_of_mean_up_to(a: &[u8; 256], b: Block<'_>, c: Block<'_>, most: u32) -> u32 {
+pub(crate) fn sad_of_mean_up_to(a: &[u8; 256], b: Block<'_>, c: Block<'_>, most: u32) -> u32 {
     let mut rest = b.rows().zip(c.rows());
     let mut sum = 0;
     for half in a.as_chunks::<128>().0 {
@@ -114,7 +113,7 @@ fn sad_row(a: &[u8; 16], b: &[u8; 16]) -> u32 {
 
 /// Sum of squared differences.
 #[inline]
-pub(super) fn ssd<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u32 {
+pub(crate) fn ssd<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u32 {
     avx2::run(Squares { a, b })
 }
 
@@ -139,7 +138,7 @@ impl<const N: usize> Kernel for Squares<'_, N> {
 
 /// SAD of a whole macroblock, by its four 8x8 quarters in raster order.
 #[inline(never)]
-pub(super) fn sad_quarters(a: Block<'_>, b: Block<'_>) -> [u32; 4] {
+pub(crate) fn sad_quarters(a: Block<'_>, b: Block<'_>) -> [u32; 4] {
     let mut sums = [0; 4];
     for half in 0..2 {
         let (mut left, mut right) = (0, 0);
@@ -161,7 +160,7 @@ pub(super) fn sad_quarters(a: Block<'_>, b: Block<'_>) -> [u32; 4] {
 /// halved, over `W` by `height` samples. Both are multiples of 4, and `W` is
 /// at most 16.
 #[inline]
-pub(super) fn satd<const W: usize>(a: Block<'_>, b: Block<'_>, height: usize) -> u32 {
+pub(crate) fn satd<const W: usize>(a: Block<'_>, b: Block<'_>, height: usize) -> u32 {
     if W == 16 && height == 16 {
         return satd_quarters(&Fours::new(a), b).iter().sum();
     }
@@ -251,7 +250,7 @@ fn remaining_steps<const W: usize>(d: &[[i16; W]; 4]) -> u32 {
 /// every block, and the blocks go from left to right and then down. A
 /// transform then does the same to all blocks at once, without moving samples
 /// between lanes.
-pub(super) struct Fours {
+pub(crate) struct Fours {
     rows: [[[u8; 16]; 4]; 4],
 }
 
@@ -259,7 +258,7 @@ impl Fours {
     /// Copying is a function of its own, because the compiler takes these
     /// rows to pieces when it sees what is done with them.
     #[inline(never)]
-    pub(super) fn new(area: Block<'_>) -> Self {
+    pub(crate) fn new(area: Block<'_>) -> Self {
         let mut rows = [[[0; 16]; 4]; 4];
         let samples = &area.samples[..15 * area.stride + 16];
         for y in 0..16 {
@@ -276,14 +275,14 @@ impl Fours {
 
 /// SATD of a whole macroblock, by its four 8x8 quarters in raster order.
 #[inline]
-pub(super) fn satd_quarters(a: &Fours, b: Block<'_>) -> [u32; 4] {
+pub(crate) fn satd_quarters(a: &Fours, b: Block<'_>) -> [u32; 4] {
     let sums = satd_of_blocks(a.blocks(), Fours::new(b).blocks());
     [0, 2, 8, 10].map(|first| sums[first] + sums[first + 1] + sums[first + 4] + sums[first + 5])
 }
 
 /// SATD of sixteen pairs of 4x4 blocks.
 #[inline]
-pub(super) fn satd_of_blocks(a: SideBySide<'_>, b: SideBySide<'_>) -> [u32; 16] {
+pub(crate) fn satd_of_blocks(a: SideBySide<'_>, b: SideBySide<'_>) -> [u32; 16] {
     avx2::run(BlockSatds { a, b })
 }
 
@@ -340,12 +339,12 @@ fn larger_ones([a, b, c, d]: [i32; 4]) -> u32 {
 
 /// The rows of sixteen 8x8 blocks, each cut into a left and a right half:
 /// `[row][half][block]`.
-pub(super) type WideRows = [[[[u8; 4]; 16]; 2]; 8];
+pub(crate) type WideRows = [[[[u8; 4]; 16]; 2]; 8];
 
 /// What [`satd`] measures, but with one transform over the 8x8 differences
 /// between a block and each of sixteen others: closer to what the 8x8
 /// transform makes of them.
-pub(super) fn satd_of_wide(block: &[u8; 64], others: &WideRows) -> [u32; 16] {
+pub(crate) fn satd_of_wide(block: &[u8; 64], others: &WideRows) -> [u32; 16] {
     avx2::run(WideSatds { block, others })
 }
 
@@ -387,6 +386,17 @@ fn down_eight(d: [i32; 8]) -> u32 {
     let sums = [d[0] + d[4], d[1] + d[5], d[2] + d[6], d[3] + d[7]];
     let differences = [d[0] - d[4], d[1] - d[5], d[2] - d[6], d[3] - d[7]];
     larger_ones(sums) + larger_ones(differences)
+}
+
+/// The average of two rows, rounding halves up, spec 8-249.
+#[inline(always)]
+pub(crate) fn average<const W: usize>(a: &[u8; W], b: &[u8; W], out: &mut [u8; W]) {
+    // The same as `(a + b + 1) / 2`, but without a step to 16 bits. With one
+    // the compiler does not find the instruction for a sum of differences
+    // when it is asked for that of an average.
+    for i in 0..W {
+        out[i] = (a[i] | b[i]) - ((a[i] ^ b[i]) >> 1);
+    }
 }
 
 #[cfg(test)]

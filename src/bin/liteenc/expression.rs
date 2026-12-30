@@ -56,6 +56,7 @@ const SPECIAL: &[(&str, usize, usize, Special)] = &[
     ("st", 2, 2, Special::Store),
     ("ld", 1, 1, Special::Load),
     ("random", 1, 1, Special::Random),
+    ("rand", 2, 2, Special::Between),
 ];
 
 const CONSTANTS: &[(&str, f64)] = &[
@@ -74,6 +75,9 @@ const MAX_DEPTH: usize = 50;
 /// How many numbers `st` can keep.
 const PLACES: usize = 10;
 
+/// One more is for `rand`.
+type Places = [f64; PLACES + 1];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Special {
     If,
@@ -81,6 +85,8 @@ enum Special {
     Store,
     Load,
     Random,
+    /// Another number between two for each time.
+    Between,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,7 +112,7 @@ pub struct Expression {
     names: Vec<String>,
     root: Term,
     /// What `st` has put away.
-    places: Cell<[f64; PLACES]>,
+    places: Cell<Places>,
 }
 
 impl PartialEq for Expression {
@@ -126,7 +132,7 @@ impl Expression {
             Some(_) => return Err(format!("`{}` makes no sense there", parser.rest.trim_start())),
         }
         let names = names.iter().map(|name| name.to_string()).collect();
-        Ok(Expression { text: text.to_string(), names, root, places: Cell::new([0.0; PLACES]) })
+        Ok(Expression { text: text.to_string(), names, root, places: Cell::new([0.0; PLACES + 1]) })
     }
 
     /// The value, which may be infinite or not a number. So is a variable that is
@@ -143,6 +149,16 @@ impl Expression {
         self.root.value(values, &self.places)
     }
 
+    /// Whether the value can be another one while all variables but these stay the
+    /// same.
+    pub fn changes(&self, names: &[&str]) -> bool {
+        self.uses(names)
+            || self.root.any(&|term| match term {
+                Term::Special(special, _) => !matches!(special, Special::If | Special::IfNot),
+                _ => false,
+            })
+    }
+
     /// Whether the value depends on any of these variables.
     pub fn uses(&self, names: &[&str]) -> bool {
         self.root.any(&|term| match term {
@@ -153,7 +169,7 @@ impl Expression {
 }
 
 impl Term {
-    fn value(&self, values: &[f64], places: &Cell<[f64; PLACES]>) -> f64 {
+    fn value(&self, values: &[f64], places: &Cell<Places>) -> f64 {
         let of = |term: &Term| term.value(values, places);
         match self {
             Term::Number(number) => *number,
@@ -186,17 +202,10 @@ impl Term {
                     places.set(all);
                     value
                 }
-                Special::Random => {
-                    let at = place(of(&terms[0]));
-                    let mut all = places.get();
-                    // SplitMix64, whose state is what `st` can set.
-                    let state = all[at].to_bits().wrapping_add(0x9E37_79B9_7F4A_7C15);
-                    let mut bits = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                    let value = ((bits ^ (bits >> 31)) >> 11) as f64 / (1_u64 << 53) as f64;
-                    all[at] = value;
-                    places.set(all);
-                    value
+                Special::Random => random(places, place(of(&terms[0]))),
+                Special::Between => {
+                    let (least, most) = (of(&terms[0]), of(&terms[1]));
+                    least + (most - least) * random(places, PLACES)
                 }
             },
         }
@@ -216,6 +225,18 @@ impl Term {
                 }
             }
     }
+}
+
+/// A number from 0 to 1 that nobody expects, after the one in a place.
+fn random(places: &Cell<Places>, at: usize) -> f64 {
+    let mut all = places.get();
+    // SplitMix64, whose state is what `st` can set.
+    let state = all[at].to_bits().wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut bits = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    all[at] = ((bits ^ (bits >> 31)) >> 11) as f64 / (1_u64 << 53) as f64;
+    places.set(all);
+    all[at]
 }
 
 fn place(number: f64) -> usize {

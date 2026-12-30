@@ -9,6 +9,7 @@ use crate::Error;
 
 use super::about::Naming;
 use super::opus;
+use super::pcm;
 use super::track::{Setup, TrackWriter};
 use super::vp9;
 
@@ -60,7 +61,11 @@ fn version_for(duration: u64) -> u8 {
 pub(super) fn ftyp_box<'a>(
     tracks: impl Iterator<Item = &'a TrackWriter> + Clone,
     is_fragmented: bool,
+    is_quicktime: bool,
 ) -> Vec<u8> {
+    if is_quicktime {
+        return bx(b"ftyp", b"qt  \0\0\x02\0qt  ");
+    }
     let has = |codec: Codec| tracks.clone().any(|t| t.track.codec == codec);
     let mut b = Vec::new();
     b.extend_from_slice(if is_fragmented { b"iso6" } else { b"isom" }); // major_brand
@@ -130,7 +135,7 @@ pub(super) fn trak_box(
         (b"vide", bx(b"vmhd", &vmhd_body()))
     };
     let kind = &t.track.kind;
-    let media = Media { kind, handler, header: media_header, timescale: t.timescale };
+    let media = Media { kind, handler, header: media_header, timescale: t.timescale, group: 0 };
     any_trak_box(&media, header, naming, sample_entry, tables)
 }
 
@@ -141,6 +146,8 @@ pub(super) struct Media<'a> {
     /// The box of `minf` that is for this sort only.
     pub(super) header: Vec<u8>,
     pub(super) timescale: u32,
+    /// Of the tracks with the same number here a player shows one. 0 for none.
+    pub(super) group: u16,
 }
 
 /// The same for any sort of media.
@@ -152,7 +159,8 @@ pub(super) fn any_trak_box(
     tables: &[u8],
 ) -> Vec<u8> {
     let mut stsd = Vec::new();
-    stsd.extend_from_slice(&0u32.to_be_bytes()); // version+flags
+    let version = u32::from(pcm::is_long_entry(sample_entry));
+    stsd.extend_from_slice(&(version << 24).to_be_bytes()); // version+flags
     stsd.extend_from_slice(&1u32.to_be_bytes()); // entry_count
     stsd.extend_from_slice(sample_entry);
     let mut stbl = bx(b"stsd", &stsd);
@@ -167,7 +175,7 @@ pub(super) fn any_trak_box(
     mdia.extend_from_slice(&naming.long_language());
     mdia.extend_from_slice(&bx(b"minf", &minf));
 
-    let mut trak = tkhd_box(header, media.kind, naming.is_enabled);
+    let mut trak = tkhd_box(header, media.kind, naming.is_enabled, media.group);
     if !header.edits.is_empty() {
         trak.extend_from_slice(&edts_box(&header.edits));
     }
@@ -196,7 +204,7 @@ fn edts_box(edits: &[Edit]) -> Vec<u8> {
     bx(b"edts", &bx(b"elst", &elst))
 }
 
-fn tkhd_box(header: &TrakHeader, kind: &TrackKind, is_enabled: bool) -> Vec<u8> {
+fn tkhd_box(header: &TrakHeader, kind: &TrackKind, is_enabled: bool, group: u16) -> Vec<u8> {
     let (width, height, rotation, volume) = match *kind {
         TrackKind::Video {
             width,
@@ -215,7 +223,7 @@ fn tkhd_box(header: &TrakHeader, kind: &TrackKind, is_enabled: bool) -> Vec<u8> 
     push_time(&mut b, version, header.movie_duration);
     b.extend_from_slice(&[0u8; 8]); // reserved
     b.extend_from_slice(&0u16.to_be_bytes()); // layer
-    b.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
+    b.extend_from_slice(&group.to_be_bytes()); // alternate_group
     b.extend_from_slice(&volume.to_be_bytes());
     b.extend_from_slice(&[0u8; 2]); // reserved
     b.extend_from_slice(&tkhd_matrix(rotation, width, height));
@@ -319,8 +327,13 @@ pub(super) struct SampleSummary {
     pub(super) milliseconds: u64,
 }
 
-pub(super) fn sample_entry(t: &TrackWriter, summary: &SampleSummary) -> Result<Vec<u8>, Error> {
+pub(super) fn sample_entry(
+    t: &TrackWriter,
+    summary: &SampleSummary,
+    is_quicktime: bool,
+) -> Result<Vec<u8>, Error> {
     match (&t.track.kind, &t.setup) {
+        (TrackKind::Audio { .. }, Setup::Samples(_)) => Ok(pcm::sample_entry(&t.track, is_quicktime)),
         (
             &TrackKind::Video {
                 width,
@@ -345,12 +358,12 @@ pub(super) fn sample_entry(t: &TrackWriter, summary: &SampleSummary) -> Result<V
                         vp9::vpcc_body(&key, &t.track.extra_data, level, display.colour);
                     (b"vp09", bx(b"vpcC", &body))
                 }
-                Setup::Carried(codec, _) => {
-                    let object_type = match codec {
-                        Carried::Mpeg1Video => 0x6a,
-                        // Main profile.
-                        Carried::Mpeg2Video => 0x61,
-                        _ => 0x20,
+                Setup::Carried(..) | Setup::Mpeg4 => {
+                    let object_type = match setup {
+                        Setup::Mpeg4 => 0x20,
+                        Setup::Carried(Carried::Mpeg1Video, _) => 0x6a,
+                        // MPEG-2, main profile.
+                        _ => 0x61,
                     };
                     let setup = Some(&t.track.extra_data[..]).filter(|setup| !setup.is_empty());
                     let esds = esds_box(object_type, VISUAL, setup, summary.bitrate)?;
@@ -441,7 +454,7 @@ fn flac_entry_rate(rate: u32) -> u32 {
 }
 
 /// The fixed fields of an audio sample entry.
-fn audio_entry_fields(channels: u16, bits: u16, rate: u32) -> Vec<u8> {
+pub(super) fn audio_entry_fields(channels: u16, bits: u16, rate: u32) -> Vec<u8> {
     // 16.16 fixed; a rate that doesn't fit is written as 0.
     let rate_fixed = if rate > 0xFFFF { 0 } else { rate << 16 };
     let mut entry = Vec::new();

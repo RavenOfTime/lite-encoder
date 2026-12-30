@@ -6,11 +6,11 @@
 //! tells for each half and quarter which way suits it, and whether the vectors
 //! that need no bits at all do.
 
-use super::cost::{sad_quarters, satd, satd_quarters, Block, Fours};
+use super::cost::{average, sad_quarters, satd, satd_quarters, Block, Fours};
 use super::macroblock::{b_halves, ChoicePrices, Kind, Motion, Moves, Shape, Side, Split, B_QUARTERS};
 use super::motion::{Found, Part, Survey, COST_SHIFT};
 use super::plan::{Plan, Planner, Samples, LEAST_TO_SPLIT, QUARTERS};
-use super::planes::{average, Mv};
+use super::planes::Mv;
 use crate::codec::h264::inter::Partition;
 
 /// Plans one macroblock from both lists.

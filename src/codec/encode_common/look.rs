@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use super::adaptive::{measure_row, Texture};
 use super::crew::{Desk, Mishap, Piece, Work};
 use super::fade::{Fade, Shade};
-use super::planes::Picture;
+use super::plane::Picture;
 use super::scene::{Small, SmallRow, Sums};
 
 /// A small copy that somebody is making.
-pub(super) type Promised = Arc<OnceLock<Arc<Small>>>;
+pub(crate) type Promised = Arc<OnceLock<Arc<Small>>>;
 
 /// Rows that any thread may take, from the top.
 #[derive(Debug, Default)]
@@ -49,7 +49,7 @@ impl Rows {
 }
 
 /// Makes the small copy of a picture, and measures its texture.
-pub(super) struct Look {
+pub(crate) struct Look {
     source: Arc<Picture>,
     texture: bool,
     rows: Rows,
@@ -60,7 +60,7 @@ pub(super) struct Look {
 }
 
 impl Look {
-    pub(super) fn new(source: Arc<Picture>, texture: bool, desk: Arc<Desk>) -> Self {
+    pub(crate) fn new(source: Arc<Picture>, texture: bool, desk: Arc<Desk>) -> Self {
         let rows = source.luma.height / 16;
         Look {
             source,
@@ -74,16 +74,16 @@ impl Look {
     }
 
     /// The small copy, to wait for.
-    pub(super) fn small(&self) -> &Promised {
+    pub(crate) fn small(&self) -> &Promised {
         &self.small
     }
 
-    pub(super) fn is_done(&self) -> bool {
+    pub(crate) fn is_done(&self) -> bool {
         self.small.get().is_some()
     }
 
     /// What came out, once it is done.
-    pub(super) fn result(&self) -> (Arc<Small>, Option<Texture>) {
+    pub(crate) fn result(&self) -> (Arc<Small>, Option<Texture>) {
         self.mishap.pass_on();
         let small = Arc::clone(self.small.wait());
         let texture = || Texture::new(self.seen.iter().map(|row| row.wait().1.as_slice()));
@@ -123,7 +123,7 @@ impl Work for Look {
 
 /// Compares a picture with one shown before it, or only with itself if there
 /// is none, and finds out whether it is a brighter or darker version of it.
-pub(super) struct Compare {
+pub(crate) struct Compare {
     now: Promised,
     before: Option<Promised>,
     /// Whether to look for a fade.
@@ -154,7 +154,7 @@ impl Pass {
 }
 
 impl Compare {
-    pub(super) fn new(
+    pub(crate) fn new(
         now: &Promised,
         before: Option<&Promised>,
         height: usize,
@@ -173,13 +173,13 @@ impl Compare {
         }
     }
 
-    pub(super) fn is_done(&self) -> bool {
+    pub(crate) fn is_done(&self) -> bool {
         self.result.get().is_some()
     }
 
     /// What came out, once it is done: the fade, and the differences that
     /// remain with it.
-    pub(super) fn result(&self) -> (Option<Fade>, Sums) {
+    pub(crate) fn result(&self) -> (Option<Fade>, Sums) {
         self.mishap.pass_on();
         *self.result.wait()
     }

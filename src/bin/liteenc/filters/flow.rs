@@ -198,6 +198,13 @@ impl Flow {
         self.nodes.iter().any(|node| node.worker.looks_at_pictures())
     }
 
+    /// Nobody takes what comes here, unless another filter does.
+    pub fn close_end(&mut self, edge: usize) {
+        if self.to[edge].is_none() {
+            self.edges[edge].close();
+        }
+    }
+
     pub fn edge(&mut self, edge: usize) -> &mut Edge {
         &mut self.edges[edge]
     }

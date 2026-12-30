@@ -28,6 +28,8 @@ pub(crate) mod av1;
 mod boxes;
 mod fragment;
 pub(crate) mod opus;
+mod pcm;
+mod texts;
 mod track;
 pub(crate) mod vp9;
 
@@ -35,12 +37,14 @@ pub use fragment::{FragmentOptions, FragmentedMp4Muxer};
 
 use super::Trim;
 use crate::media::tags::ilst;
-use crate::media::{Metadata, Packet, Track, TrackId};
+use crate::media::{Metadata, Packet, Track, TrackId, TrackKind};
+use crate::subtitle::{Format, SubtitleTrack};
 use crate::Error;
 use about::{chapter_sample, chapter_trak, creation_time, Naming, CHAPTER_TIMESCALE};
 use boxes::{bx, Edit, SampleSummary, TrakHeader, MOVIE_TIMESCALE};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
+use texts::TextTrack;
 use track::{Setup, TrackWriter};
 
 /// Most sample bytes one `mdat` can hold: its 32-bit size counts its header.
@@ -189,6 +193,7 @@ pub struct Mp4Muxer<W: Write> {
     origin: u64,
     tracks: Vec<TrackBuf>,
     about: Metadata,
+    texts: Vec<TextTrack>,
     /// The names of the chapters, once they are written.
     chapters: Vec<Sample>,
     /// Packet bytes of each `mdat` in arrival order, kept as `Bytes` so
@@ -198,6 +203,8 @@ pub struct Mp4Muxer<W: Write> {
     mdat_start: u64,
     position: u64,
     finalized: bool,
+    /// Whether it is a QuickTime file, which has other names for some sound.
+    is_quicktime: bool,
 }
 
 impl<W: Write + Seek> Mp4Muxer<W> {
@@ -208,7 +215,22 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     /// The file starts where `out` is now, and holds the same bytes that
     /// [`Self::new`] writes.
     pub fn new_seekable(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
-        let mut muxer = Self::new(out, tracks)?;
+        Self::new(out, tracks)?.seekable()
+    }
+
+    /// The same for a QuickTime file, `.mov`. That is an MP4 file but for how it
+    /// describes sound that isn't compressed.
+    pub fn quicktime_seekable(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        Self::quicktime(out, tracks)?.seekable()
+    }
+
+    /// The same for a file that has no tracks but the subtitles that are added to it.
+    pub fn only_subtitles(out: W) -> Result<Self, Error> {
+        Self::with_any(out, Vec::new(), false)?.seekable()
+    }
+
+    fn seekable(self) -> Result<Self, Error> {
+        let mut muxer = self;
         muxer.origin = muxer.out.stream_position()?;
         muxer.seek = Some(|out, to| out.seek(to));
         let ftyp = muxer.ftyp();
@@ -225,8 +247,24 @@ impl<W: Write> Mp4Muxer<W> {
         if tracks.is_empty() {
             return Err(Error::Mux("an MP4 file needs at least one track".into()));
         }
+        Self::with_any(out, tracks, false)
+    }
+
+    /// The same for a QuickTime file; see [`Self::quicktime_seekable`].
+    pub fn quicktime(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
+        if tracks.is_empty() {
+            return Err(Error::Mux("a QuickTime file needs at least one track".into()));
+        }
+        // Without such sound the two are the same, and more programs know the other
+        // name.
+        let is_other = tracks.iter().any(|track| track.codec.sample_bytes().is_some());
+        Self::with_any(out, tracks, is_other)
+    }
+
+    fn with_any(out: W, tracks: Vec<Track>, is_quicktime: bool) -> Result<Self, Error> {
         let mut bufs = Vec::with_capacity(tracks.len());
         for track in tracks {
+            pcm::check(&track, is_quicktime)?;
             bufs.push(TrackBuf {
                 writer: TrackWriter::new(track)?,
                 samples: Vec::new(),
@@ -240,11 +278,13 @@ impl<W: Write> Mp4Muxer<W> {
             origin: 0,
             tracks: bufs,
             about: Metadata::default(),
+            texts: Vec::new(),
             chapters: Vec::new(),
             mdats: vec![Vec::new()],
             mdat_start: 0,
             position: 0,
             finalized: false,
+            is_quicktime,
         };
         muxer.mdat_start = muxer.ftyp().len() as u64;
         muxer.position = muxer.mdat_start + 8;
@@ -252,12 +292,27 @@ impl<W: Write> Mp4Muxer<W> {
     }
 
     fn ftyp(&self) -> Vec<u8> {
-        boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), false)
+        boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), false, self.is_quicktime)
     }
 
     /// What the file is to say about itself.
     pub fn set_metadata(&mut self, metadata: Metadata) {
         self.about = metadata;
+    }
+
+    /// Whether the file can have subtitles in this format.
+    pub fn takes_subtitles(&self, format: &Format) -> bool {
+        *format == Format::MovText
+    }
+
+    /// Adds a track of subtitles. Has to come before the first packet. One without cues is
+    /// left out.
+    pub fn add_subtitles(&mut self, track: SubtitleTrack) -> Result<(), Error> {
+        if self.finalized || self.tracks.iter().any(|track| !track.samples.is_empty()) {
+            return Err(Error::Mux("subtitles have to come before the first packet".into()));
+        }
+        self.texts.push(TextTrack::new(track)?);
+        Ok(())
     }
 
     /// Store a sample: in `out` after [`Self::new_seekable`], else in memory
@@ -271,6 +326,7 @@ impl<W: Write> Mp4Muxer<W> {
             .iter()
             .position(|t| t.writer.track.id == pkt.track)
             .ok_or_else(|| Error::Mux(format!("unknown track {:?}", pkt.track)))?;
+        self.write_texts(Some(pkt.pts))?;
         match self.tracks[index].writer.gather(pkt) {
             Some(whole) => self.write_sample(index, &whole),
             None => Ok(()),
@@ -298,6 +354,19 @@ impl<W: Write> Mp4Muxer<W> {
             None => pkt.pts,
         });
         buf.samples.push(sample);
+        Ok(())
+    }
+
+    /// The subtitles that are shown before `time`, or all of them.
+    fn write_texts(&mut self, time: Option<Duration>) -> Result<(), Error> {
+        for n in 0..self.texts.len() {
+            while let Some(data) = self.texts[n].next_before(time) {
+                let empty =
+                    Sample { offset: 0, size: 0, pts_ticks: 0, length: 0, keyframe: true };
+                let sample = self.store(data, empty)?;
+                self.texts[n].stored(sample);
+            }
+        }
         Ok(())
     }
 
@@ -421,6 +490,7 @@ impl<W: Write> Mp4Muxer<W> {
     /// count.
     pub fn finalize(mut self) -> Result<u64, Error> {
         self.write_open_samples()?;
+        self.write_texts(None)?;
         self.write_chapters()?;
         let moov = self.moov()?;
         if self.seek.is_some() {
@@ -446,6 +516,7 @@ impl<W: Write> Mp4Muxer<W> {
         file: &mut (impl Read + Write + Seek),
     ) -> Result<u64, Error> {
         self.write_open_samples()?;
+        self.write_texts(None)?;
         self.write_chapters()?;
         let ftyp = self.ftyp();
         let front = ftyp.len() as u64;
@@ -460,7 +531,8 @@ impl<W: Write> Mp4Muxer<W> {
                 break moov;
             }
             let samples = self.tracks.iter_mut().flat_map(|track| &mut track.samples);
-            for sample in samples.chain(&mut self.chapters) {
+            let texts = self.texts.iter_mut().flat_map(TextTrack::samples);
+            for sample in samples.chain(texts).chain(&mut self.chapters) {
                 sample.offset = sample.offset - moved + size;
             }
             moved = size;
@@ -509,7 +581,13 @@ impl<W: Write> Mp4Muxer<W> {
 
     fn moov(&self) -> Result<Vec<u8>, Error> {
         let file_start = self.start();
-        let next_id = self.tracks.len() as u32 + 1;
+        let texts = self.texts.iter().filter(|text| !text.is_empty());
+        let text_count = texts.clone().count() as u32;
+        if self.tracks.is_empty() && text_count == 0 {
+            return Err(Error::Mux("an MP4 file needs at least one track".into()));
+        }
+        let first_text = self.tracks.len() as u32 + 1;
+        let next_id = first_text + text_count;
         let are_sound = self.tracks.iter().map(|t| t.writer.is_audio());
         let chapters = (!self.chapters.is_empty()).then_some(next_id);
         let namings = Naming::of_all(&self.about, are_sound, chapters);
@@ -558,14 +636,21 @@ impl<W: Write> Mp4Muxer<W> {
                 media_duration: timing.stts_duration,
                 edits,
             };
-            let entry = boxes::sample_entry(&t.writer, &summary(t, &timing))?;
+            let entry = boxes::sample_entry(&t.writer, &summary(t, &timing), self.is_quicktime)?;
             traks.extend_from_slice(&boxes::trak_box(
                 &t.writer,
                 &header,
                 &namings[i],
                 &entry,
-                &sample_tables(t, &timing),
+                &sample_tables(t, &timing)?,
             ));
+        }
+        let kinds = self.tracks.iter().map(|t| &t.writer.track.kind);
+        let picture = kinds.clone().find(|kind| matches!(kind, TrackKind::Video { .. }));
+        for (id, text) in (first_text..).zip(texts) {
+            let (trak, length) = text.trak(id, file_start, picture);
+            traks.extend(trak);
+            duration = duration.max(length);
         }
         if let Some(last) = self.about.chapters.last() {
             let end = u64::try_from(last.end.as_millis()).unwrap_or(u64::MAX);
@@ -628,7 +713,12 @@ fn summary(t: &TrackBuf, timing: &TrackTiming) -> SampleSummary {
 }
 
 /// Everything in `stbl` after `stsd`.
-fn sample_tables(t: &TrackBuf, timing: &TrackTiming) -> Vec<u8> {
+fn sample_tables(t: &TrackBuf, timing: &TrackTiming) -> Result<Vec<u8>, Error> {
+    if let Setup::Samples(width) = t.writer.setup {
+        let mut b = pcm::sample_tables(&t.samples, width)?;
+        b.extend_from_slice(&chunk_offset_box(&t.samples));
+        return Ok(b);
+    }
     let mut b = bx(b"stts", &stts_body(&timing.deltas));
     if timing.has_composition_offsets() {
         b.extend_from_slice(&bx(b"ctts", &ctts_body(&timing.offsets)));
@@ -649,7 +739,7 @@ fn sample_tables(t: &TrackBuf, timing: &TrackTiming) -> Vec<u8> {
             b.extend_from_slice(&group_box);
         }
     }
-    b
+    Ok(b)
 }
 
 /// `sample_count, sample_delta` pairs, compressed into runs of equal deltas.
@@ -661,11 +751,14 @@ fn stts_body(deltas: &[u32]) -> Vec<u8> {
             _ => runs.push((1, delta)),
         }
     }
+    stts_runs(&runs)
+}
 
+fn stts_runs(runs: &[(u32, u32)]) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&0u32.to_be_bytes());
     b.extend_from_slice(&(runs.len() as u32).to_be_bytes());
-    for (count, delta) in runs {
+    for &(count, delta) in runs {
         b.extend_from_slice(&count.to_be_bytes());
         b.extend_from_slice(&delta.to_be_bytes());
     }

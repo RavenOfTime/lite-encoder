@@ -140,6 +140,12 @@ impl<W: Write> FragmentedMp4Muxer<W> {
         if tracks.is_empty() {
             return Err(Error::Mux("an MP4 file needs at least one track".into()));
         }
+        if let Some(track) = tracks.iter().find(|track| track.codec.sample_bytes().is_some()) {
+            return Err(Error::Mux(format!(
+                "a fragmented MP4 file cannot have {} sound here",
+                track.codec.name()
+            )));
+        }
         let tracks = tracks
             .into_iter()
             .map(|track| {
@@ -355,7 +361,7 @@ impl<W: Write> FragmentedMp4Muxer<W> {
                 media_duration: 0,
                 edits,
             };
-            let entry = boxes::sample_entry(&t.writer, &t.summary())?;
+            let entry = boxes::sample_entry(&t.writer, &t.summary(), false)?;
             traks.extend_from_slice(&boxes::trak_box(
                 &t.writer,
                 &header,
@@ -376,7 +382,7 @@ impl<W: Write> FragmentedMp4Muxer<W> {
         moov.extend_from_slice(&bx(b"mvex", &mvex));
         moov.extend_from_slice(&ilst::write(&self.about.clone().counted_from(start)));
 
-        let ftyp = boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), true);
+        let ftyp = boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), true, false);
         self.write(&ftyp)?;
         self.write(&bx(b"moov", &moov))?;
         self.has_header = true;

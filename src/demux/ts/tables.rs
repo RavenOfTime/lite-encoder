@@ -310,6 +310,8 @@ impl Directory {
 pub(super) enum Format {
     H264,
     H265,
+    /// MPEG-4 Part 2.
+    Mpeg4,
     /// AAC in ADTS frames.
     Adts,
     /// MP3 or MP2: only the frames tell.
@@ -334,7 +336,7 @@ impl Format {
 
     pub(super) fn kind(&self) -> SkippedKind {
         match self {
-            Format::H264 | Format::H265 => SkippedKind::Video,
+            Format::H264 | Format::H265 | Format::Mpeg4 => SkippedKind::Video,
             Format::Adts | Format::MpegAudio | Format::Ac3 | Format::Opus(_) => {
                 SkippedKind::Audio
             }
@@ -347,6 +349,7 @@ impl Format {
         match self {
             Format::H264 => Codec::H264.name().into(),
             Format::H265 => Codec::H265.name().into(),
+            Format::Mpeg4 => Codec::Mpeg4.name().into(),
             Format::Adts => Codec::Aac.name().into(),
             Format::MpegAudio => "mpeg audio".into(),
             Format::Ac3 => Codec::Ac3.name().into(),
@@ -373,7 +376,7 @@ impl Format {
             0x01 => return other(Video, "mpeg1video"),
             0x02 => return other(Video, "mpeg2video"),
             0x08..=0x0d => return other(Other, "dsm-cc"),
-            0x10 => return other(Video, "mpeg4"),
+            0x10 => return Format::Mpeg4,
             0x11 => return other(Audio, "aac in latm"),
             0x15 => return other(Other, "timed metadata"),
             0x1c => return other(Audio, "raw aac"),

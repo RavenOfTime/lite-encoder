@@ -56,7 +56,7 @@ impl Link {
 
     fn of_file(path: PathBuf) -> Result<Self, Failure> {
         let args = InputArgs { path, ..Default::default() };
-        let source = read_input(&args.path)?;
+        let source = read_input(&args)?;
         let container = input_container(&source, &args.path, None)?;
         let rate = resolve_input_frame_rate(container, &source, None)?;
         Ok(Link { source: None, ..Link::new(args, source, container, rate)? })
@@ -70,7 +70,7 @@ impl Link {
         let source = match &self.source {
             Some(source) => source,
             None => {
-                opened = read_input(&self.args.path)?;
+                opened = read_input(&self.args)?;
                 &opened
             }
         };

@@ -26,6 +26,10 @@ pub enum Codec {
     Av1,
     Vp9,
     Vp8,
+    /// MPEG-4 Part 2, of which XviD and DivX are kinds. `extra_data` has the
+    /// headers in front of the first picture, up to that of a layer and the
+    /// user data behind it.
+    Mpeg4,
     // Still pictures, and Motion JPEG.
     Mjpeg,
     Png,
@@ -70,8 +74,6 @@ pub enum Carried {
     Mpeg1Video,
     /// Also known as H.262: DVDs and television.
     Mpeg2Video,
-    /// MPEG-4 Part 2, of which XviD and DivX are kinds.
-    Mpeg4Video,
     Theora,
     Ffv1,
     /// DTS, with all its extensions.
@@ -82,10 +84,9 @@ pub enum Carried {
 }
 
 impl Carried {
-    const ALL: [Carried; 8] = [
+    const ALL: [Carried; 7] = [
         Carried::Mpeg1Video,
         Carried::Mpeg2Video,
-        Carried::Mpeg4Video,
         Carried::Theora,
         Carried::Ffv1,
         Carried::Dts,
@@ -101,7 +102,6 @@ impl Carried {
         match self {
             Carried::Mpeg1Video => "mpeg1video",
             Carried::Mpeg2Video => "mpeg2video",
-            Carried::Mpeg4Video => "mpeg4",
             Carried::Theora => "theora",
             Carried::Ffv1 => "ffv1",
             Carried::Dts => "dts",
@@ -114,7 +114,6 @@ impl Carried {
         match self {
             Carried::Mpeg1Video => "V_MPEG1",
             Carried::Mpeg2Video => "V_MPEG2",
-            Carried::Mpeg4Video => "V_MPEG4/ISO/ASP",
             Carried::Theora => "V_THEORA",
             Carried::Ffv1 => "V_FFV1",
             Carried::Dts => "A_DTS",
@@ -126,8 +125,6 @@ impl Carried {
     /// The codec that Matroska calls `id`.
     pub(crate) fn from_matroska_id(id: &str) -> Option<Carried> {
         Some(match id {
-            // Simpler and more advanced profiles of the same.
-            "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => Carried::Mpeg4Video,
             "A_DTS/EXPRESS" | "A_DTS/LOSSLESS" => Carried::Dts,
             _ => Self::ALL.into_iter().find(|codec| codec.matroska_id() == id)?,
         })
@@ -154,9 +151,19 @@ impl Codec {
                 | Codec::Av1
                 | Codec::Vp9
                 | Codec::Vp8
+                | Codec::Mpeg4
                 | Codec::RawVideo(_)
         ) || self.is_picture()
             || matches!(self, Codec::Carried(codec) if codec.is_video())
+    }
+
+    /// How many bytes a sample of one channel takes, where each stands for itself.
+    pub fn sample_bytes(self) -> Option<usize> {
+        match self {
+            Codec::Pcm(format) => Some(format.bytes()),
+            Codec::Pcmu | Codec::Pcma => Some(1),
+            _ => None,
+        }
     }
 
     /// Whether each packet is a whole picture file, or a JPEG of a stream.
@@ -180,13 +187,12 @@ impl Codec {
         Codec::Av1,
         Codec::Vp9,
         Codec::Vp8,
+        Codec::Mpeg4,
         Codec::Mjpeg,
         Codec::Png,
         Codec::Gif,
         Codec::Bmp,
         Codec::Aac,
-        Codec::Pcmu,
-        Codec::Pcma,
         Codec::Opus,
         Codec::Vorbis,
         Codec::Flac,
@@ -194,6 +200,8 @@ impl Codec {
         Codec::Mp2,
         Codec::Ac3,
         Codec::Eac3,
+        Codec::Pcma,
+        Codec::Pcmu,
         Codec::Pcm(SampleFormat::U8),
         Codec::Pcm(SampleFormat::S16),
         Codec::Pcm(SampleFormat::S24),
@@ -202,7 +210,6 @@ impl Codec {
         Codec::Pcm(SampleFormat::F64),
         Codec::Carried(Carried::Mpeg1Video),
         Codec::Carried(Carried::Mpeg2Video),
-        Codec::Carried(Carried::Mpeg4Video),
         Codec::Carried(Carried::Theora),
         Codec::Carried(Carried::Ffv1),
         Codec::Carried(Carried::Dts),
@@ -219,6 +226,7 @@ impl Codec {
             Codec::Av1 => "av1",
             Codec::Vp9 => "vp9",
             Codec::Vp8 => "vp8",
+            Codec::Mpeg4 => "mpeg4",
             Codec::Mjpeg => "mjpeg",
             Codec::Png => "png",
             Codec::Gif => "gif",
@@ -261,6 +269,7 @@ impl Codec {
             "libaom-av1" | "librav1e" | "libsvtav1" => Codec::Av1,
             "av1_nvenc" | "av1_qsv" | "av1_vaapi" | "av1_amf" => Codec::Av1,
             "libvpx" => Codec::Vp8,
+            "libxvid" => Codec::Mpeg4,
             "libvpx-vp9" => Codec::Vp9,
             "libfdk_aac" => Codec::Aac,
             "libmp3lame" => Codec::Mp3,
@@ -268,6 +277,13 @@ impl Codec {
             "libvorbis" => Codec::Vorbis,
             "mulaw" | "g711u" => Codec::Pcmu,
             "alaw" | "g711a" => Codec::Pcma,
+            // The file says which byte comes first, not the codec.
+            "pcm_s8" => Codec::Pcm(SampleFormat::U8),
+            "pcm_s16be" => Codec::Pcm(SampleFormat::S16),
+            "pcm_s24be" => Codec::Pcm(SampleFormat::S24),
+            "pcm_s32be" => Codec::Pcm(SampleFormat::S32),
+            "pcm_f32be" => Codec::Pcm(SampleFormat::F32),
+            "pcm_f64be" => Codec::Pcm(SampleFormat::F64),
             _ => return None,
         })
     }
@@ -283,6 +299,7 @@ impl Codec {
             Codec::Av1 => "V_AV1",
             Codec::Vp9 => "V_VP9",
             Codec::Vp8 => "V_VP8",
+            Codec::Mpeg4 => "V_MPEG4/ISO/ASP",
             Codec::Mjpeg => "V_MJPEG",
             Codec::Aac => "A_AAC",
             Codec::Opus => "A_OPUS",
@@ -293,9 +310,9 @@ impl Codec {
             Codec::Ac3 => "A_AC3",
             Codec::Eac3 => "A_EAC3",
             Codec::Carried(codec) => codec.matroska_id(),
-            // No plain Matroska CodecID for G.711; it rides inside an ACM
-            // wrapper we do not build. Out of scope until something needs it.
-            Codec::Pcmu | Codec::Pcma => return None,
+            // It has no name of its own. What a WAV file says in its `fmt ` chunk
+            // stands next to this one.
+            Codec::Pcmu | Codec::Pcma => "A_MS/ACM",
             // How many bits a sample has stands next to it.
             Codec::Pcm(SampleFormat::F32 | SampleFormat::F64) => "A_PCM/FLOAT/IEEE",
             Codec::Pcm(_) => "A_PCM/INT/LIT",
@@ -679,7 +696,9 @@ mod tests {
             assert!(Codec::ALL.contains(&Codec::Pcm(format)), "{format:?}");
         }
         assert_eq!(Codec::from_name("PCM_S16LE"), Some(Codec::Pcm(SampleFormat::S16)));
-        assert_eq!(Codec::from_name("pcm_s16be"), None);
+        // The file says which byte comes first.
+        assert_eq!(Codec::from_name("pcm_s16be"), Some(Codec::Pcm(SampleFormat::S16)));
+        assert_eq!(Codec::from_name("pcm_s20le"), None);
         assert!(!Codec::Flac.is_video() && !Codec::Flac.webm_legal());
     }
 

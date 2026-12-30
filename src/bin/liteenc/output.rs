@@ -10,13 +10,13 @@ use lite_encoder::codec::vorbis;
 use lite_encoder::demux::ogg::is_setup;
 use lite_encoder::media::{Codec, Cover, Metadata, Packet, Track, TrackId};
 use lite_encoder::mux::{
-    AdtsMuxer, ChecksumMuxer, FlacMuxer, FlvMuxer, FragmentOptions, FragmentedMp4Muxer, FramesMuxer, HlsMuxer, IvfMuxer,
-    MkvMuxer, Mp3Muxer, Mp4Muxer, Muxer, OggMuxer, Trim, TsMuxer, WavMuxer, WebmMuxer,
+    AdtsMuxer, AiffMuxer, AviMuxer, ChecksumMuxer, FlacMuxer, FlvMuxer, FragmentOptions, FragmentedMp4Muxer,
+    FramesMuxer, HlsMuxer, IvfMuxer, MkvMuxer, Mp3Muxer, Mp4Muxer, Muxer, OggMuxer, Trim, TsMuxer, WavMuxer, WebmMuxer,
 };
 use lite_encoder::probe::Container;
 use lite_encoder::Error;
 
-use crate::args::TranscodeArgs;
+use crate::args::{TranscodeArgs, DEFAULT_FRAME_RATE};
 use crate::progress::Progress;
 use crate::run::{create_output, Failure};
 use crate::say::caution;
@@ -30,12 +30,14 @@ enum Writer {
     Mp4(Mp4Muxer<BufWriter<File>>),
     FragmentedMp4(FragmentedMp4Muxer<BufWriter<File>>),
     Wav(WavMuxer<BufWriter<File>>),
+    Aiff(AiffMuxer<BufWriter<File>>),
     Flac(FlacMuxer<BufWriter<File>>),
     Mp3(Mp3Muxer<BufWriter<File>>),
     Adts(AdtsMuxer<BufWriter<File>>),
     /// Bare frames of any other kind.
     Frames(FramesMuxer<BufWriter<File>>),
     Ivf(IvfMuxer<BufWriter<File>>),
+    Avi(AviMuxer<BufWriter<File>>),
     Ts(TsMuxer<BufWriter<File>>),
     Flv(FlvMuxer<BufWriter<File>>),
     Hls(Box<HlsMuxer>),
@@ -186,7 +188,7 @@ impl Output {
                     let is_mp3 = tracks.iter().any(|t| t.codec == Codec::Mp3);
                     is_mp3 && can_seek && Mp3Muxer::<BufWriter<File>>::can_state(trim)
                 }
-                Container::Flac | Container::Adts | Container::Ac3 => false,
+                Container::Flac | Container::Adts | Container::Ac3 | Container::Avi => false,
                 Container::Ogg => !has(Codec::Flac),
                 Container::MpegTs => is_opus,
                 Container::Flv => is_opus && trim.end == 0,
@@ -225,6 +227,15 @@ impl Output {
             (Container::Checksum(kind), Some(file)) => {
                 let out = BufWriter::new(file);
                 Writer::Checksum(ChecksumMuxer::new(out, kind, tracks, frame_rate))
+            }
+            (Container::Avi, Some(file)) => {
+                let out = BufWriter::new(file);
+                let rate = frame_rate.unwrap_or((DEFAULT_FRAME_RATE, 1));
+                Writer::Avi(if can_seek {
+                    AviMuxer::new(out, tracks, rate)?
+                } else {
+                    AviMuxer::new_stream(out, tracks, rate)?
+                })
             }
             (_, file) => Self::writer(container, args, file, can_seek, tracks, &trims, delays)?,
         };
@@ -279,16 +290,22 @@ impl Output {
                 tracks,
                 FragmentOptions::default(),
             )?),
-            Container::Mp4 if can_seek => Writer::Mp4(Mp4Muxer::new_seekable(out, tracks)?),
-            Container::Mp4 => Writer::Mp4(Mp4Muxer::new(out, tracks)?),
+            Container::Mp4 => Writer::Mp4(match (args.is_quicktime, can_seek) {
+                (true, true) => Mp4Muxer::quicktime_seekable(out, tracks)?,
+                (true, false) => Mp4Muxer::quicktime(out, tracks)?,
+                (false, true) => Mp4Muxer::new_seekable(out, tracks)?,
+                (false, false) => Mp4Muxer::new(out, tracks)?,
+            }),
             Container::Wav if can_seek => Writer::Wav(WavMuxer::new(out, tracks)?),
             Container::Wav => Writer::Wav(WavMuxer::new_stream(out, tracks)?),
+            Container::Aiff if can_seek => Writer::Aiff(AiffMuxer::new(out, tracks)?),
+            Container::Aiff => Writer::Aiff(AiffMuxer::new_stream(out, tracks)?),
             Container::Flac if can_seek => Writer::Flac(FlacMuxer::new(out, tracks)?),
             Container::Flac => Writer::Flac(FlacMuxer::new_stream(out, tracks)?),
             Container::Mp3 if tracks.iter().any(|track| track.codec == Codec::Mp2) => {
                 Writer::Frames(FramesMuxer::new(out, tracks)?)
             }
-            Container::AnnexB | Container::Ac3 | Container::Pcm(_) => {
+            Container::AnnexB | Container::Ac3 | Container::Pcm(_) | Container::G711(_) => {
                 Writer::Frames(FramesMuxer::new(out, tracks)?)
             }
             Container::Ivf if can_seek => Writer::Ivf(IvfMuxer::new(out, tracks)?),
@@ -403,11 +420,13 @@ impl Output {
             Writer::Mp4(m) => m,
             Writer::FragmentedMp4(m) => m,
             Writer::Wav(m) => m,
+            Writer::Aiff(m) => m,
             Writer::Flac(m) => m,
             Writer::Mp3(m) => m,
             Writer::Adts(m) => m,
             Writer::Frames(m) => m,
             Writer::Ivf(m) => m,
+            Writer::Avi(m) => m,
             Writer::Ts(m) => m,
             Writer::Flv(m) => m,
             Writer::Hls(m) => &mut **m,
@@ -433,11 +452,13 @@ impl Output {
             },
             Writer::FragmentedMp4(m) => m.finalize(),
             Writer::Wav(m) => m.finalize(),
+            Writer::Aiff(m) => m.finalize(),
             Writer::Flac(m) => m.finalize(),
             Writer::Mp3(m) => m.finalize(),
             Writer::Adts(m) => m.finalize(),
             Writer::Frames(m) => m.finalize(),
             Writer::Ivf(m) => m.finalize(),
+            Writer::Avi(m) => m.finalize(),
             Writer::Ts(m) => m.finalize(),
             Writer::Flv(m) => m.finalize(),
             Writer::Ogg(m) => m.finalize(),

@@ -8,6 +8,7 @@ use crate::codec::ac3::PacketInfo;
 use crate::codec::h264::avcc;
 use crate::codec::h265::hvcc;
 use crate::codec::mp3::FrameHeader;
+use crate::codec::mpeg4::stream as mpeg4;
 use crate::codec::opus::OpusHead;
 use crate::media::{Codec, Packet, Track, TrackKind};
 use crate::mux::AdtsMuxer;
@@ -136,6 +137,8 @@ pub(crate) struct OpusStart {
 /// What has to be done to a track's packets.
 pub(crate) enum Carriage {
     Pictures(Pictures),
+    /// MPEG-4 Part 2, whose key pictures need these headers in front.
+    Mpeg4(Vec<u8>),
     /// AAC, behind this ADTS header, in which the length is still missing.
     Adts([u8; ADTS_HEADER]),
     /// MPEG audio frames, which start with a header of their own.
@@ -166,6 +169,7 @@ impl Carriage {
         let (carriage, stream_type) = match track.codec {
             Codec::H264 => (Carriage::Pictures(Pictures::new(track)?), 0x1b),
             Codec::H265 => (Carriage::Pictures(Pictures::new(track)?), 0x24),
+            Codec::Mpeg4 => (Carriage::Mpeg4(track.extra_data.clone()), 0x10),
             Codec::Aac => (Carriage::Adts(adts_header(track)?), 0x0f),
             // 3 is MPEG-1 audio, 4 the lower sample rates that MPEG-2 added.
             Codec::Mp3 | Codec::Mp2 => {
@@ -191,7 +195,7 @@ impl Carriage {
             }
             other => {
                 return Err(Error::Mux(format!(
-                    "a transport stream cannot hold {} here (H.264 or H.265 video and AAC, MP3, MP2, Opus, AC-3 or E-AC-3 audio only)",
+                    "a transport stream cannot hold {} here (H.264, H.265 or MPEG-4 Part 2 video and AAC, MP3, MP2, Opus, AC-3 or E-AC-3 audio only)",
                     other.name()
                 )));
             }
@@ -203,11 +207,19 @@ impl Carriage {
         Ok((carriage, announcement))
     }
 
+    /// Whether these are pictures, which may be of any size.
+    pub(crate) fn is_picture(&self) -> bool {
+        matches!(self, Carriage::Pictures(_) | Carriage::Mpeg4(_))
+    }
+
     /// The bytes of a packet as they are sent.
     pub(crate) fn convert<'a>(&mut self, unit: &'a Unit) -> Result<Cow<'a, [u8]>, Error> {
         let packet = &unit.packet;
         match self {
             Carriage::Pictures(pictures) => Ok(pictures.access_unit(packet)?.into()),
+            Carriage::Mpeg4(headers) => {
+                Ok(mpeg4::with_headers(headers, &packet.data, packet.keyframe))
+            }
             Carriage::Adts(header) => Ok(adts_frame(*header, &packet.data)?.into()),
             Carriage::Frames => {
                 if FrameHeader::parse(&packet.data).is_none() {

@@ -1667,3 +1667,124 @@ The CRCs in `tests/vp8_decode.rs` are libvpx's, one for each picture:
 ffmpeg -threads 1 -c:v libvpx -i FILE -noautoscale -fps_mode passthrough \
   -f framehash -hash CRC32 -
 ```
+
+## Subtitles
+
+`subtitles.mkv` has a small film, and with it the text of `a.srt`, `b.ass` and `c.vtt`;
+`subtitles.mp4` the first two as timed text, and `subtitles.webm` the last. The first
+track is German, forced and has a title, the second is English and the default.
+`subtitles-fragments.mp4` is `subtitles.mp4` in fragments.
+
+```
+1                                       WEBVTT
+00:00:00,300 --> 00:00:00,900
+{\an8}<i>One</i> & two                  first
+                                        00:00.200 --> 00:00.800 line:0 align:start
+2                                       <v Ann>Hi &amp; <b>bye</b>
+00:00:01,000 --> 00:00:01,700
+Größe                                   00:01.000 --> 00:01.900
+second line                             plain
+
+3
+00:00:01,500 --> 00:00:02,200
+<font color="#ffff00">overlaps</font>
+```
+
+`b.ass` has the styles `Default` and `Sign` (bold, yellow, at the top) and two lines out of
+order:
+
+```
+Dialogue: 0,0:00:01.20,0:00:02.00,Default,,0,0,0,,later{\i1}, in italics
+Dialogue: 1,0:00:00.40,0:00:01.10,Sign,,0,0,0,,A sign\Nwith two lines
+```
+
+```
+B="-bitexact -fflags +bitexact -flags +bitexact -map_metadata -1"
+FILM="-f lavfi -i testsrc=s=64x48:r=5:d=2.4,format=yuv420p"
+X264="-c:v libx264 -crf 40 -g 5 -bf 0 -x264-params sei=0"
+FLAGS="-metadata:s:s:0 language=ger -metadata:s:s:0 title=Deutsch -metadata:s:s:1 language=eng \
+  -disposition:s:0 forced -disposition:s:1 default"
+ffmpeg $FILM -i a.srt -i b.ass -i c.vtt -map 0 -map 1 -map 2 -map 3 $X264 -c:s copy \
+  $FLAGS $B subtitles.mkv
+ffmpeg $FILM -i a.srt -i b.ass -map 0 -map 1 -map 2 $X264 -c:s mov_text $FLAGS $B subtitles.mp4
+ffmpeg $FILM -i c.vtt -map 0 -map 1 -c:v libvpx -b:v 20k -g 5 -c:s copy \
+  -metadata:s:s:0 language=fre $B subtitles.webm
+ffmpeg -i subtitles.mp4 -map 0 -c copy $B -metadata:s:s:0 language=ger \
+  -movflags frag_keyframe+empty_moov+default_base_moof subtitles-fragments.mp4
+```
+
+| File | Size |
+|---|---|
+| `subtitles.mkv` | 4 032 bytes |
+| `subtitles.mp4` | 4 283 bytes |
+| `subtitles.webm` | 7 039 bytes |
+| `subtitles-fragments.mp4` | 5 071 bytes |
+
+## Sound that isn't compressed: `raw-*`
+
+240 samples of each channel, sample `n` of all of them being `(25173 n + 13849) mod 65536 -
+32768`, in every kind of file and with every name that programs give them. `raw.s16` has them as
+bare 16-bit samples:
+
+```
+B="-bitexact -fflags +bitexact -flags +bitexact"
+make() {
+  out=$1 ch=$2 rate=$3; shift 3
+  head -c $((240 * 2 * ch)) raw.s16 | ffmpeg -f s16le -ar $rate -ac $ch -i - "$@" $B $out
+}
+make raw-in24.mov 2 48000 -c:a pcm_s24be
+make raw-lpcm-96k.mov 2 96000 -c:a pcm_s24le
+make raw-sowt-5.1.mov 6 48000 -c:a pcm_s16le
+make raw-twos.mov 2 48000 -c:a pcm_s16be
+make raw-fl32.mov 2 48000 -c:a pcm_f32le
+make raw-ulaw.mov 1 8000 -c:a pcm_mulaw
+make raw-ipcm-96k.mp4 2 96000 -c:a pcm_s16be
+make raw-fpcm-5.1.mp4 6 48000 -c:a pcm_f32le
+make raw-acm.mka 1 8000 -c:a pcm_alaw
+make raw-big.mka 2 48000 -c:a pcm_s16be
+make raw-ulaw.flv 1 8000 -c:a pcm_mulaw
+make raw-5.1.aiff 6 48000 -c:a pcm_s16be
+make raw-fl64.aifc 2 48000 -f aiff -c:a pcm_f64be
+make raw-sowt.aifc 2 48000 -f aiff -c:a pcm_s16le
+make raw-alaw.wav 1 8000 -c:a pcm_alaw
+```
+
+`tests/raw_sound.rs` reads them. They have between 298 and 6 468 bytes.
+
+## MPEG-4 Part 2 and baseline H.263
+
+Made with ffmpeg n8.1 (`mpeg4`, `h263` and `libxvid`) from its own test pictures. Every picture was
+compared with what ffmpeg decodes with `-idct faani -flags bitexact`: all are the same but for halves,
+which that transform rounds to even and ours up. With the same rounding 48 of 49 pictures are identical,
+and the other one has one sample that differs by 1.
+
+```
+B="-bitexact -fflags +bitexact -flags"
+CARD="-f lavfi -i testsrc2=s=70x52:r=25,hue=s=0.6,noise=alls=6:allf=t:all_seed=5"
+ZOOM="-f lavfi -i mandelbrot=s=70x52:r=25:start_scale=1:end_pts=30"
+FILM="mandelbrot=s=160x120:r=50:start_scale=0.4:end_pts=60,scroll=h=0.012:v=0.007,crop=70:52,eq=contrast=1.3"
+ffmpeg -f lavfi -i "$FILM,interlace=scan=tff:lowpass=off" -frames:v 9 -c:v mpeg4 -q:v 7 -bf 2 -g 6 \
+  -mbd 2 $B +bitexact+ildct+ilme+qpel+mv4+aic -top 1 -f m4v mpeg4-tv.m4v
+ffmpeg -f lavfi -i "$FILM,interlace=scan=bff:lowpass=off" -frames:v 7 -c:v mpeg4 -q:v 7 -bf 1 \
+  -mpeg_quant 1 -alternate_scan 1 -mbd 2 $B +bitexact+ildct+ilme -top 0 -f m4v mpeg4-bottom.m4v
+ffmpeg $CARD -frames:v 7 -c:v mpeg4 -q:v 6 -g 5 -data_partitioning 1 -ps 200 -mbd 2 \
+  $B +bitexact+mv4 -f m4v mpeg4-parts.m4v
+ffmpeg $CARD -frames:v 7 -c:v mpeg4 -q:v 9 -bf 2 -ps 150 -mbd 2 $B +bitexact+mv4+aic \
+  -f m4v mpeg4-packets.m4v
+ffmpeg $ZOOM -frames:v 9 -c:v libxvid -q:v 5 -bf 2 -gmc 1 -g 20 $B +bitexact+qpel \
+  -f m4v mpeg4-warp.m4v
+ffmpeg $ZOOM -frames:v 6 -c:v libxvid -q:v 5 -gmc 1 -g 20 -mpeg_quant 1 $B +bitexact \
+  -f m4v mpeg4-warp2.m4v
+ffmpeg -f lavfi -i testsrc2=s=128x96:r=25 -frames:v 4 -c:v h263 -q:v 12 -ps 300 $B +bitexact \
+  -f h263 mpeg4-short.h263
+```
+
+| File | Size | What is in it |
+|---|---|---|
+| `mpeg4-tv.m4v` | 4 970 bytes | Fields, the top one first, quarter samples, four vectors, B pictures |
+| `mpeg4-bottom.m4v` | 3 506 bytes | Fields, the bottom one first, matrices, the alternate scan |
+| `mpeg4-parts.m4v` | 3 641 bytes | Data partitions in video packets |
+| `mpeg4-packets.m4v` | 1 450 bytes | Video packets with B pictures |
+| `mpeg4-warp.m4v` | 8 029 bytes | Global motion compensation with quarter samples and B pictures |
+| `mpeg4-warp2.m4v` | 5 944 bytes | Global motion compensation with half samples and matrices |
+| `mpeg4-short.h263` | 3 466 bytes | Short headers, which is baseline H.263 |

@@ -17,6 +17,8 @@ pub mod mux;
 pub mod probe;
 pub mod registry;
 pub mod remux;
+pub mod subtitle;
+pub mod text;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

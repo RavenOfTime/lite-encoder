@@ -29,15 +29,14 @@ pub fn packet_frames(track: &Track, packet: &[u8]) -> Option<u32> {
         Codec::Mp3 | Codec::Mp2 => FrameHeader::parse(packet).map(|header| header.samples),
         Codec::Ac3 | Codec::Eac3 => PacketInfo::read(packet).map(|info| info.samples),
         Codec::Flac => frame::parse_header(packet).ok().map(|header| header.block_size),
-        Codec::Pcm(format) => {
+        Codec::Carried(codec) => carried_frames(codec, track, packet),
+        codec => {
             let TrackKind::Audio { channels, .. } = track.kind else {
                 return None;
             };
-            let width = format.bytes() * usize::from(channels);
+            let width = codec.sample_bytes()? * usize::from(channels);
             u32::try_from(packet.len().checked_div(width)?).ok()
         }
-        Codec::Carried(codec) => carried_frames(codec, track, packet),
-        _ => None,
     }
 }
 

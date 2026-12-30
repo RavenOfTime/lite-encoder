@@ -30,6 +30,11 @@ fn video(codec: Carried, extra_data: &[u8]) -> Track {
     Track { id: TrackId(1), codec: Codec::Carried(codec), kind, extra_data: extra_data.to_vec() }
 }
 
+/// Of this one there is a decoder too.
+fn mpeg4(extra_data: &[u8]) -> Track {
+    Track { codec: Codec::Mpeg4, ..video(Carried::Mpeg2Video, extra_data) }
+}
+
 fn sound(codec: Carried, extra_data: &[u8]) -> Track {
     let kind = TrackKind::Audio { sample_rate: 48_000, channels: 2 };
     Track { id: TrackId(2), codec: Codec::Carried(codec), kind, extra_data: extra_data.to_vec() }
@@ -88,7 +93,7 @@ fn matroska_takes_all_of_them() {
     for (video, sound, data) in [
         (video(Carried::Mpeg1Video, &[1]), sound(Carried::Dts, &[]), &DTS[..]),
         (video(Carried::Mpeg2Video, &[2; 30]), sound(Carried::TrueHd, &[]), &[0; 60]),
-        (video(Carried::Mpeg4Video, &[3; 30]), sound(Carried::Alac, &setup), &[0; 60]),
+        (mpeg4(&[3; 30]), sound(Carried::Alac, &setup), &[0; 60]),
         (video(Carried::Theora, &[4; 30]), sound(Carried::Dts, &[]), &DTS),
         (video(Carried::Ffv1, &[5; 30]), sound(Carried::Dts, &[]), &DTS),
     ] {
@@ -110,7 +115,7 @@ fn mp4_takes_those_that_have_a_name_there() {
     for (video, sound, data) in [
         (video(Carried::Mpeg1Video, &[]), sound(Carried::Dts, &[]), &DTS[..]),
         (video(Carried::Mpeg2Video, &[2; 30]), sound(Carried::Alac, &setup), &[0; 60]),
-        (video(Carried::Mpeg4Video, &[3; 200]), sound(Carried::Alac, &setup), &[0; 60]),
+        (mpeg4(&[3; 200]), sound(Carried::Alac, &setup), &[0; 60]),
     ] {
         let sent = packets(&sound, data);
         let tracks = [video, sound];

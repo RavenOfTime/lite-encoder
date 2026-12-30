@@ -4,7 +4,6 @@
 //! flips from planned to shipped — this table is what the future CLI will
 //! consult to reject an unsupported combination before doing any work.
 
-use crate::audio::format::SampleFormat;
 use crate::media::{Carried, Codec};
 use crate::probe::Container;
 
@@ -17,9 +16,9 @@ pub struct Support {
 /// What this build can do with `codec` inside `container`.
 pub fn support(container: Container, codec: Codec) -> Support {
     match container {
-        // Elementary H.264 or H.265; nothing else lives in an Annex B file.
-        // Written by `mux::FramesMuxer`.
-        Container::AnnexB => both(matches!(codec, Codec::H264 | Codec::H265)),
+        // Elementary H.264, H.265 or MPEG-4 Part 2; nothing else lives in an
+        // Annex B file. Written by `mux::FramesMuxer`.
+        Container::AnnexB => both(matches!(codec, Codec::H264 | Codec::H265 | Codec::Mpeg4)),
         // See `demux::ivf` and `mux::ivf`.
         Container::Ivf => both(matches!(codec, Codec::Vp8 | Codec::Vp9 | Codec::Av1)),
         // WebM is a Matroska subset restricted to a handful of codecs. Both
@@ -33,21 +32,24 @@ pub fn support(container: Container, codec: Codec) -> Support {
         // Full Matroska: any codec with a Matroska CodecID, both directions.
         Container::Matroska => both(codec.matroska_id().is_some()),
         // H.264, H.265, AV1 or VP9 video and AAC, Opus, FLAC, AC-3, E-AC-3, MP3
-        // or MP2 audio, both directions, and Motion JPEG for reading; see
-        // `mux::Mp4Muxer` and `demux::Mp4Demuxer`.
+        // or MP2 audio and raw samples, both directions, and Motion JPEG for
+        // reading; see `mux::Mp4Muxer` and `demux::Mp4Demuxer`.
         Container::Mp4 => Support {
-            read: is_in_mp4(codec) || codec == Codec::Mjpeg,
-            write: is_in_mp4(codec),
+            read: is_in_mp4(codec) || is_samples(codec) || codec == Codec::Mjpeg,
+            write: is_in_mp4(codec) || is_samples(codec),
         },
         // Both directions; see `demux::TsDemuxer` and `mux::ts::TsMuxer`.
         Container::MpegTs => both(is_in_mpeg_ts(codec)),
-        // See `demux::avi`.
-        Container::Avi => Support { read: is_in_avi(codec), write: false },
-        // Both directions, and two kinds of raw samples for reading; see
+        // Both directions, and raw pictures for reading; see `demux::avi` and
+        // `mux::avi`.
+        Container::Avi => Support {
+            read: is_in_avi(codec) || matches!(codec, Codec::RawVideo(_)),
+            write: is_in_avi(codec),
+        },
+        // Both directions, and samples of up to 16 bits for reading; see
         // `demux::flv` and `mux::flv`.
         Container::Flv => Support {
-            read: is_in_flv(codec)
-                || matches!(codec, Codec::Pcm(SampleFormat::U8 | SampleFormat::S16)),
+            read: is_in_flv(codec) || codec.sample_bytes().is_some_and(|bytes| bytes <= 2),
             write: is_in_flv(codec),
         },
         // Segments of either kind; see `demux::hls` and `mux::hls`.
@@ -61,8 +63,9 @@ pub fn support(container: Container, codec: Codec) -> Support {
             write: false,
         },
         // One sound track, both directions.
-        Container::Wav => both(matches!(codec, Codec::Pcm(_))),
+        Container::Wav | Container::Aiff => both(is_samples(codec)),
         Container::Pcm(format) => both(codec == Codec::Pcm(format)),
+        Container::G711(law) => both(codec == law.codec()),
         Container::Flac => both(codec == Codec::Flac),
         Container::Adts => both(codec == Codec::Aac),
         // Both directions; see `demux::ogg` and `mux::ogg`.
@@ -79,23 +82,16 @@ pub fn support(container: Container, codec: Codec) -> Support {
     }
 }
 
+/// Raw samples, or G.711, which is as easy to cut and count.
+fn is_samples(codec: Codec) -> bool {
+    codec.sample_bytes().is_some()
+}
+
 fn is_in_avi(codec: Codec) -> bool {
-    use Codec::{Aac, Ac3, Av1, Eac3, Flac, Mjpeg, Mp2, Mp3, Pcm, RawVideo, Vp9, H264, H265};
-    matches!(
-        codec,
-        H264 | H265
-            | Av1
-            | Vp9
-            | Mjpeg
-            | RawVideo(_)
-            | Aac
-            | Mp3
-            | Mp2
-            | Flac
-            | Ac3
-            | Eac3
-            | Pcm(_)
-    )
+    use Codec::{Aac, Ac3, Av1, Eac3, Flac, Mjpeg, Mp2, Mp3, Mpeg4, Png, Vp8, Vp9, H264, H265};
+    is_samples(codec)
+        || matches!(codec, H264 | H265 | Av1 | Vp9 | Vp8 | Mpeg4 | Mjpeg | Png)
+        || matches!(codec, Aac | Mp3 | Mp2 | Flac | Ac3 | Eac3)
 }
 
 fn is_in_flv(codec: Codec) -> bool {
@@ -129,6 +125,7 @@ fn is_in_mpeg_ts(codec: Codec) -> bool {
         codec,
         Codec::H264
             | Codec::H265
+            | Codec::Mpeg4
             | Codec::Aac
             | Codec::Mp3
             | Codec::Mp2
@@ -145,6 +142,7 @@ fn is_in_mp4(codec: Codec) -> bool {
             | Codec::H265
             | Codec::Av1
             | Codec::Vp9
+            | Codec::Mpeg4
             | Codec::Aac
             | Codec::Opus
             | Codec::Flac
@@ -153,7 +151,6 @@ fn is_in_mp4(codec: Codec) -> bool {
             | Codec::Carried(
                 Carried::Mpeg1Video
                     | Carried::Mpeg2Video
-                    | Carried::Mpeg4Video
                     | Carried::Dts
                     | Carried::Alac
             )
@@ -171,7 +168,7 @@ mod tests {
     #[test]
     fn bare_streams_hold_one_kind_of_video() {
         for codec in Codec::ALL {
-            let is_nal = matches!(codec, Codec::H264 | Codec::H265);
+            let is_nal = matches!(codec, Codec::H264 | Codec::H265 | Codec::Mpeg4);
             assert_eq!(support(Container::AnnexB, *codec), both(is_nal));
             let is_open = matches!(codec, Codec::Vp8 | Codec::Vp9 | Codec::Av1);
             assert_eq!(support(Container::Ivf, *codec), both(is_open));
@@ -206,8 +203,8 @@ mod tests {
             assert!(can_read(Container::Matroska, codec));
             assert!(can_write(Container::Matroska, codec));
         }
-        // G.711 has no plain Matroska CodecID; see `Codec::matroska_id`.
-        assert!(!can_read(Container::Matroska, Codec::Pcmu));
+        // A picture that is a file of its own.
+        assert!(!can_read(Container::Matroska, Codec::Bmp));
     }
 
     #[test]
@@ -272,8 +269,12 @@ mod tests {
     #[test]
     fn films_hold_most_sound() {
         let pcm = Codec::Pcm(SampleFormat::S16);
-        assert!(can_read(Container::Matroska, pcm) && can_write(Container::Matroska, pcm));
-        assert!(!can_read(Container::Mp4, pcm) && !can_write(Container::Mp4, pcm));
+        for codec in [pcm, Codec::Pcma, Codec::Pcmu] {
+            for container in [Container::Matroska, Container::Mp4, Container::Avi, Container::Wav, Container::Aiff] {
+                assert!(can_read(container, codec) && can_write(container, codec));
+            }
+            assert!(!can_write(Container::Hls, codec) && !can_write(Container::MpegTs, codec));
+        }
         for codec in [Codec::Mp3, Codec::Mp2, Codec::Flac] {
             assert!(can_read(Container::Mp4, codec) && can_write(Container::Mp4, codec));
             assert!(can_write(Container::Matroska, codec));

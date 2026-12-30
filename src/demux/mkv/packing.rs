@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use super::{read_child, read_uint};
 use crate::codec::deflate::zlib_expand;
+use crate::demux::samples::Change;
 use crate::Error;
 
 const CONTENT_ENCODING: u32 = 0x6240;
@@ -24,6 +25,8 @@ pub(super) enum Packing {
     /// All frames start with these bytes, which are left out.
     Start(Bytes),
     Zlib,
+    /// Raw samples of so many bytes, with the highest one first.
+    HighestFirst(usize),
 }
 
 /// What a `ContentEncodings` element says: how frames are packed, and whether
@@ -99,6 +102,11 @@ impl Packing {
         Ok(match self {
             Packing::Start(start) => [start, data].concat(),
             Packing::Zlib => zlib_expand(data, LIMIT)?,
+            &Packing::HighestFirst(bytes) => {
+                let mut data = data.to_vec();
+                Change::Reverse(bytes).apply(&mut data);
+                data
+            }
         }
         .into())
     }

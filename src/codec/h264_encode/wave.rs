@@ -405,15 +405,15 @@ impl Work for Wave {
             Task::GoOn(i) => {
                 let begun = now.aside.remove(i);
                 drop(progress);
-                Box::new(move |scratch| self.code(begun, scratch))
+                Box::new(move |locker| self.code(begun, locker.get()))
             }
             Task::Begin => {
                 let y = now.next;
                 now.next += 1;
                 drop(progress);
-                Box::new(move |scratch| {
+                Box::new(move |locker| {
                     let begun = Begun::new(y, self.row());
-                    self.code(begun, scratch);
+                    self.code(begun, locker.get());
                 })
             }
         };

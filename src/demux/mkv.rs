@@ -10,12 +10,13 @@
 //! of the sound depend on all of them, but keeps only where each one is. A
 //! packet's bytes are read when it is its turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::time::Duration;
 
 use crate::audio::format::SampleFormat;
 use crate::audio::{frames_to_time, PacketCounter};
+use crate::codec::mpeg4::stream::{self as mpeg4, Slots, Timed};
 use crate::media::time::WEBM_TIMESTAMP_SCALE_NS;
 use crate::media::{
     Carried, Codec, Colour, Display, Metadata, Packet, PixelAspect, Rotation, Track, TrackId,
@@ -23,9 +24,12 @@ use crate::media::{
 };
 use crate::mux::ebml::id;
 use crate::mux::mp4::opus::{self, OpusConfig};
+use crate::subtitle::SubtitleTrack;
 use crate::Error;
 
+use super::avi::{is_mpeg4, name_of_video};
 use super::source::{Headers, Listed};
+use super::wav;
 use super::{
     avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, no_usable_track, Audible,
     Demuxer, PacketInfo, SkippedKind, SkippedTrack, Source,
@@ -35,11 +39,19 @@ mod about;
 mod clusters;
 mod live;
 mod packing;
+mod subtitles;
 
 use about::Places;
 use clusters::{next_element, read_cluster, spread_laces, Damage, RawPacket};
 use live::{Live, Timing};
 use packing::{Packed, Packing};
+use subtitles::Subtitles;
+
+/// The packets that are looked at for the headers of MPEG-4 Part 2.
+const MPEG4_LOOK_AT: usize = 50;
+
+/// How long a picture lasts if nothing says so.
+const USUAL_FRAME: Duration = Duration::from_millis(40);
 
 /// How the frames of a track are packed.
 const CONTENT_ENCODINGS: u32 = 0x6D80;
@@ -51,6 +63,11 @@ pub struct MkvDemuxer {
     audible: HashMap<TrackId, Audible>,
     packets: std::vec::IntoIter<Listed>,
     packings: HashMap<TrackId, Packing>,
+    /// The MPEG-4 tracks with packets as in an AVI file.
+    slots: HashMap<TrackId, Slots>,
+    /// Packets that are ready, from such tracks.
+    ready: VecDeque<Packet>,
+    subtitles: Subtitles,
     damage: Option<String>,
     timing: Timing,
     /// Reads the packets of a pipe, in place of `packets`.
@@ -65,6 +82,7 @@ pub struct MkvDemuxer {
 /// What a `TrackEntry` describes.
 enum Entry {
     Usable(Track, Extras),
+    Subtitles(subtitles::Entry),
     Skipped(SkippedTrack),
 }
 
@@ -76,6 +94,9 @@ struct Extras {
     /// `DefaultDuration`: how long a frame lasts, in nanoseconds.
     frame: Option<u64>,
     packing: Option<Packing>,
+    /// Packets come as in an AVI file: with the time of their place in it, and
+    /// perhaps with several pictures.
+    has_slots: bool,
 }
 
 impl MkvDemuxer {
@@ -96,6 +117,8 @@ impl MkvDemuxer {
             let tracks = demuxer.tracks.iter().map(|track| track.id).collect();
             demuxer.live = Some(Live::new(demuxer.timing.clone(), tracks, &source));
             demuxer.damage = None;
+            // Their cues are all wanted at the start, and here they are still to come.
+            demuxer.skipped.extend(std::mem::take(&mut demuxer.subtitles).into_skipped());
             demuxer.source = source;
             return Ok(demuxer);
         }
@@ -175,12 +198,14 @@ impl MkvDemuxer {
             }));
         }
         let mut tracks = Vec::new();
+        let mut subtitles = Subtitles::default();
         let mut skipped = Vec::new();
         // In ticks for the packets, and exact for the samples.
         let mut rounded_delays: HashMap<u32, i64> = HashMap::new();
         let mut delays: HashMap<u32, u64> = HashMap::new();
         let mut frames: HashMap<u32, u64> = HashMap::new();
         let mut packings = HashMap::new();
+        let mut with_slots = Vec::new();
         for entry in entries {
             match entry {
                 Entry::Usable(track, extras) => {
@@ -188,16 +213,20 @@ impl MkvDemuxer {
                     delays.insert(track.id.0, extras.delay);
                     frames.extend(extras.frame.map(|frame| (track.id.0, frame)));
                     packings.extend(extras.packing.map(|packing| (track.id, packing)));
+                    with_slots.extend(extras.has_slots.then_some(track.id));
                     tracks.push(track);
                 }
+                Entry::Subtitles(entry) => subtitles.add(entry),
                 Entry::Skipped(track) => skipped.push(track),
             }
         }
-        if tracks.is_empty() {
+        if tracks.is_empty() && subtitles.tracks().is_empty() {
             return Err(no_usable_track(&skipped));
         }
-        raw_packets.retain(|raw: &RawPacket| tracks.iter().any(|track| track.id.0 == raw.track));
-        if raw_packets.is_empty() {
+        let is_packet = |raw: &RawPacket| tracks.iter().any(|track| track.id.0 == raw.track);
+        subtitles.take_blocks(raw_packets.iter().filter(|raw| !is_packet(raw)));
+        raw_packets.retain(is_packet);
+        if raw_packets.is_empty() && subtitles.is_empty() {
             if let Some(error) = damage.error {
                 return Err(error);
             }
@@ -242,10 +271,19 @@ impl MkvDemuxer {
             });
         }
 
+        for track in tracks.iter_mut().filter(|track| track.codec == Codec::Mpeg4) {
+            find_mpeg4_headers(&source, track, &packets, packings.get(&track.id))?;
+        }
+        let slots_of = |track: &Track| (track.id, Slots::new(&track.extra_data));
+        let slots = tracks.iter().filter(|track| with_slots.contains(&track.id)).map(slots_of);
+
         Ok(MkvDemuxer {
+            slots: slots.collect(),
+            ready: VecDeque::new(),
             audible: find_audible(&source, &tracks, &delays, &discards, &packets, &packings)?,
             source,
             tracks,
+            subtitles,
             skipped,
             about,
             shift: Duration::from_nanos(shift.unsigned_abs()),
@@ -314,6 +352,52 @@ fn find_audible(
     Ok(audible)
 }
 
+/// Some files leave out the setup data of MPEG-4 Part 2, and those with an AVI
+/// header have it in the first packet.
+fn find_mpeg4_headers(
+    source: &Source,
+    track: &mut Track,
+    packets: &[Listed],
+    packing: Option<&Packing>,
+) -> Result<(), Error> {
+    if mpeg4::headers(&track.extra_data).is_none() {
+        for listed in packets.iter().filter(|packet| packet.track == track.id).take(MPEG4_LOOK_AT) {
+            let mut data = listed.clone().read(source)?.data;
+            if let Some(packing) = packing {
+                data = packing.unpack(&data)?;
+            }
+            if let Some(headers) = mpeg4::headers(&data) {
+                track.extra_data = headers.to_vec();
+                break;
+            }
+        }
+    }
+    let info = mpeg4::Info::read(&track.extra_data);
+    if let (Some(info), TrackKind::Video { display, .. }) = (info, &mut track.kind) {
+        display.colour = display.colour.or(info.colour);
+        // The file has the last word, if it says anything.
+        if let (true, Some(aspect)) = (display.pixel_aspect.is_square(), info.pixel_aspect) {
+            display.pixel_aspect = aspect;
+        }
+    }
+    Ok(())
+}
+
+fn timed(picture: Timed, track: TrackId) -> Packet {
+    Packet { track, pts: picture.pts, keyframe: picture.is_key, data: picture.data }
+}
+
+impl MkvDemuxer {
+    fn finish_slots(&mut self) {
+        for (&track, slots) in &mut self.slots {
+            let step = self.timing.frames.get(&track.0).map_or(USUAL_FRAME, |&frame| Duration::from_nanos(frame));
+            let mut pictures = Vec::new();
+            slots.finish(step, &mut pictures);
+            self.ready.extend(pictures.into_iter().map(|picture| timed(picture, track)));
+        }
+    }
+}
+
 impl Demuxer for MkvDemuxer {
     fn tracks(&self) -> &[Track] {
         &self.tracks
@@ -327,27 +411,39 @@ impl Demuxer for MkvDemuxer {
         &mut self,
         wants: &mut dyn FnMut(&PacketInfo) -> bool,
     ) -> Result<Option<Packet>, Error> {
-        let next = match &mut self.live {
-            Some(live) => {
-                let next = live.next(&self.source)?;
-                self.damage = live.damage.describe();
-                next
+        loop {
+            if let Some(packet) = self.ready.pop_front() {
+                return Ok(Some(packet));
             }
-            None => self.packets.next(),
-        };
-        let Some(listed) = next else {
-            return Ok(None);
-        };
-        let packing = self.packings.get(&listed.track);
-        let mut is_read = false;
-        let mut packet = listed.read_if(&self.source, &mut |info| {
-            is_read = wants(info);
-            is_read
-        })?;
-        if let (Some(packing), true) = (packing, is_read) {
-            packet.data = packing.unpack(&packet.data)?;
+            let next = match &mut self.live {
+                Some(live) => {
+                    let next = live.next(&self.source)?;
+                    self.damage = live.damage.describe();
+                    next
+                }
+                None => self.packets.next(),
+            };
+            let Some(listed) = next else {
+                self.finish_slots();
+                return Ok(self.ready.pop_front());
+            };
+            let packing = self.packings.get(&listed.track);
+            let mut slots = self.slots.get_mut(&listed.track);
+            let mut is_read = false;
+            let mut packet = listed.read_if(&self.source, &mut |info| {
+                is_read = slots.is_some() || wants(info);
+                is_read
+            })?;
+            if let (Some(packing), true) = (packing, is_read) {
+                packet.data = packing.unpack(&packet.data)?;
+            }
+            let Some(slots) = &mut slots else {
+                return Ok(Some(packet));
+            };
+            let mut pictures = Vec::new();
+            slots.push(packet.pts, packet.data, &mut pictures);
+            self.ready.extend(pictures.into_iter().map(|picture| timed(picture, packet.track)));
         }
-        Ok(Some(packet))
     }
 
     fn damage(&self) -> Option<&str> {
@@ -356,6 +452,14 @@ impl Demuxer for MkvDemuxer {
 
     fn skipped(&self) -> &[SkippedTrack] {
         &self.skipped
+    }
+
+    fn subtitle_tracks(&self) -> &[SubtitleTrack] {
+        self.subtitles.tracks()
+    }
+
+    fn read_subtitles(&mut self, id: u32) -> Result<SubtitleTrack, Error> {
+        self.subtitles.read(id, &self.source, self.timing.shift)
     }
 
     fn metadata(&mut self) -> Result<Metadata, Error> {
@@ -443,13 +547,54 @@ fn read_track_entry(entry: &[u8]) -> Result<Entry, Error> {
         Ok(packed) => packed,
         Err(reason) => return skip(format!("{codec_id} ({reason})")),
     };
-    let Some(codec) = codec_from_matroska_id(&codec_id, bit_depth) else {
-        return skip(codec_id);
+    let format = subtitles::format(&codec_id).filter(|_| kind == SkippedKind::Other);
+    // Windows' way to say it, for all that has no name here.
+    let wave = (codec_id == "A_MS/ACM")
+        .then(|| wav::parse_format(&extra_data, extra_data.len() as u32).map_err(|_| ()))
+        .transpose();
+    // Its way for pictures, a BITMAPINFOHEADER with the codec's data behind it.
+    let fourcc: Option<[u8; 4]> = (codec_id == "V_MS/VFW/FOURCC")
+        .then(|| extra_data.get(16..20)?.try_into().ok())
+        .flatten();
+    let codec = match &wave {
+        _ if fourcc.is_some_and(|name| is_mpeg4(&name.to_ascii_uppercase())) => Some(Codec::Mpeg4),
+        _ if fourcc.is_some() => {
+            return skip(name_of_video(&fourcc.unwrap_or_default()));
+        }
+        Ok(Some((wave, _))) => Some(wave.codec()),
+        Ok(None) => codec_from_matroska_id(&codec_id, bit_depth),
+        Err(()) => {
+            let tag = extra_data.first_chunk().map_or(0, |&tag| u16::from_le_bytes(tag));
+            return skip(wav::format_name(tag));
+        }
     };
+    if codec.is_none() && format.is_none() {
+        return skip(codec_id);
+    }
     if let Some(packing) = &packed.private {
         extra_data = packing.unpack(&extra_data)?.to_vec();
     }
+    let codec = match (codec, format) {
+        (_, Some(format)) => {
+            let info = about::read_info_of(entry);
+            let (header, packing) = (extra_data, packed.frames);
+            let entry = subtitles::Entry { number, codec_id, format, header, info, packing };
+            return Ok(Entry::Subtitles(entry));
+        }
+        (Some(codec), None) => codec,
+        (None, None) => return skip(codec_id),
+    };
     extras.packing = packed.frames;
+    if fourcc.is_some() {
+        extras.has_slots = true;
+        extra_data = extra_data.split_off(extra_data.len().min(40));
+    }
+    if let ("A_PCM/INT/BIG", None, Some(bytes)) = (&codec_id[..], &extras.packing, codec.sample_bytes()) {
+        extras.packing = Some(Packing::HighestFirst(bytes));
+    }
+    if let Ok(Some((wave, _))) = wave {
+        extra_data = wave.channel_mask.map_or(Vec::new(), |mask| mask.to_le_bytes().to_vec());
+    }
 
     let kind = if let Some((width, height, mut display, stated_aspect)) = video {
         if let Some(pixel_aspect) = stated_aspect {
@@ -638,6 +783,7 @@ fn codec_from_matroska_id(codec_id: &str, bit_depth: Option<u64>) -> Option<Code
         "V_VP9" => Codec::Vp9,
         "V_MJPEG" => Codec::Mjpeg,
         "V_VP8" => Codec::Vp8,
+        "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => Codec::Mpeg4,
         "A_AAC" => Codec::Aac,
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
@@ -647,7 +793,7 @@ fn codec_from_matroska_id(codec_id: &str, bit_depth: Option<u64>) -> Option<Code
         // Older files name the version of the format as well.
         "A_AC3" | "A_AC3/BSID9" | "A_AC3/BSID10" => Codec::Ac3,
         "A_EAC3" => Codec::Eac3,
-        "A_PCM/INT/LIT" => Codec::Pcm(match bit_depth? {
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" => Codec::Pcm(match bit_depth? {
             8 => SampleFormat::U8,
             16 => SampleFormat::S16,
             24 => SampleFormat::S24,
@@ -1478,7 +1624,7 @@ mod tests {
         for (codec_id, bits) in [
             (int, Some(20)),
             (int, None),
-            ("A_PCM/INT/BIG", Some(16)),
+            ("A_PCM/INT/BIG", Some(12)),
             ("A_REAL/COOK", None),
         ] {
             let error = codec(codec_id, bits).unwrap_err();
@@ -1489,11 +1635,38 @@ mod tests {
 
     #[test]
     fn a_track_of_an_unknown_codec_is_skipped_with_its_packets() {
+        let mut demuxer = MkvDemuxer::new(&picture_and("B_VOBBTN")).unwrap();
+        let skipped = SkippedTrack { id: 2, kind: SkippedKind::Other, format: "B_VOBBTN".into() };
+        assert_eq!(demuxer.skipped(), [skipped]);
+        assert!(demuxer.subtitle_tracks().is_empty() && demuxer.read_subtitles(2).is_err());
+        only_the_picture_comes(demuxer);
+    }
+
+    #[test]
+    fn subtitles_are_no_packets_and_not_skipped() {
+        let mut demuxer = MkvDemuxer::new(&picture_and("S_TEXT/UTF8")).unwrap();
+        assert!(demuxer.skipped().is_empty());
+        assert!(demuxer.subtitle_tracks()[0].cues.is_empty());
+        let track = demuxer.read_subtitles(2).unwrap();
+        // It starts 100 ms before the file does.
+        assert_eq!((track.cues.len(), track.cues[0].start), (1, Duration::ZERO));
+        assert_eq!((track.cues[0].duration, &track.cues[0].data[..]), (None, &b"text"[..]));
+        only_the_picture_comes(demuxer);
+    }
+
+    fn only_the_picture_comes(mut demuxer: MkvDemuxer) {
+        assert_eq!(demuxer.tracks().len(), 1);
+        let packet = demuxer.read_packet().unwrap().unwrap();
+        assert_eq!(packet.pts, Duration::from_millis(100));
+        assert!(demuxer.read_packet().unwrap().is_none());
+    }
+
+    /// A picture, and a track of this codec with a block at 0 that would shift it.
+    fn picture_and(codec: &str) -> Vec<u8> {
         use crate::mux::ebml;
-        // A subtitle track with a block at 0 that would shift the picture.
         let mut entry = Vec::new();
         ebml::write_uint(&mut entry, id::TRACK_NUMBER, 2);
-        ebml::write_string(&mut entry, id::CODEC_ID, "S_TEXT/UTF8");
+        ebml::write_string(&mut entry, id::CODEC_ID, codec);
         let mut second = Vec::new();
         ebml::write_master(&mut second, id::TRACK_ENTRY, &entry);
 
@@ -1515,18 +1688,7 @@ mod tests {
         let mut out = plain[..segment_at].to_vec();
         let segment = [&plain[segment_body..tracks_at], &tracks, &plain[tracks_end..]].concat();
         ebml::write_master(&mut out, id::SEGMENT, &segment);
-
-        let mut demuxer = MkvDemuxer::new(&out).unwrap();
-        assert_eq!(demuxer.tracks().len(), 1);
-        let skipped = SkippedTrack {
-            id: 2,
-            kind: SkippedKind::Other,
-            format: "S_TEXT/UTF8".into(),
-        };
-        assert_eq!(demuxer.skipped(), [skipped]);
-        let packet = demuxer.read_packet().unwrap().unwrap();
-        assert_eq!(packet.pts, Duration::from_millis(100));
-        assert!(demuxer.read_packet().unwrap().is_none());
+        out
     }
 
     /// Ten Opus packets of 20 ms, the last with `DiscardPadding`.

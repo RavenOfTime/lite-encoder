@@ -104,7 +104,7 @@ pub(super) fn chapter_tracks(data: &[u8], moov: Place) -> Vec<u32> {
 }
 
 /// What a `trak` box says about its track besides the samples.
-fn read_track(data: &Bytes, (start, end): Place) -> TrackInfo {
+pub(super) fn read_track(data: &Bytes, (start, end): Place) -> TrackInfo {
     let mut info = TrackInfo::default();
     if let Some((_, tkhd, _)) = find_box(data, start, end, b"tkhd") {
         // Whether the track is enabled is the last bit in front of the times.

@@ -244,6 +244,7 @@ fn wav_writer_output_reads_back_the_same() {
                 valid_bits: bits,
                 float: false,
                 channel_mask: None,
+                law: None,
             };
             let block = PcmBlock {
                 samples: samples.clone(),
@@ -275,6 +276,7 @@ fn wav_writer_output_reads_back_the_same() {
                 valid_bits: bits,
                 float: true,
                 channel_mask: None,
+                law: None,
             };
             let block = FloatBlock {
                 samples: samples.clone(),

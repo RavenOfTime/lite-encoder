@@ -22,17 +22,24 @@
 mod about;
 mod fragments;
 mod in_band;
+mod pcm;
+mod texts;
+
+use texts::Texts;
 
 use crate::audio::{decoded_rate, packet_frames};
 use crate::codec::aac::AudioSpecificConfig;
 use crate::codec::flac::metadata;
+use crate::codec::mpeg4::stream as mpeg4;
 use crate::media::{
     Carried, Codec, Colour, Display, Metadata, Packet, PixelAspect, Rotation, Track, TrackId,
     TrackKind,
 };
 use crate::mux::mp4::{av1, opus, vp9};
+use crate::subtitle::SubtitleTrack;
 use crate::Error;
 
+use super::samples::Recast;
 use super::source::{Headers, Listed};
 use super::{
     avcc_colour, avcc_pixel_aspect, hvcc_colour, hvcc_pixel_aspect, no_usable_track, Audible,
@@ -51,8 +58,13 @@ pub struct Mp4Demuxer {
     shift: std::time::Duration,
     tracks: Vec<Track>,
     skipped: Vec<SkippedTrack>,
+    texts: Vec<Texts>,
+    /// The same without their samples.
+    subtitles: Vec<SubtitleTrack>,
     audible: Vec<(TrackId, Audible)>,
     packets: std::vec::IntoIter<Listed>,
+    /// The tracks whose bytes aren't as packets have them.
+    changes: Vec<(TrackId, Recast)>,
     damage: Option<String>,
 }
 
@@ -97,10 +109,14 @@ struct TrackReader {
     next_decode: u64,
     /// How many samples `moov` lists that aren't in the file.
     missing: usize,
+    /// For a track of subtitles, whose `track` is only there for its number.
+    subtitles: Option<Box<SubtitleTrack>>,
+    /// For samples that are stored in another way than packets have them.
+    recast: Recast,
 }
 
 enum ReadTrak {
-    Supported(TrackReader),
+    Supported(Box<TrackReader>),
     Skipped(SkippedTrack),
 }
 
@@ -277,6 +293,7 @@ impl Mp4Demuxer {
         let after_moov = moov.end;
         let moov_place = moov.clone();
         let moov = source.read(moov)?;
+        let whole = &moov;
         let data: &[u8] = &moov;
         let (_, moov_body, moov_end) = read_box(data, 0, data.len())?;
 
@@ -287,17 +304,26 @@ impl Mp4Demuxer {
 
         let mut readers = Vec::new();
         let mut skipped = Vec::new();
+        let mut chapters = None;
         for (_, trak_body, trak_end) in all_boxes(data, moov_body, moov_end, b"trak") {
-            match read_trak(data, trak_body, trak_end, movie_timescale, source.len())? {
-                ReadTrak::Supported(reader) => readers.push(reader),
-                ReadTrak::Skipped(track) => skipped.push(track),
-            }
-        }
-        if !skipped.is_empty() {
-            let chapters = about::chapter_tracks(data, (moov_body, moov_end));
-            for track in skipped.iter_mut().filter(|track| chapters.contains(&track.id)) {
+            let mut track = match read_trak(data, trak_body, trak_end, movie_timescale, source.len())? {
+                ReadTrak::Supported(reader) => {
+                    readers.push(*reader);
+                    continue;
+                }
+                ReadTrak::Skipped(track) => track,
+            };
+            let place = (moov_body, moov_end);
+            if chapters.get_or_insert_with(|| about::chapter_tracks(data, place)).contains(&track.id) {
                 track.kind = SkippedKind::Chapters;
+            } else if track.kind == SkippedKind::Other {
+                let place = (trak_body, trak_end);
+                if let Some(reader) = read_text(whole, place, track.id, movie_timescale, source.len()) {
+                    readers.push(reader);
+                    continue;
+                }
             }
+            skipped.push(track);
         }
         if readers.is_empty() {
             if skipped.is_empty() {
@@ -319,10 +345,20 @@ impl Mp4Demuxer {
                 "the file has no samples: its tracks are empty, in moov and in any fragments{reason}"
             )));
         }
+        let mut texts = Vec::new();
+        for reader in readers.extract_if(.., |reader| reader.subtitles.is_some()) {
+            if let Some(track) = reader.subtitles.clone() {
+                texts.push(Texts::new(*track, reader, source.len())?);
+            }
+        }
         let mut tracks = Vec::with_capacity(readers.len());
         let mut packets = Vec::new();
         let mut heard = Vec::new();
+        let mut changes = Vec::new();
         for mut reader in readers {
+            if reader.recast.is_needed() {
+                changes.push((reader.track.id, std::mem::take(&mut reader.recast)));
+            }
             in_band::complete_extra_data(data, &source, &mut reader)?;
             in_band::read_mpeg_audio_header(&source, &mut reader)?;
             in_band::read_ac3_header(&source, &mut reader)?;
@@ -385,10 +421,21 @@ impl Mp4Demuxer {
             shift: std::time::Duration::from_nanos(u64::try_from(shift).unwrap_or(0)),
             tracks,
             skipped,
+            subtitles: texts.iter().map(|texts| texts.track.clone()).collect(),
+            texts,
             audible,
             packets: packets.into_iter(),
+            changes,
             damage,
         })
+    }
+
+    /// The packet as its codec has it.
+    fn changed(&self, packet: Packet) -> Packet {
+        match self.changes.iter().find(|(track, _)| *track == packet.track) {
+            Some((_, recast)) => Packet { data: recast.apply(packet.data), ..packet },
+            None => packet,
+        }
     }
 }
 
@@ -398,18 +445,32 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn read_packet(&mut self) -> Result<Option<Packet>, Error> {
-        self.packets.next().map(|packet| packet.read(&self.source)).transpose()
+        let packet = self.packets.next().map(|packet| packet.read(&self.source)).transpose()?;
+        Ok(packet.map(|packet| self.changed(packet)))
     }
 
     fn read_packet_if(
         &mut self,
         wants: &mut dyn FnMut(&PacketInfo) -> bool,
     ) -> Result<Option<Packet>, Error> {
-        self.packets.next().map(|packet| packet.read_if(&self.source, wants)).transpose()
+        let packet =
+            self.packets.next().map(|packet| packet.read_if(&self.source, wants)).transpose()?;
+        Ok(packet.map(|packet| self.changed(packet)))
     }
 
     fn skipped(&self) -> &[SkippedTrack] {
         &self.skipped
+    }
+
+    fn subtitle_tracks(&self) -> &[SubtitleTrack] {
+        &self.subtitles
+    }
+
+    fn read_subtitles(&mut self, id: u32) -> Result<SubtitleTrack, Error> {
+        let texts = self.texts.iter().find(|texts| texts.track.id == id);
+        let texts = texts
+            .ok_or_else(|| Error::Demux(format!("there are no subtitles with the number {id}")))?;
+        texts.read(&self.source, self.shift)
     }
 
     fn damage(&self) -> Option<&str> {
@@ -567,7 +628,7 @@ fn read_trak(
                     | b"mp4v"
             )
         } else {
-            matches!(
+            pcm::is_name(&fourcc) || matches!(
                 &fourcc,
                 b"mp4a" | b"Opus" | b"fLaC" | b"ac-3" | b"ec-3" | b"alac" | b"dtsc" | b"dtsh"
                     | b"dtsl"
@@ -586,6 +647,7 @@ fn read_trak(
         return skipped(skipped_kind, fourcc_string(format));
     };
     let without = |child: &str| format!("{} (no {child})", fourcc_string(fourcc));
+    let mut recast = Recast::default();
     let (codec, mut kind, extra_data) = match &fourcc {
         b"avc1" | b"avc3" => {
             let (kind, extra_data) = parse_avc1(data, entry_body, entry_end)?;
@@ -621,6 +683,16 @@ fn read_trak(
             Some((kind, extra_data)) => (Codec::Carried(Carried::Alac), kind, extra_data),
             None => return skipped(skipped_kind, without("alac")),
         },
+        name if pcm::is_name(name) => {
+            let timescale = read_timescale(data, mdia_body, mdia_end)?;
+            match pcm::parse(data, name, (entry_body, entry_end), timescale)? {
+                Some(entry) => {
+                    recast = entry.recast;
+                    (entry.codec, entry.kind, entry.extra_data)
+                }
+                None => return skipped(skipped_kind, fourcc_string(fourcc)),
+            }
+        }
         b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => {
             (Codec::Carried(Carried::Dts), parse_plain_audio(data, entry_body)?, Vec::new())
         }
@@ -667,13 +739,124 @@ fn read_trak(
         display.rotation = read_tkhd_rotation(data, tkhd_body, tkhd_end)?;
     }
 
+    let track = Track { id: TrackId(track_id), codec, kind, extra_data };
+    let trak = (trak_body, trak_end);
+    let reader =
+        read_samples(data, trak, track, (entry_body, entry_end), movie_timescale, file_length)?;
+    Ok(ReadTrak::Supported(Box::new(TrackReader { recast, ..reader })))
+}
+
+/// A track with subtitles. `None` if it has something else, or can't be read: a film plays
+/// without them.
+fn read_text(
+    moov: &bytes::Bytes,
+    trak: (usize, usize),
+    id: u32,
+    movie_timescale: Option<u64>,
+    file_length: u64,
+) -> Option<TrackReader> {
+    let data: &[u8] = moov;
+    let (_, mdia, mdia_end) = find_box(data, trak.0, trak.1, b"mdia")?;
+    let (stbl, stbl_end) = find_stbl(data, mdia, mdia_end).ok()?;
+    let stsd = find_stsd(data, stbl, stbl_end).ok()?;
+    let subtitles = texts::track(data, id, stsd, about::read_track(moov, trak))?;
+    let track = Track {
+        id: TrackId(id),
+        codec: Codec::Pcm(crate::audio::format::SampleFormat::U8),
+        kind: TrackKind::Audio { sample_rate: 0, channels: 0 },
+        extra_data: Vec::new(),
+    };
+    let reader = read_samples(data, trak, track, stsd, movie_timescale, file_length).ok()?;
+    Some(TrackReader { subtitles: Some(Box::new(subtitles)), ..reader })
+}
+
+/// The samples that `moov` lists for `track`, whose sample entry is at `entry`.
+fn read_samples(
+    data: &[u8],
+    (trak_body, trak_end): (usize, usize),
+    track: Track,
+    entry: (usize, usize),
+    movie_timescale: Option<u64>,
+    file_length: u64,
+) -> Result<TrackReader, Error> {
+    let (_, mdia_body, mdia_end) = find_box(data, trak_body, trak_end, b"mdia")
+        .ok_or_else(|| Error::Demux("trak missing mdia".into()))?;
+    let (stbl_body, stbl_end) = find_stbl(data, mdia_body, mdia_end)?;
+    let timescale = read_timescale(data, mdia_body, mdia_end)?;
+    let edits = read_edit_list(data, trak_body, trak_end, movie_timescale, timescale)?;
+    let delay_ns = i128::try_from(edits.delay.as_nanos())
+        .map_err(|_| Error::Demux("timestamp overflow".into()))?;
+    let (samples, decode) = match raw_sample_count(data, (stbl_body, stbl_end), &track)? {
+        Some((count, width)) => {
+            let chunks = read_chunks(data, stbl_body, stbl_end)?;
+            let runs = read_stts_runs(data, stbl_body, stbl_end)?;
+            pcm::packets(count, width, &chunks, &runs)?
+        }
+        None => read_tables(data, (stbl_body, stbl_end), file_length)?,
+    };
+
+    let mut reader = TrackReader {
+        track,
+        entry,
+        timescale,
+        delay_ns,
+        media_time: edits.media_time,
+        edit_end: edits.end,
+        samples_in_moov: samples.len(),
+        samples,
+        total_size: 0,
+        next_decode: decode,
+        missing: 0,
+        subtitles: None,
+        recast: Recast::default(),
+    };
+    reader.leave_out_what_is_missing(file_length);
+    // Samples may share bytes, but a copy or a decode handles each one
+    // separately, so without this a small file whose samples all point at
+    // the same bytes could ask for any amount of work and output.
+    reader.total_size = reader.samples.iter().map(|sample| u64::from(sample.size)).sum();
+    if reader.total_size > file_length {
+        return Err(Error::Demux("stsz sizes add up to more than the file".into()));
+    }
+    Ok(reader)
+}
+
+/// The ticks in a second of a track.
+fn read_timescale(data: &[u8], mdia_body: usize, mdia_end: usize) -> Result<u64, Error> {
     let (_, mdhd_body, _) = find_box(data, mdia_body, mdia_end, b"mdhd")
         .ok_or_else(|| Error::Demux("mdia missing mdhd".into()))?;
-    let timescale = u32_after_times(data, mdhd_body)? as u64;
-    if timescale == 0 {
-        return Err(Error::Demux("mdhd timescale is zero".into()));
+    match u32_after_times(data, mdhd_body)? {
+        0 => Err(Error::Demux("mdhd timescale is zero".into())),
+        timescale => Ok(timescale.into()),
     }
+}
 
+/// Where the tables count single samples of sound, how many there are and how many
+/// bytes one takes, over all channels. Then the size that they give is often not true:
+/// QuickTime files have 1 there.
+fn raw_sample_count(
+    data: &[u8],
+    (stbl_body, stbl_end): (usize, usize),
+    track: &Track,
+) -> Result<Option<(usize, usize)>, Error> {
+    let (Some(bytes), TrackKind::Audio { channels, .. }) = (track.codec.sample_bytes(), &track.kind)
+    else {
+        return Ok(None);
+    };
+    let width = bytes * usize::from(*channels);
+    let (_, body, _) = find_box(data, stbl_body, stbl_end, b"stsz")
+        .ok_or_else(|| Error::Demux("stbl missing stsz".into()))?;
+    let (size, count) = (u32_at(data, body + 4)? as usize, u32_at(data, body + 8)? as usize);
+    // In others each is a packet.
+    Ok((1..=width).contains(&size).then_some((count, width)))
+}
+
+/// Every sample that the tables list, and the time behind the last one.
+fn read_tables(
+    data: &[u8],
+    (stbl_body, stbl_end): (usize, usize),
+    file_length: u64,
+) -> Result<(Vec<Sample>, u64), Error> {
     let sizes = read_stsz(data, stbl_body, stbl_end, file_length)?;
     let deltas = read_stts(data, stbl_body, stbl_end, sizes.len())?;
     if deltas.len() != sizes.len() {
@@ -686,9 +869,6 @@ fn read_trak(
     let offsets = read_sample_offsets(data, stbl_body, stbl_end, &sizes)?;
     let sync = read_stss(data, stbl_body, stbl_end, sizes.len())?;
     let composition_offsets = read_ctts(data, stbl_body, stbl_end, sizes.len())?;
-    let edits = read_edit_list(data, trak_body, trak_end, movie_timescale, timescale)?;
-    let delay_ns = i128::try_from(edits.delay.as_nanos())
-        .map_err(|_| Error::Demux("timestamp overflow".into()))?;
 
     // Decode time is the sum of earlier `stts` deltas.
     let mut decode = 0u64;
@@ -705,34 +885,7 @@ fn read_trak(
             .checked_add(delta)
             .ok_or_else(|| Error::Demux("stts decode time overflows".into()))?;
     }
-
-    let mut reader = TrackReader {
-        track: Track {
-            id: TrackId(track_id),
-            codec,
-            kind,
-            extra_data,
-        },
-        entry: (entry_body, entry_end),
-        timescale,
-        delay_ns,
-        media_time: edits.media_time,
-        edit_end: edits.end,
-        samples_in_moov: samples.len(),
-        samples,
-        total_size: 0,
-        next_decode: decode,
-        missing: 0,
-    };
-    reader.leave_out_what_is_missing(file_length);
-    // Samples may share bytes, but a copy or a decode handles each one
-    // separately, so without this a small file whose samples all point at
-    // the same bytes could ask for any amount of work and output.
-    reader.total_size = reader.samples.iter().map(|sample| u64::from(sample.size)).sum();
-    if reader.total_size > file_length {
-        return Err(Error::Demux("stsz sizes add up to more than the file".into()));
-    }
-    Ok(ReadTrak::Supported(reader))
+    Ok((samples, decode))
 }
 
 /// Whether a sample entry's track is encrypted: its name says so, or it
@@ -905,7 +1058,7 @@ fn parse_mjpeg(
         match parse_esds(data, body, end)? {
             Esds::NotAac(object_type, setup) => {
                 codec = match object_type {
-                    0x20 => Codec::Carried(Carried::Mpeg4Video),
+                    0x20 => Codec::Mpeg4,
                     0x60..=0x65 => Codec::Carried(Carried::Mpeg2Video),
                     0x6a => Codec::Carried(Carried::Mpeg1Video),
                     0x6c => Codec::Mjpeg,
@@ -916,7 +1069,9 @@ fn parse_mjpeg(
             Esds::Aac { .. } => return Ok(Err(0x40)),
         }
     }
-    let display = video_display(data, children, entry_end, Colour::default(), None);
+    let stated = mpeg4::Info::read(&extra_data).filter(|_| codec == Codec::Mpeg4);
+    let (colour, pixel_aspect) = stated.map_or_else(Default::default, |info| (info.colour, info.pixel_aspect));
+    let display = video_display(data, children, entry_end, colour, pixel_aspect);
     Ok(Ok((codec, TrackKind::Video { width, height, display }, extra_data)))
 }
 
@@ -1567,6 +1722,29 @@ fn read_stts(
     stbl_end: usize,
     sample_count: usize,
 ) -> Result<Vec<u64>, Error> {
+    let mut out = Vec::new();
+    for (count, delta) in read_stts_runs(data, stbl_body, stbl_end)? {
+        let count = count as usize;
+        let new_len = out
+            .len()
+            .checked_add(count)
+            .ok_or_else(|| Error::Demux("stts sample count overflows".into()))?;
+        if new_len > sample_count {
+            return Err(Error::Demux(format!(
+                "stts covers {new_len} samples, stsz declares {sample_count}"
+            )));
+        }
+        out.extend(std::iter::repeat_n(u64::from(delta), count));
+    }
+    Ok(out)
+}
+
+/// How many samples last how long, as it is written.
+fn read_stts_runs(
+    data: &[u8],
+    stbl_body: usize,
+    stbl_end: usize,
+) -> Result<Vec<(u32, u32)>, Error> {
     let (_, body, end) = find_box(data, stbl_body, stbl_end, b"stts")
         .ok_or_else(|| Error::Demux("stbl missing stts".into()))?;
     let entries_start = body
@@ -1589,18 +1767,7 @@ fn read_stts(
         if entry_end > end {
             return Err(Error::Demux("stts entry overruns its box".into()));
         }
-        let count = u32_at(data, off)? as usize;
-        let delta = u32_at(data, off + 4)? as u64;
-        let new_len = out
-            .len()
-            .checked_add(count)
-            .ok_or_else(|| Error::Demux("stts sample count overflows".into()))?;
-        if new_len > sample_count {
-            return Err(Error::Demux(format!(
-                "stts covers {new_len} samples, stsz declares {sample_count}"
-            )));
-        }
-        out.extend(std::iter::repeat_n(delta, count));
+        out.push((u32_at(data, off)?, u32_at(data, off + 4)?));
     }
     Ok(out)
 }
@@ -1651,6 +1818,34 @@ fn read_sample_offsets(
     sizes: &[u32],
 ) -> Result<Vec<usize>, Error> {
     let sample_count = sizes.len();
+    let mut offsets = Vec::with_capacity(sample_count);
+    let mut sample = 0usize;
+    for (mut pos, samples_per_chunk) in read_chunks(data, stbl_body, stbl_end)? {
+        for _ in 0..samples_per_chunk {
+            if sample >= sample_count {
+                return Err(Error::Demux("stsc describes more samples than stsz".into()));
+            }
+            offsets.push(pos);
+            pos = pos
+                .checked_add(sizes[sample] as usize)
+                .ok_or_else(|| Error::Demux("sample offset overflows".into()))?;
+            sample += 1;
+        }
+    }
+    if sample != sample_count {
+        return Err(Error::Demux(format!(
+            "stsc covers {sample} samples, stsz declares {sample_count}"
+        )));
+    }
+    Ok(offsets)
+}
+
+/// Where each chunk starts in the file, and how many samples are in it.
+fn read_chunks(
+    data: &[u8],
+    stbl_body: usize,
+    stbl_end: usize,
+) -> Result<Vec<(usize, usize)>, Error> {
     let stco = find_box(data, stbl_body, stbl_end, b"stco");
     let co64 = find_box(data, stbl_body, stbl_end, b"co64");
     let (wide, table_body, table_end) = match (stco, co64) {
@@ -1708,8 +1903,7 @@ fn read_sample_offsets(
         runs.push((u32_at(data, off)? as usize, u32_at(data, off + 4)? as usize));
     }
 
-    let mut offsets = Vec::with_capacity(sample_count);
-    let mut sample = 0usize;
+    let mut chunks = Vec::with_capacity(chunk_count);
     for (run_idx, &(first_chunk, samples_per_chunk)) in runs.iter().enumerate() {
         if first_chunk == 0 {
             return Err(Error::Demux("stsc first_chunk is zero".into()));
@@ -1724,27 +1918,13 @@ fn read_sample_offsets(
             return Err(Error::Demux("stsc chunk numbers decrease".into()));
         }
         for chunk in first_chunk..=last_chunk {
-            let mut pos = *chunk_offsets
+            let offset = *chunk_offsets
                 .get(chunk - 1)
                 .ok_or_else(|| Error::Demux(format!("stsc references chunk {chunk} past stco")))?;
-            for _ in 0..samples_per_chunk {
-                if sample >= sample_count {
-                    return Err(Error::Demux("stsc describes more samples than stsz".into()));
-                }
-                offsets.push(pos);
-                pos = pos
-                    .checked_add(sizes[sample] as usize)
-                    .ok_or_else(|| Error::Demux("sample offset overflows".into()))?;
-                sample += 1;
-            }
+            chunks.push((offset, samples_per_chunk));
         }
     }
-    if sample != sample_count {
-        return Err(Error::Demux(format!(
-            "stsc covers {sample} samples, stsz declares {sample_count}"
-        )));
-    }
-    Ok(offsets)
+    Ok(chunks)
 }
 
 /// Keyframe flag per sample. Absent `stss` means every sample is a sync

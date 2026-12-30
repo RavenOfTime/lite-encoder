@@ -8,28 +8,28 @@
 
 use std::sync::{Arc, OnceLock};
 
-use super::planes::Mv;
+use super::plane::Mv;
 use super::scene::{walk, Small, Step, Wide4, SIDE};
 
 /// Steps a block's search may take, at each of its three sizes of a step.
 const STEPS: usize = 16;
 
 /// The rough motion of one picture against another.
-pub(super) struct Guide {
+pub(crate) struct Guide {
     now: Arc<Small>,
     before: Arc<Small>,
     rows: Vec<OnceLock<Vec<Mv>>>,
 }
 
 impl Guide {
-    pub(super) fn new(now: Arc<Small>, before: Arc<Small>) -> Self {
+    pub(crate) fn new(now: Arc<Small>, before: Arc<Small>) -> Self {
         let rows = now.size().1 / SIDE;
         Guide { now, before, rows: std::iter::repeat_with(OnceLock::new).take(rows).collect() }
     }
 
     /// The vectors of a row of macroblocks. Whoever asks first searches for
     /// them, and for those of the rows above.
-    pub(super) fn row(&self, y: usize) -> &[Mv] {
+    pub(crate) fn row(&self, y: usize) -> &[Mv] {
         self.rows[y].get_or_init(|| {
             let above = y.checked_sub(1).map_or(&[][..], |y| self.row(y));
             self.find(y, above)
@@ -75,11 +75,11 @@ impl Guide {
 
 #[cfg(test)]
 mod tests {
-    use super::super::planes::Picture;
+    use super::super::plane::Picture;
     use super::*;
 
     fn small(sample: impl Fn(i32, i32) -> i32) -> Arc<Small> {
-        let mut picture = Picture::new(12, 8);
+        let mut picture = Picture::new(192, 128, 0);
         for y in 0..128 {
             for x in 0..192 {
                 let at = picture.luma.offset(x, y);

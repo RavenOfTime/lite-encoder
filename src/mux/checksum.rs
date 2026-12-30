@@ -63,8 +63,8 @@ impl Listed {
         match self.track.kind {
             TrackKind::Video { .. } => 1,
             TrackKind::Audio { channels, .. } => {
-                if let Codec::Pcm(format) = self.track.codec {
-                    let frame = format.bytes() * usize::from(channels.max(1));
+                if let Some(bytes) = self.track.codec.sample_bytes() {
+                    let frame = bytes * usize::from(channels.max(1));
                     return (packet.data.len() / frame) as u64;
                 }
                 crate::audio::packet_frames(&self.track, &packet.data).unwrap_or(0).into()

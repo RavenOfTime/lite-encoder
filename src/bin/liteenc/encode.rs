@@ -11,7 +11,7 @@ use lite_encoder::codec::av1::Av1Settings;
 use lite_encoder::codec::h264_encode::{H264Encoder, H264Settings, Limit, RateControl};
 use lite_encoder::filter::{Picture, PixelFormat};
 use lite_encoder::media::{
-    Codec, Display, Encoder, Frame, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
+    Codec, Colour, Display, Encoder, Frame, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
 };
 use lite_encoder::probe::Container;
 use lite_encoder::Error;
@@ -22,6 +22,7 @@ use crate::cut::Window;
 use crate::filters::{Resizer, BICUBIC};
 use crate::run::{check_writable, output_container, Failure};
 use crate::say::caution;
+use crate::stills::Stills;
 use crate::video::{Pictures, VideoDecoder};
 
 /// The first video track on its way from packets to packets.
@@ -65,9 +66,9 @@ impl Keys {
 impl VideoStage {
     /// The codecs [`VideoStage::new`] can make.
     pub const CODECS: &'static [Codec] = if cfg!(feature = "av1") {
-        &[Codec::H264, Codec::Av1]
+        &[Codec::H264, Codec::Av1, Codec::Mjpeg, Codec::Png]
     } else {
-        &[Codec::H264]
+        &[Codec::H264, Codec::Mjpeg, Codec::Png]
     };
 
     /// Refuse what cannot be done, before any packet is read.
@@ -89,6 +90,12 @@ impl VideoStage {
                 caution!("`{flag}` is for H.264 and changes nothing in {}", codec.name());
             }
         }
+        if Stills::CODECS.contains(&codec) {
+            let flag = args.h264.first().or(args.video_bitrate.map(|_| "-b:v"));
+            if let Some(flag) = flag {
+                caution!("`{flag}` changes nothing in {}; its quality is `-q:v`", codec.name());
+            }
+        }
         VideoDecoder::check(video)?;
         check_writable(container, codec)
     }
@@ -107,10 +114,12 @@ impl VideoStage {
         let shape = pictures.shape();
         let (width, height) = shape.size;
         let colour = colours::settle(VideoDecoder::colour(video), args.colour);
+        let colour = colour.map_err(Failure::unsupported)?;
+        let is_still = Stills::CODECS.contains(&codec);
         let display = Display {
             // The pictures themselves are turned, so players must not.
             rotation: Rotation::None,
-            colour: colour.map_err(Failure::unsupported)?,
+            colour: if is_still { Stills::colour(codec, colour) } else { colour },
             pixel_aspect: shape.pixels.unwrap_or(PixelAspect::SQUARE),
         };
         let frame_rate = pictures.rate().unwrap_or(frame_rate);
@@ -119,6 +128,7 @@ impl VideoStage {
             size: shape.size,
             frame_rate,
             display,
+            colour,
             shape: shape.pixels,
         };
         let encoder = encoder(codec, target, args).map_err(|error| match error {
@@ -201,6 +211,8 @@ struct Target {
     size: (u32, u32),
     frame_rate: (u32, u32),
     display: Display,
+    /// That of the pictures. JPEG makes another one of it.
+    colour: Colour,
     /// The pixel shape, if the input states one.
     shape: Option<PixelAspect>,
 }
@@ -212,6 +224,11 @@ fn encoder(
 ) -> Result<Box<dyn Encoder>, Error> {
     if codec == Codec::Av1 {
         return av1(target, args);
+    }
+    if Stills::CODECS.contains(&codec) {
+        let Target { track, colour, shape, .. } = target;
+        let quality = args.pictures.scale;
+        return Ok(Box::new(Stills::new(track, codec, colour, shape, quality, args.threads)));
     }
     if matches!(codec, Codec::RawVideo(_)) {
         let track = target.track;

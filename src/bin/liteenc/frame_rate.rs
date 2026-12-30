@@ -15,12 +15,21 @@ const MAX_STATED_RATE: f64 = 300.0;
 /// are twenty times further apart.
 const RATE_SLACK: f64 = 5e-5;
 
+/// The highest rate that is made out of uneven times.
+const MAX_FIXED_RATE: f64 = 240.0;
+
+/// How far such a rate can be from a usual one: times in whole milliseconds
+/// don't show it better.
+const FIXED_SLACK: f64 = 0.01;
+
 /// The times of a track's packets, for its average frame rate.
 #[derive(Default)]
 pub struct Times {
     count: u64,
     /// The earliest and the latest.
     span: Option<(Duration, Duration)>,
+    /// All of them, in the order they came in.
+    all: Vec<Duration>,
 }
 
 impl Times {
@@ -28,6 +37,41 @@ impl Times {
         let (first, last) = self.span.unwrap_or((time, time));
         self.span = Some((first.min(time), last.max(time)));
         self.count += 1;
+        self.all.push(time);
+    }
+
+    /// Frames per second for a file in which pictures only have a place every
+    /// so often. That is the average rate, unless the pictures come so unevenly
+    /// that many would then be late: in that case it is the rate of those that
+    /// follow each other closely.
+    pub fn fixed_rate(&self, stated: Option<(u32, u32)>) -> (u32, u32) {
+        let average = self.frame_rate(stated);
+        let mut times = self.all.clone();
+        times.sort_unstable();
+        let each = f64::from(average.1) / f64::from(average.0);
+        let is_even = times.iter().enumerate().all(|(place, &time)| {
+            let place = place as f64 * each;
+            ((time - times[0]).as_secs_f64() - place).abs() < each * 0.75
+        });
+        if is_even {
+            return average;
+        }
+        let mut gaps: Vec<f64> = times.windows(2).map(|t| (t[1] - t[0]).as_secs_f64()).collect();
+        gaps.retain(|gap| *gap > 0.0);
+        if gaps.is_empty() {
+            return average;
+        }
+        gaps.sort_unstable_by(f64::total_cmp);
+        // A few may be shorter by mistake.
+        let short = gaps[gaps.len() / 20].max(1.0 / MAX_FIXED_RATE);
+        let usual: Vec<f64> = gaps.into_iter().filter(|gap| *gap < short * 1.5).collect();
+        let rate = (usual.len() as f64 / usual.iter().sum::<f64>()).min(MAX_FIXED_RATE);
+        if let Some((frames, units)) = stated {
+            if is_near(rate, f64::from(frames) / f64::from(units), FIXED_SLACK) {
+                return stated_rate(stated);
+            }
+        }
+        usual_rate(rate, FIXED_SLACK).or_else(|| thousandths(rate)).unwrap_or(average)
     }
 
     /// Frames per second as a fraction. `stated` is what the parameter sets
@@ -107,6 +151,29 @@ fn reduced(frames: u32, units: u32) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at_seconds(all: impl IntoIterator<Item = f64>) -> Times {
+        let mut times = Times::default();
+        for time in all {
+            times.add(Duration::from_secs_f64((time * 1000.0).round() / 1000.0));
+        }
+        times
+    }
+
+    #[test]
+    fn a_fixed_rate_has_a_place_for_uneven_pictures() {
+        let even = at_seconds((0..300).map(|n| f64::from(n) * 1.001 / 30.0));
+        assert_eq!(even.fixed_rate(None), (30000, 1001));
+        // A second is missing, or most pictures are.
+        let gap = at_seconds((0..300).filter(|n| !(90..120).contains(n)).map(|n| f64::from(n) / 25.0));
+        assert_eq!(gap.fixed_rate(None), (25, 1));
+        let still = at_seconds((0..600).filter(|n| n % 100 < 20).map(|n| f64::from(n) / 60.0));
+        assert_eq!(still.fixed_rate(None), (60, 1));
+        assert_eq!(still.fixed_rate(Some((60000, 1001))), (60000, 1001));
+        // Nothing to go by.
+        assert_eq!(at_seconds([]).fixed_rate(None), (DEFAULT_FRAME_RATE, 1));
+        assert_eq!(at_seconds([0.0, 0.0, 0.0]).fixed_rate(None), (DEFAULT_FRAME_RATE, 1));
+    }
 
     /// `count` packets at `frames / units` a second from `start_ms`, each
     /// time rounded down to `rounding` nanoseconds.

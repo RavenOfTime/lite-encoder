@@ -41,6 +41,11 @@ impl Naming {
         all
     }
 
+    /// Of a track with subtitles. Nobody has to see them if nobody says so.
+    pub(super) fn of_text(info: TrackInfo) -> Naming {
+        Naming { is_enabled: info.is_default, info, chapters: None }
+    }
+
     pub(super) fn language(&self) -> u16 {
         language::pack(self.info.language.as_deref())
     }
@@ -133,6 +138,7 @@ pub(super) fn chapter_trak(id: u32, samples: &[Sample], end: u64, duration: u64)
         handler: b"text",
         header: bx(b"gmhd", &gmhd),
         timescale: CHAPTER_TIMESCALE,
+        group: 0,
     };
     boxes::any_trak_box(&media, &header, &naming, &entry, &tables)
 }

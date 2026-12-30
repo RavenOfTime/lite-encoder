@@ -344,7 +344,7 @@ impl Window {
         // The pictures that others build on come before them, whatever their
         // time. So all up to the last that is shown are needed. A packet of
         // sound may be a little off the count of the samples.
-        let slices = usage != Use::Decode && matches!(track.codec, Codec::Pcm(_));
+        let slices = usage != Use::Decode && track.codec.sample_bytes().is_some();
         let is_counted = !is_video && (usage == Use::Decode || slices);
         let more = if is_counted { MAX_JITTER } else { Duration::ZERO };
         let is_before_end = |note: &Note| {
@@ -580,14 +580,15 @@ impl Place {
         if !self.needed.slices {
             return is_needed.then_some(packet);
         }
-        let Some(&Track { codec: Codec::Pcm(format), kind: TrackKind::Audio { channels, .. }, .. }) =
-            track
-        else {
+        let Some(&Track { codec, kind: TrackKind::Audio { channels, .. }, .. }) = track else {
+            return Some(packet);
+        };
+        let Some(bytes) = codec.sample_bytes() else {
             return Some(packet);
         };
         let rate = track.map_or(0, decoded_rate);
         let clock = self.clock.get_or_insert_with(|| SampleClock::new(rate, packet.pts));
-        let width = (format.bytes() * usize::from(channels)).max(1);
+        let width = (bytes * usize::from(channels)).max(1);
         let length = (packet.data.len() / width) as u64;
         clock.take(packet.pts, length);
         let first = clock.count().saturating_sub(length);
