@@ -62,9 +62,10 @@ pub enum ScalingListSyntax<const N: usize> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalingLists {
     pub weight_4x4: [[u8; 16]; 6],
-    /// Luma only: 4:2:0 High profile defines just the intra and inter luma
-    /// 8x8 lists.
+    /// Those of luma, for intra and then for inter macroblocks.
     pub weight_8x8: [[u8; 64]; 2],
+    /// The same for Cb and then for Cr. Only 4:4:4 has any.
+    pub chroma_8x8: [[[u8; 64]; 2]; 2],
 }
 
 impl Default for ScalingLists {
@@ -72,6 +73,7 @@ impl Default for ScalingLists {
         Self {
             weight_4x4: [transform::FLAT_WEIGHT_SCALE_4X4; 6],
             weight_8x8: [transform::FLAT_WEIGHT_SCALE_8X8; 2],
+            chroma_8x8: [[transform::FLAT_WEIGHT_SCALE_8X8; 2]; 2],
         }
     }
 }
@@ -85,6 +87,10 @@ impl ScalingLists {
     /// earlier SPS matrix to inherit from — not as the no-matrix-at-all case,
     /// which is flat.
     pub fn default_matrices() -> Self {
+        let large = [
+            transform::DEFAULT_SCALING_LIST_8X8_INTRA,
+            transform::DEFAULT_SCALING_LIST_8X8_INTER,
+        ];
         Self {
             weight_4x4: [
                 transform::DEFAULT_SCALING_LIST_4X4_INTRA,
@@ -94,10 +100,8 @@ impl ScalingLists {
                 transform::DEFAULT_SCALING_LIST_4X4_INTER,
                 transform::DEFAULT_SCALING_LIST_4X4_INTER,
             ],
-            weight_8x8: [
-                transform::DEFAULT_SCALING_LIST_8X8_INTRA,
-                transform::DEFAULT_SCALING_LIST_8X8_INTER,
-            ],
+            weight_8x8: large,
+            chroma_8x8: [large; 2],
         }
     }
 
@@ -105,12 +109,13 @@ impl ScalingLists {
     ///
     /// `fallback` supplies the lists used when a slot is [`ScalingListSyntax::NotPresent`]
     /// and that slot is the first of its intra/inter group (indices 0 and 3 for
-    /// 4x4, 0 and 1 for 8x8). When resolving an SPS matrix that is Default
+    /// 4x4, 0 and 1 for 8x8). The 8x8 lists are those of luma, Cb and Cr, each
+    /// intra and then inter; the last four are absent except in 4:4:4. When resolving an SPS matrix that is Default
     /// tables; when resolving a PPS matrix that is the already-resolved SPS
     /// lists, or the Default tables if the SPS carried none.
     pub fn resolve(
         lists_4x4: &[ScalingListSyntax<16>; 6],
-        lists_8x8: &[ScalingListSyntax<64>; 2],
+        lists_8x8: &[ScalingListSyntax<64>; 6],
         fallback: &Self,
     ) -> Self {
         let mut weight_4x4 = [[0u8; 16]; 6];
@@ -133,23 +138,26 @@ impl ScalingLists {
                 }
             };
         }
-        let mut weight_8x8 = [[0u8; 64]; 2];
-        for i in 0..2 {
-            weight_8x8[i] = match lists_8x8[i] {
+        let mut large = [[0u8; 64]; 6];
+        for i in 0..6 {
+            large[i] = match lists_8x8[i] {
                 ScalingListSyntax::Scan(scan) => scan_to_raster_8x8(&scan),
                 ScalingListSyntax::UseDefault => {
-                    if i == 0 {
+                    if i % 2 == 0 {
                         transform::DEFAULT_SCALING_LIST_8X8_INTRA
                     } else {
                         transform::DEFAULT_SCALING_LIST_8X8_INTER
                     }
                 }
-                ScalingListSyntax::NotPresent => fallback.weight_8x8[i],
+                ScalingListSyntax::NotPresent if i < 2 => fallback.weight_8x8[i],
+                ScalingListSyntax::NotPresent => large[i - 2],
             };
         }
+        let [y_intra, y_inter, cb_intra, cb_inter, cr_intra, cr_inter] = large;
         Self {
             weight_4x4,
-            weight_8x8,
+            weight_8x8: [y_intra, y_inter],
+            chroma_8x8: [[cb_intra, cb_inter], [cr_intra, cr_inter]],
         }
     }
 
@@ -160,10 +168,10 @@ impl ScalingLists {
     /// when the SPS carried none), so a picture-level override inherits the
     /// slots it leaves absent.
     pub fn from_syntax(
-        sps: Option<(&[ScalingListSyntax<16>; 6], &[ScalingListSyntax<64>; 2])>,
+        sps: Option<(&[ScalingListSyntax<16>; 6], &[ScalingListSyntax<64>; 6])>,
         pps: Option<(
             &[ScalingListSyntax<16>; 6],
-            Option<&[ScalingListSyntax<64>; 2]>,
+            Option<&[ScalingListSyntax<64>; 6]>,
         )>,
     ) -> Self {
         let defaults = Self::default_matrices();
@@ -176,7 +184,7 @@ impl ScalingLists {
                     Some(lists) => *lists,
                     // PPS without 8x8 (no `transform_8x8_mode_flag`): keep the
                     // fallback's 8x8 slots by pretending both were NotPresent.
-                    None => [ScalingListSyntax::NotPresent; 2],
+                    None => [ScalingListSyntax::NotPresent; 6],
                 };
                 Self::resolve(lists_4x4, &lists_8x8, &fallback)
             }
@@ -260,8 +268,9 @@ impl ImplicitWeights {
 
 /// Picture-wide parameters reconstruction needs.
 #[derive(Debug, Clone)]
-pub struct ReconParams {
-    pub scales: LevelScales,
+pub struct ReconParams<S = LevelScales> {
+    /// In the form that the format wants.
+    pub scales: S,
     /// `chroma_qp_index_offset` and `second_chroma_qp_index_offset`, per
     /// component. High profile lets the two chroma planes be quantised
     /// differently, which is why this is a pair and not one value.
@@ -375,7 +384,7 @@ impl Place {
 
     /// The index of the sample in column `x` of line `y` of the macroblock.
     #[inline(always)]
-    fn at(self, x: usize, y: usize) -> usize {
+    pub(super) fn at(self, x: usize, y: usize) -> usize {
         self.first + y * self.stride + x
     }
 
@@ -559,7 +568,7 @@ fn add_intra_16x16_residual<const INTERLACED: bool>(
 ///
 /// The DC array is a raster of the sixteen blocks, but the blocks themselves
 /// are numbered quadrant-major, so this is a re-scan and not the identity.
-fn dc_index(blk: u8) -> usize {
+pub(super) fn dc_index(blk: u8) -> usize {
     let (x, y) = luma_4x4_origin(blk);
     (y / 4) * 4 + x / 4
 }
@@ -569,7 +578,7 @@ fn dc_index(blk: u8) -> usize {
 /// One 4x4 block's reference choice and vector for both lists, in raster
 /// block order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BlockMotion {
+pub(super) struct BlockMotion {
     ref_idx: [i8; 2],
     mv: [(i16, i16); 2],
 }
@@ -594,12 +603,12 @@ impl BlockMotion {
 /// One rectangle of the macroblock's motion grid that shares a reference and
 /// a vector, in luma samples relative to the macroblock's top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MotionRect {
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    motion: BlockMotion,
+pub(super) struct MotionRect {
+    pub(super) x: usize,
+    pub(super) y: usize,
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) motion: BlockMotion,
 }
 
 /// Calls `each` with the rectangles of equal motion that make up an inter
@@ -607,7 +616,7 @@ struct MotionRect {
 ///
 /// Most macroblocks move as one piece and most others as two or four, which is
 /// quicker to see than to find by merging blocks.
-fn for_each_motion_rect(
+pub(super) fn for_each_motion_rect(
     info: &MbInfo,
     mut each: impl FnMut(&MotionRect) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -780,17 +789,17 @@ struct Target {
 }
 
 /// A picture to predict from, and the vector into it.
-type Source<'a> = (RefPicture<'a>, (i32, i32));
+pub(super) type Source<'a> = (RefPicture<'a>, (i32, i32));
 
 /// What a rectangle is predicted from, looked up once for all three planes.
-struct PredictionInputs<'a> {
-    first: Source<'a>,
-    second: Option<Source<'a>>,
-    weights: BlockWeights<'a>,
+pub(super) struct PredictionInputs<'a> {
+    pub(super) first: Source<'a>,
+    pub(super) second: Option<Source<'a>>,
+    pub(super) weights: BlockWeights<'a>,
 }
 
 /// How the predictions of one rectangle become samples.
-enum BlockWeights<'a> {
+pub(super) enum BlockWeights<'a> {
     /// As they are, or their average.
     Plain,
     Implicit(i32, i32),
@@ -799,11 +808,11 @@ enum BlockWeights<'a> {
     Explicit(IndexedTable<'a>, Option<IndexedTable<'a>>),
 }
 
-type IndexedTable<'a> = (&'a WeightTable, i8);
+pub(super) type IndexedTable<'a> = (&'a WeightTable, i8);
 
 impl<'a> PredictionInputs<'a> {
     #[inline(always)]
-    fn new(
+    pub(super) fn new(
         refs: [&[RefPicture<'a>]; 2],
         addr: MbAddr,
         motion: &BlockMotion,
@@ -863,7 +872,7 @@ fn no_implicit_weights(addr: MbAddr, (l0, l1): (i8, i8)) -> Error {
 
 /// Per plane, the explicit weights of the first prediction and of the second
 /// if there is one. A plane without has plain prediction.
-fn explicit_weights(
+pub(super) fn explicit_weights(
     first: IndexedTable<'_>,
     second: Option<IndexedTable<'_>>,
 ) -> [Option<[Weight; 2]>; 3] {
@@ -1018,7 +1027,7 @@ impl PredictionInputs<'_> {
 /// A chroma line of a field does not lie in the middle of its two luma lines
 /// but a quarter of a chroma line off, up in one field and down in the other.
 /// That shows when one field is predicted from the other.
-fn chroma_shift(current: Structure, reference: Structure) -> i32 {
+pub(super) fn chroma_shift(current: Structure, reference: Structure) -> i32 {
     match (current, reference) {
         (Structure::Top, Structure::Bottom) => -2,
         (Structure::Bottom, Structure::Top) => 2,
@@ -1438,7 +1447,7 @@ fn predict_beside_half_an_edge<const INTERLACED: bool>(
     }
 }
 
-fn at_ref(mb: MbAddr) -> super::neighbour::BlockRef {
+pub(super) fn at_ref(mb: MbAddr) -> super::neighbour::BlockRef {
     super::neighbour::BlockRef { mb, blk: 0 }
 }
 
@@ -1480,12 +1489,12 @@ fn unscan_4x4<const INTERLACED: bool>(levels: &[i16; 16], field: bool) -> [i16; 
     block
 }
 
-fn nxn_mode(id: u8) -> Result<IntraNxNMode, Error> {
+pub(super) fn nxn_mode(id: u8) -> Result<IntraNxNMode, Error> {
     IntraNxNMode::from_id(id)
         .ok_or_else(|| Error::Decode(format!("intra mode {id} is not defined")))
 }
 
-fn unavailable(mode: impl std::fmt::Debug) -> Error {
+pub(super) fn unavailable(mode: impl std::fmt::Debug) -> Error {
     Error::Decode(format!(
         "intra mode {mode:?} needs neighbouring samples that are not available"
     ))
@@ -1930,7 +1939,7 @@ mod tests {
             *slot = (i + 1) as u8;
         }
         let lists_4x4 = [ScalingListSyntax::Scan(scan); 6];
-        let lists_8x8 = [ScalingListSyntax::NotPresent; 2];
+        let lists_8x8 = [ScalingListSyntax::NotPresent; 6];
         let lists =
             ScalingLists::resolve(&lists_4x4, &lists_8x8, &ScalingLists::default_matrices());
         // Scan index 2 lands at raster 4 (Table 8-13).
@@ -1946,7 +1955,7 @@ mod tests {
         fallback.weight_4x4[0][0] = 11;
         fallback.weight_4x4[3][0] = 22;
         let lists_4x4 = [ScalingListSyntax::NotPresent; 6];
-        let lists_8x8 = [ScalingListSyntax::NotPresent; 2];
+        let lists_8x8 = [ScalingListSyntax::NotPresent; 6];
         let lists = ScalingLists::resolve(&lists_4x4, &lists_8x8, &fallback);
         assert_eq!(lists.weight_4x4[0][0], 11);
         assert_eq!(lists.weight_4x4[1][0], 11);
@@ -1967,7 +1976,7 @@ mod tests {
             ScalingListSyntax::NotPresent,
             ScalingListSyntax::NotPresent,
         ];
-        let lists_8x8 = [ScalingListSyntax::UseDefault, ScalingListSyntax::UseDefault];
+        let lists_8x8 = [ScalingListSyntax::UseDefault; 6];
         let lists = ScalingLists::resolve(
             &lists_4x4,
             &lists_8x8,
@@ -1979,6 +1988,30 @@ mod tests {
         assert_eq!(lists.weight_4x4[3], expected.weight_4x4[3]);
         assert_eq!(lists.weight_8x8[0], expected.weight_8x8[0]);
         assert_eq!(lists.weight_8x8[1], expected.weight_8x8[1]);
+    }
+
+    /// In 4:4:4, 8x8 lists follow for Cb and Cr, intra and inter by turns, and
+    /// a list that is not there is the one before it of its own kind (Table
+    /// 7-2, fall-back rules for lists 8 to 11).
+    #[test]
+    fn chroma_8x8_lists_take_after_the_list_before_of_their_kind() {
+        let flat = |value| ScalingListSyntax::Scan([value; 64]);
+        let absent = ScalingListSyntax::NotPresent;
+        let resolved = |lists_8x8| {
+            let lists = ScalingLists::resolve(&[absent4(); 6], &lists_8x8, &ScalingLists::default());
+            let first = |list: &[u8; 64]| list[0];
+            [lists.weight_8x8.each_ref().map(first), lists.chroma_8x8[0].each_ref().map(first),
+             lists.chroma_8x8[1].each_ref().map(first)]
+        };
+        assert_eq!(resolved([flat(20), flat(21), absent, absent, absent, absent]), [[20, 21]; 3]);
+        assert_eq!(
+            resolved([flat(20), flat(21), flat(22), absent, absent, flat(25)]),
+            [[20, 21], [22, 21], [22, 25]]
+        );
+    }
+
+    fn absent4() -> ScalingListSyntax<16> {
+        ScalingListSyntax::NotPresent
     }
 
     /// The default tables against the spec's own print of them, which is in
@@ -2017,7 +2050,8 @@ mod tests {
         let mut scan = transform::DEFAULT_SCALING_LIST_8X8_INTRA;
         scan[0] = 99;
         let sps_4 = [ScalingListSyntax::NotPresent; 6];
-        let sps_8 = [ScalingListSyntax::Scan(scan), ScalingListSyntax::UseDefault];
+        let mut sps_8 = [ScalingListSyntax::NotPresent; 6];
+        sps_8[..2].copy_from_slice(&[ScalingListSyntax::Scan(scan), ScalingListSyntax::UseDefault]);
         let pps_4 = [ScalingListSyntax::UseDefault; 6];
         let lists = ScalingLists::from_syntax(Some((&sps_4, &sps_8)), Some((&pps_4, None)));
         assert_eq!(lists.weight_8x8[0][ZIGZAG_8X8[0]], 99);

@@ -2,12 +2,15 @@
 //!
 //! # Scope
 //!
-//! 8-bit 4:2:0 video in the Baseline, Main and High profiles. I, P and B slices
-//! are decoded with either CABAC or CAVLC, including direct prediction, implicit
-//! and explicit weights, long-term references and I_PCM raw blocks. 4:2:2,
-//! 4:4:4, bit depths above 8, lossless mode, data partitioning and the SVC/MVC
-//! extensions are refused at the parameter-set stage rather than
-//! half-implemented.
+//! The Baseline, Main and High profiles, and the professional ones above them:
+//! 8 to 14 bits, 4:0:0 to 4:4:4, separate colour planes and lossless blocks. I,
+//! P and B slices are decoded with either CABAC or CAVLC, including direct
+//! prediction, implicit and explicit weights, long-term references and I_PCM raw
+//! blocks. Slice groups, redundant slices, data partitioning and the SVC/MVC
+//! extensions are refused rather than half-implemented.
+//!
+//! 8-bit 4:2:0 has code of its own, and all other formats share a second set of
+//! the parts that touch samples: see [`mod@format`] and [`wide`].
 //!
 //! # Interlaced video
 //!
@@ -41,6 +44,7 @@
 //!
 //! Each stage is separately testable. From the inside out:
 //!
+//! - `format`, `info` — what a parameter set says about the samples
 //! - `transform` — inverse integer transforms and dequantisation (pure
 //!   arithmetic, fully testable against the spec alone)
 //! - `intra`     — intra prediction modes
@@ -56,6 +60,8 @@
 //! - `poc`, `output` — picture order counts and the order pictures come out in
 //! - `colocated` — motion of a frame for a field, and the other way round
 //! - `scan`      — which field of a frame comes first
+//! - `wide`      — samples, coefficients and filters of all formats but 8-bit
+//!   4:2:0
 //! - `picture_decode` — everything one picture needs, as a job of its own
 //! - `turns`     — who works while others wait for rows
 //! - `decoder`   — the way in: [`decoder::Frontend`]
@@ -106,9 +112,11 @@ pub mod decoder;
 pub mod direct;
 pub mod dpb;
 pub mod entropy;
+pub mod format;
 pub mod header;
 #[cfg(feature = "reference-decoder")]
 pub mod differential;
+pub mod info;
 pub mod inter;
 pub mod intra;
 pub mod loopfilter;
@@ -131,4 +139,5 @@ pub mod syntax;
 pub mod transform;
 pub mod turns;
 pub mod two_edges;
+pub mod wide;
 pub mod window;

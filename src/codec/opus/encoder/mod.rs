@@ -243,11 +243,17 @@ impl OpusEncoder {
                 samples.len()
             )));
         }
-        if let Some(bad) = samples.iter().find(|sample| !sample.is_finite()) {
-            return Err(refused(&format!("got a sample that is {bad}")));
+        for part in samples.chunks(256) {
+            // Looking at all of them is quicker than stopping at the first bad one.
+            if part.iter().fold(true, |finite, sample| finite & sample.is_finite()) {
+                continue;
+            }
+            if let Some(bad) = part.iter().find(|sample| !sample.is_finite()) {
+                return Err(refused(&format!("got a sample that is {bad}")));
+            }
         }
         for (i, pending) in self.pending.iter_mut().enumerate() {
-            pending.extend(samples.iter().skip(i).step_by(channels));
+            pending.extend(samples.chunks_exact(channels).map(|frame| frame[i]));
         }
         self.given += (samples.len() / channels) as u64;
         self.drain()

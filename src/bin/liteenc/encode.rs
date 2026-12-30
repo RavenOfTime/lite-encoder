@@ -11,6 +11,7 @@ use lite_encoder::codec::av1::Av1Settings;
 use lite_encoder::codec::{ffv1, prores};
 use lite_encoder::codec::h264_encode::{Effort, H264Encoder, H264Settings, Limit, Profile, RateControl};
 use lite_encoder::codec::h265_encode::{self, H265Encoder, H265Settings};
+use lite_encoder::codec::mpeg4::encoder::{self as mpeg4, Mpeg4Encoder, Mpeg4Settings};
 use lite_encoder::codec::vp9_encode::{self, Vp9Encoder, Vp9Settings};
 use lite_encoder::filter::{Picture, PixelFormat};
 use lite_encoder::media::{
@@ -69,9 +70,9 @@ impl Keys {
 impl VideoStage {
     /// The codecs [`VideoStage::new`] can make.
     pub const CODECS: &'static [Codec] = if cfg!(feature = "av1") {
-        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Av1, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes]
+        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Mpeg4, Codec::Av1, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes]
     } else {
-        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes]
+        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Mpeg4, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes]
     };
 
     /// Refuse what cannot be done, before any packet is read.
@@ -114,6 +115,27 @@ impl VideoStage {
         }
         if codec == Codec::H265 && args.h264.profile.is_some_and(|profile| profile != Profile::Main) {
             caution!("our H.265 always has the main profile, whatever `-profile:v` says");
+        }
+        if codec == Codec::Mpeg4 {
+            let options = &args.h264;
+            // These four it has as well.
+            let has_rate = args.video_bitrate.is_some();
+            let kept = |given: Option<u64>| given.filter(|_| !has_rate);
+            let others = H264Options {
+                keyframe_interval: None,
+                b_pictures: None,
+                max_rate: kept(options.max_rate),
+                buffer: kept(options.buffer),
+                ..*options
+            };
+            if let Some(flag) = others.first() {
+                caution!("`{flag}` changes nothing in MPEG-4; its quality is `-q:v` or `-b:v`");
+            }
+            if has_rate && args.pictures.scale.is_some() {
+                caution!("`-q:v` changes nothing next to `-b:v`");
+            }
+        } else if args.h264.is_like_xvid {
+            caution!("`-vtag xvid` is for MPEG-4 and changes nothing in {}", codec.name());
         }
         if Stills::CODECS.contains(&codec) {
             let flag = args.h264.first().or(args.video_bitrate.map(|_| "-b:v"));
@@ -291,6 +313,16 @@ fn encoder(
         encoder.set_track(target.track);
         // The record has thirty times the level.
         say_level(args, encoder.extra_data().get(12).map(|level| level / 3));
+        return Ok(Box::new(encoder));
+    }
+    if codec == Codec::Mpeg4 {
+        let settings = Mpeg4Settings {
+            colour: target.display.colour,
+            pixel_aspect: target.shape.unwrap_or(PixelAspect::SQUARE),
+            ..mpeg4_settings(args)
+        };
+        let mut encoder = Mpeg4Encoder::new(width, height, target.frame_rate, settings)?;
+        encoder.set_track(target.track);
         return Ok(Box::new(encoder));
     }
     if codec == Codec::Vp9 {
@@ -475,6 +507,31 @@ fn h265_settings(args: &TranscodeArgs) -> H265Settings {
     }
 }
 
+/// The same for MPEG-4 Part 2.
+fn mpeg4_settings(args: &TranscodeArgs) -> Mpeg4Settings {
+    let options = &args.h264;
+    let usual = Mpeg4Settings::default();
+    let limit = match (options.max_rate, options.buffer) {
+        (Some(max_rate), Some(buffer)) => Some(Limit { max_rate, buffer }),
+        _ => None,
+    };
+    Mpeg4Settings {
+        rate: match (args.video_bitrate, args.pictures.scale) {
+            (Some(rate), _) => mpeg4::Rate::Average { bits: rate.unsigned_abs().into(), limit },
+            (None, Some(scale)) => mpeg4::Rate::Scale(scale),
+            (None, None) => usual.rate,
+        },
+        keyframe_interval: options.keyframe_interval.unwrap_or(usual.keyframe_interval),
+        // As in ffmpeg. Many of the old players that need this codec cannot play
+        // them.
+        b_pictures: options.b_pictures.map_or(0, |count| count.min(4)),
+        threads: args.threads,
+        has_quarter_samples: options.has_quarter_samples,
+        is_like_xvid: options.is_like_xvid,
+        ..usual
+    }
+}
+
 /// The same for VP9, which has libvpx's names for some of them.
 fn vp9_settings(args: &TranscodeArgs) -> Vp9Settings {
     use vp9_encode::{Effort as Vp9Effort, Limit, RateControl};
@@ -648,6 +705,26 @@ mod tests {
         // As many as each of them makes.
         assert_eq!(settings(&["-bf", "16"]).b_pictures, Some(7));
         assert_eq!(h264_settings(&arguments("h264", &["-bf", "16"])).b_pictures, Some(3));
+    }
+
+    #[test]
+    fn options_reach_the_mpeg4_encoder() {
+        let settings = |options: &[&str]| mpeg4_settings(&arguments("mpeg4", options));
+        let usual = settings(&[]);
+        assert_eq!((usual.rate, usual.b_pictures), (mpeg4::Rate::Scale(4), 0));
+        assert_eq!((usual.keyframe_interval, usual.is_like_xvid), (250, false));
+        let given = settings(&["-q:v", "7", "-g", "50", "-bf", "2", "-threads", "3", "-vtag", "xvid"]);
+        assert_eq!((given.rate, given.b_pictures), (mpeg4::Rate::Scale(7), 2));
+        assert_eq!((given.keyframe_interval, given.threads, given.is_like_xvid), (50, 3, true));
+        let limit = Some(Limit { max_rate: 2_000_000, buffer: 4_000_000 });
+        let given = settings(&["-b:v", "1500k", "-maxrate", "2M", "-bufsize", "4M", "-bf", "16"]);
+        assert_eq!(given.rate, mpeg4::Rate::Average { bits: 1_500_000, limit });
+        // As many as it makes.
+        assert_eq!(given.b_pictures, 4);
+        assert!(settings(&["-flags", "+mv4+qpel"]).has_quarter_samples);
+        assert!(!settings(&["-flags", "+qpel", "-flags", "-qpel"]).has_quarter_samples);
+        assert!(!given.has_quarter_samples && !given.is_like_xvid);
+        assert!(mpeg4_settings(&arguments("libxvid", &[])).is_like_xvid);
     }
 
     #[test]

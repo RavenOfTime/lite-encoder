@@ -4,8 +4,10 @@
 //! flips from planned to shipped — this table is what the future CLI will
 //! consult to reject an unsupported combination before doing any work.
 
+use crate::audio::format::SampleFormat;
 use crate::media::{Carried, Codec};
 use crate::probe::Container;
+use crate::subtitle::Format;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Support {
@@ -41,6 +43,12 @@ pub fn support(container: Container, codec: Codec) -> Support {
         },
         // Both directions; see `demux::TsDemuxer` and `mux::ts::TsMuxer`.
         Container::MpegTs => both(is_in_mpeg_ts(codec)),
+        // Read only; see `demux::ps`.
+        Container::MpegPs => Support { read: is_in_mpeg_ps(codec), write: false },
+        Container::MpegVideo => Support {
+            read: matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video),
+            write: false,
+        },
         // Both directions, and raw pictures for reading; see `demux::avi` and
         // `mux::avi`.
         Container::Avi => Support {
@@ -81,7 +89,30 @@ pub fn support(container: Container, codec: Codec) -> Support {
         Container::Gif => both(codec == Codec::Gif),
         // See `codec::webp`.
         Container::Webp => both(codec == Codec::Webp),
+        // See `holds_subtitles`.
+        Container::Srt | Container::WebVtt | Container::Ass => Support::default(),
         Container::Null | Container::Checksum(_) => Support { read: false, write: true },
+    }
+}
+
+/// Whether this build reads and writes subtitles of this kind in `container`.
+pub fn holds_subtitles(container: Container, format: &Format) -> bool {
+    match container {
+        // Pictures too, as they are.
+        Container::Matroska => *format != Format::MovText,
+        Container::WebM => *format == Format::WebVtt,
+        Container::Mp4 => *format == Format::MovText,
+        file => file.subtitles().as_ref() == Some(format),
+    }
+}
+
+/// What other subtitles are turned into for `container`, if it can have any.
+pub fn usual_subtitles(container: Container) -> Option<Format> {
+    match container {
+        Container::Matroska => Some(Format::Srt),
+        Container::WebM => Some(Format::WebVtt),
+        Container::Mp4 => Some(Format::MovText),
+        file => file.subtitles(),
     }
 }
 
@@ -134,6 +165,8 @@ fn is_in_mpeg_ts(codec: Codec) -> bool {
         codec,
         Codec::H264
             | Codec::H265
+            | Codec::Mpeg1Video
+            | Codec::Mpeg2Video
             | Codec::Mpeg4
             | Codec::Aac
             | Codec::Mp3
@@ -141,6 +174,23 @@ fn is_in_mpeg_ts(codec: Codec) -> bool {
             | Codec::Opus
             | Codec::Ac3
             | Codec::Eac3
+    )
+}
+
+fn is_in_mpeg_ps(codec: Codec) -> bool {
+    matches!(
+        codec,
+        Codec::Mpeg1Video
+            | Codec::Mpeg2Video
+            | Codec::H264
+            | Codec::H265
+            | Codec::Mp2
+            | Codec::Mp3
+            | Codec::Aac
+            | Codec::Ac3
+            | Codec::Eac3
+            | Codec::Pcm(SampleFormat::S16 | SampleFormat::S24)
+            | Codec::Carried(Carried::Dts)
     )
 }
 
@@ -158,7 +208,9 @@ fn is_in_mp4(codec: Codec) -> bool {
             | Codec::Ac3
             | Codec::Eac3
             | Codec::Alac
-            | Codec::Carried(Carried::Mpeg1Video | Carried::Mpeg2Video | Carried::Dts)
+            | Codec::Mpeg1Video
+            | Codec::Mpeg2Video
+            | Codec::Carried(Carried::Dts)
             | Codec::Mp3
             | Codec::Mp2
     )
@@ -168,7 +220,6 @@ fn is_in_mp4(codec: Codec) -> bool {
 mod tests {
     use super::*;
     use crate::filter::PixelFormat;
-    use crate::audio::format::SampleFormat;
 
     #[test]
     fn bare_streams_hold_one_kind_of_video() {
@@ -264,6 +315,20 @@ mod tests {
     }
 
     #[test]
+    fn what_subtitles_become_can_be_stored() {
+        let pictures = Format::Other("S_HDMV/PGS".into());
+        for container in Container::ALL {
+            let usual = usual_subtitles(*container);
+            assert!(usual.is_none_or(|format| holds_subtitles(*container, &format)));
+            let is_matroska = *container == Container::Matroska;
+            assert_eq!(holds_subtitles(*container, &pictures), is_matroska);
+        }
+        assert!(holds_subtitles(Container::Matroska, &Format::Ass));
+        assert!(!holds_subtitles(Container::Srt, &Format::Ass));
+        assert!(usual_subtitles(Container::MpegTs).is_none());
+    }
+
+    #[test]
     fn ogg_holds_the_codecs_of_xiph() {
         for codec in Codec::ALL {
             let is_carried = matches!(codec, Codec::Opus | Codec::Vorbis | Codec::Flac);
@@ -289,9 +354,23 @@ mod tests {
     }
 
     #[test]
+    fn programme_streams_are_only_read() {
+        for codec in Codec::ALL {
+            let is_mpeg = matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video);
+            let read = Support { read: is_mpeg, write: false };
+            assert_eq!(support(Container::MpegVideo, *codec), read);
+            assert!(!can_write(Container::MpegPs, *codec));
+            assert!(!is_mpeg || can_read(Container::MpegPs, *codec));
+        }
+        for codec in [Codec::Mp2, Codec::Ac3, Codec::Pcm(SampleFormat::S24)] {
+            assert!(can_read(Container::MpegPs, codec));
+        }
+    }
+
+    #[test]
     fn mpeg_ts_and_hls_go_both_ways() {
         let sound = [Codec::Aac, Codec::Mp3, Codec::Mp2, Codec::Opus, Codec::Ac3, Codec::Eac3];
-        for codec in [Codec::H264, Codec::H265].into_iter().chain(sound) {
+        for codec in [Codec::H264, Codec::H265, Codec::Mpeg2Video].into_iter().chain(sound) {
             for container in [Container::MpegTs, Container::Hls] {
                 assert!(can_read(container, codec) && can_write(container, codec));
             }

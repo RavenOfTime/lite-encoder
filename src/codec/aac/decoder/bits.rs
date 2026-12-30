@@ -37,19 +37,25 @@ impl<'a> BitReader<'a> {
         if (count as usize) > self.bits_left() {
             return Err(Error::Decode("AAC data ends in the middle of a field".into()));
         }
-        let mut value = 0u64;
-        let mut wanted = count;
-        while wanted > 0 {
-            let byte = self.data[self.position / 8];
-            let used = (self.position % 8) as u32;
-            let available = 8 - used;
-            let take = available.min(wanted);
-            let bits = (u32::from(byte) >> (available - take)) & ((1 << take) - 1);
-            value = (value << take) | u64::from(bits);
-            self.position += take as usize;
-            wanted -= take;
-        }
+        let value = self.window() >> (64 - count);
+        self.position += count as usize;
         Ok(value as u32)
+    }
+
+    /// The next bits, from the top: 57 at least, or up to the end of the data
+    /// and zeros behind it.
+    #[inline(always)]
+    pub(crate) fn window(&self) -> u64 {
+        let rest = self.data.get(self.position / 8..).unwrap_or(&[]);
+        let bytes = match rest.first_chunk() {
+            Some(bytes) => *bytes,
+            None => {
+                let mut bytes = [0; 8];
+                bytes[..rest.len()].copy_from_slice(rest);
+                bytes
+            }
+        };
+        u64::from_be_bytes(bytes) << (self.position % 8)
     }
 
     pub(crate) fn read_bit(&mut self) -> Result<bool, Error> {
@@ -62,6 +68,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Skip `count` bits.
+    #[inline(always)]
     pub(crate) fn skip(&mut self, count: usize) -> Result<(), Error> {
         if count > self.bits_left() {
             return Err(Error::Decode("AAC data ends in the middle of a field".into()));

@@ -14,6 +14,7 @@ use super::frame::{BlockInfo, Frame, RestorationUnit};
 use super::header::{inverse_recenter, FrameHeader, RestorationType, SEG_LVL_SKIP};
 use super::inter::References;
 use super::inter_info::{Compound, InterIntra, MotionMode};
+use super::lanes::fill_few;
 use super::mvpred::Mv;
 use super::records::{Coefficient, Records};
 use super::restoration::SGR_PARAMS;
@@ -516,8 +517,8 @@ impl<'a> TileDecoder<'a> {
         for plane in 0..if b.has_chroma { 3 } else { 1 } {
             let (sx, sy) = self.frame.subsampling(plane);
             let cols = b.col >> sx..(b.col + b.w4) >> sx;
-            self.work.above_level[plane][cols.clone()].fill(0);
-            self.work.above_dc[plane][cols].fill(0);
+            fill_few(&mut self.work.above_level[plane][cols.clone()], 0);
+            fill_few(&mut self.work.above_dc[plane][cols], 0);
             for row in b.row >> sy..(b.row + b.h4) >> sy {
                 self.work.left_level[plane][row % SB] = 0;
                 self.work.left_dc[plane][row % SB] = 0;

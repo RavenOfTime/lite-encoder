@@ -8,7 +8,8 @@
 use std::sync::LazyLock;
 
 pub use crate::codec::mpeg2::tables::{Codes, ZIGZAG};
-use crate::codec::mpeg2::tables::{number, ALTERNATE};
+pub(crate) use crate::codec::mpeg2::tables::number;
+use crate::codec::mpeg2::tables::ALTERNATE;
 
 /// Added in front of a macroblock to fill up a stream, and skipped.
 pub const STUFFING: u8 = 63;
@@ -84,7 +85,7 @@ pub static SPRITE_SIZE: Codes<4096> = Codes::new(&[
 pub const DC_THRESHOLDS: [i32; 8] = [32, 13, 15, 17, 19, 21, 23, 0];
 
 /// What the DC of a luma and of a chroma block is multiplied by, 7.3.4.3.
-pub fn dc_scale(scale: i32) -> [i32; 2] {
+pub const fn dc_scale(scale: i32) -> [i32; 2] {
     match scale {
         ..=4 => [8, 8],
         5..=8 => [2 * scale, (scale + 13) / 2],

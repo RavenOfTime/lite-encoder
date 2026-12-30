@@ -58,6 +58,11 @@ impl<W: Write> MkvMuxer<W> {
         self.0.add_subtitles(track)
     }
 
+    /// Leaves out the subtitles that aren't in the file yet: it ends before their time.
+    pub fn end_subtitles(&mut self) {
+        self.0.end_subtitles();
+    }
+
     /// Whether the file has a place for this cover.
     pub fn takes_cover(&self, _: &Cover) -> bool {
         self.0.takes_covers()

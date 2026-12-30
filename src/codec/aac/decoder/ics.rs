@@ -384,24 +384,26 @@ fn read_spectral_data(
     let mut quantised = vec![0i32; 1024];
     let window_length = info.window_length();
     let mut first_window = 0usize;
-    let mut values = [0i32; 4];
     for (&windows, types) in info.group_lengths.iter().zip(band_types) {
-        for (band, &codebook) in types.iter().enumerate().take(info.max_sfb) {
+        let types = &types[..info.max_sfb];
+        let mut band = 0;
+        while band < types.len() {
+            let codebook = types[band];
+            let mut after = band + 1;
+            // The lines of a window that share a codebook are read in one go,
+            // if those of no other window lie between them.
+            while windows == 1 && types.get(after) == Some(&codebook) {
+                after += 1;
+            }
+            let start = usize::from(info.swb_offset[band]);
+            let end = usize::from(info.swb_offset[after]);
+            band = after;
             if codebook == ZERO_HCB || codebook > ESC_HCB {
                 continue;
             }
-            let start = usize::from(info.swb_offset[band]);
-            let end = usize::from(info.swb_offset[band + 1]);
-            let dimension = huffman::dimension(codebook);
             for window in first_window..first_window + windows {
                 let base = window * window_length;
-                let mut line = start;
-                while line < end {
-                    huffman::spectral_values(codebook, r, &mut values)?;
-                    quantised[base + line..base + line + dimension]
-                        .copy_from_slice(&values[..dimension]);
-                    line += dimension;
-                }
+                huffman::spectral_lines(codebook, r, &mut quantised[base + start..base + end])?;
             }
         }
         first_window += windows;

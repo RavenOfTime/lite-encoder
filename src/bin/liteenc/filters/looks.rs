@@ -36,7 +36,8 @@ pub enum Look {
     Denoise([f64; 2], [f64; 2]),
     /// The corner, the size and the width of the lines, which is `None` to fill
     /// the box. Without a colour luma is turned around.
-    DrawBox(Box<[Expression; 4]>, Option<Box<Expression>>, Option<Colour>),
+    /// The last one is for a grid, of which this is one cell.
+    DrawBox(Box<[Expression; 4]>, Option<Box<Expression>>, Option<Colour>, bool),
     Text(Box<Words>),
     Rotate { angle: Box<Expression>, size: Box<[Expression; 2]>, colour: Option<Colour>, is_smooth: bool },
     /// New red, green and blue from the old ones, and what opacity is
@@ -197,12 +198,12 @@ impl Look {
         Ok(Look::Denoise([luma, chroma], [luma_time, chroma_time]))
     }
 
-    pub fn draw_box(options: &Options) -> Result<Self, String> {
+    pub fn draw_box(options: &Options, is_grid: bool) -> Result<Self, String> {
         let value = |name, usual| options.expression(name, usual, &BOX_NAMES);
         let place = [value("x", "0")?, value("y", "0")?, value("width", "0")?, value("height", "0")?];
         let line = match options.get("thickness") {
             Some("fill") => None,
-            _ => Some(Box::new(value("thickness", "3")?)),
+            _ => Some(Box::new(value("thickness", if is_grid { "1" } else { "3" })?)),
         };
         let colour = match options.get("color") {
             Some("invert") => None,
@@ -211,7 +212,7 @@ impl Look {
         if options.flag("replace", false)? {
             return Err(options.wrong("replace", "this is not done here"));
         }
-        Ok(Look::DrawBox(Box::new(place), line, colour))
+        Ok(Look::DrawBox(Box::new(place), line, colour, is_grid))
     }
 
     pub fn rotate(options: &Options) -> Result<Self, String> {
@@ -307,8 +308,9 @@ impl Look {
             Look::GaussBlur(blur) => Work::GaussBlur(*blur),
             Look::Unsharp(unsharp) => Work::Unsharp(*unsharp),
             Look::Denoise(space, time) => Work::Denoise(Denoiser::new(*space, *time)),
-            Look::DrawBox(place, line, colour) => {
-                Work::DrawBox(draw_box(place, line.as_deref(), &shape, colour.map(|c| yuv(c).map(|yuv| (yuv, c.opacity))).transpose()?)?)
+            Look::DrawBox(place, line, colour, is_grid) => {
+                let colour = colour.map(|c| yuv(c).map(|yuv| (yuv, c.opacity))).transpose()?;
+                Work::DrawBox(draw_box(place, line.as_deref(), &shape, colour)?, *is_grid)
             }
             Look::Text(words) => Work::Text(Box::new(words.at_work(link)?), words.is_steady()),
             Look::Rotate { angle, size, colour, is_smooth } => {
@@ -357,7 +359,8 @@ impl Look {
     }
 }
 
-/// The box of `drawbox`, where 0 stands for the size of the picture.
+/// The box of `drawbox`, or a cell of `drawgrid`, where 0 stands for the size
+/// of the picture.
 fn draw_box(
     place: &[Expression; 4],
     line: Option<&Expression>,
@@ -381,7 +384,7 @@ fn draw_box(
     }
     let whole = |value: f64, what: &str| match value.is_finite() {
         true => Ok(value as i64),
-        false => Err(format!("`drawbox`: {what} is {value}")),
+        false => Err(format!("`drawbox` or `drawgrid`: {what} is {value}")),
     };
     let line = match line {
         Some(_) => whole(values[12], "the thickness")?.max(0),
@@ -410,7 +413,8 @@ enum Work {
     GaussBlur(GaussBlur),
     Unsharp(Unsharp),
     Denoise(Denoiser),
-    DrawBox(DrawBox),
+    /// With whether it is a grid.
+    DrawBox(DrawBox, bool),
     /// The flag is for the same letters on all pictures.
     Text(Box<Writer>, bool),
     Rotate { angle: Box<Expression>, sizes: [f64; 12], rotate: Rotate, opacity: u8 },
@@ -511,7 +515,8 @@ impl Work {
             }
             Work::Unsharp(unsharp) => unsharp.run(picture)?,
             Work::Denoise(denoiser) => denoiser.run(picture)?,
-            Work::DrawBox(draw) => draw.run(picture)?,
+            Work::DrawBox(draw, false) => draw.run(picture)?,
+            Work::DrawBox(draw, true) => draw.run_grid(picture)?,
             Work::Text(writer, _) => writer.run(layer, count, time)?,
             Work::Rotate { angle, sizes, rotate, opacity } => {
                 (sizes[0], sizes[1]) = (count as f64, time);

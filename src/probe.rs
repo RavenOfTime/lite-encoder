@@ -11,12 +11,14 @@ use crate::audio::format::SampleFormat;
 use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::g711::Law;
 use crate::codec::mp3::FrameHeader;
-use crate::codec::webp;
+use crate::codec::{mpeg2, webp};
 use crate::demux::ac3::is_ac3;
 use crate::demux::id3v2_length;
 use crate::demux::images::{ImageFormat, NamePattern};
+use crate::demux::ps::is_programme_stream;
 use crate::mux::Checksum;
 use crate::demux::ts::packets;
+use crate::subtitle::Format;
 use crate::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +31,10 @@ pub enum Container {
     Matroska,
     Mp4,
     MpegTs,
+    /// MPEG programme streams, as on DVDs and in `.mpg` files. Only read.
+    MpegPs,
+    /// MPEG-1 or MPEG-2 video and nothing else. Only read.
+    MpegVideo,
     /// Microsoft's old one.
     Avi,
     /// Flash video, which streaming programs still record.
@@ -63,6 +69,10 @@ pub enum Container {
     Gif,
     /// A WebP file with several pictures, or one that is to be written.
     Webp,
+    /// Files with nothing but subtitles.
+    Srt,
+    WebVtt,
+    Ass,
     /// No file at all: whatever goes in is thrown away. For finding out whether
     /// an input can be read, and how fast.
     Null,
@@ -79,6 +89,8 @@ impl Container {
         Container::Matroska,
         Container::Mp4,
         Container::MpegTs,
+        Container::MpegPs,
+        Container::MpegVideo,
         Container::Avi,
         Container::Flv,
         Container::Hls,
@@ -102,6 +114,9 @@ impl Container {
         Container::Image,
         Container::Gif,
         Container::Webp,
+        Container::Srt,
+        Container::WebVtt,
+        Container::Ass,
         Container::Null,
         Container::Checksum(Checksum::Md5),
         Container::Checksum(Checksum::FrameMd5),
@@ -117,6 +132,8 @@ impl Container {
             Container::Matroska => "matroska",
             Container::Mp4 => "mp4",
             Container::MpegTs => "mpegts",
+            Container::MpegPs => "mpeg",
+            Container::MpegVideo => "mpegvideo",
             Container::Avi => "avi",
             Container::Flv => "flv",
             Container::Hls => "hls",
@@ -140,6 +157,9 @@ impl Container {
             Container::Image => "image2",
             Container::Gif => "gif",
             Container::Webp => "webp",
+            Container::Srt => "srt",
+            Container::WebVtt => "webvtt",
+            Container::Ass => "ass",
             Container::Null => "null",
             Container::Checksum(kind) => kind.name(),
         }
@@ -178,8 +198,23 @@ impl Container {
     pub fn is_video_only(self) -> bool {
         matches!(
             self,
-            Container::AnnexB | Container::Ivf | Container::Y4m | Container::RawVideo
+            Container::AnnexB
+                | Container::Ivf
+                | Container::MpegVideo
+                | Container::Y4m
+                | Container::RawVideo
         )
+    }
+
+    /// What a file of this kind holds if that is one track of subtitles and nothing
+    /// else.
+    pub fn subtitles(self) -> Option<Format> {
+        match self {
+            Container::Srt => Some(Format::Srt),
+            Container::WebVtt => Some(Format::WebVtt),
+            Container::Ass => Some(Format::Ass),
+            _ => None,
+        }
     }
 
     /// Parse a `-f` format name, accepting the file extensions as aliases so
@@ -265,6 +300,12 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
     if is_mpeg_ts(data) {
         return Some(Container::MpegTs);
     }
+    if is_programme_stream(data) {
+        return Some(Container::MpegPs);
+    }
+    if data.starts_with(&[0, 0, 1, mpeg2::header::start::SEQUENCE]) {
+        return Some(Container::MpegVideo);
+    }
     if starts_with_annexb_code(data) {
         return Some(Container::AnnexB);
     }
@@ -272,6 +313,8 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
     sniff_sound(&data[id3v2_length(data)..]).or_else(|| {
         // A recording may start in the middle of a packet.
         packets::is_transport_stream(data).then_some(Container::MpegTs)
+    }).or_else(|| {
+        Container::ALL.iter().copied().find(|c| c.subtitles().is_some() && c.subtitles() == Format::sniff(data))
     })
 }
 
@@ -336,9 +379,11 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
         }
         "ivf" => Some(Container::Ivf),
         "webm" => Some(Container::WebM),
-        "mkv" | "mka" => Some(Container::Matroska),
+        "mkv" | "mka" | "mks" => Some(Container::Matroska),
         "mp4" | "m4v" | "m4a" | "mov" => Some(Container::Mp4),
         "ts" | "m2ts" | "m2t" | "mts" => Some(Container::MpegTs),
+        "mpg" | "mpeg" | "vob" | "m2p" => Some(Container::MpegPs),
+        "m2v" | "m1v" | "mpv" => Some(Container::MpegVideo),
         "avi" => Some(Container::Avi),
         "flv" => Some(Container::Flv),
         "m3u8" => Some(Container::Hls),
@@ -356,6 +401,9 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
         "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "bmp" | "dib" => Some(Container::Image),
         "gif" => Some(Container::Gif),
         "webp" => Some(Container::Webp),
+        "srt" => Some(Container::Srt),
+        "vtt" => Some(Container::WebVtt),
+        "ass" | "ssa" => Some(Container::Ass),
         _ => None,
     }
 }
@@ -383,6 +431,22 @@ mod tests {
         assert_eq!((of("a.gif"), of("a.webp")), (Container::Gif, Container::Webp));
         assert_eq!((of("%03d.gif"), of("a%d.webp")), (Container::Image, Container::Image));
         assert_eq!(of("50%.webp"), Container::Webp);
+    }
+
+    #[test]
+    fn sniffs_subtitles() {
+        for (start, name, container) in [
+            (&b"1\r\n00:00:01,000 --> 00:00:02,000\r\nA"[..], "a.txt", Container::Srt),
+            (b"\xef\xbb\xbfWEBVTT\n\n", "a.srt", Container::WebVtt),
+            (b"[Script Info]\n", "a.txt", Container::Ass),
+            (b"(typed by hand)\n\n1\n", "a.srt", Container::Srt),
+            (b"", "a.SSA", Container::Ass),
+        ] {
+            assert_eq!(probe(start, Some(Path::new(name))).unwrap(), container);
+            assert!(container.subtitles().is_some());
+        }
+        assert!(probe(b"1\nand 2\n", None).is_err());
+        assert_eq!(Container::from_name("vtt"), Some(Container::WebVtt));
     }
 
     #[test]

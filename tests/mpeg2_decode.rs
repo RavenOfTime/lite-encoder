@@ -324,3 +324,17 @@ fn damaged_streams_do_no_harm() {
         }
     }
 }
+
+#[test]
+fn a_progressive_sequence_has_no_fields() {
+    // One row of macroblocks, which cannot be split between two fields.
+    let sequence = [0, 0, 1, 0xb3, 0x01, 0x00, 0x10, 0x13, 0xff, 0xff, 0xe0, 0x18];
+    let extension = [0, 0, 1, 0xb5, 0x14, 0x8a, 0x00, 0x01, 0x00, 0x00];
+    let picture = [0, 0, 1, 0x00, 0x00, 0x0f, 0xff, 0xf8];
+    let top_field = [0, 0, 1, 0xb5, 0x8f, 0xff, 0xf1, 0x00, 0x00];
+    let slice = [0, 0, 1, 1, 0x12, 0x12];
+    let stream = [&sequence[..], &extension, &picture, &top_field, &slice].concat();
+    let frames = decode_stored(&stream);
+    assert_eq!(frames.len(), 1);
+    assert_eq!((frames[0].frame.height, frames[0].frame.concealed_macroblocks), (16, 1));
+}

@@ -155,7 +155,7 @@ impl BandWriter<'_> {
             return;
         }
         let join = self.resolution.max(0) as u32;
-        let (parts, _) = change_resolution(x, blocks, self.resolution);
+        let parts = change_resolution(x, blocks, 0, self.resolution);
         if parts > 1 {
             separate_blocks(x, parts << join, blocks == 1);
         }
@@ -321,23 +321,26 @@ impl BandWriter<'_> {
     }
 }
 
-/// Turns the bins of a band into those of another time-frequency resolution, as
-/// the decoder will turn them back. Returns how many blocks they are in then.
-pub(super) fn change_resolution(x: &mut [f32], blocks: usize, resolution: i32) -> (usize, usize) {
-    let join = resolution.max(0) as u32;
-    for level in 0..join {
+/// Turns the bins of a band with the resolution `from` into those with the
+/// resolution `to`, which is further away from 0 on the same side, as the decoder
+/// will turn them back. Returns how many blocks they are in then.
+#[inline(always)]
+pub(super) fn change_resolution(x: &mut [f32], blocks: usize, from: i32, to: i32) -> usize {
+    for level in from.max(0)..to.max(0) {
         haar(x, 1 << level);
     }
-    let mut parts = blocks >> join;
-    let mut size = (x.len() / blocks) << join;
-    let mut splits = 0;
-    while size & 1 == 0 && resolution + splits < 0 {
-        haar(x, parts);
-        parts <<= 1;
-        size >>= 1;
-        splits += 1;
+    let mut parts = blocks >> to.max(0);
+    for split in 0..-to {
+        // Blocks with an odd number of bins stay as they are.
+        if !x.len().is_multiple_of(2 * parts) {
+            break;
+        }
+        if split >= -from {
+            haar(x, parts);
+        }
+        parts *= 2;
     }
-    (parts, size)
+    parts
 }
 
 fn angle(theta: i32, size: usize, cost: i32) -> Angle {

@@ -446,6 +446,11 @@ impl Demuxer for MkvDemuxer {
         }
     }
 
+    fn upcoming(&self, count: usize) -> Option<Vec<PacketInfo>> {
+        let is_known = self.live.is_none();
+        is_known.then(|| self.packets.as_slice().iter().take(count).map(Listed::info).collect())
+    }
+
     fn damage(&self) -> Option<&str> {
         self.damage.as_deref()
     }
@@ -789,6 +794,8 @@ fn codec_from_matroska_id(codec_id: &str, bit_depth: Option<u64>) -> Option<Code
         "V_PRORES" => Codec::ProRes,
         "V_VP8" => Codec::Vp8,
         "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => Codec::Mpeg4,
+        "V_MPEG1" => Codec::Mpeg1Video,
+        "V_MPEG2" => Codec::Mpeg2Video,
         "A_AAC" => Codec::Aac,
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,

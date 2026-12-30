@@ -275,7 +275,7 @@ fn is_at_end(bits: &mut Bits, data: &[u8]) -> bool {
 }
 
 /// How many bits a number of ticks has.
-fn time_bits(ticks: u32) -> u32 {
+pub fn time_bits(ticks: u32) -> u32 {
     (32 - (ticks - 1).leading_zeros()).max(1)
 }
 

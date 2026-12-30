@@ -156,20 +156,20 @@ pub(super) struct Directory {
 
 /// A stream of the program that is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Listed {
-    pub(super) pid: u16,
-    pub(super) format: Format,
+pub(in crate::demux) struct Listed {
+    pub(in crate::demux) pid: u16,
+    pub(in crate::demux) format: Format,
     /// The PID holds something else from here on.
-    pub(super) until: usize,
-    pub(super) has_data: bool,
-    pub(super) language: Option<String>,
+    pub(in crate::demux) until: usize,
+    pub(in crate::demux) has_data: bool,
+    pub(in crate::demux) language: Option<String>,
 }
 
 /// The program that is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Program {
-    pub(super) streams: Vec<Listed>,
-    pub(super) clock_pids: Vec<u16>,
+pub(in crate::demux) struct Program {
+    pub(in crate::demux) streams: Vec<Listed>,
+    pub(in crate::demux) clock_pids: Vec<u16>,
 }
 
 impl Directory {
@@ -307,17 +307,22 @@ impl Directory {
 
 /// What a stream holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Format {
+pub(in crate::demux) enum Format {
     H264,
     H265,
     /// MPEG-4 Part 2.
     Mpeg4,
+    /// MPEG-1 or MPEG-2 video: only the sequence header tells.
+    MpegVideo,
     /// AAC in ADTS frames.
     Adts,
     /// MP3 or MP2: only the frames tell.
     MpegAudio,
     /// AC-3 or E-AC-3: the frames tell.
     Ac3,
+    /// These two only in programme streams.
+    Dts,
+    Lpcm,
     Opus(Box<OpusHead>),
     /// Nothing this crate reads, by its name.
     Other(SkippedKind, String),
@@ -326,7 +331,7 @@ pub(super) enum Format {
 }
 
 impl Format {
-    pub(super) fn is_known(&self) -> bool {
+    pub(in crate::demux) fn is_known(&self) -> bool {
         !matches!(self, Format::Other(..) | Format::Unnamed(_))
     }
 
@@ -336,10 +341,13 @@ impl Format {
 
     pub(super) fn kind(&self) -> SkippedKind {
         match self {
-            Format::H264 | Format::H265 | Format::Mpeg4 => SkippedKind::Video,
-            Format::Adts | Format::MpegAudio | Format::Ac3 | Format::Opus(_) => {
-                SkippedKind::Audio
-            }
+            Format::H264 | Format::H265 | Format::Mpeg4 | Format::MpegVideo => SkippedKind::Video,
+            Format::Adts
+            | Format::MpegAudio
+            | Format::Ac3
+            | Format::Dts
+            | Format::Lpcm
+            | Format::Opus(_) => SkippedKind::Audio,
             Format::Other(kind, _) => *kind,
             Format::Unnamed(_) => SkippedKind::Other,
         }
@@ -350,9 +358,12 @@ impl Format {
             Format::H264 => Codec::H264.name().into(),
             Format::H265 => Codec::H265.name().into(),
             Format::Mpeg4 => Codec::Mpeg4.name().into(),
+            Format::MpegVideo => Codec::Mpeg2Video.name().into(),
             Format::Adts => Codec::Aac.name().into(),
             Format::MpegAudio => "mpeg audio".into(),
             Format::Ac3 => Codec::Ac3.name().into(),
+            Format::Dts => "dts".into(),
+            Format::Lpcm => "pcm".into(),
             Format::Opus(_) => Codec::Opus.name().into(),
             Format::Other(_, name) | Format::Unnamed(name) => name.clone(),
         }
@@ -365,7 +376,7 @@ impl Format {
     /// By `stream_type` (ISO/IEC 13818-1, table 2-34, and what Blu-ray and
     /// ATSC use from 0x80 on) and, where that says nothing, by the stream's
     /// descriptors. `program` has those of the whole program.
-    fn of(stream_type: u8, descriptors: &[u8], program: &[u8]) -> Format {
+    pub(in crate::demux) fn of(stream_type: u8, descriptors: &[u8], program: &[u8]) -> Format {
         use SkippedKind::{Audio, Other, Video};
         let other = |kind, name: &str| Format::Other(kind, name.into());
         match stream_type {
@@ -373,8 +384,7 @@ impl Format {
             0x24 => return Format::H265,
             0x0f => return Format::Adts,
             0x03 | 0x04 => return Format::MpegAudio,
-            0x01 => return other(Video, "mpeg1video"),
-            0x02 => return other(Video, "mpeg2video"),
+            0x01 | 0x02 => return Format::MpegVideo,
             0x08..=0x0d => return other(Other, "dsm-cc"),
             0x10 => return Format::Mpeg4,
             0x11 => return other(Audio, "aac in latm"),

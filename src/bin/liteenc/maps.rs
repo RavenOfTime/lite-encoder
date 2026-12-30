@@ -26,7 +26,8 @@ pub struct Map {
 pub enum Kind {
     Video,
     Audio,
-    /// Subtitles and everything else that is only left out here.
+    Subtitle,
+    /// Everything else, which is only left out here.
     Other,
 }
 
@@ -73,7 +74,8 @@ impl Map {
         let kind = match next {
             Some("v" | "V") => Some(Kind::Video),
             Some("a") => Some(Kind::Audio),
-            Some("s" | "d" | "t") => Some(Kind::Other),
+            Some("s") => Some(Kind::Subtitle),
+            Some("d" | "t") => Some(Kind::Other),
             _ => None,
         };
         if kind.is_some() {
@@ -91,12 +93,29 @@ impl Map {
         Map::new(text).ok().filter(|map| !map.removes && !map.is_optional && map.label.is_none())
     }
 
+    /// Gives the input another number, if there is one for it.
+    pub fn renumber(
+        &mut self,
+        place: &dyn Fn(usize) -> Result<usize, usize>,
+    ) -> Result<(), usize> {
+        if self.label.is_none() {
+            self.input = place(self.input)?;
+        }
+        Ok(())
+    }
+
     /// The first stream that this stands for.
     pub fn first(&self, inputs: &[&[Kind]]) -> Result<Stream, Failure> {
         let kinds = inputs.get(self.input).copied().unwrap_or_default();
         let is_it = |kind: &Kind| self.kind.is_none_or(|wanted| *kind == wanted);
         let mut of_kind = (0..kinds.len()).filter(|&n| is_it(&kinds[n]));
         let found = of_kind.nth(self.number.unwrap_or(0));
+        if found.is_some_and(|number| kinds[number] == Kind::Subtitle) {
+            return Err(Failure::unsupported(format!(
+                "`-filter_complex`: `[{}]` has subtitles, and this build doesn't draw those",
+                self.text
+            )));
+        }
         found.map(|number| (self.input, number)).ok_or_else(|| {
             Failure::usage(format!("`-filter_complex`: there is no stream `[{}]`", self.text))
         })
@@ -109,7 +128,7 @@ fn number(text: &str) -> Option<usize> {
 }
 
 /// What the streams of an input are, numbered as `liteenc probe` does: first
-/// those that can be read, then the others.
+/// those that can be read, then subtitles, then the others.
 pub fn kinds(demuxer: &dyn Demuxer) -> Vec<Kind> {
     let read = demuxer.tracks().iter().map(|track| match track.kind {
         TrackKind::Video { .. } => Kind::Video,
@@ -120,7 +139,8 @@ pub fn kinds(demuxer: &dyn Demuxer) -> Vec<Kind> {
         SkippedKind::Audio => Kind::Audio,
         SkippedKind::Chapters | SkippedKind::Other => Kind::Other,
     });
-    read.chain(skipped).collect()
+    let subtitles = demuxer.subtitle_tracks().iter().map(|_| Kind::Subtitle);
+    read.chain(subtitles).chain(skipped).collect()
 }
 
 /// Whether the covers of an input go into the output. For ffmpeg they are among
@@ -157,8 +177,9 @@ pub fn choose(maps: &[Map], inputs: &[&[Kind]]) -> Result<Option<Vec<Choice>>, F
         }
         let (input, text) = (map.input, &map.text);
         let Some(kinds) = inputs.get(input) else {
-            let last = inputs.len() - 1;
+            let last = inputs.len().saturating_sub(1);
             return Err(Failure::usage(match last {
+                _ if inputs.is_empty() => format!("`-map {text}` is for input {input}, and there is none"),
                 0 => format!("`-map {text}` is for input {input}, and there is only input 0"),
                 _ => format!("`-map {text}` is for input {input}, and the last is input {last}"),
             }));
@@ -184,9 +205,13 @@ pub fn choose(maps: &[Map], inputs: &[&[Kind]]) -> Result<Option<Vec<Choice>>, F
                 continue;
             }
             let count = |kind| kinds.iter().filter(|&&k| k == kind).count();
+            let subtitles = match count(Kind::Subtitle) {
+                0 => " audio".to_string(),
+                count => format!(" audio, {count} subtitle"),
+            };
             return Err(Failure::usage(format!(
-                "`-map {text}` finds nothing: input {input} has {} video, {} audio and {} other \
-                 streams. A `?` behind it lets that pass",
+                "`-map {text}` finds nothing: input {input} has {} video, {}{subtitles} and {} \
+                 other streams. A `?` behind it lets that pass",
                 count(Kind::Video),
                 count(Kind::Audio),
                 count(Kind::Other)
@@ -213,7 +238,7 @@ mod tests {
     use super::*;
 
     const KINDS: [Kind; 6] =
-        [Kind::Video, Kind::Audio, Kind::Video, Kind::Audio, Kind::Audio, Kind::Other];
+        [Kind::Video, Kind::Audio, Kind::Video, Kind::Audio, Kind::Audio, Kind::Subtitle];
 
     fn numbers(chosen: Option<Vec<Choice>>) -> Option<Vec<Stream>> {
         let stream = |choice| match choice {
@@ -289,7 +314,8 @@ mod tests {
     #[test]
     fn what_cannot_be_chosen_is_refused() {
         for (maps, reason) in [
-            (&["0:v:2"][..], "2 video, 3 audio and 1 other"),
+            (&["0:v:2"][..], "2 video, 3 audio, 1 subtitle and 0 other"),
+            (&["0:d"], "`-map 0:d` finds nothing"),
             (&["0:9"], "`-map 0:9` finds nothing"),
             (&["0", "0:1"], "stream 0:1 again"),
             (&["-0:a"], "put `-map 0` in front"),

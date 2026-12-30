@@ -45,7 +45,7 @@ struct Base {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Clock {
+pub(in crate::demux) struct Clock {
     streams: Vec<Stream>,
     /// The newest comes last.
     bases: Vec<Base>,
@@ -69,7 +69,7 @@ impl Clock {
     }
 
     /// The stream's clock was sent.
-    pub(super) fn tick(&mut self, time: i64, is_discontinuous: bool) {
+    pub(in crate::demux) fn tick(&mut self, time: i64, is_discontinuous: bool) {
         let step = self.sent.map_or(0, |last| unwrap(time, last) - last);
         self.sent = Some(time);
         if is_discontinuous {

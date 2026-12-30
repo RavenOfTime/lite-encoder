@@ -17,6 +17,7 @@
 //! caller decides which direction, if any, a track needs.
 
 use super::annexb::nal_units;
+use super::info;
 use crate::Error;
 
 /// The four-byte Annex B start code. Three bytes is also legal, but four is
@@ -59,6 +60,10 @@ pub fn access_unit_to_avcc(annexb_unit: &[u8]) -> Vec<u8> {
 /// Only the single-SPS, single-PPS case is supported: cameras and the
 /// encoders this crate targets don't renegotiate parameter sets mid-stream,
 /// and ISO/IEC 14496-15 allows more only to cover that rarer case.
+///
+/// The record ends with the format of the samples if that is not 8-bit 4:2:0.
+/// For those the end is left out, as many programs do, and readers have to take
+/// it for that format.
 pub fn parameter_set_record(annexb_extra_data: &[u8]) -> Result<Vec<u8>, Error> {
     let mut sps: Option<&[u8]> = None;
     let mut pps: Option<&[u8]> = None;
@@ -87,6 +92,14 @@ pub fn parameter_set_record(annexb_extra_data: &[u8]) -> Result<Vec<u8>, Error> 
     out.push(1); // numOfPictureParameterSets
     out.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     out.extend_from_slice(pps);
+    if let Some(format) = info::of_sps(sps).map(|info| info.format).filter(|format| !format.is_common()) {
+        out.extend_from_slice(&[
+            0xfc | format.chroma as u8, // reserved(6)=1s, chroma_format
+            0xf8 | (format.depths[0] - 8), // reserved(5)=1s, bit_depth_luma_minus8
+            0xf8 | (format.depths[1] - 8), // reserved(5)=1s, bit_depth_chroma_minus8
+            0, // numOfSequenceParameterSetExt
+        ]);
+    }
     Ok(out)
 }
 

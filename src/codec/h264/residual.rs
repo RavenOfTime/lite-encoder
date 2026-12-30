@@ -64,6 +64,9 @@ pub enum BlockCat {
     ChromaAc = 4,
     /// A full 8x8 luma block, under `transform_size_8x8_flag`.
     Luma8x8 = 5,
+    /// The 8 chroma DC coefficients of one component, 4:2:2. The standard gives
+    /// it the number and the contexts of [`Self::ChromaDc`].
+    TallChromaDc = 6,
 }
 
 impl BlockCat {
@@ -73,6 +76,7 @@ impl BlockCat {
             BlockCat::Intra16x16Dc | BlockCat::Luma4x4 => 16,
             BlockCat::Intra16x16Ac | BlockCat::ChromaAc => 15,
             BlockCat::ChromaDc => 4,
+            BlockCat::TallChromaDc => 8,
             BlockCat::Luma8x8 => 64,
         }
     }
@@ -98,7 +102,16 @@ impl BlockCat {
     /// Base `ctxIdx` for `coded_block_flag`, spec table 9-11 plus the
     /// per-category offsets of table 9-42.
     fn coded_block_flag_base(self) -> usize {
-        85 + 4 * self as usize
+        85 + 4 * self.bank()
+    }
+
+    /// The number of the category in the standard.
+    #[inline(always)]
+    fn bank(self) -> usize {
+        match self {
+            BlockCat::TallChromaDc => BlockCat::ChromaDc as usize,
+            _ => self as usize,
+        }
     }
 
     /// Base `ctxIdx` for `significant_coeff_flag`, in a field or frame
@@ -107,8 +120,8 @@ impl BlockCat {
         match (self, field) {
             (BlockCat::Luma8x8, false) => 402,
             (BlockCat::Luma8x8, true) => 436,
-            (_, false) => 105 + CAT_4X4_OFFSETS[self as usize],
-            (_, true) => 277 + CAT_4X4_OFFSETS[self as usize],
+            (_, false) => 105 + CAT_4X4_OFFSETS[self.bank()],
+            (_, true) => 277 + CAT_4X4_OFFSETS[self.bank()],
         }
     }
 
@@ -117,8 +130,8 @@ impl BlockCat {
         match (self, field) {
             (BlockCat::Luma8x8, false) => 417,
             (BlockCat::Luma8x8, true) => 451,
-            (_, false) => 166 + CAT_4X4_OFFSETS[self as usize],
-            (_, true) => 338 + CAT_4X4_OFFSETS[self as usize],
+            (_, false) => 166 + CAT_4X4_OFFSETS[self.bank()],
+            (_, true) => 338 + CAT_4X4_OFFSETS[self.bank()],
         }
     }
 
@@ -126,7 +139,7 @@ impl BlockCat {
     fn level_base(self) -> usize {
         match self {
             BlockCat::Luma8x8 => 426,
-            _ => 227 + LEVEL_CAT_OFFSETS[self as usize],
+            _ => 227 + LEVEL_CAT_OFFSETS[self.bank()],
         }
     }
 }
@@ -226,7 +239,7 @@ fn decode_all<const FIELD: bool>(
 ) {
     debug_assert_eq!(out.len(), cat.max_coeffs());
     out.fill(0);
-    let put = |position: usize, level| out[position] = level;
+    let put = |position: usize, level| out[position] = level as i16;
     // One copy of the loops per way of picking contexts, so the choice is not
     // made again for every coefficient.
     match cat {
@@ -255,7 +268,7 @@ pub fn decode_scaled<const N: usize>(
     let cat = if N == 64 { BlockCat::Luma8x8 } else { cat };
     debug_assert!(N == 64 || cat != BlockCat::Luma8x8);
     let skipped = usize::from(cat.is_ac());
-    let put = |position, level| scale.put(quarter, first, skipped + position, level);
+    let put = |position, level| scale.put(quarter, first, skipped + position, level as i16);
     skipped
         + if field {
             decode_block::<true>(d, contexts, cat, put)
@@ -267,11 +280,11 @@ pub fn decode_scaled<const N: usize>(
 /// Decodes the levels of a block and hands them to `put`, each with its
 /// position in the scan. Returns the last of those positions.
 #[inline(always)]
-fn decode_block<const FIELD: bool>(
+pub(super) fn decode_block<const FIELD: bool>(
     d: &mut ArithDecoder<'_>,
     contexts: &mut ContextState,
     cat: BlockCat,
-    put: impl FnMut(usize, i16),
+    put: impl FnMut(usize, i32),
 ) -> usize {
     d.locally(|d| decode_levels::<FIELD>(d, contexts, cat, put))
 }
@@ -281,7 +294,7 @@ fn decode_levels<const FIELD: bool>(
     d: &mut ArithDecoder<'_>,
     contexts: &mut ContextState,
     cat: BlockCat,
-    mut put: impl FnMut(usize, i16),
+    mut put: impl FnMut(usize, i32),
 ) -> usize {
     let max = cat.max_coeffs();
 
@@ -326,7 +339,7 @@ fn decode_levels<const FIELD: bool>(
     let mut num_gt1 = 0u32;
     let base = cat.level_base();
     // Spec 9.3.3.1.3: chroma DC has one context fewer in this bank.
-    let most_gt1 = 4 - u32::from(cat == BlockCat::ChromaDc);
+    let most_gt1 = 4 - u32::from(matches!(cat, BlockCat::ChromaDc | BlockCat::TallChromaDc));
     for &pos in positions[..count].iter().rev() {
         let first_inc = if num_gt1 != 0 { 0 } else { 4.min(1 + num_eq1) };
 
@@ -352,10 +365,11 @@ fn decode_levels<const FIELD: bool>(
         // All ones for a negative level: flips the bits and adds one.
         let sign = -i32::from(d.decode_bypass());
         let level = (magnitude ^ sign) - sign;
-        // Whatever the input, the binarisation bounds a level. One past 16
-        // bits is not allowed (8.5.12.1), so nothing valid is cut off.
-        debug_assert!(level.abs() < 1 << 20, "{cat:?} decoded level {level}");
-        put(usize::from(pos), level as i16);
+        // Whatever the input, the binarisation bounds a level. In 8-bit video
+        // one past 16 bits is not allowed (8.5.12.1), so nothing valid is cut
+        // off where it is stored in as many.
+        debug_assert!(level.abs() < 1 << 26, "{cat:?} decoded level {level}");
+        put(usize::from(pos), level);
     }
     usize::from(positions[(count - 1) & 63])
 }
@@ -368,8 +382,9 @@ fn sig_inc(cat: BlockCat, field: bool, i: usize) -> usize {
         BlockCat::Luma8x8 => SIG_8X8[i] as usize,
         // 4:2:0 chroma DC has four coefficients and three contexts, so the
         // last two share. Spec writes this as Min(i / NumC8x8, 2), and
-        // NumC8x8 is 1 for 4:2:0.
+        // NumC8x8 is 1 for 4:2:0 and 2 for 4:2:2.
         BlockCat::ChromaDc => i.min(2),
+        BlockCat::TallChromaDc => (i / 2).min(2),
         _ => i,
     }
 }
@@ -380,6 +395,7 @@ fn last_inc(cat: BlockCat, i: usize) -> usize {
     match cat {
         BlockCat::Luma8x8 => LAST_8X8[i] as usize,
         BlockCat::ChromaDc => i.min(2),
+        BlockCat::TallChromaDc => (i / 2).min(2),
         _ => i,
     }
 }

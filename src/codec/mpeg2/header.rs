@@ -3,6 +3,7 @@
 
 use super::bits::Bits;
 use super::tables;
+use super::units::units;
 use crate::media::{Colour, PixelAspect};
 
 /// The last byte of a start code.
@@ -106,6 +107,20 @@ pub struct Sequence {
 }
 
 impl Sequence {
+    /// The first sequence header in `data` with its extensions.
+    pub fn find(data: &[u8]) -> Option<Self> {
+        let mut found: Option<Self> = None;
+        for unit in units(data) {
+            match (unit.code, &mut found) {
+                (start::SEQUENCE, None) => found = Self::read(&data[unit.start..unit.end]),
+                (start::EXTENSION, Some(sequence)) => sequence.extend(&data[unit.start..unit.end]),
+                (start::USER_DATA, _) | (_, None) => {}
+                _ => break,
+            }
+        }
+        found
+    }
+
     /// Reads a sequence header behind its start code. `None` if it is cut off
     /// or has no size.
     pub fn read(data: &[u8]) -> Option<Self> {

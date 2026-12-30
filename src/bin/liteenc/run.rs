@@ -19,15 +19,17 @@ use lite_encoder::codec::mpeg4::stream as mpeg4;
 use lite_encoder::demux::images::ImageFormat;
 use lite_encoder::demux::{
     Ac3Demuxer, AdtsDemuxer, AiffDemuxer, AnnexBDemuxer, AviDemuxer, Demuxer, FlacDemuxer,
-    FlvDemuxer, HlsDemuxer, IvfReader, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, OggDemuxer, PacketInfo, Pipe, RawVideoDemuxer,
-    SkippedKind, Source, TsDemuxer, WavDemuxer,
+    FlvDemuxer, HlsDemuxer, IvfReader, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, MpegVideoDemuxer,
+    OggDemuxer, PacketInfo, Pipe, PsDemuxer, RawVideoDemuxer, SkippedKind, SkippedTrack, Source,
+    SubtitleDemuxer, TsDemuxer, WavDemuxer,
 };
 use lite_encoder::filter::PixelFormat;
 use lite_encoder::media::{Codec, Colour, Rotation, Track, TrackKind};
 use lite_encoder::probe::{self, Container};
+use lite_encoder::subtitle::Format;
 use lite_encoder::{registry, Error};
 
-use crate::about;
+use crate::about::{self, Contents};
 use crate::args::{
     CodecSpec, Command, InputArgs, ProbeArgs, TranscodeArgs, DEFAULT_FRAME_RATE, STDIN,
 };
@@ -46,6 +48,7 @@ use crate::raw::transcode_to_raw;
 use crate::frame_rate::{stated_rate, Times};
 use crate::say::{caution, note};
 use crate::several;
+use crate::subtitles::{self, Films, TextFiles};
 use crate::video::{h264_frame_rate, Stated, VideoDecoder};
 
 pub const EXIT_OK: i32 = 0;
@@ -151,6 +154,11 @@ fn print_formats() {
             if registry::writes_raw_video(*container) {
                 codecs.push("rawvideo");
             }
+            let pictures = ["S_HDMV/PGS", "S_VOBSUB"].map(|id| Format::Other(id.into()));
+            let formats = [Format::Srt, Format::Ass, Format::WebVtt, Format::MovText];
+            let formats: Vec<Format> = formats.into_iter().chain(pictures).collect();
+            let of_subtitles = formats.iter().filter(|f| registry::holds_subtitles(*container, f));
+            codecs.extend(of_subtitles.map(Format::name));
             let codecs = if codecs.is_empty() {
                 "-".to_string()
             } else {
@@ -211,7 +219,18 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
         stats[index].add(pkt.pts, size.get());
     }
 
-    let duration = stats.iter().map(|s| s.last_pts).max().unwrap_or_default();
+    let mut duration = stats.iter().map(|s| s.last_pts).max().unwrap_or_default();
+    let mut subtitles = Vec::new();
+    for listed in demuxer.subtitle_tracks().to_vec() {
+        let read = demuxer.read_subtitles(listed.id);
+        let last = read.as_ref().map_or(Duration::ZERO, |track| {
+            track.ends().into_iter().max().unwrap_or_default()
+        });
+        if tracks.is_empty() {
+            duration = duration.max(last);
+        }
+        subtitles.push((listed, read));
+    }
     let total: u64 = stats.iter().map(|s| s.packets).sum();
     let about = demuxer.metadata().unwrap_or_default();
     let skipped = demuxer.skipped();
@@ -227,13 +246,26 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
     println!(
         "  Duration: {}, streams: {}, packets: {total}, size: {}",
         format_timestamp(duration),
-        tracks.len() + skipped.len(),
+        tracks.len() + subtitles.len() + skipped.len(),
         format_size(data.len()),
     );
     print!("{}", about::describe_chapters(&about.chapters));
     let info = |index| about.tracks.get(index).map(about::describe_track).unwrap_or_default();
     for (index, (track, stat)) in tracks.iter().zip(&stats).enumerate() {
         println!("    {}{}", describe_stream(index, track, stat), info(index));
+    }
+    for (offset, (track, read)) in subtitles.iter().enumerate() {
+        println!(
+            "    Stream #0:{} (track {}): Subtitle: {}, {}{}",
+            tracks.len() + offset,
+            track.id,
+            track.format.name(),
+            match read {
+                Ok(track) => format!("{} cues", track.cues.len()),
+                Err(error) => format!("can't be read: {error}"),
+            },
+            about::describe_track(&track.info)
+        );
     }
     for (offset, track) in skipped.iter().enumerate() {
         let kind = match track.kind {
@@ -245,7 +277,7 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
         let is_read = track.kind == SkippedKind::Chapters;
         println!(
             "    Stream #0:{} (track {}): {kind}: {}{}{}",
-            tracks.len() + offset,
+            tracks.len() + subtitles.len() + offset,
             track.id,
             track.format,
             if is_read { "" } else { ", not supported" },
@@ -284,14 +316,16 @@ impl StreamStats {
 }
 
 fn describe_stream(index: usize, track: &Track, stat: &StreamStats) -> String {
-    let codec_label = if track.codec == Codec::H265 {
-        match hevc_info::from_extra_data(&track.extra_data) {
-            Some(info) => format!("hevc ({}, {})", info.profile, info.pixel_format),
-            None => track.codec.name().to_string(),
-        }
-    } else {
-        track.codec.name().to_string()
+    let details = match track.codec {
+        Codec::H265 => hevc_info::from_extra_data(&track.extra_data)
+            .map(|info| format!("hevc ({}, {})", info.profile, info.pixel_format)),
+        // Nearly all are 8-bit 4:2:0, and the others are worth a word.
+        Codec::H264 => lite_encoder::codec::h264::info::from_extra_data(&track.extra_data)
+            .filter(|info| !info.format.is_common())
+            .map(|info| format!("h264 ({}, {})", info.profile, info.format.name())),
+        _ => None,
     };
+    let codec_label = details.unwrap_or_else(|| track.codec.name().to_string());
     let mut parts = vec![format!(
         "Stream #0:{index}(track {}): {}: {}",
         track.id.0,
@@ -410,6 +444,7 @@ pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     let out_container = check(&args)?;
     let is_picture_output = out_container.is_for_pictures();
     let mut args = args;
+    let texts = TextFiles::take(&mut args)?;
     inputs::count_from_end(&mut args)?;
     let wants_covers = !args.no_video;
     let needs_graph = graph::is_needed(&args);
@@ -448,7 +483,38 @@ pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     let complex = complex.map(|c| Graph::of_complex(&inputs, demuxer.tracks(), c, &args));
     let complex = complex.transpose()?;
     let outlets = complex.as_ref().map_or(&[][..], |graph| &graph.outlets);
-    let choices = maps::choose(&args.maps, &inputs.kinds())?;
+    let mut choices = maps::choose(&args.maps, &texts.kinds(&inputs.kinds()))?;
+    let subtitles = texts.choose(&mut choices, &inputs, out_container, &args)?;
+    let has_others = match &choices {
+        Some(choices) => !choices.is_empty(),
+        None => {
+            // A film whose pictures and sound can't be read has more, and that is said below.
+            let is_seen_or_heard = |track: &SkippedTrack| {
+                matches!(track.kind, SkippedKind::Video | SkippedKind::Audio)
+            };
+            let is_text_alone = !subtitles.is_empty()
+                && demuxer.tracks().is_empty()
+                && !demuxer.skipped().iter().any(is_seen_or_heard);
+            let is_left_out = args.no_video && args.no_audio;
+            let is_text_wanted = out_container.subtitles().is_some();
+            if is_left_out && subtitles.is_empty() && !is_text_wanted {
+                return Err(Failure::usage(
+                    "`-an` and `-vn` together leave nothing to write: there are no subtitles",
+                ));
+            }
+            !(is_left_out || is_text_alone || is_text_wanted)
+                && (!args.inputs.is_empty() || needs_graph)
+        }
+    };
+    if !has_others {
+        let mut films = Films::new(&inputs, &mut *demuxer);
+        return subtitles::transcode(&args, &texts, &mut films, &subtitles, out_container);
+    }
+    if out_container.subtitles().is_some() {
+        return Err(Failure::unsupported(format!(
+            "a file in {out_container} format only holds subtitles, and `-map` chooses more"
+        )));
+    }
     // What comes out of filters goes by its name, and without one comes first.
     let mut made = made_tracks(outlets, choices.as_deref())?;
     let mut chosen = choices.map(|choices| {
@@ -508,13 +574,14 @@ pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
         inputs.set_graph(Graph::of_tracks(&inputs, &all, &mut tracks, &args)?);
         demuxer = inputs.demuxer()?;
     }
+    texts.renumber(&mut args.maps);
     if needs_graph {
         // The graph does the others.
         args.filters = last_filters;
         args.sound_filters = args.sound_filters.filter(|filters| filters.ordered.is_empty());
     }
-    let chosen = Chosen { tracks, container: out_container, wants_covers, covers };
-    let result = transcode_chosen(args, &inputs, demuxer, chosen);
+    let chosen = Chosen { tracks, container: out_container, wants_covers, covers, subtitles };
+    let result = transcode_chosen(args, &inputs, &texts, demuxer, chosen);
     result.map_err(|failure| inputs.failure().unwrap_or(failure))
 }
 
@@ -591,16 +658,18 @@ struct Chosen {
     wants_covers: bool,
     /// Those that were picture files of their own.
     covers: Vec<covers::Placed>,
+    subtitles: Vec<subtitles::Stream>,
 }
 
 /// The second half of [`transcode`]. Nobody has read from `demuxer` yet.
 fn transcode_chosen(
     mut args: TranscodeArgs,
     inputs: &Inputs,
+    texts: &TextFiles,
     mut demuxer: Box<dyn Demuxer>,
     chosen: Chosen,
 ) -> Result<(), Failure> {
-    let Chosen { mut tracks, container: out_container, wants_covers, covers } = chosen;
+    let Chosen { mut tracks, container: out_container, wants_covers, covers, subtitles } = chosen;
     let is_picture_output = out_container.is_for_pictures();
     let open = || inputs.demuxer();
     if !(is_picture_output || registry::writes_raw_video(out_container)) {
@@ -650,8 +719,13 @@ fn transcode_chosen(
     }
     inputs.check_end(&tracks)?;
 
-    let mut about = args.about.settle(inputs, &places, &tracks, args, out_container, covers)?;
+    let infos = subtitles::infos(&subtitles);
+    let contents = Contents { tracks: &tracks, places: &places, subtitles: &infos, covers };
+    let mut about = args.about.settle(inputs, contents, args, out_container)?;
     about.covers.retain(|_| wants_covers);
+    let infos = about.tracks.split_off(tracks.len());
+    // From here on packets are read.
+    let cues = texts.read(&subtitles, &mut Films::new(inputs, &mut *demuxer), args)?;
 
     let mut args = args.clone();
     if is_converted {
@@ -662,7 +736,7 @@ fn transcode_chosen(
 
     let mut window = Window::default();
     // Picture files count for themselves.
-    let is_counted = inputs.joined().is_some() || inputs.container(0) != Container::Image;
+    let is_counted = inputs.joined().is_some() || inputs.containers().next() != Some(Container::Image);
     let is_counted = is_counted && !is_picture_output;
     let limits = Limits {
         pictures: args
@@ -697,7 +771,9 @@ fn transcode_chosen(
         }
         // The one with the least exact times counts.
         let is_rounded = |c: &Container| matches!(c, Container::Matroska | Container::WebM);
-        let container = inputs.containers().find(is_rounded).unwrap_or(inputs.container(0));
+        let container = inputs.containers().find(is_rounded).or(inputs.containers().next());
+        // What filters make has exact times.
+        let container = container.unwrap_or(Container::Mp4);
         window = Window::find(&mut *demuxer, cut, container, &wanted, inputs.joined(), limits)?;
         // The old demuxer goes before the new one comes: either can hold its
         // own copy of every packet.
@@ -756,7 +832,9 @@ fn transcode_chosen(
         }
         CodecSpec::Copy | CodecSpec::To(_) => {
             let has_seen_all = !inputs.is_going_on();
-            let target = Target { tracks, container: out_container, about };
+            let part = if window.is_cut() { window.from..window.to } else { Duration::ZERO..Duration::MAX };
+            let subtitles = subtitles::settle(cues, &subtitles, infos, &part)?;
+            let target = Target { tracks, container: out_container, about, subtitles };
             convert(demuxer, open_all, has_seen_all, target, args, &window)
         }
     }
@@ -829,12 +907,16 @@ fn usual_video(
         return Ok(None);
     };
     let change = args.picture_change();
-    // What cameras and archives keep in MOV files, few players know in an MP4.
-    let is_studio = matches!(video.codec, Codec::ProRes | Codec::FFV1);
+    // What cameras and archives keep in MOV files, and the pictures of DVDs, few
+    // players know in an MP4.
+    let is_rare = matches!(
+        video.codec,
+        Codec::ProRes | Codec::FFV1 | Codec::Mpeg1Video | Codec::Mpeg2Video
+    );
     let is_for_players = args.output.extension().is_some_and(|name| {
         ["mp4", "m4v"].iter().any(|known| name.eq_ignore_ascii_case(known))
     });
-    let is_kept = registry::can_write(holder, video.codec) && !(is_studio && is_for_players);
+    let is_kept = registry::can_write(holder, video.codec) && !(is_rare && is_for_players);
     if change.is_none() && is_kept {
         return Ok(None);
     }
@@ -918,9 +1000,12 @@ fn check_picture_options(args: &TranscodeArgs, output: Container) -> Result<(), 
     if pictures.lossless == Some(true) {
         note!("`-lossless` is for .webp files and changes nothing here");
     }
-    let is_jpeg = output == Container::Image || args.video == CodecSpec::To(Codec::Mjpeg);
-    if !is_jpeg && pictures.scale.is_some() {
-        note!("`-q:v` is for JPEG pictures and changes nothing here; the quality of video is -crf");
+    let has_scale = [Codec::Mjpeg, Codec::Mpeg4].map(CodecSpec::To).contains(&args.video);
+    if !has_scale && output != Container::Image && pictures.scale.is_some() {
+        note!(
+            "`-q:v` is for JPEG pictures and MPEG-4 and changes nothing here; the quality of \
+             video is -crf"
+        );
     }
     Ok(())
 }
@@ -1034,6 +1119,8 @@ pub fn open_demuxer(
         }
         Container::Mp4 => Mp4Demuxer::from_source(input.clone()).map(boxed),
         Container::MpegTs => TsDemuxer::from_source(input.clone()).map(boxed),
+        Container::MpegPs => PsDemuxer::from_source(input.clone()).map(boxed),
+        Container::MpegVideo => MpegVideoDemuxer::from_source(input.clone()).map(boxed),
         Container::Wav => WavDemuxer::from_source(input.clone()).map(boxed),
         Container::Aiff => AiffDemuxer::from_source(input.clone()).map(boxed),
         Container::Ogg => OggDemuxer::from_source(input.clone()).map(boxed),
@@ -1051,6 +1138,10 @@ pub fn open_demuxer(
         Container::Ac3 => all().and_then(Ac3Demuxer::from_bytes).map(boxed),
         Container::Gif => all().and_then(|data| GifDemuxer::new(&data)).map(boxed),
         Container::Webp => all().and_then(|data| WebpDemuxer::new(&data)).map(boxed),
+        Container::Srt | Container::WebVtt | Container::Ass => {
+            let format = container.subtitles().expect("it is a file of them");
+            all().and_then(|data| SubtitleDemuxer::new(format, &data)).map(boxed)
+        }
         Container::Null | Container::Checksum(_) => {
             Err(Error::Demux(format!("nothing can be read from `{container}`")))
         }
@@ -1152,10 +1243,14 @@ fn check_skipped(
     for (_, track) in skipped.filter(|(n, _)| is_chosen(first + n)) {
         match track.kind {
             SkippedKind::Other => {
-                caution!(
-                    "leaving out track {} ({}): not video or audio",
-                    track.id, track.format
-                );
+                // Only those of a pipe that goes on are here.
+                let is_subtitle = ["S_", "D_WEBVTT"].iter().any(|s| track.format.starts_with(s));
+                let reason = if is_subtitle {
+                    "subtitles are read from files, not from a pipe that goes on"
+                } else {
+                    "not video or audio"
+                };
+                caution!("leaving out track {} ({}): {reason}", track.id, track.format);
             }
             // They go along as what they are, and not as a track.
             SkippedKind::Chapters => {}

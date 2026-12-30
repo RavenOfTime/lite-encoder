@@ -504,12 +504,46 @@ def check_stsd(buf, stsd, handler):
             font = entry.body + 8 + 43
             if font >= entry.end or font + 1 + buf[font] > entry.end:
                 errors.append("truncated text sample entry")
+        elif entry.fourcc == b"tx3g":
+            # Subtitles: flags, justification, background, box and style, then the fonts.
+            seen.add(b"sbtl")
+            descriptions.append((entry.fourcc, None))
+            fonts = entry.body + 8 + 30
+            table = find(read_boxes(buf, fonts, entry.end), b"ftab") if fonts < entry.end else None
+            if table is None:
+                errors.append("tx3g sample entry has no ftab box")
         else:
             errors.append("stsd has unknown sample entry %r" % entry.fourcc)
             descriptions.append((entry.fourcc, None))
     if handler not in seen:
         errors.append("stsd entries do not match handler %r" % handler)
     return descriptions
+
+
+def check_timed_text(buf, start, end, name):
+    """The text of a tx3g sample, and that its styles are in order and within the text."""
+    length = u16(buf, start) if end - start >= 2 else end
+    if start + 2 + length > end:
+        errors.append("%s is shorter than its text" % name)
+        return
+    try:
+        letters = len(buf[start + 2:start + 2 + length].decode("utf-8"))
+    except UnicodeDecodeError:
+        errors.append("%s is not UTF-8" % name)
+        return
+    for box in read_boxes(buf, start + 2 + length, end):
+        if box.fourcc != b"styl":
+            continue
+        count = u16(buf, box.body)
+        if box.body + 2 + 12 * count != box.end:
+            errors.append("%s: styl has the wrong length for its %d styles" % (name, count))
+            return
+        before = 0
+        for n in range(count):
+            first, last = u16(buf, box.body + 2 + 12 * n), u16(buf, box.body + 4 + 12 * n)
+            if not before <= first < last <= letters:
+                errors.append("%s: style %d is for letters %d..%d of %d" % (name, n, first, last, letters))
+            before = last
 
 
 def check_sample(buf, start, size, fourcc, length_size, mdats, track, sample, is_sync):
@@ -529,6 +563,9 @@ def check_sample(buf, start, size, fourcc, length_size, mdats, track, sample, is
             errors.append("%s holds a temporal delimiter OBU" % name)
         if is_sync and 1 not in types:
             errors.append("%s is a sync sample without a sequence header" % name)
+        return
+    if fourcc == b"tx3g":
+        check_timed_text(buf, start, end, "sample %d of %r track" % (sample, track))
         return
     if fourcc == b"text":
         if size < 2 or 2 + u16(buf, start) > size:
@@ -1155,6 +1192,9 @@ def check_trak(data, trak, name, mdats, trex, is_fragmented):
     elif handler == b"vide":
         if find(minf_boxes, b"vmhd") is None:
             errors.append("video track missing vmhd box")
+    elif handler == b"sbtl":
+        if find(minf_boxes, b"nmhd") is None:
+            errors.append("subtitle track missing nmhd box")
     elif handler == b"text":
         gmhd = find(minf_boxes, b"gmhd")
         if gmhd is None or find(read_boxes(data, gmhd.body, gmhd.end), b"gmin") is None:

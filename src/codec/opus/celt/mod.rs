@@ -20,7 +20,7 @@ use allocation::Request;
 use bands::{Folding, Settings};
 use energy::Energies;
 use loss::Prediction;
-use mdct::{Workspace, OVERLAP};
+use mdct::OVERLAP;
 use postfilter::{Comb, MIN_PERIOD};
 use pvq::Spread;
 use tables::BAND_EDGES;
@@ -102,7 +102,6 @@ pub(crate) struct CeltDecoder {
     // Working memory, with nothing to keep from frame to frame.
     spectra: [[f32; MAX_FRAME]; 2],
     folding: Folding,
-    work: Workspace,
 }
 
 impl CeltDecoder {
@@ -124,7 +123,6 @@ impl CeltDecoder {
             prediction: Prediction::new(),
             spectra: [[0.0; MAX_FRAME]; 2],
             folding: Folding::new(),
-            work: Workspace::new(),
         };
         decoder.reset();
         decoder
@@ -314,11 +312,7 @@ impl CeltDecoder {
             let output = &mut self.output[channel];
             output.copy_within(size.., 0);
             let new = &mut output[HISTORY - size..];
-            for (block, out) in new.chunks_exact_mut(size / blocks).enumerate() {
-                let coefficients = &self.spectra[channel][block..size];
-                let tail = &mut self.tails[channel];
-                mdct::inverse(&mut self.work, coefficients, blocks, out, tail);
-            }
+            mdct::inverse(&self.spectra[channel][..size], blocks, new, &mut self.tails[channel]);
         }
     }
 
@@ -424,7 +418,7 @@ fn read_resolution(range: &mut RangeDecoder, shape: Shape, transient: bool) -> [
 }
 
 /// Section 4.3.3: extra bits for single bands. Returns them, and their sum.
-fn read_boosts(
+pub(crate) fn read_boosts(
     range: &mut RangeDecoder,
     shape: Shape,
     caps: &[i32; BANDS],

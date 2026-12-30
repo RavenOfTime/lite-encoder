@@ -15,6 +15,7 @@ use super::residual::{self, BlockCat};
 use super::slice::SliceKind;
 use super::state::MbInfo;
 use super::syntax::{self, MbContext};
+use super::wide::residual::{Coefficients, FullContexts};
 use crate::Error;
 
 /// Reads the syntax elements of one slice's macroblocks, in stream order.
@@ -30,9 +31,15 @@ pub(super) trait Entropy {
     fn transform_size_8x8<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<bool, Error>;
     fn intra_pred_mode(&mut self, predicted: u8) -> Result<u8, Error>;
     fn intra_chroma_pred_mode<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<u8, Error>;
-    /// Luma bits, then chroma 0 to 2.
-    fn coded_block_pattern<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<(u8, u8), Error>;
-    fn mb_qp_delta(&mut self, previous_was_nonzero: bool) -> Result<i32, Error>;
+    /// Luma bits, then chroma 0 to 2, if `has_chroma` says that there is any
+    /// that is coded apart from luma.
+    fn coded_block_pattern<const INTERLACED: bool>(
+        &mut self,
+        c: &MbContext<'_, INTERLACED>,
+        has_chroma: bool,
+    ) -> Result<(u8, u8), Error>;
+    /// `below_zero` is how far the quantiser can go below 0.
+    fn mb_qp_delta(&mut self, previous_was_nonzero: bool, below_zero: u8) -> Result<i32, Error>;
     /// Called only when `active`, the length of the list, is above 1.
     fn ref_idx<const INTERLACED: bool>(
         &mut self,
@@ -51,28 +58,43 @@ pub(super) trait Entropy {
         params: &ReconParams,
         out: &mut Residual,
     ) -> Result<(), Error>;
+    /// The same in any but the common format.
+    fn wide_residual<const INTERLACED: bool>(
+        &mut self,
+        around: &Around<'_, INTERLACED>,
+        info: &mut MbInfo,
+        coefficients: Coefficients<'_>,
+    ) -> Result<(), Error>;
     /// Whether the macroblock just decoded was the slice's last.
     fn slice_ends(&mut self) -> Result<bool, Error>;
     /// Called once after the last macroblock: an error if data ran out.
     fn finish(&self) -> Result<(), Error>;
     /// Reads the 384 raw samples of an `I_PCM` block.
     fn raw_block(&mut self, addr: MbAddr) -> Result<[u8; 384], Error>;
+    /// Reads the raw samples of an `I_PCM` block that is not in the common
+    /// format: those of each part of `out` with as many bits as are beside it.
+    fn raw_samples(&mut self, addr: MbAddr, out: [(&mut [u16], u8); 2]) -> Result<(), Error>;
 }
 
 /// The CABAC reader: the arithmetic engine and its context models.
 pub(super) struct Cabac<'a> {
-    d: ArithDecoder<'a>,
-    cx: ContextState,
+    pub(super) d: ArithDecoder<'a>,
+    pub(super) cx: ContextState,
+    /// What the planes of 4:4:4 pictures need besides.
+    pub(super) full: Option<Box<FullContexts>>,
 }
 
 impl<'a> Cabac<'a> {
-    pub(super) fn new(d: ArithDecoder<'a>, cx: ContextState) -> Self {
-        Self { d, cx }
+    pub(super) fn new(d: ArithDecoder<'a>, cx: ContextState, full: Option<Box<FullContexts>>) -> Self {
+        Self { d, cx, full }
     }
 }
 
+// Each of these is called from one place for the common format and from one for
+// the others. With two callers the compiler would keep them apart, and the calls
+// make 1 % of the time of the common format.
 impl Entropy for Cabac<'_> {
-    #[inline]
+    #[inline(always)]
     fn skipped<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, b_slice: bool) -> Result<bool, Error> {
         Ok(if b_slice {
             syntax::decode_b_mb_skip_flag(&mut self.d, &mut self.cx, c)
@@ -85,7 +107,7 @@ impl Entropy for Cabac<'_> {
         Ok(syntax::decode_mb_field_decoding_flag(&mut self.d, &mut self.cx, around))
     }
 
-    #[inline]
+    #[inline(always)]
     fn mb_type<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, kind: SliceKind) -> Result<MbType, Error> {
         let ty = match kind {
             SliceKind::B => syntax::decode_b_mb_type(&mut self.d, &mut self.cx, c),
@@ -105,24 +127,24 @@ impl Entropy for Cabac<'_> {
         ty.ok_or_else(|| Error::Decode("invalid CABAC macroblock type".into()))
     }
 
-    #[inline]
+    #[inline(always)]
     fn sub_mb_type(&mut self) -> Result<SubMbType, Error> {
         syntax::decode_sub_mb_type(&mut self.d, &mut self.cx)
             .ok_or_else(|| Error::Decode("invalid CABAC sub macroblock type".into()))
     }
 
-    #[inline]
+    #[inline(always)]
     fn b_sub_mb_type(&mut self) -> Result<BSubMbType, Error> {
         syntax::decode_b_sub_mb_type(&mut self.d, &mut self.cx)
             .ok_or_else(|| Error::Decode("invalid CABAC sub macroblock type".into()))
     }
 
-    #[inline]
+    #[inline(always)]
     fn transform_size_8x8<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<bool, Error> {
         Ok(syntax::decode_transform_size_8x8(&mut self.d, &mut self.cx, c))
     }
 
-    #[inline]
+    #[inline(always)]
     fn intra_pred_mode(&mut self, predicted: u8) -> Result<u8, Error> {
         Ok(syntax::decode_intra_pred_mode(
             &mut self.d,
@@ -131,7 +153,7 @@ impl Entropy for Cabac<'_> {
         ))
     }
 
-    #[inline]
+    #[inline(always)]
     fn intra_chroma_pred_mode<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<u8, Error> {
         Ok(syntax::decode_intra_chroma_pred_mode(
             &mut self.d,
@@ -140,25 +162,31 @@ impl Entropy for Cabac<'_> {
         ))
     }
 
-    #[inline]
-    fn coded_block_pattern<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>) -> Result<(u8, u8), Error> {
+    #[inline(always)]
+    fn coded_block_pattern<const INTERLACED: bool>(
+        &mut self,
+        c: &MbContext<'_, INTERLACED>,
+        has_chroma: bool,
+    ) -> Result<(u8, u8), Error> {
         Ok(syntax::decode_coded_block_pattern(
             &mut self.d,
             &mut self.cx,
             c,
+            has_chroma,
         ))
     }
 
-    #[inline]
-    fn mb_qp_delta(&mut self, previous_was_nonzero: bool) -> Result<i32, Error> {
+    #[inline(always)]
+    fn mb_qp_delta(&mut self, previous_was_nonzero: bool, below_zero: u8) -> Result<i32, Error> {
         Ok(syntax::decode_mb_qp_delta(
             &mut self.d,
             &mut self.cx,
             previous_was_nonzero,
+            below_zero,
         ))
     }
 
-    #[inline]
+    #[inline(always)]
     fn ref_idx<const INTERLACED: bool>(
         &mut self,
         c: &MbContext<'_, INTERLACED>,
@@ -169,11 +197,12 @@ impl Entropy for Cabac<'_> {
         Ok(syntax::decode_ref_idx(&mut self.d, &mut self.cx, c, list, blk) as i8)
     }
 
-    #[inline]
+    #[inline(always)]
     fn mvd<const INTERLACED: bool>(&mut self, c: &MbContext<'_, INTERLACED>, list: usize, blk: u8) -> Result<[i16; 2], Error> {
         Ok(syntax::decode_mvd(&mut self.d, &mut self.cx, c, list, blk).map(|mvd| mvd as i16))
     }
 
+    #[inline(always)]
     fn residual<const INTERLACED: bool>(
         &mut self,
         around: &Around<'_, INTERLACED>,
@@ -184,7 +213,17 @@ impl Entropy for Cabac<'_> {
         self.decode_residual(around, info, params, out)
     }
 
-    #[inline]
+    fn wide_residual<const INTERLACED: bool>(
+        &mut self,
+        around: &Around<'_, INTERLACED>,
+        info: &mut MbInfo,
+        coefficients: Coefficients<'_>,
+    ) -> Result<(), Error> {
+        coefficients.read_cabac(self, around, info);
+        Ok(())
+    }
+
+    #[inline(always)]
     fn slice_ends(&mut self) -> Result<bool, Error> {
         Ok(self.d.decode_terminate() == 1)
     }
@@ -203,6 +242,14 @@ impl Entropy for Cabac<'_> {
             .ok_or_else(|| Error::Decode("truncated CABAC I_PCM block".into()))?;
         self.d = next;
         Ok(raw)
+    }
+
+    fn raw_samples(&mut self, _addr: MbAddr, out: [(&mut [u16], u8); 2]) -> Result<(), Error> {
+        self.d = self
+            .d
+            .raw_samples(out)
+            .ok_or_else(|| Error::Decode("truncated CABAC I_PCM block".into()))?;
+        Ok(())
     }
 }
 

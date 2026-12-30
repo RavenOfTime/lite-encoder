@@ -6,10 +6,14 @@
 //! name says otherwise. The three choices that are coded rather than computed go
 //! through [`AllocationChoices`], so that an encoder can use the same code.
 
+use std::array;
+use std::hint::black_box;
+
 use super::tables::{
     BAND_ALLOCATION, BAND_CAPS, BAND_EDGES, LOG_WIDTH, PULSE_COSTS, PULSE_COST_INDEX,
 };
 use super::{Shape, BANDS};
+use crate::avx2::{self, Kernel};
 use crate::codec::opus::range::{RangeDecoder, FRAC_BITS};
 
 /// One bit.
@@ -92,33 +96,159 @@ pub(crate) fn band_caps(shape: Shape) -> [i32; BANDS] {
     })
 }
 
-/// Sums a trial allocation from the top band down. Bands below their threshold
-/// at the top get nothing but, at most, `floor`; once one is above it, all of the
-/// lower ones count in full. `result` takes what each band gets.
-fn settle(
+/// Numbers by band in whole vectors. The places behind the last band, and those of
+/// bands that a frame does not have, get nothing.
+type Bands = [Row; ROWS];
+type Row = [i32; LANES];
+const LANES: usize = 8;
+const ROWS: usize = BANDS.div_ceil(LANES);
+
+fn in_rows(bands: &[i32; BANDS]) -> Bands {
+    let mut rows = [[0; LANES]; ROWS];
+    rows.as_flattened_mut()[..BANDS].copy_from_slice(bands);
+    rows
+}
+
+/// What the allocation is worked out from, for one kind of frame and one trim:
+/// the rows of `BAND_ALLOCATION` with their tilt, here called levels.
+pub(crate) struct Table {
     shape: Shape,
-    thresholds: &[i32; BANDS],
-    caps: &[i32; BANDS],
-    trial: impl Fn(usize) -> i32,
-    result: &mut [i32; BANDS],
-) -> i32 {
-    let floor = shape.channels as i32 * BIT;
-    let mut sum = 0;
-    let mut reached = false;
-    for band in (shape.start..shape.end).rev() {
-        let bits = trial(band);
-        reached |= bits >= thresholds[band];
-        let given = if reached {
-            bits
-        } else if bits >= floor {
-            floor
-        } else {
-            0
-        };
-        result[band] = given.min(caps[band]);
-        sum += result[band];
+    floor: i32,
+    thresholds: Bands,
+    caps: Bands,
+    /// The last one is what the caps are, instead of a row of the table.
+    levels: [Bands; LEVELS + 1],
+}
+
+const LEVELS: usize = BAND_ALLOCATION.len();
+
+impl Table {
+    pub(crate) fn new(shape: Shape, trim: i32, caps: &[i32; BANDS]) -> Self {
+        let Shape { start, end, lm, channels } = shape;
+        let channels = channels as i32;
+        let floor = channels * BIT;
+        let mut thresholds = [[i32::MAX; LANES]; ROWS];
+        let mut levels = [[[0; LANES]; ROWS]; LEVELS + 1];
+        for band in start..end {
+            let bins = width(band) << lm;
+            let (row, lane) = (band / LANES, band % LANES);
+            thresholds[row][lane] = floor.max((3 * bins * BIT) >> 4);
+            let mut tilt = (channels
+                * width(band)
+                * (trim - 5 - lm as i32)
+                * (end - band - 1) as i32
+                * (1 << (lm as u32 + FRAC_BITS)))
+                >> 6;
+            if bins == 1 {
+                tilt -= floor;
+            }
+            for (level, amounts) in levels.iter_mut().zip(&BAND_ALLOCATION) {
+                let bits = (channels * width(band) * i32::from(amounts[band])) << lm >> 2;
+                if bits > 0 {
+                    level[row][lane] = (bits + tilt).max(0);
+                }
+            }
+            if caps[band] > 0 {
+                levels[LEVELS][row][lane] = (caps[band] + tilt).max(0);
+            }
+        }
+        Table { shape, floor, thresholds, caps: in_rows(caps), levels }
     }
-    sum
+}
+
+/// Finds the best level that fits into `total`, then the best step on the way to the
+/// next one. Gives what each band gets, and the sum.
+struct Fill<'a> {
+    table: &'a Table,
+    boosts: &'a Bands,
+    total: i32,
+}
+
+/// A trial allocation. Bands below their threshold at the top get nothing but, at
+/// most, `floor`; once one is above it, all of the lower ones count in full.
+#[inline(always)]
+fn settle(table: &Table, trial: &Bands, given: &mut Bands) -> i32 {
+    const PLACES: Bands = [[0, 1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14, 15], [16, 17, 18, 19, 20, 21, 22, 23]];
+    let mut highest = [-1; LANES];
+    for row in 0..ROWS {
+        let (trial, limits) = (trial[row], table.thresholds[row]);
+        let reached: Row = array::from_fn(|i| if trial[i] >= limits[i] { PLACES[row][i] } else { -1 });
+        highest = array::from_fn(|i| highest[i].max(reached[i]));
+    }
+    let highest = highest.into_iter().fold(-1, i32::max);
+    let floor = table.floor;
+    let mut sums = [0; LANES];
+    for row in 0..ROWS {
+        let (trial, caps) = (trial[row], table.caps[row]);
+        let least: Row = array::from_fn(|i| if trial[i] >= floor { floor } else { 0 });
+        let bits: Row = array::from_fn(|i| if PLACES[row][i] <= highest { trial[i] } else { least[i] });
+        let bits: Row = array::from_fn(|i| bits[i].min(caps[i]));
+        sums = array::from_fn(|i| sums[i] + bits[i]);
+        given[row] = bits;
+    }
+    sums.iter().sum()
+}
+
+#[inline(always)]
+fn add(sums: &mut Bands, a: &Bands, b: &Bands) {
+    for row in 0..ROWS {
+        let (a, b) = (a[row], b[row]);
+        sums[row] = array::from_fn(|i| a[i] + b[i]);
+    }
+}
+
+/// `base` and so many 64ths of `extra`.
+#[inline(always)]
+fn step(trial: &mut Bands, base: &Bands, extra: &Bands, fraction: i32) {
+    for row in 0..ROWS {
+        let (base, extra) = (base[row], extra[row]);
+        trial[row] = array::from_fn(|i| base[i] + ((fraction * extra[i]) >> INTERPOLATION_BITS));
+    }
+}
+
+impl Kernel for Fill<'_> {
+    type Output = (Bands, i32);
+
+    #[inline(always)]
+    fn run(self) -> (Bands, i32) {
+        // Behind a `black_box`, or the compiler would keep every number of these on
+        // its own and collect them one by one for each vector.
+        let mut memory = [[[0; LANES]; ROWS]; 4];
+        let [trial, given, base, extra] = black_box(&mut memory);
+        let Fill { table, boosts, total } = self;
+        let (mut low, mut high) = (1, LEVELS - 1);
+        while low <= high {
+            let middle = (low + high) / 2;
+            add(trial, &table.levels[middle], boosts);
+            if settle(table, trial, given) > total {
+                high = middle - 1;
+            } else {
+                low = middle + 1;
+            }
+        }
+        // The first level is nothing at all, not even the boosts.
+        if low > 1 {
+            add(base, &table.levels[low - 1], boosts);
+        }
+        add(extra, &table.levels[low], boosts);
+        for row in 0..ROWS {
+            let (next, base) = (extra[row], base[row]);
+            extra[row] = array::from_fn(|i| (next[i] - base[i]).max(0));
+        }
+        let (mut low, mut high) = (0, 1 << INTERPOLATION_BITS);
+        for _ in 0..INTERPOLATION_BITS {
+            let middle = (low + high) / 2;
+            step(trial, base, extra, middle);
+            if settle(table, trial, given) > total {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        step(trial, base, extra, low);
+        let sum = settle(table, trial, given);
+        (*given, sum)
+    }
 }
 
 pub(crate) fn allocate(
@@ -126,14 +256,26 @@ pub(crate) fn allocate(
     request: &Request,
     choices: &mut impl AllocationChoices,
 ) -> Allocation {
-    let Shape { start, end, lm, channels } = shape;
+    let table = Table::new(shape, request.trim, request.caps);
+    allocate_from(&table, request.total, request.boosts, choices)
+}
+
+/// [`allocate`] with the part done that `total` and `boosts` have no influence on.
+pub(crate) fn allocate_from(
+    table: &Table,
+    total: i32,
+    boosts: &[i32; BANDS],
+    choices: &mut impl AllocationChoices,
+) -> Allocation {
+    let shape = table.shape;
+    let Shape { start, end, channels, .. } = shape;
     let channels = channels as i32;
-    let floor = channels * BIT;
-    let caps = request.caps;
+    let floor = table.floor;
+    let (thresholds, caps) = (table.thresholds.as_flattened(), table.caps.as_flattened());
 
     // Set bits aside for the choices: one to end the bands early, one band
     // number for intensity stereo, one bit for dual stereo.
-    let mut total = request.total.max(0);
+    let mut total = total.max(0);
     let skip_reserve = if total >= BIT { BIT } else { 0 };
     total -= skip_reserve;
     let mut intensity_reserve = 0;
@@ -148,80 +290,11 @@ pub(crate) fn allocate(
         }
     }
 
-    let mut thresholds = [0; BANDS];
-    let mut tilt = [0; BANDS];
-    for band in start..end {
-        let bins = width(band) << lm;
-        thresholds[band] = floor.max((3 * bins * BIT) >> 4);
-        tilt[band] = (channels
-            * width(band)
-            * (request.trim - 5 - lm as i32)
-            * (end - band - 1) as i32
-            * (1 << (lm as u32 + FRAC_BITS)))
-            >> 6;
-        if bins == 1 {
-            tilt[band] -= floor;
-        }
-    }
-
-    // The best row of the table that fits, then the best step on the way to the
-    // next one.
-    let mut scratch = [0; BANDS];
-    let from_row = |row: usize, band: usize| {
-        let bits = (channels * width(band) * i32::from(BAND_ALLOCATION[row][band])) << lm >> 2;
-        if bits > 0 {
-            (bits + tilt[band]).max(0)
-        } else {
-            0
-        }
-    };
-    let mut low_row = 1;
-    let mut high_row = BAND_ALLOCATION.len() - 1;
-    while low_row <= high_row {
-        let middle = (low_row + high_row) / 2;
-        let trial = |band: usize| from_row(middle, band) + request.boosts[band];
-        if settle(shape, &thresholds, caps, trial, &mut scratch) > total {
-            high_row = middle - 1;
-        } else {
-            low_row = middle + 1;
-        }
-    }
-    let row = low_row - 1;
-    let mut base = [0; BANDS];
-    let mut extra = [0; BANDS];
-    // Bands up to the last boosted one are never skipped.
-    let mut always_coded = start;
-    for band in start..end {
-        let boost = request.boosts[band];
-        base[band] = from_row(row, band) + if row > 0 { boost } else { 0 };
-        let next = if row + 1 < BAND_ALLOCATION.len() {
-            from_row(row + 1, band)
-        } else if caps[band] > 0 {
-            (caps[band] + tilt[band]).max(0)
-        } else {
-            0
-        };
-        extra[band] = (next + boost - base[band]).max(0);
-        if boost > 0 {
-            always_coded = band;
-        }
-    }
-    let mut low = 0;
-    let mut high = 1 << INTERPOLATION_BITS;
-    let step = |fraction: i32| {
-        let (base, extra) = (&base, &extra);
-        move |band: usize| base[band] + ((fraction * extra[band]) >> INTERPOLATION_BITS)
-    };
-    for _ in 0..INTERPOLATION_BITS {
-        let middle = (low + high) / 2;
-        if settle(shape, &thresholds, caps, step(middle), &mut scratch) > total {
-            high = middle;
-        } else {
-            low = middle;
-        }
-    }
+    let (filled, mut sum) = avx2::run(Fill { table, boosts: &in_rows(boosts), total });
     let mut bits = [0; BANDS];
-    let mut sum = settle(shape, &thresholds, caps, step(low), &mut bits);
+    bits.copy_from_slice(&filled.as_flattened()[..BANDS]);
+    // Bands up to the last boosted one are never skipped.
+    let always_coded = (start..end).rev().find(|&band| boosts[band] > 0).unwrap_or(start);
 
     // Leave bands out from the top, as long as the choice says so.
     let mut coded_end = end;
@@ -304,6 +377,7 @@ pub(crate) fn allocate(
 
 /// Divides one band's bits between its fine energy and its shape, and passes on
 /// what neither can use.
+#[inline(always)]
 fn split_fine(shape: Shape, band: usize, cap: i32, result: &mut Allocation) {
     let channels = shape.channels as i32;
     let bins = width(band) << shape.lm;
@@ -329,7 +403,11 @@ fn split_fine(shape: Shape, band: usize, cap: i32, result: &mut Allocation) {
         } else if bits + offset < freedom * 3 * BIT {
             offset += log_width >> 3;
         }
-        fine = ((bits + offset + freedom * (BIT / 2)) / (freedom * BIT)).max(0);
+        // Dividing floats is quicker, and exact for the whole part of numbers this
+        // small.
+        let (above, below) = (bits + offset + freedom * (BIT / 2), freedom * BIT);
+        debug_assert!(above.unsigned_abs() < 1 << 24);
+        fine = ((above as f32 / below as f32) as i32).max(0);
         if channels * fine > bits >> FRAC_BITS {
             fine = (bits >> (channels - 1)) >> FRAC_BITS;
         }
@@ -624,5 +702,40 @@ mod tests {
         }
         assert_eq!(costs.nearest(10_000), costs.0.len() - 1);
         assert_eq!(costs.most() + 1, costs.cost(costs.0.len() - 1));
+    }
+
+    /// A trial with whole vectors against one that goes from band to band, from the
+    /// top down, as the RFC does.
+    #[test]
+    fn trials_are_settled_band_by_band() {
+        let mut seed = 9u32;
+        let mut next = |count: i32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as i32 % count
+        };
+        for round in 0..400 {
+            let shape = Shape { start: 0, end: BANDS, lm: round % 4, channels: 1 + round / 4 % 2 };
+            let table = Table::new(shape, 5, &band_caps(shape));
+            // Mostly small numbers, so that any band can be the highest that counts.
+            let most = 1 + next(400);
+            let trial: [i32; BANDS] = std::array::from_fn(|_| next(most));
+            let mut expected = [0; BANDS];
+            let mut reached = false;
+            for band in (0..BANDS).rev() {
+                let threshold = table.floor.max((3 * (width(band) << shape.lm) * BIT) >> 4);
+                reached |= trial[band] >= threshold;
+                expected[band] = if reached {
+                    trial[band].min(band_caps(shape)[band])
+                } else if trial[band] >= table.floor {
+                    table.floor
+                } else {
+                    0
+                };
+            }
+            let mut given = [[0; LANES]; ROWS];
+            let sum = settle(&table, &in_rows(&trial), &mut given);
+            assert_eq!(given.as_flattened()[..BANDS], expected, "{round}");
+            assert_eq!(sum, expected.iter().sum::<i32>(), "{round}");
+        }
     }
 }

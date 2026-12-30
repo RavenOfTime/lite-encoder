@@ -3,6 +3,7 @@
 //! arrays that 5.11.5 fills), and the form that samples are kept in.
 
 use super::header::FrameHeader;
+use super::lanes::fill_few;
 use super::sample::Sample;
 use super::sequence::SequenceHeader;
 
@@ -197,9 +198,9 @@ impl Frame {
         let cols = col..(col + w).min(self.mi_cols);
         for row in row..(row + h).min(self.mi_rows) {
             let row = row * self.mi_cols;
-            self.map[row + cols.start..row + cols.end].fill(index);
+            fill_few(&mut self.map[row + cols.start..row + cols.end], index);
             if !self.segment_ids.is_empty() {
-                self.segment_ids[row + cols.start..row + cols.end].fill(info.segment_id);
+                fill_few(&mut self.segment_ids[row + cols.start..row + cols.end], info.segment_id);
             }
         }
     }

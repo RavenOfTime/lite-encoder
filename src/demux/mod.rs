@@ -4,11 +4,13 @@
 //! [`mkv::MkvDemuxer`] (also for WebM) and [`mp4::Mp4Demuxer`] for their
 //! containers, [`avi::AviDemuxer`] for older ones, [`flv::FlvDemuxer`] for what streaming programs record,
 //! [`ts::TsDemuxer`] for one program of an MPEG transport stream,
+//! [`ps::PsDemuxer`] for a programme stream,
 //! [`hls::HlsDemuxer`] for a playlist and its segments, [`ivf::IvfReader`] for
 //! bare VP9 and AV1, and for files that are only sound [`wav::WavDemuxer`],
 //! [`flac::FlacDemuxer`],
 //! [`mpeg_audio::MpegAudioDemuxer`] (MP3 and MP2), [`adts::AdtsDemuxer`]
 //! (AAC), [`ac3::Ac3Demuxer`] and [`ogg::OggDemuxer`] (Opus, Vorbis and FLAC).
+//! [`subtitles::SubtitleDemuxer`] is for files with nothing but subtitles.
 
 pub mod ac3;
 pub mod adts;
@@ -25,9 +27,11 @@ pub mod mkv;
 pub mod mp4;
 pub mod mpeg_audio;
 pub mod ogg;
+pub mod ps;
 pub mod raw;
 pub(crate) mod samples;
 mod source;
+pub mod subtitles;
 pub mod ts;
 pub mod wav;
 
@@ -42,10 +46,12 @@ pub use flv::FlvDemuxer;
 pub use mkv::MkvDemuxer;
 pub use mp4::Mp4Demuxer;
 pub use mpeg_audio::MpegAudioDemuxer;
+pub use ps::{MpegVideoDemuxer, PsDemuxer};
 pub use raw::RawVideoDemuxer;
 pub use hls::HlsDemuxer;
 pub use ogg::OggDemuxer;
 pub use source::{Pipe, Source};
+pub use subtitles::SubtitleDemuxer;
 pub use ts::TsDemuxer;
 pub use wav::WavDemuxer;
 
@@ -228,6 +234,12 @@ pub trait Demuxer {
             }
         }
         Ok(packet)
+    }
+
+    /// At most `count` of the packets that come next, which are still to come after this.
+    /// `None` is from a demuxer that has to read them to know.
+    fn upcoming(&self, _count: usize) -> Option<Vec<PacketInfo>> {
+        None
     }
 
     /// Tracks found in the input that this demuxer cannot carry.

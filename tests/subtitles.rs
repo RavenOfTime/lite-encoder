@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use lite_encoder::demux::{Demuxer, MkvDemuxer, Mp4Demuxer};
-use lite_encoder::media::{Metadata, Packet, TrackInfo};
+use lite_encoder::media::{Codec, Metadata, Packet, Track, TrackId, TrackInfo, TrackKind};
 use lite_encoder::mux::{MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
 use lite_encoder::remux::copy_remux;
 use lite_encoder::subtitle::{Cue, Format, SubtitleTrack};
@@ -265,6 +265,82 @@ fn a_cue_stands_where_the_packets_come_to_its_time() {
 }
 
 #[test]
+fn cues_stay_with_the_sound_in_a_file_that_starts_before_it() {
+    // The first 1024 samples are only there for the decoder. So the first packet starts
+    // before 0, and all that is read moves up.
+    let sound = Track {
+        id: TrackId(1),
+        codec: Codec::Aac,
+        kind: TrackKind::Audio { sample_rate: 48_000, channels: 2 },
+        extra_data: vec![0x11, 0x90],
+    };
+    let mut file = Vec::new();
+    let mut muxer = MkvMuxer::with_delays(&mut file, vec![sound], vec![(TrackId(1), 1024)]).unwrap();
+    muxer.add_subtitles(track(Format::Srt, 2, &[(300, Some(200), b"heard at 0.3 s")])).unwrap();
+    for n in 0..30 {
+        let pts = Duration::from_nanos(n * 1024 * 1_000_000_000 / 48_000);
+        muxer.write_packet(&Packet { track: TrackId(1), pts, keyframe: true, data: Bytes::from_static(&[1; 9]) }).unwrap();
+    }
+    muxer.finalize().unwrap();
+    let mut demuxer = open(&file);
+    let heard = demuxer.audible(TrackId(1)).from;
+    assert!((21..=22).contains(&heard.as_millis()), "{heard:?}");
+    let cue = demuxer.subtitles().unwrap()[0].cues[0].start - heard;
+    assert!((299..=301).contains(&cue.as_millis()), "{cue:?}");
+}
+
+#[test]
+fn times_within_a_cue_move_with_it() {
+    let file = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nsing <00:00:01.500>along\n\n";
+    let track = SubtitleTrack::read(Format::WebVtt, file.as_bytes()).unwrap();
+    for kind in [Kind::Mkv, Kind::Webm] {
+        let made = write(kind, WEBM, std::slice::from_ref(&track));
+        // In the container they count from the start of the film, as ffmpeg has it.
+        assert!(made.windows(14).any(|window| window == b"<00:00:01.500>"), "{kind:?}");
+        let mut back = open(&made).subtitles().unwrap().remove(0);
+        assert_eq!(back.write().unwrap(), file, "{kind:?}");
+        back.delay(Duration::from_secs(10));
+        let later = file.replace("00:00:01.", "00:00:11.").replace("00:00:02.", "00:00:12.");
+        assert_eq!(back.write().unwrap(), later, "{kind:?}");
+    }
+}
+
+#[test]
+fn an_mp4_has_no_text_from_before_the_film() {
+    let track_of = |id| Track { id: TrackId(id), ..open(MP4).tracks()[0].clone() };
+    let film = packets(MP4);
+    let text = track(Format::Srt, 9, &[(100, Some(400), b"at the first picture")]);
+    let text = text.convert(&Format::MovText).unwrap();
+    // The second track starts later in the file, but with an earlier picture.
+    for others in [&[][..], &[(2, 0)], &[(2, 100)], &[(2, 300)]] {
+        let mut file = Vec::new();
+        let tracks = [1].into_iter().chain(others.iter().map(|other| other.0)).map(track_of).collect();
+        let mut muxer = Mp4Muxer::new(&mut file, tracks).unwrap();
+        muxer.add_subtitles(text.clone()).unwrap();
+        for (n, packet) in film.iter().enumerate() {
+            let pts = packet.pts + Duration::from_millis(100);
+            muxer.write_packet(&Packet { pts, ..packet.clone() }).unwrap();
+            for &(id, start) in others.iter().filter(|_| n > 3) {
+                let pts = Duration::from_millis(start + 200 * (n as u64 - 4));
+                muxer.write_packet(&Packet { track: TrackId(id), pts, ..film[n - 4].clone() }).unwrap();
+            }
+        }
+        muxer.finalize().unwrap();
+        let first = others.iter().map(|other| other.1).fold(100, u64::min);
+        let cues = open(&file).subtitles().unwrap().remove(0).cues;
+        let times = |cue: &Cue| (cue.start.as_millis() as u64, cue.duration.unwrap().as_millis());
+        assert_eq!(cues.iter().map(times).collect::<Vec<_>>(), [(100 - first, 400)], "{others:?}");
+        // The text for the time before the cue is two zeros. Here there is no such time when
+        // it is written, so that only the samples of the film and the cue are in the file.
+        let place = file.windows(4).position(|window| window == b"mdat").unwrap();
+        let length = u32::from_be_bytes(file[place - 4..place].try_into().unwrap()) as usize - 8;
+        let pictures = |count: usize| film[..count].iter().map(|packet| packet.data.len()).sum::<usize>();
+        let expected = pictures(film.len()) + others.len() * pictures(film.len() - 4);
+        assert_eq!(length, expected + text.cues[0].data.len(), "{others:?}");
+    }
+}
+
+#[test]
 fn a_file_can_have_only_subtitles() {
     let track = open(MKV).subtitles().unwrap().swap_remove(0);
     let out = Shared::default();
@@ -409,4 +485,23 @@ fn damaged_files_do_no_harm() {
         }
     }
     assert!(read > 1000, "{read}");
+}
+
+#[test]
+fn demuxers_tell_what_comes_next_and_keep_it() {
+    let files: [(&str, Box<dyn Demuxer>); 2] = [
+        ("mkv", Box::new(MkvDemuxer::new(MKV).unwrap())),
+        ("mp4", Box::new(Mp4Demuxer::new(MP4).unwrap())),
+    ];
+    for (name, mut demuxer) in files {
+        let all = demuxer.upcoming(usize::MAX).unwrap();
+        assert_eq!(demuxer.upcoming(3).unwrap(), all[..3], "{name}");
+        for (n, told) in all.iter().enumerate() {
+            let packet = demuxer.read_packet().unwrap().unwrap();
+            let info = (packet.track, packet.pts, packet.keyframe, packet.data.len() as u64);
+            assert_eq!(info, (told.track, told.pts, told.keyframe, told.size), "{name} {n}");
+        }
+        assert!(demuxer.upcoming(3).unwrap().is_empty(), "{name}");
+        assert!(demuxer.read_packet().unwrap().is_none(), "{name}");
+    }
 }

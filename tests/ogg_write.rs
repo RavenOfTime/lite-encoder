@@ -337,8 +337,7 @@ fn ogg_files_get_opus_unless_told_otherwise() {
         assert!(run.stderr.contains(".ogg or .oga"), "{}", run.stderr);
         assert!(run.output.is_none());
     }
-    // There is no encoder for Vorbis.
-    assert_ne!(run(WAV, &["-c:a", "vorbis"], "a.ogg").code, 0);
+    assert_eq!(codec(&convert(WAV, &["-c:a", "vorbis"], "a.ogg")), Codec::Vorbis);
 }
 
 /// Every sample that is meant to be heard and no other, whatever the container.

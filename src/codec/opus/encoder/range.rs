@@ -17,6 +17,116 @@ const SHIFT: u32 = 23;
 /// Integers above this many bits send their low bits raw.
 const MAX_CODED_BITS: u32 = 8;
 
+/// What takes the choices of the allocation: an encoder, or something that only
+/// counts what one would need for them.
+pub(super) trait Choices {
+    /// The frame's size in bits.
+    fn total_bits(&self) -> i32;
+    /// Bits used so far in 1/8 bit, rounded up.
+    fn tell_frac(&self) -> i32;
+    /// Whole bits used so far, rounded up, so never less than `tell_frac` says.
+    fn tell(&self) -> i32;
+    /// One bit that is set with a chance of 1 in `1 << log`.
+    fn bit(&mut self, set: bool, log: u32);
+    /// A number in `0..count`, at most 256, all equally likely.
+    fn uniform(&mut self, value: u32, count: u32);
+}
+
+/// Counts the bits that a [`RangeEncoder`] uses, which depends on the size of its
+/// range alone, and keeps none of them.
+#[derive(Clone)]
+pub(super) struct Counter {
+    total_bits: i32,
+    range: u32,
+    bits_used: u32,
+}
+
+impl Counter {
+    /// Goes on from where `encoder` is.
+    pub(super) fn new(encoder: &RangeEncoder) -> Self {
+        Counter {
+            total_bits: encoder.total_bits(),
+            range: encoder.range,
+            bits_used: encoder.bits_used,
+        }
+    }
+
+    /// As many bytes as `normalise` would write.
+    #[inline(always)]
+    fn normalise(&mut self) {
+        while self.range <= BOTTOM {
+            self.range <<= 8;
+            self.bits_used += 8;
+        }
+    }
+}
+
+impl Choices for Counter {
+    fn total_bits(&self) -> i32 {
+        self.total_bits
+    }
+
+    #[inline(always)]
+    fn tell_frac(&self) -> i32 {
+        tell_frac(self.bits_used, self.range)
+    }
+
+    #[inline(always)]
+    fn tell(&self) -> i32 {
+        self.bits_used as i32 - bit_length(self.range) as i32
+    }
+
+    #[inline(always)]
+    fn bit(&mut self, set: bool, log: u32) {
+        let part = self.range >> log;
+        self.range = if set { part } else { self.range - part };
+        self.normalise();
+    }
+
+    fn uniform(&mut self, value: u32, count: u32) {
+        debug_assert!(count <= 1 << MAX_CODED_BITS);
+        let step = self.range / count;
+        // The first one also gets what the division leaves.
+        self.range = if value > 0 { step } else { self.range - step * (count - 1) };
+        self.normalise();
+    }
+}
+
+impl Choices for RangeEncoder {
+    fn total_bits(&self) -> i32 {
+        self.total_bits()
+    }
+
+    fn tell_frac(&self) -> i32 {
+        self.tell_frac()
+    }
+
+    fn tell(&self) -> i32 {
+        self.tell()
+    }
+
+    fn bit(&mut self, set: bool, log: u32) {
+        self.bit(set, log);
+    }
+
+    fn uniform(&mut self, value: u32, count: u32) {
+        self.uniform(value, count);
+    }
+}
+
+#[inline(always)]
+fn tell_frac(bits_used: u32, range: u32) -> i32 {
+    let mut length = bit_length(range);
+    let mut mantissa = range >> (length - 16);
+    for _ in 0..FRAC_BITS {
+        mantissa = (mantissa * mantissa) >> 15;
+        let carry = mantissa >> 16;
+        length = length << 1 | carry;
+        mantissa >>= carry;
+    }
+    ((bits_used << FRAC_BITS) - length) as i32
+}
+
 /// Writes one frame: symbols from the front, raw bits from the back.
 #[derive(Clone)]
 pub(super) struct RangeEncoder {
@@ -183,15 +293,7 @@ impl RangeEncoder {
 
     /// Bits used so far in 1/8 bit, rounded up.
     pub(super) fn tell_frac(&self) -> i32 {
-        let mut length = bit_length(self.range);
-        let mut mantissa = self.range >> (length - 16);
-        for _ in 0..FRAC_BITS {
-            mantissa = (mantissa * mantissa) >> 15;
-            let carry = mantissa >> 16;
-            length = length << 1 | carry;
-            mantissa >>= carry;
-        }
-        ((self.bits_used << FRAC_BITS) - length) as i32
+        tell_frac(self.bits_used, self.range)
     }
 
     pub(super) fn final_range(&self) -> u32 {
@@ -319,6 +421,28 @@ mod tests {
                 assert_eq!(decoder.tell_frac() as i32, tell_frac);
             }
             assert_eq!(decoder.final_range(), state);
+        }
+    }
+
+    #[test]
+    fn a_counter_counts_like_an_encoder() {
+        let mut encoder = RangeEncoder::new(1275);
+        encoder.symbol(2, &[25, 23, 2, 0], 5);
+        let mut counter = Counter::new(&encoder);
+        assert_eq!(counter.total_bits(), encoder.total_bits());
+        let mut seed = 1u32;
+        for _ in 0..3000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (log, count) = (1 + (seed >> 8) % 7, 1 + (seed >> 12) % 22);
+            let (set, value) = (seed >> 31 == 1, (seed >> 20) % count);
+            Choices::bit(&mut encoder, set, log);
+            counter.bit(set, log);
+            assert_eq!(counter.tell_frac(), encoder.tell_frac());
+            assert_eq!(counter.tell(), encoder.tell());
+            assert!(counter.tell_frac() <= 8 * counter.tell());
+            Choices::uniform(&mut encoder, value, count);
+            counter.uniform(value, count);
+            assert_eq!(counter.tell_frac(), encoder.tell_frac());
         }
     }
 

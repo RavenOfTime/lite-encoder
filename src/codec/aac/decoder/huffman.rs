@@ -47,9 +47,12 @@ impl Tree {
     /// Read one codeword and return its symbol.
     pub(crate) fn decode(&self, r: &mut BitReader<'_>) -> Result<u32, Error> {
         let mut node = 0usize;
-        loop {
-            let next = self.nodes[node][usize::from(r.read_bit()?)];
+        // No codeword is as long as a window.
+        let window = r.window();
+        for length in 1.. {
+            let next = self.nodes[node][(window << (length - 1) >> 63) as usize];
             if next & LEAF != 0 {
+                r.skip(length)?;
                 return Ok(next & !LEAF);
             }
             if next == 0 {
@@ -57,26 +60,139 @@ impl Tree {
             }
             node = next as usize;
         }
+        unreachable!("every branch ends");
+    }
+}
+
+/// How many bits are looked up at once. Few codewords are longer.
+const LOOK: u32 = 11;
+
+/// What the next [`LOOK`] bits say: the length of the codeword that they start
+/// with in the low 4 bits, and above [`SPECIAL`] the place of what it stands
+/// for. The length is 0 if they don't hold all of the codeword.
+type Places = [u16; 1 << LOOK];
+
+/// Set for codewords that take more than looking them up: long ones, and those
+/// with escapes behind them.
+const SPECIAL: u16 = 1 << 4;
+
+/// Puts a codeword of `length` bits for the thing at `place` into `places`,
+/// if it is short enough.
+fn put(places: &mut Places, length: u32, code: u32, place: usize, special: u16) {
+    if length <= LOOK {
+        let rest = LOOK - length;
+        let first = (code << rest) as usize;
+        places[first..first + (1 << rest)].fill((place << 5) as u16 | special | length as u16);
+    }
+}
+
+/// A spectrum codebook with `D` values per codeword, for reading many of them.
+struct Book<const D: usize> {
+    places: Box<Places>,
+    /// The values with their signs. As many as there are places, so that no
+    /// place needs to be checked.
+    values: Box<[[i32; D]; 1 << 11]>,
+}
+
+impl<const D: usize> Book<D> {
+    /// Codebook `codebook`, 1 to 11, with the sign bits as part of each
+    /// codeword.
+    fn new(codebook: u8) -> Self {
+        let index = usize::from(codebook) - 1;
+        let mut places = Box::new([SPECIAL; 1 << LOOK]);
+        let mut values = Box::new([[0; D]; 1 << 11]);
+        let mut place = 0;
+        for (symbol, &(length, code)) in SPECTRUM[index].iter().enumerate() {
+            let mut plain = [0; D];
+            unpack(SHAPES[index], symbol as i32, &mut plain);
+            let special = if codebook == 11 && plain.contains(&ESCAPED) { SPECIAL } else { 0 };
+            let count = if SHAPES[index].unsigned { plain.iter().filter(|&&v| v != 0).count() as u32 } else { 0 };
+            for signs in 0..1u32 << count {
+                // The first sign bit belongs to the first value that needs one.
+                let mut left = count;
+                values[place] = plain.map(|value| {
+                    if count == 0 || value == 0 {
+                        return value;
+                    }
+                    left -= 1;
+                    if signs >> left & 1 == 1 { -value } else { value }
+                });
+                put(&mut places, u32::from(length) + count, u32::from(code) << count | signs, place, special);
+                place += 1;
+            }
+        }
+        Book { places, values }
+    }
+
+    /// Fill `lines` with the values of as many codewords as that takes.
+    fn read(&self, codebook: u8, r: &mut BitReader<'_>, lines: &mut [i32]) -> Result<(), Error> {
+        // As many codewords as a window holds for certain.
+        const GROUP: usize = 57 / LOOK as usize;
+        for group in lines.as_chunks_mut::<D>().0.chunks_mut(GROUP) {
+            let mut window = r.window();
+            let mut used = 0;
+            for values in group {
+                let place = self.places[(window >> (64 - LOOK)) as usize];
+                let length = place & (SPECIAL - 1);
+                *values = self.values[usize::from(place >> 5)];
+                window <<= length;
+                used += usize::from(length);
+                if place & SPECIAL != 0 {
+                    r.skip(used)?;
+                    if length == 0 {
+                        spectral_values(codebook, r, values)?;
+                    } else {
+                        read_escapes(r, values)?;
+                    }
+                    window = r.window();
+                    used = 0;
+                }
+            }
+            r.skip(used)?;
+        }
+        Ok(())
     }
 }
 
 /// The scale factor tree and the 11 spectrum trees, built once.
 struct Trees {
     scale_factor: Tree,
+    /// Places are symbols here.
+    scale_factor_places: Box<Places>,
     spectrum: Vec<Tree>,
+    /// Codebooks 1 to 4, and 5 to 11.
+    fours: [Book<4>; 4],
+    pairs: [Book<2>; 7],
 }
 
 fn trees() -> &'static Trees {
     static TREES: OnceLock<Trees> = OnceLock::new();
     TREES.get_or_init(|| Trees {
         scale_factor: Tree::build(&SCALE_FACTOR),
+        scale_factor_places: {
+            let mut places = Box::new([SPECIAL; 1 << LOOK]);
+            for (symbol, &(length, code)) in SCALE_FACTOR.iter().enumerate() {
+                put(&mut places, u32::from(length), code, symbol, 0);
+            }
+            places
+        },
         spectrum: SPECTRUM.iter().map(|book| Tree::build(book)).collect(),
+        fours: std::array::from_fn(|index| Book::new(index as u8 + 1)),
+        pairs: std::array::from_fn(|index| Book::new(index as u8 + 5)),
     })
 }
 
 /// `hcod_sf`: a scale factor difference, -60 to 60.
 pub(crate) fn scale_factor_difference(r: &mut BitReader<'_>) -> Result<i32, Error> {
-    Ok(trees().scale_factor.decode(r)? as i32 - 60)
+    let trees = trees();
+    let place = trees.scale_factor_places[(r.window() >> (64 - LOOK)) as usize];
+    let symbol = if place == SPECIAL {
+        trees.scale_factor.decode(r)?
+    } else {
+        r.skip(usize::from(place & (SPECIAL - 1)))?;
+        u32::from(place >> 5)
+    };
+    Ok(symbol as i32 - 60)
 }
 
 /// The escape codebook's largest magnitude: 2^13 - 1.
@@ -107,9 +223,29 @@ const SHAPES: [Shape; 11] = [
     Shape { dimension: 2, unsigned: true, largest: 16 },
 ];
 
-/// Values per codeword in spectrum codebook `codebook` (1 to 11).
-pub(crate) fn dimension(codebook: u8) -> usize {
-    SHAPES[usize::from(codebook) - 1].dimension
+/// The values of `symbol`, which counts in base `modulus`, most significant
+/// value first. Without the signs where these are sent on their own.
+fn unpack(shape: Shape, symbol: i32, out: &mut [i32]) {
+    let (modulus, offset) = if shape.unsigned {
+        (shape.largest + 1, 0)
+    } else {
+        (2 * shape.largest + 1, shape.largest)
+    };
+    let mut rest = symbol;
+    for slot in out[..shape.dimension].iter_mut().rev() {
+        *slot = rest % modulus - offset;
+        rest /= modulus;
+    }
+}
+
+/// Fill `lines` with the values of codewords of `codebook` (1 to 11), like
+/// [`spectral_values`] for each of them.
+pub(crate) fn spectral_lines(codebook: u8, r: &mut BitReader<'_>, lines: &mut [i32]) -> Result<(), Error> {
+    let trees = trees();
+    match codebook {
+        ..5 => trees.fours[usize::from(codebook) - 1].read(codebook, r, lines),
+        _ => trees.pairs[usize::from(codebook) - 5].read(codebook, r, lines),
+    }
 }
 
 /// Read one spectral codeword of `codebook` (1 to 11) with its sign bits and
@@ -122,18 +258,7 @@ pub(crate) fn spectral_values(
     let index = usize::from(codebook) - 1;
     let shape = SHAPES[index];
     let symbol = trees().spectrum[index].decode(r)? as i32;
-
-    // The symbol counts in base `modulus`, most significant value first.
-    let (modulus, offset) = if shape.unsigned {
-        (shape.largest + 1, 0)
-    } else {
-        (2 * shape.largest + 1, shape.largest)
-    };
-    let mut rest = symbol;
-    for slot in out[..shape.dimension].iter_mut().rev() {
-        *slot = rest % modulus - offset;
-        rest /= modulus;
-    }
+    unpack(shape, symbol, out);
 
     if shape.unsigned {
         for value in out[..shape.dimension].iter_mut() {
@@ -144,11 +269,19 @@ pub(crate) fn spectral_values(
     }
 
     if codebook == 11 {
-        for value in out[..2].iter_mut() {
-            if value.abs() == 16 {
-                let magnitude = escape(r)?;
-                *value = if *value < 0 { -magnitude } else { magnitude };
-            }
+        read_escapes(r, &mut out[..2])?;
+    }
+    Ok(())
+}
+
+/// What stands in codebook 11 for a value that follows on its own.
+const ESCAPED: i32 = 16;
+
+fn read_escapes(r: &mut BitReader<'_>, values: &mut [i32]) -> Result<(), Error> {
+    for value in values {
+        if value.abs() == ESCAPED {
+            let magnitude = escape(r)?;
+            *value = if *value < 0 { -magnitude } else { magnitude };
         }
     }
     Ok(())
@@ -158,15 +291,15 @@ pub(crate) fn spectral_values(
 /// The value is 2^(N+4) plus the word. N is at most 8, so the largest value
 /// is 8191.
 fn escape(r: &mut BitReader<'_>) -> Result<i32, Error> {
-    let mut prefix = 0u32;
-    while r.read_bit()? {
-        prefix += 1;
-        if prefix > 8 {
-            return Err(Error::Decode("AAC escape value is longer than 13 bits".into()));
-        }
+    let window = r.window();
+    let prefix = window.leading_ones();
+    if prefix > 8 {
+        return Err(Error::Decode("AAC escape value is longer than 13 bits".into()));
     }
     let width = prefix + 4;
-    Ok((1 << width) + r.read(width)? as i32)
+    let word = (window << (prefix + 1)) >> (64 - width);
+    r.skip((prefix + 1 + width) as usize)?;
+    Ok((1 << width) + word as i32)
 }
 
 #[cfg(test)]
@@ -207,6 +340,57 @@ mod tests {
                 assert_eq!(tree.decode(&mut r).unwrap(), symbol as u32);
                 assert_eq!(r.position(), usize::from(length));
             }
+        }
+    }
+
+    /// Bytes that are ones more often than not, for long escapes, or not.
+    fn random_bytes(state: &mut u32, length: usize, mostly_ones: bool) -> Vec<u8> {
+        let mut next = || {
+            *state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (*state >> 23) as u8
+        };
+        (0..length).map(|_| if mostly_ones { next() | next() } else { next() }).collect()
+    }
+
+    #[test]
+    fn many_codewords_are_read_like_single_ones() {
+        let mut state = 5;
+        for round in 0..400 {
+            let bytes = random_bytes(&mut state, 60 + round % 7, round % 2 == 1);
+            for codebook in 1..=11 {
+                // Starting anywhere in a byte, up to the end of the data.
+                let mut single = BitReader::new(&bytes);
+                single.skip(round % 9).unwrap();
+                let mut many = BitReader::new(&bytes);
+                many.skip(round % 9).unwrap();
+                loop {
+                    let mut lines = [0; 32];
+                    let got = spectral_lines(codebook, &mut many, &mut lines).map_err(|e| e.to_string());
+                    let dimension = SHAPES[usize::from(codebook) - 1].dimension;
+                    let mut expected = [0; 32];
+                    let read = expected.chunks_mut(dimension).try_for_each(|v| spectral_values(codebook, &mut single, v));
+                    assert_eq!(got, read.map_err(|e| e.to_string()), "codebook {codebook}");
+                    if got.is_err() {
+                        break;
+                    }
+                    assert_eq!(lines, expected, "codebook {codebook}");
+                    assert_eq!(many.position(), single.position());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scale_factors_are_read_like_the_tree_does() {
+        let mut state = 6;
+        for round in 0..200 {
+            let bytes = random_bytes(&mut state, 40, round % 2 == 1);
+            let (mut quick, mut slow) = (BitReader::new(&bytes), BitReader::new(&bytes));
+            while let Ok(symbol) = trees().scale_factor.decode(&mut slow) {
+                assert_eq!(scale_factor_difference(&mut quick).unwrap(), symbol as i32 - 60);
+                assert_eq!(quick.position(), slow.position());
+            }
+            assert!(scale_factor_difference(&mut quick).is_err());
         }
     }
 

@@ -15,6 +15,49 @@ pub fn squared_error(a: &Picture, b: &Picture, plane: usize) -> Result<(u64, u64
     Ok((sum, (width * height) as u64))
 }
 
+/// How different two pictures may be that count as the same one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sameness {
+    /// No block of 8x8 samples may differ by more than this, all added up.
+    pub most: u32,
+    /// Blocks that differ by more than this are counted.
+    pub some: u32,
+    /// So many of them there may be, as a part of the picture.
+    pub part: f64,
+}
+
+impl Sameness {
+    /// Whether two pictures are the same by this.
+    ///
+    /// As in ffmpeg the blocks lie on each other, one every four samples, and
+    /// begin eight samples from the left. The part is one of blocks of 16x16.
+    pub fn holds(&self, a: &Picture, b: &Picture) -> Result<bool> {
+        check_two(a, b)?;
+        for plane in 0..a.planes.len() {
+            let (a, b): (Vec<_>, Vec<_>) = (rows(a, plane).collect(), rows(b, plane).collect());
+            let width = a.first().map_or(0, |row| row.len());
+            let most_blocks = ((width / 16) * (a.len() / 16)) as f64 * self.part;
+            let mut blocks = 0;
+            for top in (0..a.len().saturating_sub(7)).step_by(4) {
+                for left in (8..width.saturating_sub(7)).step_by(4) {
+                    let sum: u32 = (top..top + 8)
+                        .map(|y| eight(&a[y][left..left + 8], &b[y][left..left + 8]))
+                        .sum();
+                    blocks += u32::from(sum > self.some);
+                    if sum > self.most || f64::from(blocks) > most_blocks {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn eight(a: &[u8], b: &[u8]) -> u32 {
+    a.iter().zip(b).map(|(a, b)| u32::from(a.abs_diff(*b))).sum()
+}
+
 struct Squares<'a> {
     a: &'a [u8],
     b: &'a [u8],

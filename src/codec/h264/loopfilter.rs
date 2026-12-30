@@ -29,10 +29,10 @@ use super::window::Window;
 #[derive(Debug, Clone)]
 pub struct SliceFilter {
     /// A picture can mix slices that filter with slices that do not.
-    control: Deblocking,
+    pub(super) control: Deblocking,
     /// `chroma_qp_index_offset` for Cb and Cr. Slices of one picture can use
     /// different picture parameter sets.
-    chroma_qp_offset: [i32; 2],
+    pub(super) chroma_qp_offset: [i32; 2],
     table: Arc<LimitTable>,
 }
 
@@ -121,21 +121,34 @@ pub fn filter_row<const INTERLACED: bool>(
     slices: &[SliceFilter],
     row: usize,
 ) {
+    for_each_filtered(state, slices, row, |addr, slice| {
+        if state.neighbours.in_pairs() {
+            let mut edges = CommonEdges { window: &mut *window, state, slices, addr, slice };
+            filter_in_pairs(&mut edges, state, addr, slice.control);
+        } else {
+            filter_macroblock(window, state, slices, addr, slice);
+        }
+    });
+}
+
+/// Calls `filter` with every macroblock of a row, or a row of pairs, that is
+/// filtered at all, and with the settings of its slice.
+#[inline(always)]
+pub(super) fn for_each_filtered<'a, const INTERLACED: bool>(
+    state: &PictureState<INTERLACED>,
+    slices: &'a [SliceFilter],
+    row: usize,
+    mut filter: impl FnMut(MbAddr, &'a SliceFilter),
+) {
     let width = state.neighbours.width_mbs();
     let in_pairs = state.neighbours.in_pairs();
     for at in 0..if in_pairs { 2 * width } else { width } {
         // Pair by pair, the upper macroblock of each first.
         let addr = row * width + if in_pairs { at / 2 + at % 2 * width } else { at };
-        let Some(slice) = slice_filter(state, slices, addr) else {
-            continue;
-        };
-        if !slice.control.enabled() {
-            continue;
-        }
-        if in_pairs {
-            filter_in_pairs(window, state, slices, addr, slice);
-        } else {
-            filter_macroblock(window, state, slices, addr, slice);
+        if let Some(slice) = slice_filter(state, slices, addr) {
+            if slice.control.enabled() {
+                filter(addr, slice);
+            }
         }
     }
 }
@@ -148,7 +161,7 @@ pub fn filter_row<const INTERLACED: bool>(
 /// is better than filtering them against a neighbour state that was never
 /// written for this picture.
 #[inline(always)]
-fn slice_filter<'a, const INTERLACED: bool>(
+pub(super) fn slice_filter<'a, const INTERLACED: bool>(
     state: &PictureState<INTERLACED>,
     slices: &'a [SliceFilter],
     addr: MbAddr,
@@ -290,7 +303,7 @@ fn filter_one_by_one(
 /// no usable MbInfo — and, when `disable_deblocking_filter_idc` is 2, only when
 /// it belongs to the same slice.
 #[inline(always)]
-fn crosses<const INTERLACED: bool>(
+pub(super) fn crosses<const INTERLACED: bool>(
     state: &PictureState<INTERLACED>,
     control: Deblocking,
     addr: MbAddr,
@@ -357,6 +370,71 @@ fn filter_planes(
     }
 }
 
+/// Filters edges of one macroblock in all its planes.
+pub(super) trait Edges {
+    /// An edge to the macroblock at `neighbour`, or `length` luma samples of
+    /// it. The macroblock has these lines, starting with line `first` of the
+    /// picture.
+    fn outer(
+        &mut self,
+        kind: EdgeKind,
+        neighbour: MbAddr,
+        place: (usize, Lines, usize),
+        bs: [u8; 4],
+    );
+
+    /// All edges of one direction inside the macroblock.
+    fn inner(&mut self, kind: EdgeKind, place: (usize, Lines), blocks: &Blocks);
+}
+
+/// The edges of a macroblock in a frame of pairs, in the common format.
+struct CommonEdges<'a, const INTERLACED: bool> {
+    window: &'a mut Window<INTERLACED>,
+    state: &'a PictureState<INTERLACED>,
+    slices: &'a [SliceFilter],
+    addr: MbAddr,
+    slice: &'a SliceFilter,
+}
+
+impl<const INTERLACED: bool> Edges for CommonEdges<'_, INTERLACED> {
+    fn outer(
+        &mut self,
+        kind: EdgeKind,
+        neighbour: MbAddr,
+        (first, lines, length): (usize, Lines, usize),
+        bs: [u8; 4],
+    ) {
+        let SliceFilter { control, chroma_qp_offset, .. } = *self.slice;
+        let other = slice_filter(self.state, self.slices, neighbour);
+        let other_offset = other.map_or(chroma_qp_offset, |slice| slice.chroma_qp_offset);
+        let qp = [self.addr, neighbour].map(|addr| self.state.get(addr).qp);
+        let t = edge_thresholds(qp, [chroma_qp_offset, other_offset], control);
+        let mb_x = self.state.neighbours.mb_x(self.addr);
+        filter_lines(self.window, kind, (mb_x, first, lines, length), 0, bs, &t);
+    }
+
+    fn inner(&mut self, kind: EdgeKind, (first, lines): (usize, Lines), blocks: &Blocks) {
+        let strengths = inner_strengths::<INTERLACED>(blocks, kind);
+        if strengths.are_zero() {
+            return;
+        }
+        let (window, mb_x) = (&mut *self.window, self.state.neighbours.mb_x(self.addr));
+        let strides = [window.strides[0], window.strides[1]];
+        let at = |plane: usize, size: usize| window.at(plane, mb_x * size, first * size / 16);
+        let place = match lines {
+            Lines::Frame => Place { luma: at(0, 16), chroma: at(1, 8), strides },
+            Lines::Field(parity) => Place {
+                luma: at(0, 16) + parity * strides[0],
+                chroma: at(1, 8) + parity * strides[1],
+                strides: strides.map(|stride| 2 * stride),
+            },
+        };
+        let cur = blocks.info;
+        let own = self.slice.limits((cur.qp, self.slice), cur.qp, cur.is_intra());
+        filter_edges(&mut window.planes, &place, kind, strengths, &[own; 2]);
+    }
+}
+
 /// Filters a macroblock of a frame that is coded in macroblock pairs.
 ///
 /// The edge to a pair of the other kind is not one edge but two. Beside a field
@@ -365,27 +443,19 @@ fn filter_planes(
 /// the upper frame macroblock and then at the lower one. The upper of two frame
 /// macroblocks has both fields above it, and each of them is filtered with
 /// every other line of it.
-fn filter_in_pairs<const INTERLACED: bool>(
-    window: &mut Window<INTERLACED>,
+pub(super) fn filter_in_pairs<const INTERLACED: bool>(
+    edges: &mut impl Edges,
     state: &PictureState<INTERLACED>,
-    slices: &[SliceFilter],
     addr: MbAddr,
-    slice: &SliceFilter,
+    control: Deblocking,
 ) {
     use EdgeKind::{Horizontal, Vertical};
-    let SliceFilter { control, chroma_qp_offset, .. } = *slice;
     let n = &state.neighbours;
     let width = n.width_mbs();
     let cur = state.get(addr);
     let (pair, half) = n.pair_of(addr);
     let (mb_x, mb_y, pair_y) = (n.mb_x(addr), n.mb_y(addr), n.mb_y(pair));
     let blocks = Blocks::new(cur);
-    let thresholds = |neighbour: MbAddr| {
-        let other = slice_filter(state, slices, neighbour);
-        let other_offset = other.map_or(chroma_qp_offset, |slice| slice.chroma_qp_offset);
-        let qp = [cur.qp, state.get(neighbour).qp];
-        edge_thresholds(qp, [chroma_qp_offset, other_offset], control)
-    };
     let field = |parity: usize| Lines::Field(parity);
     // The lines the macroblock itself has.
     let (first, lines) = match cur.field {
@@ -396,8 +466,7 @@ fn filter_in_pairs<const INTERLACED: bool>(
     let left = (mb_x > 0).then(|| pair - 1);
     if let Some(left) = left.filter(|&left| crosses(state, control, addr, left)) {
         let mut filter = |neighbour, first, lines, length, bs| {
-            let t = thresholds(neighbour);
-            filter_lines(window, Vertical, (mb_x, first, lines, length), 0, bs, &t);
+            edges.outer(Vertical, neighbour, (first, lines, length), bs);
         };
         if state.get(left).field == cur.field {
             let neighbour = left + half * width;
@@ -418,24 +487,7 @@ fn filter_in_pairs<const INTERLACED: bool>(
             }
         }
     }
-    let own = slice.limits((cur.qp, slice), cur.qp, cur.is_intra());
-    let inner = |window: &mut Window<INTERLACED>, kind| {
-        let strides = [window.strides[0], window.strides[1]];
-        let at = |plane: usize, size: usize| window.at(plane, mb_x * size, first * size / 16);
-        let place = match lines {
-            Lines::Frame => Place { luma: at(0, 16), chroma: at(1, 8), strides },
-            Lines::Field(parity) => Place {
-                luma: at(0, 16) + parity * strides[0],
-                chroma: at(1, 8) + parity * strides[1],
-                strides: strides.map(|stride| 2 * stride),
-            },
-        };
-        let strengths = inner_strengths::<INTERLACED>(&blocks, kind);
-        if !strengths.are_zero() {
-            filter_edges(&mut window.planes, &place, kind, strengths, &[own; 2]);
-        }
-    };
-    inner(window, Vertical);
+    edges.inner(Vertical, (first, lines), &blocks);
 
     let above = if !cur.field && half == 1 {
         Some(pair)
@@ -445,8 +497,7 @@ fn filter_in_pairs<const INTERLACED: bool>(
     };
     if let Some(above) = above.filter(|&above| crosses(state, control, addr, above)) {
         let mut filter = |neighbour, lines, bs| {
-            let t = thresholds(neighbour);
-            filter_lines(window, Horizontal, (mb_x, first, lines, 16), 0, bs, &t);
+            edges.outer(Horizontal, neighbour, (first, lines, 16), bs);
         };
         match (cur.field, state.get(above).field) {
             (false, true) => {
@@ -467,12 +518,12 @@ fn filter_in_pairs<const INTERLACED: bool>(
             }
         }
     }
-    inner(window, Horizontal);
+    edges.inner(Horizontal, (first, lines), &blocks);
 }
 
 /// Which lines of a frame an edge or a macroblock has.
 #[derive(Clone, Copy)]
-enum Lines {
+pub(super) enum Lines {
     Frame,
     /// Every other one, those of the field with this parity.
     Field(usize),
@@ -533,15 +584,15 @@ fn edge_origin(kind: EdgeKind, mb_x: usize, mb_y: usize, offset: usize) -> (usiz
 }
 
 /// What the strengths of a macroblock's edges depend on.
-struct Blocks<'a> {
-    info: &'a MbInfo,
+pub(super) struct Blocks<'a> {
+    pub(super) info: &'a MbInfo,
     /// Which 4x4 blocks have coefficients, one bit each in raster order.
     coded: u16,
     motion: MotionPieces,
 }
 
 impl<'a> Blocks<'a> {
-    fn new(info: &'a MbInfo) -> Self {
+    pub(super) fn new(info: &'a MbInfo) -> Self {
         // The scan goes through each quarter in turn, so raster order swaps
         // the second pair of every eight blocks with the third.
         let scan = info.cbf_luma;
@@ -613,6 +664,13 @@ fn inner_strengths<const INTERLACED: bool>(cur: &Blocks, kind: EdgeKind) -> Stre
         true => blocks_behind(kind, 2),
         false => !blocks_behind(kind, 0),
     };
+    strengths_inside::<INTERLACED>(cur, kind, edges)
+}
+
+/// Strengths of those edges inside a macroblock that are before the blocks in
+/// `edges`.
+#[inline(always)]
+fn strengths_inside<const INTERLACED: bool>(cur: &Blocks, kind: EdgeKind, edges: u16) -> Strengths {
     if cur.info.is_intra() {
         return Strengths { any: edges, coded: 0, strong: 0 };
     }
@@ -676,8 +734,18 @@ fn outer_strengths<const INTERLACED: bool>(
     Strengths { any: coded | moved, coded, strong: 0 }
 }
 
+/// The strengths of all three edges of a direction inside a macroblock as
+/// numbers, as if they were all edges of transform blocks.
+pub(super) fn strengths_within<const INTERLACED: bool>(cur: &Blocks, kind: EdgeKind) -> [[u8; 4]; 3] {
+    if cur.info.is_intra() {
+        return [[3; 4]; 3];
+    }
+    let strengths = strengths_inside::<INTERLACED>(cur, kind, !blocks_behind(kind, 0));
+    [1, 2, 3].map(|e| strengths.along(kind, e))
+}
+
 /// [`outer_strengths`] as numbers, one for each quarter of the edge.
-fn strengths_before<const INTERLACED: bool>(cur: &Blocks, p: &Blocks, kind: EdgeKind) -> [u8; 4] {
+pub(super) fn strengths_before<const INTERLACED: bool>(cur: &Blocks, p: &Blocks, kind: EdgeKind) -> [u8; 4] {
     let strengths = outer_strengths::<INTERLACED>(cur, p, kind);
     match cur.or_intra(p) && strengths.strong == 0 {
         true => [3; 4],

@@ -106,8 +106,9 @@ pub struct MbInfo {
     pub cbf_luma_dc: bool,
     /// `coded_block_flag` per chroma component's DC block.
     pub cbf_chroma_dc: [bool; 2],
-    /// `coded_block_flag` per chroma component, one bit per 4x4 AC block.
-    pub cbf_chroma_ac: [u8; 2],
+    /// `coded_block_flag` per chroma component, one bit per 4x4 block. In 4:4:4
+    /// those are like the ones of luma, otherwise they have only the AC levels.
+    pub cbf_chroma_ac: [u16; 2],
 }
 
 impl MbInfo {
@@ -367,7 +368,17 @@ pub struct PictureState<const INTERLACED: bool = false> {
     first: MbAddr,
     /// CAVLC coefficient counts per macroblock (16 luma, 4 Cb, 4 Cr),
     /// kept between pictures and taken out for the length of a slice.
-    counts: Option<Vec<[u8; 24]>>,
+    counts: Option<Counts>,
+}
+
+/// CAVLC coefficient counts per macroblock.
+#[derive(Debug, Clone, Default)]
+pub struct Counts {
+    /// 16 luma blocks and 4 of each chroma plane.
+    pub common: Vec<[u8; 24]>,
+    /// In other formats than the common one, up to 16 blocks of each chroma
+    /// plane. Empty otherwise.
+    pub chroma: Vec<[[u8; 16]; 2]>,
 }
 
 impl PictureState {
@@ -468,15 +479,16 @@ impl<const INTERLACED: bool> PictureState<INTERLACED> {
 
     /// Takes the CAVLC coefficient counts out for the length of a slice,
     /// allocating them on first use or if the picture size changed.
-    pub fn take_counts(&mut self, total: usize) -> Vec<[u8; 24]> {
+    /// `chroma` is how many macroblocks have counts of their own for that.
+    pub fn take_counts(&mut self, total: usize, chroma: usize) -> Counts {
         match self.counts.take() {
-            Some(counts) if counts.len() == total => counts,
-            _ => vec![[0; 24]; total],
+            Some(counts) if counts.common.len() == total && counts.chroma.len() == chroma => counts,
+            _ => Counts { common: vec![[0; 24]; total], chroma: vec![[[0; 16]; 2]; chroma] },
         }
     }
 
     /// Puts the CAVLC coefficient counts back after a slice.
-    pub fn put_counts(&mut self, counts: Vec<[u8; 24]>) {
+    pub fn put_counts(&mut self, counts: Counts) {
         self.counts = Some(counts);
     }
 

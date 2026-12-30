@@ -4,7 +4,8 @@
 //!
 //! - [`header`]: what is said about the stream and about each picture.
 //! - [`tables`]: codes and constants.
-//! - [`texture`]: the coefficients of a block.
+//! - [`texture`]: the coefficients of a block, and [`intra`]: those of an intra
+//!   block, some of which its neighbours predict.
 //! - [`motion`] and [`warp`]: predictions.
 //! - [`picture`]: decoded pictures.
 //! - [`macroblock`]: what the stream says about each macroblock.
@@ -14,7 +15,9 @@
 //! - [`decoder`]: packets in, frames out.
 
 pub mod decoder;
+pub mod encoder;
 pub mod header;
+pub mod intra;
 pub mod job;
 pub mod macroblock;
 pub mod motion;

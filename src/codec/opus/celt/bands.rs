@@ -719,7 +719,20 @@ fn join_stereo(x: &mut [f32], y: &mut [f32], mid_gain: f32) {
 
 /// One step of a Haar transform on `stride` interleaved blocks: every two
 /// neighbouring bins of a block become their sum and difference. It undoes itself.
+#[inline(always)]
 pub(crate) fn haar(x: &mut [f32], stride: usize) {
+    // With a constant number of blocks the loops become vector instructions.
+    match stride {
+        1 => haar_of(x, 1),
+        2 => haar_of(x, 2),
+        4 => haar_of(x, 4),
+        8 => haar_of(x, 8),
+        _ => haar_of(x, stride),
+    }
+}
+
+#[inline(always)]
+fn haar_of(x: &mut [f32], stride: usize) {
     use std::f32::consts::FRAC_1_SQRT_2;
     for pair in x.chunks_exact_mut(2 * stride) {
         let (low, high) = pair.split_at_mut(stride);

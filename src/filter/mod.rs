@@ -38,7 +38,7 @@ mod waves;
 pub use blend::{blend, masked_merge, mix, BlendMode, Blender};
 pub use blur::{BoxBlur, GaussBlur, Unsharp, MAX_UNSHARP};
 pub use channels::ChannelMixer;
-pub use compare::{similarity, squared_error, weaving, Weaving};
+pub use compare::{similarity, squared_error, weaving, Sameness, Weaving};
 pub use colour::{Matrix, Range};
 pub use crop::{crop, Canvas};
 pub use cube::{ColourCube, Interpolation};

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lite_encoder::filter::{
     average_blur, crop, draw_edges, remove_logo, scroll, smart_blur, sobel, yuv_of, Between, Chance,
-    Deband, Debander, LensCorrection, Matrix, Perspective, Picture, PixelFormat, Range, Softness,
+    Deband, Debander, LensCorrection, Matrix, Perspective, Picture, PixelFormat, Range, Sameness, Softness,
 };
 use lite_encoder::Error;
 
@@ -62,6 +62,7 @@ pub const FILTERS: &[Entry] = &[
     whole("random", &[&["frames"], &["seed"]], random),
     whole("shuffleframes", &[&["mapping"]], shuffle),
     whole("framestep", &[&["step"]], every_nth),
+    whole("mpdecimate", &[&["max"], &["keep"], &["hi"], &["lo"], &["frac"]], without_repeats),
 ];
 
 /// The planes of a mask such as 7, where every bit stands for one.
@@ -578,5 +579,74 @@ impl Stage for EveryNth {
         }
         self.count += 1;
         Ok(())
+    }
+}
+// --------------------------------------------------------------- mpdecimate --
+
+/// Leaves out pictures that are the same as the last one that was not.
+struct WithoutRepeats {
+    sameness: Sameness,
+    /// So many in a row can go, if it is above 0. Below, so many pictures lie at
+    /// least between two that go.
+    most: i64,
+    /// So many of the same go on before any is left out.
+    spare: u64,
+    last: Option<Arc<Layer>>,
+    /// How many were left out since the last one that went on.
+    gone: i64,
+    /// How many went on since the last one that did not.
+    stayed: i64,
+    /// Those of them that count for `spare`.
+    spared: u64,
+}
+
+fn without_repeats(options: &Options) -> Result<More, String> {
+    let whole = |name, usual, least| options.number(name, usual, least, f64::from(i32::MAX));
+    let most = whole("max", 0.0, f64::from(i32::MIN))? as i64;
+    let spare = whole("keep", 0.0, 0.0)? as u64;
+    let sameness = Sameness {
+        most: whole("hi", 768.0, 0.0)? as u32,
+        some: whole("lo", 320.0, 0.0)? as u32,
+        part: options.number("frac", 0.33, 0.0, 1.0)?,
+    };
+    Ok(More::of_times(Want::Planes, move |link, _| {
+        let start = WithoutRepeats { sameness, most, spare, last: None, gone: 0, stayed: 0, spared: 0 };
+        Ok((Box::new(start) as Box<dyn Stage>, link))
+    }))
+}
+
+impl WithoutRepeats {
+    /// Whether this picture can be left out, going by those before it.
+    fn may_go(&self) -> bool {
+        let is_too_many = self.most > 0 && self.gone >= self.most;
+        let is_too_soon = self.most < 0 && self.stayed < (-self.most - 1).max(1);
+        !is_too_many && !is_too_soon && self.spared >= self.spare
+    }
+}
+
+impl Stage for WithoutRepeats {
+    fn push(&mut self, shot: Shot, out: &mut VecDeque<Shot>) -> Result<(), Failure> {
+        let is_same = match (&self.last, &shot.layer) {
+            (Some(last), Some(now)) if self.may_go() => {
+                Arc::ptr_eq(last, now) || self.sameness.holds(&last.picture, &now.picture)?
+            }
+            _ => false,
+        };
+        if is_same {
+            self.gone += 1;
+            self.stayed = 0;
+            return Ok(());
+        }
+        // The first one that goes on after others did not is a new start.
+        self.spared = if self.gone > 0 || self.last.is_none() { 0 } else { self.spared + 1 };
+        self.gone = 0;
+        self.stayed += 1;
+        self.last.clone_from(&shot.layer);
+        out.push_back(shot);
+        Ok(())
+    }
+
+    fn looks_at_pictures(&self) -> bool {
+        true
     }
 }

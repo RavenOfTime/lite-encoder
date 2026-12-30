@@ -113,6 +113,11 @@ impl Subtitles {
         }
     }
 
+    /// Nothing more goes into the file.
+    pub(super) fn end(&mut self) {
+        self.waiting.clear();
+    }
+
     /// The next cue, if it starts before `time`, or in any case without one.
     pub(super) fn next_before(&mut self, time: Option<Duration>) -> Option<Waiting> {
         let next = self.waiting.front()?;

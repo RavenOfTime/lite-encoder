@@ -71,6 +71,10 @@ pub enum Codec {
     /// the kind by, as `apch` for 422 HQ. A packet is a whole frame, beginning
     /// with its size.
     ProRes,
+    /// MPEG-1 video: Video CDs, and the first films on the net.
+    Mpeg1Video,
+    /// MPEG-2 video, also known as H.262: DVDs and television.
+    Mpeg2Video,
     /// One that can be copied, and nothing else but [`Codec::FFV1`].
     Carried(Carried),
 }
@@ -79,9 +83,6 @@ pub enum Codec {
 /// a decoder. `extra_data` is what Matroska has as `CodecPrivate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Carried {
-    Mpeg1Video,
-    /// Also known as H.262: DVDs and television.
-    Mpeg2Video,
     Theora,
     Ffv1,
     /// DTS, with all its extensions.
@@ -90,9 +91,7 @@ pub enum Carried {
 }
 
 impl Carried {
-    const ALL: [Carried; 6] = [
-        Carried::Mpeg1Video,
-        Carried::Mpeg2Video,
+    const ALL: [Carried; 4] = [
         Carried::Theora,
         Carried::Ffv1,
         Carried::Dts,
@@ -105,8 +104,6 @@ impl Carried {
 
     fn name(self) -> &'static str {
         match self {
-            Carried::Mpeg1Video => "mpeg1video",
-            Carried::Mpeg2Video => "mpeg2video",
             Carried::Theora => "theora",
             Carried::Ffv1 => "ffv1",
             Carried::Dts => "dts",
@@ -116,8 +113,6 @@ impl Carried {
 
     fn matroska_id(self) -> &'static str {
         match self {
-            Carried::Mpeg1Video => "V_MPEG1",
-            Carried::Mpeg2Video => "V_MPEG2",
             Carried::Theora => "V_THEORA",
             Carried::Ffv1 => "V_FFV1",
             Carried::Dts => "A_DTS",
@@ -160,6 +155,8 @@ impl Codec {
                 | Codec::Vp8
                 | Codec::Mpeg4
                 | Codec::ProRes
+                | Codec::Mpeg1Video
+                | Codec::Mpeg2Video
                 | Codec::RawVideo(_)
         ) || self.is_picture()
             || matches!(self, Codec::Carried(codec) if codec.is_video())
@@ -197,6 +194,8 @@ impl Codec {
         Codec::Vp8,
         Codec::Mpeg4,
         Codec::ProRes,
+        Codec::Mpeg1Video,
+        Codec::Mpeg2Video,
         Codec::Mjpeg,
         Codec::Png,
         Codec::Gif,
@@ -219,8 +218,6 @@ impl Codec {
         Codec::Pcm(SampleFormat::S32),
         Codec::Pcm(SampleFormat::F32),
         Codec::Pcm(SampleFormat::F64),
-        Codec::Carried(Carried::Mpeg1Video),
-        Codec::Carried(Carried::Mpeg2Video),
         Codec::Carried(Carried::Theora),
         Codec::Carried(Carried::Ffv1),
         Codec::Carried(Carried::Dts),
@@ -238,6 +235,8 @@ impl Codec {
             Codec::Vp8 => "vp8",
             Codec::Mpeg4 => "mpeg4",
             Codec::ProRes => "prores",
+            Codec::Mpeg1Video => "mpeg1video",
+            Codec::Mpeg2Video => "mpeg2video",
             Codec::Mjpeg => "mjpeg",
             Codec::Png => "png",
             Codec::Gif => "gif",
@@ -316,6 +315,8 @@ impl Codec {
             Codec::Vp8 => "V_VP8",
             Codec::Mpeg4 => "V_MPEG4/ISO/ASP",
             Codec::ProRes => "V_PRORES",
+            Codec::Mpeg1Video => "V_MPEG1",
+            Codec::Mpeg2Video => "V_MPEG2",
             Codec::Mjpeg => "V_MJPEG",
             Codec::Aac => "A_AAC",
             Codec::Opus => "A_OPUS",

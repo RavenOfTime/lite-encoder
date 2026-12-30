@@ -283,7 +283,10 @@ impl Frontend {
         };
         let quirks = Quirks::of(self.maker);
         let layout = Layout::of(&layer, quirks);
-        let rows_per_band = if self.workers.at_once() > 1 { ROWS_PER_BAND } else { layout.rows };
+        // Without a picture before it, what is missing is filled in when all the
+        // rest is there.
+        let is_in_bands = self.workers.at_once() > 1 && sides[0].is_some();
+        let rows_per_band = if is_in_bands { ROWS_PER_BAND } else { layout.rows };
         let (target, writer) = Stored::new(layout, rows_per_band, &self.stash);
         let kind = header.kind;
         let scan = match (layer.is_interlaced, header.top_field_first) {

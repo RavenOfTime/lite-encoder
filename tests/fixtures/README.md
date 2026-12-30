@@ -1897,3 +1897,75 @@ ffmpeg -f lavfi -i "testsrc2=s=50x38:r=25,noise=alls=6:allf=t:all_seed=5" -frame
 ffmpeg -i hq.mov -c copy -f rawvideo prores-hq.prores
 ffmpeg -threads 1 -i hq.mov -f rawvideo prores-hq.raw
 ```
+
+## H.264 beyond 8-bit 4:2:0 (`h264-*`)
+
+Annex B streams from libx264, for `tests/h264_wide.rs`, which has the checksums that
+`ffmpeg -i FILE -f framehash -hash crc32 -` gives for them.
+
+| File | Contents | Frames | Size |
+|---|---|---|---|
+| `h264-high10.h264` | 10-bit 4:2:0, CABAC, 2 slices, B-frames, weighted prediction | 6 | 6 134 bytes |
+| `h264-high10-pairs-cavlc.h264` | 10-bit 4:2:0, CAVLC, interlaced (MBAFF) | 6 | 5 320 bytes |
+| `h264-high422-10-lists.h264` | 10-bit 4:2:2, scaling lists, chroma quantiser offset | 5 | 4 364 bytes |
+| `h264-high422-pairs.h264` | 8-bit 4:2:2, fields that move by themselves (MBAFF) | 5 | 6 718 bytes |
+| `h264-high422-cavlc.h264` | 8-bit 4:2:2, CAVLC, 4x4 transform, constrained intra prediction | 5 | 5 689 bytes |
+| `h264-high444-lists.h264` | 8-bit 4:4:4, scaling lists | 5 | 3 766 bytes |
+| `h264-high444-10-pairs-cavlc.h264` | 10-bit 4:4:4, CAVLC, interlaced (MBAFF) | 4 | 3 056 bytes |
+| `h264-lossless-444.h264` | lossless 8-bit 4:4:4 | 4 | 12 628 bytes |
+| `h264-lossless-420-cavlc.h264` | lossless 8-bit 4:2:0, CAVLC | 4 | 4 137 bytes |
+| `h264-raw-422-10.h264` | 10-bit 4:2:2 with raw macroblocks (`I_PCM`) | 2 | 5 225 bytes |
+| `h264-raw-420-10-cavlc.h264` | 10-bit 4:2:0 with raw macroblocks, CAVLC | 2 | 3 942 bytes |
+| `h264-rgb.h264` | 8-bit RGB, coded as 4:4:4 | 3 | 2 494 bytes |
+| `h264-grey10.h264` | 10-bit without colour | 4 | 3 152 bytes |
+| `h264-planes.h264` | 8-bit 4:4:4 with separate colour planes | 4 | 4 806 bytes |
+
+The source is `testsrc2=s=82x66:r=25,noise=alls=8:allf=t:all_seed=5` (82x68 for the interlaced
+files, 50x34 and less noise for `h264-lossless-444`, 32x32 and `alls=100` for the raw ones), or
+`mandelbrot` for `h264-rgb` and `h264-lossless-420-cavlc`. Two of them:
+
+```
+ffmpeg -f lavfi -i "testsrc2=s=82x66:r=25,noise=alls=8:allf=t:all_seed=5" -frames:v 6 \
+  -pix_fmt yuv420p10le -c:v libx264 -threads 1 -crf 18 \
+  -x264-params "slices=2:bframes=3:weightp=2:ref=3:keyint=12" \
+  -bsf:v filter_units=remove_types=6 -flags:v +bitexact h264-high10.h264
+ffmpeg -f lavfi -i "testsrc2=s=82x68:r=50,noise=alls=8:allf=t:all_seed=5,scroll=v=0.03:h=0.02,tinterlace=interleave_top" \
+  -frames:v 5 -pix_fmt yuv422p -c:v libx264 -threads 1 -crf 27 -flags +ildct+ilme \
+  -x264-params "tff=1:bframes=2:ref=2" -bsf:v filter_units=remove_types=6 -flags:v +bitexact \
+  h264-high422-pairs.h264
+```
+
+No encoder at hand writes separate colour planes. `h264-planes.h264` is made of three grey
+streams from libx264, one for each plane of the source: their slices follow one another, with
+`colour_plane_id` put into each header, below one sequence parameter set that says 4:4:4.
+
+## MPEG-2 and MPEG-1 video
+
+Bare streams for `tests/mpeg2_decode.rs`. Nobody's pictures: the first is ffmpeg's
+own test picture with noise, the others are random macroblocks, which use what no
+common encoder writes. The checksums in the tests are of pictures that differ from
+those of ffmpeg 8.1 with `-idct faani` by at most 1 in a sample.
+
+| File | What is in it | Size |
+|---|---|---|
+| `mpeg2-tv.m2v` | 98×66 interlaced, 14 pictures, two B pictures between references, alternate scan, intra VLC format, non-linear quantiser, 10-bit DC | 27 307 bytes |
+| `mpeg2-fields.m2v` | 48×64, frames of two fields with the bottom one first, B fields, 16×8 motion | 1 900 bytes |
+| `mpeg2-dual.m2v` | 48×64, dual prime motion in fields and in frames | 1 474 bytes |
+| `mpeg2-422.m2v` | 46×60, 4:2:2 in fields and in frames | 2 714 bytes |
+| `mpeg1.m1v` | 56×40, MPEG-1 with whole-sample vectors | 1 237 bytes |
+| `mpeg1-dc.m1v` | 40×24, two D pictures | 138 bytes |
+
+```
+ffmpeg -f lavfi -i "testsrc2=size=98x66:rate=25,noise=alls=2:allf=t:all_seed=7" \
+  -frames:v 14 -c:v mpeg2video -bf 2 -g 9 -q:v 7 -flags +ilme+ildct -alternate_scan 1 \
+  -intra_vlc 1 -non_linear_quant 1 -qmax 28 -dc 9 -top 1 -f rawvideo mpeg2-tv.m2v
+```
+
+Containers for `tests/ps_read.rs` and `tests/mpeg2_ts.rs`, all by ffmpeg with
+`-f lavfi -i testsrc2=s=SIZE:r=25 -f lavfi -i sine=r=RATE`:
+
+| File | Options | Size |
+|---|---|---|
+| `mpeg2-ps.vob` | 64x48, 48000, `-t 0.4 -map 0 -map 1 -map 1 -c:v mpeg2video -bf 2 -g 6 -q:v 14 -c:a:0 mp2 -b:a:0 64k -c:a:1 ac3 -b:a:1 64k -ac 1 -f vob` | 12 288 bytes |
+| `mpeg1-ps.mpg` | 48x32, 44100, `-t 0.32 -c:v mpeg1video -bf 1 -g 4 -q:v 14 -c:a mp2 -b:a 48k -ac 1 -f mpeg` | 4 096 bytes |
+| `mpeg2-ts.ts` | 48x32, no sound, `-t 0.32 -c:v mpeg2video -bf 2 -g 4 -q:v 14 -f mpegts` | 3 948 bytes |

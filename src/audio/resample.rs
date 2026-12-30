@@ -13,7 +13,9 @@
 
 use std::array;
 use std::f64::consts::PI;
+use std::hint::black_box;
 
+use crate::avx2::{self, Kernel};
 use crate::{Error, Result};
 
 /// The lowest and highest sample rate [`Resampler`] takes, in Hz.
@@ -126,6 +128,7 @@ impl Table {
 
     /// The weights for `phase`. `blend` holds them when they have to be
     /// worked out, and is `taps` long then.
+    #[inline(always)]
     fn row<'a>(&'a self, phase: u64, blend: &'a mut [f32]) -> &'a [f32] {
         let Some(spacing) = self.spacing else {
             return &self.weights[phase as usize * self.taps..][..self.taps];
@@ -154,46 +157,59 @@ impl Table {
     }
 }
 
-/// Multiply each list of samples with the weights, and add up the products
-/// in [`LANES`] separate sums: one for the first product and every eighth
-/// after it, one for the second and every eighth after it, and so on.
+/// Two output samples for each of two channels: the sums of the products of
+/// their samples and the weights. All lists are equally long.
 ///
-/// This stays a function of its own because it is where the time goes. When
-/// it is inlined, the compiler picks vectors half as wide, to suit how the
-/// sums are used afterwards.
-#[inline(never)]
-fn products(first: &[f32], second: &[f32], weights: &[f32]) -> [[f32; LANES]; 2] {
-    let (mut first_sums, mut second_sums) = ([0f32; LANES], [0f32; LANES]);
-    let first = first.as_chunks::<LANES>().0;
-    let second = second.as_chunks::<LANES>().0;
-    let weights = weights.as_chunks::<LANES>().0;
-    for ((first, second), weights) in first.iter().zip(second).zip(weights) {
-        for ((sum, sample), weight) in first_sums.iter_mut().zip(first).zip(weights) {
-            *sum += sample * weight;
-        }
-        for ((sum, sample), weight) in second_sums.iter_mut().zip(second).zip(weights) {
-            *sum += sample * weight;
-        }
-    }
-    [first_sums, second_sums]
+/// This many sums at once keep the processor busy, which can start the next
+/// addition long before the last one of the same sum is done.
+struct Weigh<'a> {
+    /// Both channels' samples for the first output sample, then for the second.
+    samples: [[&'a [f32]; 2]; 2],
+    weights: [&'a [f32]; 2],
 }
 
-/// One output sample for each of two channels: the sum of the products of
-/// its samples and the weights. All three lists are equally long. Doing two
-/// channels at a time saves loading the weights again.
-fn weigh(first: &[f32], second: &[f32], weights: &[f32]) -> [f32; 2] {
-    let mut totals = [0f64; 2];
-    for ((first, second), weights) in first
-        .chunks(SUM_LENGTH)
-        .zip(second.chunks(SUM_LENGTH))
-        .zip(weights.chunks(SUM_LENGTH))
-    {
-        for (total, sums) in totals.iter_mut().zip(products(first, second, weights)) {
-            let sums: [f32; LANES / 2] = array::from_fn(|n| sums[n] + sums[n + LANES / 2]);
-            *total += f64::from((sums[0] + sums[1]) + (sums[2] + sums[3]));
+impl<'a> Kernel for Weigh<'a> {
+    type Output = [[f32; 2]; 2];
+
+    #[inline(always)]
+    fn run(self) -> [[f32; 2]; 2] {
+        let mut totals = [[0f64; 2]; 2];
+        let mut from = 0;
+        while from < self.weights[0].len() {
+            // The products are added up in separate sums: one for the first
+            // and every eighth after it, one for the second and every eighth
+            // after it, and so on.
+            let mut sums = [[[0f32; LANES]; 2]; 2];
+            let part = |list: &'a [f32]| -> &'a [[f32; LANES]] {
+                let to = list.len().min(from + SUM_LENGTH);
+                list[from..to].as_chunks().0
+            };
+            let [[a, b], [c, d]] = self.samples;
+            let [v, w] = self.weights;
+            let early = part(a).iter().zip(part(b)).zip(part(v));
+            let late = part(c).iter().zip(part(d)).zip(part(w));
+            for (((a, b), v), ((c, d), w)) in early.zip(late) {
+                for (sums, (samples, weights)) in sums.iter_mut().zip([([a, b], v), ([c, d], w)]) {
+                    for (sums, samples) in sums.iter_mut().zip(samples) {
+                        for ((sum, sample), weight) in sums.iter_mut().zip(samples).zip(weights) {
+                            *sum += sample * weight;
+                        }
+                    }
+                }
+            }
+            // Without this the compiler picks vectors half as wide, to suit how
+            // the sums are used from here on.
+            let sums = black_box(sums);
+            for (totals, sums) in totals.iter_mut().zip(sums) {
+                for (total, sums) in totals.iter_mut().zip(sums) {
+                    let sums: [f32; LANES / 2] = array::from_fn(|n| sums[n] + sums[n + LANES / 2]);
+                    *total += f64::from((sums[0] + sums[1]) + (sums[2] + sums[3]));
+                }
+            }
+            from += SUM_LENGTH;
         }
+        totals.map(|totals| totals.map(|total| total as f32))
     }
-    totals.map(|total| total as f32)
 }
 
 fn greatest_common_divisor(mut a: u32, mut b: u32) -> u32 {
@@ -203,14 +219,97 @@ fn greatest_common_divisor(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
+/// All of `output`, the first sample of which is at `place`. Returns where the one
+/// after the last is.
+struct Fill<'a> {
+    table: &'a Table,
+    blends: &'a mut [Vec<f32>; 2],
+    history: &'a [f32],
+    capacity: usize,
+    channels: usize,
+    up: u64,
+    down: u64,
+    place: (usize, u64),
+    output: &'a mut [f32],
+}
+
+impl Kernel for Fill<'_> {
+    type Output = (usize, u64);
+
+    #[inline(always)]
+    fn run(mut self) -> (usize, u64) {
+        // Where the output sample after one at `start` and `phase` is.
+        let (up, down) = (self.up, self.down);
+        let (whole, part) = ((down / up) as usize, down % up);
+        let next = |(start, phase): (usize, u64)| {
+            let phase = phase + part;
+            let carry = phase >= up;
+            (start + whole + usize::from(carry), if carry { phase - up } else { phase })
+        };
+        let count = self.output.len() / self.channels;
+        let period = up as usize;
+        let mut place = self.place;
+        let mut done = 0;
+        while count - done >= 2 * period {
+            // Two output samples a period apart have the same weights, which
+            // the processor then has to get only once.
+            for number in done..done + period {
+                let later = (place.0 + down as usize, place.1);
+                self.write([place, later], [number, number + period]);
+                place = next(place);
+            }
+            place.0 += down as usize;
+            done += 2 * period;
+        }
+        while done < count {
+            // Two neighbours, or the last one twice.
+            let second = next(place);
+            if done + 1 < count {
+                self.write([place, second], [done, done + 1]);
+                place = next(second);
+                done += 2;
+            } else {
+                self.write([place; 2], [done; 2]);
+                place = second;
+                done += 1;
+            }
+        }
+        place
+    }
+}
+
+impl Fill<'_> {
+    /// Works out the output samples with these two numbers, at these places.
+    #[inline(always)]
+    fn write(&mut self, places: [(usize, u64); 2], numbers: [usize; 2]) {
+        let taps = self.table.taps;
+        let [blend, other_blend] = &mut *self.blends;
+        let weights = [self.table.row(places[0].1, blend), self.table.row(places[1].1, other_blend)];
+        let window = |channel: usize, start: usize| &self.history[channel * self.capacity + start..][..taps];
+        for first in (0..self.channels).step_by(2) {
+            // An odd last channel is its own partner.
+            let second = (first + 1).min(self.channels - 1);
+            let samples = [
+                [window(first, places[0].0), window(second, places[0].0)],
+                [window(first, places[1].0), window(second, places[1].0)],
+            ];
+            let sums = Weigh { samples, weights }.run();
+            for (number, sums) in numbers.into_iter().zip(sums) {
+                let frame = &mut self.output[number * self.channels..][..self.channels];
+                (frame[first], frame[second]) = (sums[0], sums[1]);
+            }
+        }
+    }
+}
+
 /// What is needed when the two rates differ.
 struct Converter {
     channels: usize,
     up: u64,
     down: u64,
     table: Table,
-    /// Room for the weights of one output sample.
-    blend: Vec<f32>,
+    /// Room for the weights of two output samples.
+    blends: [Vec<f32>; 2],
     /// `capacity` samples of the first channel, then of the next, and so on.
     history: Vec<f32>,
     capacity: usize,
@@ -238,7 +337,7 @@ impl Converter {
             channels,
             up,
             down,
-            blend: vec![0.0; if table.spacing.is_some() { table.taps } else { 0 }],
+            blends: array::from_fn(|_| vec![0.0; if table.spacing.is_some() { table.taps } else { 0 }]),
             history: vec![0.0; capacity * channels],
             capacity,
             table,
@@ -297,7 +396,6 @@ impl Converter {
             }
             self.filled += frames;
             self.taken += frames as u64;
-            output.reserve((frames as u64 * self.up).div_ceil(self.down) as usize * self.channels);
             self.convert(u64::MAX, output);
             input = later;
         }
@@ -306,28 +404,24 @@ impl Converter {
     /// Append output while there is input for it, up to `end` samples of
     /// each channel since the start.
     fn convert(&mut self, end: u64, output: &mut Vec<f32>) {
-        let taps = self.table.taps;
-        let (whole, part) = ((self.down / self.up) as usize, self.down % self.up);
-        while self.start + taps <= self.filled && self.given < end {
-            let weights = self.table.row(self.phase, &mut self.blend);
-            let window = |channel| &self.history[channel * self.capacity + self.start..][..taps];
-            for first in (0..self.channels).step_by(2) {
-                // An odd last channel is its own partner.
-                let second = (first + 1).min(self.channels - 1);
-                let [sample, partner] = weigh(window(first), window(second), weights);
-                output.push(sample);
-                if second != first {
-                    output.push(partner);
-                }
-            }
-            self.given += 1;
-            self.start += whole;
-            self.phase += part;
-            if self.phase >= self.up {
-                self.phase -= self.up;
-                self.start += 1;
-            }
-        }
+        let Some(room) = self.filled.checked_sub(self.start + self.table.taps) else { return };
+        let count = ((room as u64 + 1) * self.up - 1 - self.phase) / self.down + 1;
+        let count = count.min(end - self.given) as usize;
+        let from = output.len();
+        output.resize(from + count * self.channels, 0.0);
+        let place = avx2::run(Fill {
+            table: &self.table,
+            blends: &mut self.blends,
+            history: &self.history,
+            capacity: self.capacity,
+            channels: self.channels,
+            up: self.up,
+            down: self.down,
+            place: (self.start, self.phase),
+            output: &mut output[from..],
+        });
+        (self.start, self.phase) = place;
+        self.given += count as u64;
     }
 
     /// Append the output that is left, as if silence followed.
@@ -449,12 +543,40 @@ mod tests {
         }
     }
 
+    /// Long pieces are worked out in pairs of samples far apart, short ones from
+    /// neighbour to neighbour, and a last one by itself: all with the same result.
+    #[test]
+    fn long_and_short_pieces_give_the_same_samples() {
+        let mut seed = 1u32;
+        let input: Vec<f32> = (0..30_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed as i32 >> 16) as f32 / 32768.0
+            })
+            .collect();
+        for (channels, from, to) in [(1, 44_100, 48_000), (2, 48_000, 44_100), (3, 48_000, 16_000), (2, 44_100, 47_999)] {
+            let resample = |piece: usize| {
+                let mut resampler = Resampler::new(channels, from, to).unwrap();
+                let mut output = Vec::new();
+                for piece in input.chunks(piece * usize::from(channels)) {
+                    resampler.process(piece, &mut output);
+                }
+                resampler.flush(&mut output);
+                output
+            };
+            let expected = resample(1);
+            for piece in [2, 7, 100, 1_000, 30_000] {
+                assert_eq!(resample(piece), expected, "{channels} {from} {to} {piece}");
+            }
+        }
+    }
+
     #[test]
     fn memory_depends_on_the_rates_only() {
         for (from, to) in [(44_100, 48_000), (192_000, 8_000), (44_100, 47_999)] {
             let mut converter = Converter::new(2, from, to);
             let sizes = |c: &Converter| {
-                [&c.history, &c.blend, &c.table.weights].map(|v| (v.as_ptr(), v.capacity()))
+                [&c.history, &c.blends[0], &c.blends[1], &c.table.weights].map(|v| (v.as_ptr(), v.capacity()))
             };
             let before = sizes(&converter);
             assert!(before[0].1 <= 2 * (converter.table.taps + converter.table.taps.max(1024)));

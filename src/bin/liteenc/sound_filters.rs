@@ -72,7 +72,7 @@ enum Channel {
 }
 
 /// ffmpeg's names.
-pub const SPEAKERS: [(&str, Speaker); 9] = [
+pub const SPEAKERS: [(&str, Speaker); 11] = [
     ("FL", Speaker::FrontLeft),
     ("FR", Speaker::FrontRight),
     ("FC", Speaker::FrontCentre),
@@ -82,6 +82,8 @@ pub const SPEAKERS: [(&str, Speaker); 9] = [
     ("BC", Speaker::BackCentre),
     ("SL", Speaker::SideLeft),
     ("SR", Speaker::SideRight),
+    ("FLC", Speaker::FrontLeftOfCentre),
+    ("FRC", Speaker::FrontRightOfCentre),
 ];
 
 impl SoundFilters {

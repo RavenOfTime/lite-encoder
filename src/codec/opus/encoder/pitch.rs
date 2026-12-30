@@ -2,6 +2,11 @@
 //! the harmonics of a sound. The decoder's post-filter brings them back, and with
 //! them shapes the noise.
 
+use std::hint::black_box;
+use std::ops::RangeInclusive;
+
+use super::resolution::transpose;
+use crate::avx2::{self, Kernel};
 use crate::codec::opus::celt::mdct::{OVERLAP, WINDOW};
 use crate::codec::opus::celt::postfilter::{Comb, MIN_PERIOD};
 use crate::codec::opus::celt::tables::BAND_EDGES;
@@ -58,16 +63,10 @@ pub(super) fn search(sounds: &[&[f32]]) -> Option<Comb> {
     let first = end - window;
 
     // Roughly, on every eighth sample.
-    let small: Vec<Vec<f32>> = sounds
-        .iter()
-        .map(|sound| {
-            let mean = |x: &[f32]| x.iter().zip(&LOW_PASS).map(|(x, gain)| x * gain).sum::<f32>();
-            sound.windows(LOW_PASS.len()).step_by(STEP).map(mean).collect()
-        })
-        .collect();
+    let small: Vec<Vec<f32>> = sounds.iter().map(|sound| avx2::run(EveryEighth { sound })).collect();
     let small = small.iter().map(|sound| &sound[..]).collect();
     let small = Repeating::new(small, first / STEP, window / STEP - 1);
-    let scores: Vec<f32> = (0..=MAX_PERIOD / STEP + 1).map(|lag| small.after(lag)).collect();
+    let scores = small.after(0..=MAX_PERIOD / STEP + 1);
     // A sound of low frequencies is much like itself just before, too, but that is
     // no peak.
     let peak = |lag: usize| {
@@ -91,24 +90,18 @@ pub(super) fn search(sounds: &[&[f32]]) -> Option<Comb> {
 
     let middle = best.1 * STEP;
     let fine = Repeating::new(sounds.to_vec(), first, window);
-    let best = ((middle - STEP + 1).max(MIN_PERIOD)..=(middle + STEP - 1).min(MAX_PERIOD))
-        .map(|lag| (fine.after(lag), lag))
-        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let lags = (middle - STEP + 1).max(MIN_PERIOD)..=(middle + STEP - 1).min(MAX_PERIOD);
+    let best = fine.after(lags.clone()).into_iter().zip(lags).max_by(|a, b| a.0.total_cmp(&b.0))?;
 
     // The tap set and the gain that leave the least.
+    let combs = [0, 1, 2].map(|tap_set| Comb { period: best.1, gain: 1.0, tap_set });
+    let mut sums = [[0.0, 1e-9]; 3];
+    for sound in sounds {
+        let history = &sound[first - best.1 - 2..];
+        sums = avx2::run(Taken { sound: &sound[first..], history, taps: combs.map(|comb| comb.taps()), sums });
+    }
     let mut found = (0.0, None);
-    for tap_set in 0..3 {
-        let comb = Comb { period: best.1, gain: 1.0, tap_set };
-        let taps = comb.taps();
-        let (mut both, mut own) = (0.0f32, 1e-9f32);
-        for sound in sounds {
-            let history = &sound[first - comb.period - 2..];
-            for (value, around) in sound[first..].iter().zip(history.windows(5)) {
-                let past = Comb::sum(taps, around);
-                both += value * past;
-                own += past * past;
-            }
-        }
+    for (comb, [both, own]) in combs.into_iter().zip(sums) {
         let steps = (both / own / GAIN_STEP).round().clamp(0.0, 8.0);
         let gain = steps * GAIN_STEP;
         let taken = gain * (2.0 * both - gain * own);
@@ -117,6 +110,83 @@ pub(super) fn search(sounds: &[&[f32]]) -> Option<Comb> {
         }
     }
     found.1
+}
+
+/// A sound's low frequencies, one sample for every eight.
+struct EveryEighth<'a> {
+    sound: &'a [f32],
+}
+
+impl Kernel for EveryEighth<'_> {
+    type Output = Vec<f32>;
+
+    #[inline(always)]
+    fn run(self) -> Vec<f32> {
+        const TAPS: usize = LOW_PASS.len();
+        let sound = self.sound;
+        let count = (sound.len() + 1).saturating_sub(TAPS).div_ceil(STEP);
+        let mut means = vec![0.0f32; count];
+        // Eight at a time, whose samples are `STEP`, which is eight, apart.
+        let (groups, rest) = means.as_chunks_mut::<8>();
+        let done = groups.len() * 8;
+        for (group, means) in groups.iter_mut().enumerate() {
+            let mut sums = [0.0f32; 8];
+            for half in 0..2 {
+                let samples = &sound[(8 * group + half) * STEP..];
+                let mut rows = [[0.0; 8]; 8];
+                let to = rows.as_flattened_mut();
+                if let Some(samples) = samples.first_chunk::<64>() {
+                    to.copy_from_slice(samples);
+                } else {
+                    // The last window ends with its last tap.
+                    to[..samples.len()].copy_from_slice(samples);
+                }
+                for (row, gain) in transpose(black_box(&rows)).iter().zip(&LOW_PASS[half * 8..]) {
+                    for (sum, value) in sums.iter_mut().zip(row) {
+                        *sum += value * gain;
+                    }
+                }
+            }
+            *means = sums;
+        }
+        for (i, mean) in rest.iter_mut().enumerate() {
+            let samples = &sound[(done + i) * STEP..][..TAPS];
+            *mean = samples.iter().zip(&LOW_PASS).map(|(value, gain)| value * gain).sum();
+        }
+        means
+    }
+}
+
+/// How much is like what three filters make of the past: the sums of the products
+/// and of the squares of what they make, both added to `sums`.
+struct Taken<'a> {
+    sound: &'a [f32],
+    history: &'a [f32],
+    taps: [[f32; 3]; 3],
+    sums: [[f32; 2]; 3],
+}
+
+impl Kernel for Taken<'_> {
+    type Output = [[f32; 2]; 3];
+
+    #[inline(always)]
+    fn run(self) -> [[f32; 2]; 3] {
+        let Taken { sound, history, taps, sums } = self;
+        // The order of the additions matters, so the filters go side by side.
+        let gains: [[f32; 4]; 3] = std::array::from_fn(|tap| [taps[0][tap], taps[1][tap], taps[2][tap], 0.0]);
+        let mut both = [sums[0][0], sums[1][0], sums[2][0], 0.0];
+        let mut own = [sums[0][1], sums[1][1], sums[2][1], 0.0];
+        for (value, around) in sound.iter().zip(history.array_windows::<5>()) {
+            let (near, far) = (around[1] + around[3], around[0] + around[4]);
+            let past: [f32; 4] =
+                std::array::from_fn(|i| gains[0][i] * around[2] + gains[1][i] * near + gains[2][i] * far);
+            for ((both, own), past) in both.iter_mut().zip(&mut own).zip(past) {
+                *both += value * past;
+                *own += past * past;
+            }
+        }
+        [[both[0], own[0]], [both[1], own[1]], [both[2], own[2]]]
+    }
 }
 
 /// Sounds that may repeat themselves.
@@ -131,33 +201,73 @@ struct Repeating<'a> {
 
 impl<'a> Repeating<'a> {
     fn new(sounds: Vec<&'a [f32]>, first: usize, count: usize) -> Self {
+        let mut energy = vec![0.0; first + count + 1];
+        for sound in &sounds {
+            for (energy, value) in energy[1..].iter_mut().zip(*sound) {
+                *energy += f64::from(value * value);
+            }
+        }
         let mut sum = 0.0;
-        let energy = (0..first + count)
-            .map(|i| {
-                let before = sum;
-                sum += sounds.iter().map(|sound| f64::from(sound[i] * sound[i])).sum::<f64>();
-                before
-            })
-            .collect::<Vec<_>>();
-        Repeating { sounds, energy: [energy, vec![sum]].concat(), first, count }
+        for energy in &mut energy {
+            sum += *energy;
+            *energy = sum;
+        }
+        Repeating { sounds, energy, first, count }
     }
 
-    /// How alike the samples and those `lag` before them are, at most 1.
-    fn after(&self, lag: usize) -> f32 {
-        let mut both = 0.0;
+    /// How alike the samples and those `lag` before them are, at most 1, for each
+    /// of `lags`.
+    fn after(&self, lags: RangeInclusive<usize>) -> Vec<f32> {
+        let mut scores = vec![0.0; lags.clone().count()];
         for sound in &self.sounds {
-            let now = &sound[self.first..self.first + self.count];
-            let then = &sound[self.first - lag..][..self.count];
-            let mut sums = [0.0f32; 8];
-            for (now, then) in now.as_chunks::<8>().0.iter().zip(then.as_chunks::<8>().0) {
-                for ((sum, now), then) in sums.iter_mut().zip(now).zip(then) {
-                    *sum += now * then;
-                }
-            }
-            both += sums.iter().sum::<f32>();
+            let (first, count) = (self.first, self.count);
+            avx2::run(Products { sound, first, count, least: *lags.start(), sums: &mut scores });
         }
         let energy = |from: usize| self.energy[from + self.count] - self.energy[from];
-        both / ((energy(self.first) * energy(self.first - lag)).sqrt() as f32 + 1e-9)
+        for (score, lag) in scores.iter_mut().zip(lags) {
+            *score /= (energy(self.first) * energy(self.first - lag)).sqrt() as f32 + 1e-9;
+        }
+        scores
+    }
+}
+
+/// Adds to each of `sums` the product of the `count` samples from `first` on and
+/// those before them, by `least` for the first sum, and one more for each next.
+struct Products<'a> {
+    sound: &'a [f32],
+    first: usize,
+    count: usize,
+    least: usize,
+    sums: &'a mut [f32],
+}
+
+impl Kernel for Products<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let Products { sound, first, count, least, sums } = self;
+        let now = sound[first..first + count].as_chunks::<8>().0;
+        // Four sums go on together: one addition takes as long as three can be
+        // started in.
+        for (group, sums) in sums.chunks_mut(4).enumerate() {
+            let last = sums.len() - 1;
+            let then = |i: usize| &sound[first - least - group * 4 - i.min(last)..];
+            // Hidden from the compiler, which would put each row together from its
+            // neighbours.
+            let then = black_box([then(0), then(1), then(2), then(3)]).map(|then| then.as_chunks::<8>().0);
+            let [mut a, mut b, mut c, mut d] = [[0.0f32; 8]; 4];
+            let then = then[0].iter().zip(then[1]).zip(then[2].iter().zip(then[3]));
+            for (now, ((then0, then1), (then2, then3))) in now.iter().zip(then) {
+                a = std::array::from_fn(|i| a[i] + now[i] * then0[i]);
+                b = std::array::from_fn(|i| b[i] + now[i] * then1[i]);
+                c = std::array::from_fn(|i| c[i] + now[i] * then2[i]);
+                d = std::array::from_fn(|i| d[i] + now[i] * then3[i]);
+            }
+            for (sum, row) in sums.iter_mut().zip(black_box(&[a, b, c, d])) {
+                *sum += row.iter().sum::<f32>();
+            }
+        }
     }
 }
 
@@ -220,6 +330,56 @@ mod tests {
         }
         for (a, b) in sound.iter().zip(&decoded) {
             assert!((a - b).abs() < 1e-4, "{a} {b}");
+        }
+    }
+
+    /// Whatever goes on side by side gives what comes out one by one, to the last
+    /// bit.
+    #[test]
+    fn kernels_do_what_plain_loops_do() {
+        for size in [120, 240, 480, 960] {
+            let sounds = [noise(PAST + size), harmonics(77.0, PAST + size)];
+            let sound = &sounds[1][..];
+            let small: Vec<f32> = sound
+                .windows(LOW_PASS.len())
+                .step_by(STEP)
+                .map(|x| x.iter().zip(&LOW_PASS).map(|(x, gain)| x * gain).sum())
+                .collect();
+            assert_eq!(EveryEighth { sound }.run(), small, "{size}");
+            assert_eq!(avx2::run(EveryEighth { sound }), small, "{size}");
+
+            let (first, count) = (PAST + size - 480, 480);
+            let repeating = Repeating::new(sounds.iter().map(|sound| &sound[..]).collect(), first, count);
+            // Numbers of lags that do and do not fill the groups.
+            for lags in [0..=0, 20..=34, 1000..=1023] {
+                for (score, lag) in repeating.after(lags.clone()).into_iter().zip(lags) {
+                    let (mut both, mut now, mut then) = (0.0, 0.0, 0.0);
+                    for i in first..first + count {
+                        both += sounds.iter().map(|x| f64::from(x[i] * x[i - lag])).sum::<f64>();
+                        now += sounds.iter().map(|x| f64::from(x[i] * x[i])).sum::<f64>();
+                        then += sounds.iter().map(|x| f64::from(x[i - lag] * x[i - lag])).sum::<f64>();
+                    }
+                    let expected = both / (now * then).sqrt();
+                    assert!((f64::from(score) - expected).abs() < 1e-5, "{size} {lag}: {score} {expected}");
+                }
+            }
+
+            let combs = [0, 1, 2].map(|tap_set| Comb { period: 77, gain: 1.0, tap_set });
+            let taken = || Taken {
+                sound: &sound[first..],
+                history: &sound[first - 77 - 2..],
+                taps: combs.map(|comb| comb.taps()),
+                sums: [[0.0, 1e-9]; 3],
+            };
+            let expected = combs.map(|comb| {
+                let history = sound[first - 77 - 2..].windows(5);
+                sound[first..].iter().zip(history).fold([0.0, 1e-9], |[both, own], (value, around)| {
+                    let past = Comb::sum(comb.taps(), around);
+                    [both + value * past, own + past * past]
+                })
+            });
+            assert_eq!(taken().run(), expected, "{size}");
+            assert_eq!(avx2::run(taken()), expected, "{size}");
         }
     }
 

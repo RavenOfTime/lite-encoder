@@ -137,23 +137,21 @@ impl Stored {
         (self.layout.rows - index * self.rows_per_band).min(self.rows_per_band)
     }
 
-    /// Lines `from` to `to` of a plane, which are all in one band. Waits for
-    /// that band.
+    /// The band that has a line of a plane, and the number of the line in it.
     #[inline(always)]
-    fn run(&self, plane: usize, from: usize, to: usize) -> Option<&[u8]> {
-        let per_band = self.rows_per_band * size_in(plane);
-        let band = if self.bands.len() == 1 { 0 } else { from / per_band };
-        let (from, to) = (from - band * per_band, to - band * per_band);
-        if to > per_band {
-            return None;
+    fn band_of(&self, plane: usize, line: usize) -> (usize, usize) {
+        if self.bands.len() == 1 {
+            return (0, line);
         }
-        let stride = self.layout.stride(plane);
-        self.bands.wait(band).planes[plane].get(from * stride..to * stride)
+        let per_band = self.rows_per_band * size_in(plane);
+        (line / per_band, line % per_band)
     }
 
     #[inline(always)]
     pub fn line(&self, plane: usize, line: usize) -> &[u8] {
-        self.run(plane, line, line + 1).unwrap_or(&[])
+        let (band, line) = self.band_of(plane, line);
+        let stride = self.layout.stride(plane);
+        &self.bands.wait(band).planes[plane][line * stride..][..stride]
     }
 
     /// The vectors of a row of macroblocks.
@@ -172,6 +170,17 @@ pub type Room = [u8; LARGEST * LARGEST];
 
 /// Samples of a block, and how far it is from one line to the next.
 pub type Block<'a> = (&'a [u8], usize);
+
+/// Where a block is.
+#[derive(Debug, Clone, Copy)]
+pub enum Found {
+    /// All of it in a band, from this sample on.
+    Within { band: usize, start: usize },
+    /// In several bands.
+    Across,
+    /// Partly or all outside of the picture.
+    OverEdge,
+}
 
 /// The lines of a picture, or of one of its fields.
 #[derive(Debug, Clone, Copy)]
@@ -207,18 +216,10 @@ impl<'a> Lines<'a> {
         self.picture.line(plane, self.first + line * self.step)
     }
 
-    /// A block of `size` (across, down) at `at`.
+    /// Finds a block of `size` (across, down) at `at`. The answer is the same for
+    /// Cb and Cr.
     #[inline(always)]
-    pub fn block<'b>(
-        &self,
-        plane: usize,
-        (x, y): (i32, i32),
-        size: (usize, usize),
-        room: &'b mut Room,
-    ) -> Block<'b>
-    where
-        'a: 'b,
-    {
+    pub fn find(&self, plane: usize, (x, y): (i32, i32), size: (usize, usize)) -> Found {
         let (width, height) = size;
         let end = self.end(plane);
         let step = self.step as i32;
@@ -226,25 +227,48 @@ impl<'a> Lines<'a> {
             && y >= 0
             && x + width as i32 <= end.0
             && (y + height as i32 - 1) * step + (self.first as i32) < end.1;
-        if is_inside {
-            let (x, y) = (x as usize, y as usize);
-            let first = self.first + y * self.step;
-            let last = first + (height - 1) * self.step;
-            if let Some(lines) = self.picture.run(plane, first, last + 1) {
-                if let Some(samples) = lines.get(x..) {
-                    return (samples, self.picture.layout.stride(plane) * self.step);
+        if !is_inside {
+            return Found::OverEdge;
+        }
+        let first = self.first + y as usize * self.step;
+        let (band, line) = self.picture.band_of(plane, first);
+        let last = line + (height - 1) * self.step;
+        if self.picture.bands.len() > 1 && last >= self.picture.rows_per_band * size_in(plane) {
+            return Found::Across;
+        }
+        Found::Within { band, start: line * self.picture.layout.stride(plane) + x as usize }
+    }
+
+    /// The samples of a block that was found at `place`.
+    #[inline(always)]
+    pub fn block<'b>(
+        &self,
+        plane: usize,
+        place: Found,
+        at: (i32, i32),
+        size: (usize, usize),
+        room: &'b mut Room,
+    ) -> Block<'b>
+    where
+        'a: 'b,
+    {
+        match place {
+            Found::Within { band, start } => {
+                let samples = &self.picture.bands.wait(band).planes[plane][start..];
+                return (samples, self.picture.layout.stride(plane) * self.step);
+            }
+            Found::Across => {
+                let (x, y) = (at.0 as usize, at.1 as usize);
+                let lines = room.as_chunks_mut::<LARGEST>().0;
+                for (line, out) in lines[..size.1].iter_mut().enumerate() {
+                    let line = &self.line(plane, y + line)[x..];
+                    match line.first_chunk::<LARGEST>() {
+                        Some(samples) => *out = *samples,
+                        None => out[..size.0].copy_from_slice(&line[..size.0]),
+                    }
                 }
             }
-            let lines = room.as_chunks_mut::<LARGEST>().0;
-            for (line, out) in lines[..height].iter_mut().enumerate() {
-                let line = &self.line(plane, y + line)[x..];
-                match line.first_chunk::<LARGEST>() {
-                    Some(samples) => *out = *samples,
-                    None => out[..width].copy_from_slice(&line[..width]),
-                }
-            }
-        } else {
-            self.block_over_edge(plane, (x, y), size, room);
+            Found::OverEdge => self.block_over_edge(plane, at, size, room),
         }
         (room, LARGEST)
     }
@@ -259,13 +283,17 @@ impl<'a> Lines<'a> {
     ) {
         let end = self.end(plane);
         let lines = room.as_chunks_mut::<LARGEST>().0;
+        // How many samples lie to the left of the picture, and how many in it.
+        let before = (-x).clamp(0, width as i32) as usize;
+        let inside = (end.0 - x).clamp(0, width as i32) as usize - before;
+        let start = x.clamp(0, end.0 - 1) as usize;
         for (dy, out) in lines.iter_mut().take(height).enumerate() {
             // The nearest line of the picture, whichever field that is in.
             let line = (y + dy as i32) * self.step as i32 + self.first as i32;
             let line = self.picture.line(plane, line.clamp(0, end.1 - 1) as usize);
-            for (dx, out) in out[..width].iter_mut().enumerate() {
-                *out = line[x.saturating_add(dx as i32).clamp(0, end.0 - 1) as usize];
-            }
+            out[..before].fill(line[0]);
+            out[before..before + inside].copy_from_slice(&line[start..start + inside]);
+            out[before + inside..width].fill(line[end.0 as usize - 1]);
         }
     }
 }

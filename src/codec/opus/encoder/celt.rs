@@ -9,7 +9,7 @@ use super::ear::{BandWeight, Ear, Heard, NEIGHBOURS};
 use super::energy::{band_norms, log_energy, write_coarse, write_final, write_fine};
 use super::mdct::forward;
 use super::pitch::{self, PAST};
-use super::range::RangeEncoder;
+use super::range::{self, RangeEncoder};
 use super::resolution::{self, Flags};
 use super::stereo::apart_is_simpler;
 use super::transient::{unevenness, Hidden};
@@ -18,7 +18,7 @@ use crate::codec::opus::celt::allocation::{
 };
 use crate::codec::opus::celt::bands::Settings;
 use crate::codec::opus::celt::energy::{self, Energies};
-use crate::codec::opus::celt::mdct::{Workspace, OVERLAP};
+use crate::codec::opus::celt::mdct::OVERLAP;
 use crate::codec::opus::celt::postfilter::Comb;
 use crate::codec::opus::celt::pvq::Spread;
 use crate::codec::opus::celt::tables::BAND_EDGES;
@@ -100,7 +100,6 @@ pub(super) struct CeltEncoder {
     ear: Ear,
     /// What the last frame still hides.
     hidden: Hidden,
-    work: Workspace,
 }
 
 pub(super) struct Frame {
@@ -121,7 +120,6 @@ impl CeltEncoder {
             trim: 5,
             ear: Ear::new(),
             hidden: [[0.0; BANDS]; 2],
-            work: Workspace::new(),
         }
     }
 
@@ -294,13 +292,9 @@ impl CeltEncoder {
     /// The spectrum in one long block or in short ones, interleaved.
     fn transform(&mut self, samples: &Samples, shape: Shape, blocks: usize) -> Raw {
         let size = OVERLAP << shape.lm;
-        let block = size / blocks;
         let mut raw = [[0.0f32; MAX_FRAME]; 2];
         for (raw, samples) in raw.iter_mut().zip(samples).take(self.channels) {
-            for i in 0..blocks {
-                let samples = &samples[i * block..][..block + OVERLAP];
-                forward(&mut self.work, samples, &mut raw[i..size], blocks);
-            }
+            forward(&samples[..size + OVERLAP], &mut raw[..size], blocks);
         }
         raw
     }
@@ -488,8 +482,8 @@ fn spread_for(resolution: &Flags, shape: Shape) -> Spread {
 }
 
 /// Makes the allocation's choices and writes them.
-pub(super) struct AllocationWriter<'a> {
-    pub(super) range: &'a mut RangeEncoder,
+pub(super) struct AllocationWriter<'a, R> {
+    pub(super) range: &'a mut R,
     pub(super) shape: Shape,
     /// Where the last frame's coded bands ended.
     pub(super) last_end: usize,
@@ -497,7 +491,7 @@ pub(super) struct AllocationWriter<'a> {
     pub(super) dual_stereo: bool,
 }
 
-impl AllocationChoices for AllocationWriter<'_> {
+impl<R: range::Choices> AllocationChoices for AllocationWriter<'_, R> {
     /// A band is worth coding from half a bit per bin. The last frame's bands stay
     /// a little longer, so that the end does not go up and down all the time.
     fn stop_at(&mut self, band: usize, bits: i32) -> bool {
@@ -562,8 +556,8 @@ pub(super) fn boost_step(shape: Shape, band: usize) -> i32 {
 
 /// Writes the extra bits for single bands, `wanted` steps of them as far as there
 /// is room. Returns them and their sum.
-pub(super) fn write_boosts(
-    range: &mut RangeEncoder,
+pub(super) fn write_boosts<R: range::Choices>(
+    range: &mut R,
     shape: Shape,
     caps: &[i32; BANDS],
     wanted: &[i32; BANDS],
@@ -576,7 +570,12 @@ pub(super) fn write_boosts(
         let step = boost_step(shape, band);
         let mut cost = first_cost;
         let mut steps = 0;
-        while range.tell_frac() + cost * BIT < frame_bits - sum && boosts[band] < caps[band] {
+        // Whole bits are quicker to count, and mostly enough to know.
+        let fits = |range: &R, cost: i32, sum: i32| {
+            let room = frame_bits - sum - cost * BIT;
+            range.tell() * BIT < room || range.tell_frac() < room
+        };
+        while fits(range, cost, sum) && boosts[band] < caps[band] {
             let more = steps < wanted[band];
             range.bit(more, cost as u32);
             if !more {
@@ -592,4 +591,40 @@ pub(super) fn write_boosts(
         }
     }
     (boosts, sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::opus::celt::read_boosts;
+    use crate::codec::opus::range::RangeDecoder;
+
+    /// The decoder must stop looking for boosts where the encoder stops writing them,
+    /// also in frames that they fill to the last bit.
+    #[test]
+    fn the_decoder_reads_the_boosts() {
+        let mut seed = 7u32;
+        let mut next = |count: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % count
+        };
+        for round in 0..2000 {
+            let shape = Shape { start: 0, end: BANDS, lm: round % 4, channels: 1 + round / 4 % 2 };
+            let caps = band_caps(shape);
+            let bytes = 2 + next(60) as usize;
+            let mut range = RangeEncoder::new(bytes);
+            // Something before them, so that they do not begin at a whole bit.
+            let before = next(200);
+            range.uniform(before, 201);
+            let wanted = std::array::from_fn(|_| next(3) as i32 * next(3) as i32);
+            let written = write_boosts(&mut range, shape, &caps, &wanted);
+            let tell = range.tell_frac();
+            let data = range.finish().unwrap();
+            let mut range = RangeDecoder::new(&data);
+            assert_eq!(range.uniform(201), before);
+            let read = read_boosts(&mut range, shape, &caps, (bytes * 8) as i32 * BIT);
+            assert_eq!(read, written, "{round}");
+            assert_eq!(range.tell_frac() as i32, tell, "{round}");
+        }
+    }
 }

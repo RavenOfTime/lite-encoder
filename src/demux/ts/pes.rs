@@ -4,7 +4,7 @@ use bytes::BytesMut;
 
 /// A time stamp's 33 bits in five bytes. `None` when the 1 bits between them
 /// aren't there, for then the rest is no good either.
-fn time_stamp(bytes: &[u8]) -> Option<i64> {
+pub(in crate::demux) fn time_stamp(bytes: &[u8]) -> Option<i64> {
     let &[a, b, c, d, e] = bytes.first_chunk::<5>()?;
     let part = |byte: u8, shift: u32| i64::from(byte) << shift;
     (a & c & e & 1 == 1).then(|| {

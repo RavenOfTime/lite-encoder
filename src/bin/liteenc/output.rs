@@ -14,6 +14,7 @@ use lite_encoder::mux::{
     FramesMuxer, HlsMuxer, IvfMuxer, MkvMuxer, Mp3Muxer, Mp4Muxer, Muxer, OggMuxer, Trim, TsMuxer, WavMuxer, WebmMuxer,
 };
 use lite_encoder::probe::Container;
+use lite_encoder::subtitle::SubtitleTrack;
 use lite_encoder::Error;
 
 use crate::args::{TranscodeArgs, DEFAULT_FRAME_RATE};
@@ -330,12 +331,17 @@ impl Output {
             Container::Hls
             | Container::Checksum(_)
             | Container::Avi
+            | Container::MpegPs
+            | Container::MpegVideo
             | Container::Null
             | Container::Y4m
             | Container::RawVideo
             | Container::Image
             | Container::Gif
-            | Container::Webp => {
+            | Container::Webp
+            | Container::Srt
+            | Container::WebVtt
+            | Container::Ass => {
                 return Err(Failure::unsupported(format!(
                     "this build cannot write {container}; run `liteenc formats`"
                 )))
@@ -395,6 +401,19 @@ impl Output {
         self.room == 0
     }
 
+    /// Add subtitles, before the first packet. Their times are those of the
+    /// packets.
+    pub fn add_subtitles(&mut self, tracks: Vec<SubtitleTrack>) -> Result<(), Error> {
+        let origin = self.origin;
+        for mut track in tracks {
+            if !origin.is_zero() {
+                track.cut(origin, None);
+            }
+            self.muxer().add_subtitles(track)?;
+        }
+        Ok(())
+    }
+
     /// Say that pictures before `time` are only there for later ones to build
     /// on, where the file can say so.
     pub fn hide_before(&mut self, track: TrackId, time: Duration) -> Result<(), Error> {
@@ -446,6 +465,9 @@ impl Output {
     /// `finalize` consumes a muxer to report its byte count, which is why it
     /// is not on the [`Muxer`] trait.
     pub fn finalize(mut self) -> Result<(u64, u64), Error> {
+        if self.is_full() {
+            self.muxer().end_subtitles();
+        }
         self.muxer().flush()?;
         let bytes = match self.writer {
             Writer::Mkv(m) => m.finalize(),

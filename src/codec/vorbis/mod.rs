@@ -1,8 +1,8 @@
 //! Vorbis: the sound of `.ogg` files and of older WebM files.
 //!
 //! Written from the "Vorbis I specification" of the Xiph.Org Foundation.
-//! [`VorbisDecoder`] decodes all of it, for up to 8 channels. There is no
-//! encoder.
+//! [`VorbisDecoder`] decodes all of it, for up to 8 channels. [`encoder`] has an
+//! encoder of our own.
 //!
 //! # Channels
 //!
@@ -24,6 +24,7 @@
 mod bits;
 mod codebook;
 mod decoder;
+pub mod encoder;
 mod floor;
 mod headers;
 pub(crate) mod mdct;

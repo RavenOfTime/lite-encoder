@@ -22,6 +22,7 @@ use super::around::Around;
 use super::cabac::{ArithDecoder, ContextState, ContextVariant};
 use super::cavlc::Cavlc;
 use super::entropy::{Cabac, Entropy};
+use super::format::{Common, Format, SampleFormat};
 use super::inter::{self, WeightTable};
 use super::loopfilter::{self, SliceFilter};
 use super::mb::{self, BSubMbType, Lists, MbType, Partitioning};
@@ -33,17 +34,22 @@ use super::picture::{
 };
 use super::poc::Poc;
 use super::quarter::LevelScales;
-use super::recon::{self, ImplicitWeights, PredictionWeights, ReconParams, Residual};
+use super::recon::{
+    self, ImplicitWeights, PredictionWeights, ReconParams, Residual, ScalingLists,
+};
 use super::slice::{PictureConfig, Slice, SliceInfo, SliceKind};
 use super::state::{MbInfo, PictureState, DC_PRED_MODE, NO_REF};
 use super::syntax::MbContext;
+use super::wide::output::Wanted;
+use super::wide::residual::FullContexts;
+use super::wide::Wide;
 use super::window::{Finished, Window};
+use crate::codec::ffv1::AnyPicture;
 use crate::codec::frame_threads::Stop;
-use crate::media::Frame;
 use crate::Error;
 
 /// What one slice predicts from.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SliceReferences {
     /// Its only entry, unless this is a frame of macroblock pairs. Then its
     /// frame macroblocks have the first one, and those of the top and bottom
@@ -200,6 +206,8 @@ pub struct PictureJob {
     pub references: Vec<Picture>,
     /// Publishes this picture for others, if it is a reference picture.
     pub writer: Option<PictureWriter>,
+    /// What to make of the samples.
+    pub wanted: Wanted,
     /// Test hook: panic after all slices are decoded, when most rows are
     /// published and the last ones are not.
     #[cfg(test)]
@@ -210,30 +218,180 @@ pub struct PictureJob {
 /// has no use for stay empty.
 #[derive(Debug, Default)]
 pub struct Workspace {
-    progressive: Option<Buffers<false>>,
+    common: Sizes<Common>,
+    wide: Sizes<Wide>,
+}
+
+/// The buffers for pictures of a format.
+#[derive(Debug)]
+struct Sizes<F: Format> {
+    progressive: Option<Buffers<false, F>>,
     /// For the frames and the fields of interlaced video.
-    frames: Option<Buffers<true>>,
-    fields: Option<Buffers<true>>,
+    frames: Option<Buffers<true, F>>,
+    fields: Option<Buffers<true, F>>,
+}
+
+impl<F: Format> Default for Sizes<F> {
+    fn default() -> Self {
+        Self { progressive: None, frames: None, fields: None }
+    }
 }
 
 #[derive(Debug)]
-struct Buffers<const INTERLACED: bool> {
-    window: Window<INTERLACED>,
+struct Buffers<const INTERLACED: bool, F: Format> {
+    window: Window<INTERLACED, F>,
     state: PictureState<INTERLACED>,
 }
 
-impl<const INTERLACED: bool> Buffers<INTERLACED> {
-    fn new(width_mbs: usize, height_mbs: usize, pairs: bool) -> Self {
-        if pairs {
-            return Self {
-                window: Window::sliding_in_pairs(width_mbs, height_mbs),
-                state: PictureState::sliding_in_pairs(width_mbs, height_mbs),
-            };
-        }
+impl<const INTERLACED: bool, F: Format> Buffers<INTERLACED, F> {
+    fn new(format: F, width_mbs: usize, height_mbs: usize, pairs: bool) -> Self {
         Self {
-            window: Window::sliding(width_mbs, height_mbs),
-            state: PictureState::sliding(width_mbs, height_mbs),
+            window: Window::with_step(format, width_mbs, height_mbs, if pairs { 2 } else { 1 }),
+            state: match pairs {
+                true => PictureState::sliding_in_pairs(width_mbs, height_mbs),
+                false => PictureState::sliding(width_mbs, height_mbs),
+            },
         }
+    }
+}
+
+/// How the macroblocks of a format are read, reconstructed and filtered.
+///
+/// The luma quantiser is counted from the finest one there is everywhere here,
+/// see [`SampleFormat::qp_offset`].
+pub(super) trait Canvas: Format {
+    /// The scaling lists in the form reconstruction wants them.
+    type Scales: std::fmt::Debug;
+    /// The coefficients of a macroblock.
+    type Residual: Default;
+
+    /// Whether chroma has intra modes and coded block patterns of its own. It
+    /// has not if there is none, or if it is coded like luma.
+    fn has_small_chroma(self) -> bool;
+
+    /// How far the luma quantiser goes below 0.
+    fn below_zero(self) -> u8;
+
+    /// For how many of the macroblocks of a picture CAVLC has to keep counts of
+    /// chroma blocks apart from the others: none or all.
+    fn own_counts(macroblocks: usize) -> usize;
+
+    fn scales(self, lists: &ScalingLists, field: bool) -> Self::Scales;
+
+    /// The CABAC contexts at the start of a slice that only 4:4:4 has.
+    fn full_contexts(
+        self,
+        _luma: &ContextState,
+        _variant: ContextVariant,
+        _qp: i32,
+    ) -> Option<Box<FullContexts>> {
+        None
+    }
+
+    /// Reads the samples of an `I_PCM` macroblock into the picture.
+    fn read_samples<const INTERLACED: bool, E: Entropy>(
+        window: &mut Window<INTERLACED, Self>,
+        state: &PictureState<INTERLACED>,
+        addr: MbAddr,
+        entropy: &mut E,
+    ) -> Result<(), Error>;
+
+    /// Reads the coefficients, see [`Entropy::residual`].
+    fn read_residual<const INTERLACED: bool, E: Entropy>(
+        self,
+        entropy: &mut E,
+        around: &Around<'_, INTERLACED>,
+        info: &mut MbInfo,
+        params: &ReconParams<Self::Scales>,
+        out: &mut Self::Residual,
+    ) -> Result<(), Error>;
+
+    /// Predicts a macroblock and adds the residual, see [`recon::reconstruct`].
+    fn reconstruct<const INTERLACED: bool>(
+        window: &mut Window<INTERLACED, Self>,
+        state: &PictureState<INTERLACED>,
+        refs: [&[RefPicture<'_>]; 2],
+        addr: MbAddr,
+        info: &MbInfo,
+        residual: &mut Self::Residual,
+        params: &ReconParams<Self::Scales>,
+    ) -> Result<(), Error>;
+
+    /// Filters a row, see [`loopfilter::filter_row`].
+    fn filter_row<const INTERLACED: bool>(
+        window: &mut Window<INTERLACED, Self>,
+        state: &PictureState<INTERLACED>,
+        slices: &[SliceFilter],
+        row: usize,
+    );
+}
+
+impl Canvas for Common {
+    type Scales = LevelScales;
+    type Residual = Residual;
+
+    #[inline(always)]
+    fn has_small_chroma(self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    fn below_zero(self) -> u8 {
+        0
+    }
+
+    fn own_counts(_macroblocks: usize) -> usize {
+        0
+    }
+
+    fn scales(self, lists: &ScalingLists, field: bool) -> LevelScales {
+        LevelScales::new(lists, field)
+    }
+
+    fn read_samples<const INTERLACED: bool, E: Entropy>(
+        window: &mut Window<INTERLACED>,
+        state: &PictureState<INTERLACED>,
+        addr: MbAddr,
+        entropy: &mut E,
+    ) -> Result<(), Error> {
+        let raw = entropy.raw_block(addr)?;
+        recon::write_pcm(window, state, addr, &raw);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn read_residual<const INTERLACED: bool, E: Entropy>(
+        self,
+        entropy: &mut E,
+        around: &Around<'_, INTERLACED>,
+        info: &mut MbInfo,
+        params: &ReconParams,
+        out: &mut Residual,
+    ) -> Result<(), Error> {
+        entropy.residual(around, info, params, out)
+    }
+
+    #[inline(always)]
+    fn reconstruct<const INTERLACED: bool>(
+        window: &mut Window<INTERLACED>,
+        state: &PictureState<INTERLACED>,
+        refs: [&[RefPicture<'_>]; 2],
+        addr: MbAddr,
+        info: &MbInfo,
+        residual: &mut Residual,
+        params: &ReconParams,
+    ) -> Result<(), Error> {
+        recon::reconstruct(window, state, refs, addr, info, residual, params)
+    }
+
+    #[inline(always)]
+    fn filter_row<const INTERLACED: bool>(
+        window: &mut Window<INTERLACED>,
+        state: &PictureState<INTERLACED>,
+        slices: &[SliceFilter],
+        row: usize,
+    ) {
+        loopfilter::filter_row(window, state, slices, row);
     }
 }
 
@@ -243,7 +401,78 @@ impl PictureJob {
     ///
     /// Rows are published while it runs. If it fails, the rows that are
     /// missing are published grey when the job is dropped.
-    pub fn run(self, workspace: &mut Workspace, stop: &Stop) -> Result<Frame, Error> {
+    pub fn run(self, workspace: &mut Workspace, stop: &Stop) -> Result<AnyPicture, Error> {
+        let format = self.config.format;
+        if format.is_common() {
+            let (pts, wanted) = (self.pts, self.wanted);
+            let whole = Part { format: Common, colour_plane: 0 };
+            let (finished, concealed) = self.run_as(whole, &mut workspace.common, stop)?;
+            return Ok(wanted.of_frame(finished.into_frame(pts, concealed)));
+        }
+        self.run_wide(format, &mut workspace.wide, stop)
+    }
+
+    /// Decodes a picture of any format but the common one.
+    fn run_wide(
+        mut self,
+        format: SampleFormat,
+        buffers: &mut Sizes<Wide>,
+        stop: &Stop,
+    ) -> Result<AnyPicture, Error> {
+        let (pts, wanted, is_field) = (self.pts, self.wanted, self.structure != Structure::Frame);
+        let (size, planes, concealed) = if format.separate {
+            // Three grey pictures, one after the other.
+            let writers = match self.writer.take() {
+                Some(writer) => writer.into_planes(),
+                None => [None, None, None],
+            };
+            let mut planes: [Vec<u16>; 3] = Default::default();
+            let (mut size, mut concealed) = ((0, 0), 0);
+            let mut broken = self.broken.take();
+            let mut references = self.slice_references.into_iter().map(Some).collect::<Vec<_>>();
+            for (colour_plane, writer) in writers.into_iter().enumerate() {
+                let own = |slice: &Slice| slice.info.colour_plane == colour_plane;
+                let job = PictureJob {
+                    slices: Arc::clone(&self.slices),
+                    slice_references: references
+                        .iter_mut()
+                        .zip(self.slices.iter())
+                        .map(|(references, slice)| references.take_if(|_| own(slice)))
+                        .map(|references| references.unwrap_or_default())
+                        .collect(),
+                    broken: if colour_plane == 2 { broken.take() } else { None },
+                    references: self.references.clone(),
+                    writer,
+                    #[cfg(test)]
+                    panics: self.panics && colour_plane == 2,
+                    ..self
+                };
+                let part = Part { format: Wide::new(format, colour_plane), colour_plane };
+                let (finished, missing) = job.run_as(part, buffers, stop)?;
+                let (width, height, [plane, ..]) = finished.into_planes();
+                (size, planes[colour_plane]) = ((width, height), plane);
+                concealed += missing;
+            }
+            (size, planes, concealed.div_ceil(3))
+        } else {
+            let whole = Part { format: Wide::new(format, 0), colour_plane: 0 };
+            let (finished, concealed) = self.run_as(whole, buffers, stop)?;
+            let (width, height, planes) = finished.into_planes();
+            ((width, height), planes, concealed)
+        };
+        let picture = super::wide::output::planar(format, size, planes, pts, concealed);
+        // The other field is still to be woven into this one.
+        Ok(if is_field { AnyPicture::Whole(picture) } else { wanted.of_planar(picture) })
+    }
+
+    /// Decodes the picture, or one plane of it, in buffers for its format.
+    /// Returns its samples and how many macroblocks are missing.
+    fn run_as<F: Canvas>(
+        self,
+        part: Part<F>,
+        workspace: &mut Sizes<F>,
+        stop: &Stop,
+    ) -> Result<(Finished<F>, u32), Error> {
         let is_field = self.structure != Structure::Frame;
         let PictureConfig { width_mbs, height_mbs, crop, pairs, .. } = self.config;
         let (height_mbs, crop) = match is_field {
@@ -253,7 +482,10 @@ impl PictureJob {
         if !self.config.interlaced {
             let buffers = &mut workspace.progressive;
             return self.run_in(
-                buffers.get_or_insert_with(|| Buffers::new(width_mbs, height_mbs, false)),
+                buffers.get_or_insert_with(|| {
+                    Buffers::new(part.format, width_mbs, height_mbs, false)
+                }),
+                part,
                 crop,
                 stop,
             );
@@ -263,32 +495,39 @@ impl PictureJob {
             false => &mut workspace.frames,
         };
         self.run_in(
-            buffers.get_or_insert_with(|| Buffers::new(width_mbs, height_mbs, pairs && !is_field)),
+            buffers.get_or_insert_with(|| {
+                Buffers::new(part.format, width_mbs, height_mbs, pairs && !is_field)
+            }),
+            part,
             crop,
             stop,
         )
     }
 
     /// Decodes the picture in `buffers`, which have its size.
-    fn run_in<const INTERLACED: bool>(
+    fn run_in<const INTERLACED: bool, F: Canvas>(
         self,
-        buffers: &mut Buffers<INTERLACED>,
+        buffers: &mut Buffers<INTERLACED, F>,
+        Part { format, colour_plane }: Part<F>,
         crop: Cropping,
         stop: &Stop,
-    ) -> Result<Frame, Error> {
+    ) -> Result<(Finished<F>, u32), Error> {
         let Self {
             config: _,
             structure: _,
-            pts,
+            pts: _,
             slices,
             slice_references,
             broken,
             references,
             writer,
+            wanted: _,
             #[cfg(test)]
             panics,
         } = self;
         let Buffers { window, state } = buffers;
+        // The buffers were made for another plane of the same size.
+        window.format = format;
         let (width_mbs, height_mbs) = (state.neighbours.width_mbs(), state.neighbours.height_mbs());
         window.begin_picture();
         state.begin_picture();
@@ -296,21 +535,28 @@ impl PictureJob {
             window,
             state,
             references: &references,
+            colour_plane,
             filters: SliceFilter::of_slices(
                 slices.iter().map(|slice| (slice.info.deblocking, slice.info.chroma_qp_offset)),
             ),
-            finished: Finished::new(width_mbs, height_mbs, crop, writer),
+            finished: Finished::of(format, (width_mbs, height_mbs), crop, writer),
             concealed_macroblocks: 0,
             stop,
         };
         // For each slice, the first row any later slice starts in.
         let mut open_from = vec![usize::MAX; slices.len()];
         for later in (1..slices.len()).rev() {
-            let row = slices[later].info.first_mb / width_mbs;
+            let info = &slices[later].info;
+            // Those of other planes do not write here.
+            let own = info.colour_plane == colour_plane;
+            let row = if own { info.first_mb / width_mbs } else { usize::MAX };
             open_from[later - 1] = open_from[later].min(row);
         }
         for (slice_id, references) in slice_references.into_iter().enumerate() {
             let slice = &slices[slice_id];
+            if slice.info.colour_plane != colour_plane {
+                continue;
+            }
             decoder.decode_slice(slice, slice_id as u32, references, open_from[slice_id])?;
         }
         if let Some(error) = broken {
@@ -319,25 +565,33 @@ impl PictureJob {
         #[cfg(test)]
         assert!(!panics, "a test asked for this panic");
         decoder.finish_rest()?;
-        Ok(decoder
-            .finished
-            .into_frame(pts, decoder.concealed_macroblocks))
+        Ok((decoder.finished, decoder.concealed_macroblocks))
     }
 }
 
+/// The part of a picture that is decoded in one go: all of it, or one plane if
+/// they are coded apart.
+#[derive(Debug, Clone, Copy)]
+struct Part<F> {
+    format: F,
+    colour_plane: usize,
+}
+
 /// A picture while its slices are being decoded.
-struct PictureDecoder<'a, const INTERLACED: bool> {
-    window: &'a mut Window<INTERLACED>,
+struct PictureDecoder<'a, const INTERLACED: bool, F: Format> {
+    window: &'a mut Window<INTERLACED, F>,
     state: &'a mut PictureState<INTERLACED>,
     references: &'a [Picture],
+    /// See [`Part`].
+    colour_plane: usize,
     /// Deblocking settings per slice, in slice-id order.
     filters: Vec<SliceFilter>,
-    finished: Finished,
+    finished: Finished<F>,
     concealed_macroblocks: u32,
     stop: &'a Stop,
 }
 
-impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
+impl<const INTERLACED: bool, F: Canvas> PictureDecoder<'_, INTERLACED, F> {
     /// Decodes one slice into this picture. `slice_id` is its place among the
     /// picture's slices; it is used by availability derivation. No later slice
     /// starts above macroblock row `open_from`.
@@ -348,11 +602,14 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
         references: SliceReferences,
         open_from: usize,
     ) -> Result<(), Error> {
+        let (format, colour_plane) = (self.window.format, self.colour_plane);
         let pictures = self.references;
         let parts: Result<_, Error> = references
             .parts
             .into_iter()
-            .map(|references| PartContext::new::<INTERLACED>(slice, references, pictures))
+            .map(|references| {
+                PartContext::new::<INTERLACED, F>(format, slice, references, pictures, colour_plane)
+            })
             .collect();
         let context = SliceContext {
             slice,
@@ -363,19 +620,20 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
         if slice.info.cabac {
             let d = ArithDecoder::new_at_bit(&slice.data, slice.bit_offset as usize)
                 .ok_or_else(|| Error::Decode("truncated CABAC slice".into()))?;
-            let cx = ContextState::new(
-                match slice.info.kind {
-                    SliceKind::I => ContextVariant::Intra,
-                    SliceKind::P | SliceKind::B => ContextVariant::Inter {
-                        cabac_init_idc: slice.info.cabac_init_idc,
-                    },
+            let variant = match slice.info.kind {
+                SliceKind::I => ContextVariant::Intra,
+                SliceKind::P | SliceKind::B => ContextVariant::Inter {
+                    cabac_init_idc: slice.info.cabac_init_idc,
                 },
-                i32::from(slice.info.slice_qp),
-            );
-            self.decode_macroblocks(&mut Cabac::new(d, cx), &context)
+            };
+            let qp = i32::from(slice.info.slice_qp) - i32::from(format.below_zero());
+            let cx = ContextState::new(variant, qp);
+            let full = format.full_contexts(&cx, variant, qp);
+            self.decode_macroblocks(&mut Cabac::new(d, cx, full), &context)
         } else {
             let bits = super::cavlc::Bits::new(&slice.data, slice.bit_offset)?;
-            let counts = self.state.take_counts(self.state.neighbours.len());
+            let macroblocks = self.state.neighbours.len();
+            let counts = self.state.take_counts(macroblocks, F::own_counts(macroblocks));
             let mut entropy = Cavlc::new(bits, counts);
             let result = self.decode_macroblocks(&mut entropy, &context);
             self.state.put_counts(entropy.into_counts());
@@ -387,7 +645,7 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
     fn decode_macroblocks<E: Entropy>(
         &mut self,
         entropy: &mut E,
-        context: &SliceContext<'_>,
+        context: &SliceContext<'_, F::Scales>,
     ) -> Result<(), Error> {
         let slice = &context.slice.info;
         let mut scratch = Scratch::new(slice.slice_qp);
@@ -416,8 +674,8 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
     fn decode_pairs<E: Entropy>(
         &mut self,
         entropy: &mut E,
-        context: &SliceContext<'_>,
-        scratch: &mut Scratch,
+        context: &SliceContext<'_, F::Scales>,
+        scratch: &mut Scratch<F::Residual>,
     ) -> Result<(), Error> {
         let slice = &context.slice.info;
         let width = self.state.neighbours.width_mbs();
@@ -522,7 +780,7 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
         for row in rows.clone() {
             self.concealed_macroblocks += self.window.grey_unclaimed(row, neighbours);
         }
-        loopfilter::filter_row(self.window, self.state, &self.filters, first);
+        F::filter_row(self.window, self.state, &self.filters, first);
         for row in rows {
             let width = neighbours.width_mbs();
             let addrs = row * width..(row + 1) * width;
@@ -537,18 +795,18 @@ impl<const INTERLACED: bool> PictureDecoder<'_, INTERLACED> {
 }
 
 /// Everything that stays the same for the macroblocks of one slice.
-struct SliceContext<'a> {
+struct SliceContext<'a, S> {
     slice: &'a Slice,
     slice_id: u32,
     open_from: usize,
     /// As in [`SliceReferences`].
-    parts: Vec<PartContext<'a>>,
+    parts: Vec<PartContext<'a, S>>,
 }
 
 /// Everything that stays the same for those macroblocks of a slice that cover
 /// lines of the same field, or of the frame.
-struct PartContext<'a> {
-    params: ReconParams,
+struct PartContext<'a, S> {
+    params: ReconParams<S>,
     lists: [Vec<RefPicture<'a>>; 2],
     /// The same lists as [`reference_code`] has them.
     codes: [Vec<i8>; 2],
@@ -557,11 +815,13 @@ struct PartContext<'a> {
     direct: DirectContext<'a>,
 }
 
-impl<'a> PartContext<'a> {
-    fn new<const INTERLACED: bool>(
+impl<'a, S> PartContext<'a, S> {
+    fn new<const INTERLACED: bool, F: Canvas<Scales = S>>(
+        format: F,
         slice: &Slice,
         references: PartReferences,
         pictures: &'a [Picture],
+        colour_plane: usize,
     ) -> Result<Self, Error> {
         let PartReferences {
             part,
@@ -576,7 +836,7 @@ impl<'a> PartContext<'a> {
         let lists = entries.each_ref().map(|list| -> Vec<RefPicture<'_>> {
             list.iter()
                 .map(|entry| RefPicture {
-                    picture: &pictures[entry.position],
+                    picture: pictures[entry.position].colour_plane(colour_plane),
                     part: entry.part,
                 })
                 .collect()
@@ -588,7 +848,7 @@ impl<'a> PartContext<'a> {
         let entries_each = if part == slice.info.structure { 1 } else { 2 };
         Ok(Self {
             params: ReconParams {
-                scales: LevelScales::new(&slice.scaling, INTERLACED && part != Structure::Frame),
+                scales: format.scales(&slice.scaling, INTERLACED && part != Structure::Frame),
                 chroma_qp_offset: slice.info.chroma_qp_offset,
                 constrained_intra: slice.info.constrained_intra,
                 structure: part,
@@ -617,12 +877,12 @@ impl<'a> PartContext<'a> {
 }
 
 /// What one macroblock of a slice leaves for the next one.
-struct Scratch {
+struct Scratch<R> {
     qp: u8,
     /// One for the whole slice: every coded block fills its own part of it,
     /// and reconstruction ignores uncoded blocks, so clearing all of it for
     /// every macroblock is wasted work.
-    residual: Residual,
+    residual: R,
     /// The macroblock being decoded. Filled in place, because it is big enough
     /// for copies to show.
     info: MbInfo,
@@ -630,11 +890,11 @@ struct Scratch {
     placeholder: MbInfo,
 }
 
-impl Scratch {
+impl<R: Default> Scratch<R> {
     fn new(qp: u8) -> Self {
         Self {
             qp,
-            residual: Residual::default(),
+            residual: R::default(),
             info: MbInfo::skipped(),
             placeholder: MbInfo::skipped(),
         }
@@ -644,14 +904,14 @@ impl Scratch {
 /// Decodes and reconstructs a macroblock that covers lines of `part`. What is
 /// left of it for others is then in `scratch.info`.
 #[inline(always)]
-fn decode_one<const INTERLACED: bool, E: Entropy>(
-    window: &mut Window<INTERLACED>,
+fn decode_one<const INTERLACED: bool, F: Canvas, E: Entropy>(
+    window: &mut Window<INTERLACED, F>,
     around: &Around<'_, INTERLACED>,
     entropy: &mut E,
     slice: &SliceInfo,
-    part: &PartContext<'_>,
+    part: &PartContext<'_, F::Scales>,
     skip: bool,
-    scratch: &mut Scratch,
+    scratch: &mut Scratch<F::Residual>,
 ) -> Result<(), Error> {
     let Scratch { qp, residual, info, .. } = scratch;
     let addr = around.addr;
@@ -662,7 +922,7 @@ fn decode_one<const INTERLACED: bool, E: Entropy>(
     if !info.is_intra() {
         info.pieces = info.motion_pieces();
     }
-    recon::reconstruct(
+    F::reconstruct(
         window,
         around.state,
         [part.lists[0].as_slice(), part.lists[1].as_slice()],
@@ -719,14 +979,14 @@ fn is_skipped<const INTERLACED: bool, E: Entropy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
-    picture: &mut Window<INTERLACED>,
+fn decode_macroblock<const INTERLACED: bool, F: Canvas, E: Entropy>(
+    picture: &mut Window<INTERLACED, F>,
     around: &Around<'_, INTERLACED>,
-    part: &PartContext<'_>,
+    part: &PartContext<'_, F::Scales>,
     entropy: &mut E,
     qp: u8,
     slice: &SliceInfo,
-    residual: &mut Residual,
+    residual: &mut F::Residual,
     skip: bool,
     info: &mut MbInfo,
 ) -> Result<(), Error> {
@@ -742,6 +1002,7 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
         ..
     } = part;
     let &Around { state, addr, .. } = around;
+    let format = picture.format;
     let field = INTERLACED && params.structure != Structure::Frame;
     if skip {
         if kind == SliceKind::B {
@@ -763,9 +1024,9 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
         entropy.mb_type(&c, kind)?
     };
     if ty == MbType::IPcm {
-        let raw = entropy.raw_block(addr)?;
-        recon::write_pcm(picture, state, addr, &raw);
-        *info = MbInfo::new(MbType::IPcm, 0);
+        F::read_samples(picture, state, addr, entropy)?;
+        // Deblocking takes its quantiser for 0.
+        *info = MbInfo::new(MbType::IPcm, format.below_zero());
         info.field = field;
         return Ok(());
     }
@@ -798,6 +1059,7 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
             info,
             params.constrained_intra,
             use_8x8,
+            format.has_small_chroma(),
         )?;
     }
     let mut sub_block_smaller_than_8x8 = false;
@@ -839,7 +1101,7 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
     }
     if ty.has_coded_block_pattern() {
         let c = MbContext { around, cur: info, constrained_intra: params.constrained_intra };
-        let (l, ch) = entropy.coded_block_pattern(&c)?;
+        let (l, ch) = entropy.coded_block_pattern(&c, format.has_small_chroma())?;
         info.cbp_luma = l;
         info.cbp_chroma = ch;
     }
@@ -870,11 +1132,11 @@ fn decode_macroblock<const INTERLACED: bool, E: Entropy>(
             .neighbours
             .before(addr)
             .is_some_and(|before| state.get(before).qp_delta_nonzero);
-        let delta = entropy.mb_qp_delta(previous_was_nonzero)?;
-        info.qp = mb::next_qp(qp, delta);
+        let delta = entropy.mb_qp_delta(previous_was_nonzero, format.below_zero())?;
+        info.qp = mb::next_deep_qp(qp, delta, format.below_zero());
         info.qp_delta_nonzero = delta != 0;
     }
-    entropy.residual(around, info, params, residual)
+    format.read_residual(entropy, around, info, params, residual)
 }
 
 /// The motion direct prediction will read from the macroblock at `addr` of
@@ -1010,12 +1272,15 @@ fn skip_mv<const INTERLACED: bool>(around: &Around<'_, INTERLACED>, cur: &MbInfo
     inter::predict_skip_mv(a, b, c, around.left().is_some(), around.above().is_some())
 }
 
+// Inlined for the same reason as the CABAC side of [`Entropy`].
+#[inline(always)]
 fn decode_intra<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
     around: &Around<'_, INTERLACED>,
     info: &mut MbInfo,
     constrained: bool,
     use_8x8: bool,
+    has_chroma_mode: bool,
 ) -> Result<(), Error> {
     let &Around { state, addr, .. } = around;
     if info.mb_type == MbType::IntraNxN {
@@ -1089,11 +1354,14 @@ fn decode_intra<const INTERLACED: bool, E: Entropy>(
             }
         }
     }
-    let c = MbContext { around, cur: info, constrained_intra: constrained };
-    info.chroma_mode = entropy.intra_chroma_pred_mode(&c)?;
+    if has_chroma_mode {
+        let c = MbContext { around, cur: info, constrained_intra: constrained };
+        info.chroma_mode = entropy.intra_chroma_pred_mode(&c)?;
+    }
     Ok(())
 }
 
+#[inline(always)]
 fn decode_inter<const INTERLACED: bool, E: Entropy>(
     entropy: &mut E,
     around: &Around<'_, INTERLACED>,
@@ -1385,6 +1653,7 @@ mod tests {
         PictureConfig {
             width_mbs,
             height_mbs,
+            format: super::super::format::SampleFormat::COMMON,
             interlaced: false,
             pairs: false,
             max_refs: 1,
@@ -1409,6 +1678,7 @@ mod tests {
                 kind: SliceKind::P,
                 idr: false,
                 nal_ref_idc: 1,
+                colour_plane: 0,
                 slice_qp: 26,
                 cabac_init_idc: 0,
                 picture: PictureConfig { interlaced: true, pairs: true, ..config(1, 2) },
@@ -1490,7 +1760,8 @@ mod tests {
     #[test]
     fn holes_are_grey_and_counted() {
         let config = config(2, 3);
-        let Buffers::<false> { mut window, mut state } = Buffers::new(2, 3, false);
+        let Buffers::<false, Common> { mut window, mut state } =
+            Buffers::new(Common, 2, 3, false);
         window.planes.iter_mut().for_each(|plane| plane.fill(77));
         window.begin_picture();
         state.begin_picture();
@@ -1500,6 +1771,7 @@ mod tests {
             window: &mut window,
             state: &mut state,
             references: &[],
+            colour_plane: 0,
             filters: vec![SliceFilter::new(
                 Deblocking { disable_idc: 1, alpha_offset: 0, beta_offset: 0 },
                 [0; 2],
@@ -1532,12 +1804,14 @@ mod tests {
     #[test]
     fn a_row_is_kept_while_a_later_slice_can_reach_it() {
         let config = config(2, 6);
-        let Buffers::<false> { mut window, mut state } = Buffers::new(2, 6, false);
+        let Buffers::<false, Common> { mut window, mut state } =
+            Buffers::new(Common, 2, 6, false);
         let (picture, writer) = Picture::new(2, 6, &Default::default());
         let mut decoder = PictureDecoder {
             window: &mut window,
             state: &mut state,
             references: &[],
+            colour_plane: 0,
             filters: Vec::new(),
             finished: Finished::new(2, 6, config.crop, Some(writer)),
             concealed_macroblocks: 0,
@@ -1573,6 +1847,7 @@ mod tests {
             broken: None,
             references: Vec::new(),
             writer: Some(writer),
+            wanted: Default::default(),
             panics: false,
         };
         let stop = Stop::default();

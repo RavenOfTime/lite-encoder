@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::about::Naming;
-use super::boxes::{self, bx, TrakHeader, MOVIE_TIMESCALE};
+use super::boxes::{self, bx, Edit, TrakHeader, MOVIE_TIMESCALE};
 use super::{chunk_offset_box, stsc_body, stsz_body, stts_body, Sample};
 use crate::media::tags::TrackInfo;
 use crate::media::{Display, Rotation, TrackKind};
@@ -59,10 +59,19 @@ impl TextTrack {
     }
 
     /// The bytes of the next sample, if it is shown before `time`, or in any case without
-    /// one. [`TextTrack::stored`] says where they went.
-    pub(super) fn next_before(&mut self, time: Option<Duration>) -> Option<Bytes> {
+    /// one. [`TextTrack::stored`] says where they went. What is over before the film starts,
+    /// at `first`, is never seen and has no place in the file.
+    pub(super) fn next_before(&mut self, time: Option<Duration>, first: Duration) -> Option<Bytes> {
+        while self.samples.is_empty() && self.waiting.front().is_some_and(|(_, end, _)| *end <= first) {
+            self.waiting.pop_front();
+        }
         let (start, _, data) = self.waiting.front()?;
         time.is_none_or(|time| *start < time).then(|| data.clone())
+    }
+
+    /// Nothing more goes into the file.
+    pub(super) fn end(&mut self) {
+        self.waiting.clear();
     }
 
     pub(super) fn stored(&mut self, sample: Sample) {
@@ -105,9 +114,23 @@ impl TextTrack {
             }
         }
         let media_duration: u64 = deltas.iter().map(|&delta| u64::from(delta)).sum();
-        let scaled = u128::from(media_duration) * u128::from(MOVIE_TIMESCALE);
-        let movie_duration = scaled.div_ceil(u128::from(TIMESCALE)) as u64;
-        let header = TrakHeader { id, movie_duration, media_duration, edits: Vec::new() };
+        let of_movie = |ticks: u64| {
+            let scaled = u128::from(ticks) * u128::from(MOVIE_TIMESCALE);
+            scaled.div_ceil(u128::from(TIMESCALE)) as u64
+        };
+        let played = of_movie(media_duration);
+        // A track that began later than the others can still have had the first picture, so
+        // that there is a time before the first sample.
+        let first = of_movie(self.samples.first().map_or(0, |&(first, ..)| ticks(first)));
+        let edits = match first {
+            0 => Vec::new(),
+            _ => vec![
+                Edit { duration: first, media_time: -1 },
+                Edit { duration: played, media_time: 0 },
+            ],
+        };
+        let movie_duration = first + played;
+        let header = TrakHeader { id, movie_duration, media_duration, edits };
 
         let reserved_and_reference = [0, 0, 0, 0, 0, 0, 0, 1];
         let entry = bx(b"tx3g", &[&reserved_and_reference[..], &self.header].concat());

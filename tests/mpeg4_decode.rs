@@ -312,3 +312,73 @@ fn damaged_streams_do_no_harm() {
         }
     }
 }
+
+/// Where the packets of a picture after its first one begin, and where the last
+/// one ends.
+fn packet_starts(unit: &[u8]) -> Vec<usize> {
+    let picture = units(unit).find(|unit| unit.code == start::PICTURE).unwrap().at;
+    let is_marker = |&at: &usize| unit[at..].starts_with(&[0, 0]) && unit[at + 2] > 0x1f;
+    (picture + 4..unit.len() - 2).filter(is_marker).chain([unit.len()]).collect()
+}
+
+/// How many macroblocks of two pictures differ, and the PSNR of their luma.
+fn difference(one: &Frame, other: &Frame) -> (usize, f64) {
+    let (width, height) = (one.width as usize, one.height as usize);
+    let mut differ = vec![false; width.div_ceil(16) * height.div_ceil(16)];
+    let mut sum = 0;
+    for y in 0..height {
+        for x in 0..width {
+            let at = |frame: &Frame| frame.planes[0][y * frame.strides[0] + x];
+            let error = u64::from(at(one).abs_diff(at(other)));
+            differ[y / 16 * width.div_ceil(16) + x / 16] |= error > 0;
+            sum += error * error;
+        }
+    }
+    let count = differ.iter().filter(|&&differs| differs).count();
+    (count, 10.0 * (255.0 * 255.0 * (width * height) as f64 / sum as f64).log10())
+}
+
+/// The picture of the access unit `number`, if that has these bytes instead.
+fn with_unit(units: &[&[u8]], number: usize, unit: &[u8], threads: usize) -> Shown {
+    let place = presentation_order(units)[number];
+    let mut units = units.to_vec();
+    units[number] = unit;
+    decode(Frontend::with_threads(threads), &units).swap_remove(place)
+}
+
+/// What takes the place of a packet comes from the picture before, or from the
+/// sides of the gap, and nothing outside of the gap changes. A wrong bit costs no
+/// more than the packet it is in.
+#[test]
+fn damage_ends_at_the_next_packet() {
+    let mut predicted = Vec::new();
+    for (name, stream) in [("parts", PARTS), ("packets", PACKETS)] {
+        let units = access_units(stream);
+        for (number, unit) in units.iter().enumerate() {
+            let right = with_unit(&units, number, unit, 1).frame;
+            for packet in packet_starts(unit).windows(2) {
+                let what = format!("{name}, unit {number}, bytes {packet:?}");
+                let rest = [&unit[..packet[0]], &unit[packet[1]..]].concat();
+                let shown = with_unit(&units, number, &rest, 1);
+                let lost = shown.frame.concealed_macroblocks as usize;
+                let (count, psnr) = difference(&shown.frame, &right);
+                assert!((1..=5).contains(&lost) && count <= lost, "{what}: {count} of {lost}");
+                assert!(psnr > 22.0, "{what}: {psnr:.1} dB");
+                if shown.kind != PictureKind::Intra {
+                    predicted.push(psnr.min(60.0));
+                }
+                let other = with_unit(&units, number, &rest, 3);
+                assert_eq!(crc32(&other.frame), crc32(&shown.frame), "{what}");
+                for at in (packet[0] + 6..packet[1]).step_by(9) {
+                    let mut damaged = unit.to_vec();
+                    damaged[at] ^= 1 << (at % 8);
+                    let shown = with_unit(&units, number, &damaged, 1);
+                    let (count, _) = difference(&shown.frame, &right);
+                    assert!(count <= lost, "{what}, bit in {at}: {count} of {lost}");
+                }
+            }
+        }
+    }
+    let mean = predicted.iter().sum::<f64>() / predicted.len() as f64;
+    assert!(mean > 52.0, "{mean:.1} dB");
+}

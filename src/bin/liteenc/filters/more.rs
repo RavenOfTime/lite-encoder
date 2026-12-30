@@ -38,6 +38,7 @@ const LISTS: &[&[Entry]] = &[
     super::colouring::FILTERS,
     super::mixing::FILTERS,
     super::shapes::FILTERS,
+    super::formulas::FILTERS,
     super::between::FILTERS,
     super::likeness::FILTERS,
 ];
@@ -64,6 +65,7 @@ const JOINT_LISTS: &[&[JointEntry]] = &[
     super::mixing::JOINTS,
     super::sight::JOINTS,
     super::likeness::JOINTS,
+    super::channels::JOINTS,
 ];
 
 pub fn all_joints() -> impl Iterator<Item = &'static JointEntry> {
@@ -87,6 +89,8 @@ pub struct Several {
     pub outputs: Vec<Kind>,
     /// Whether one input in RGB is enough for all of them to become that.
     prefers_rgb: bool,
+    /// Whether each sound may have other speakers than the first one.
+    pub has_own_layouts: bool,
     make: Arc<MakeSeveral>,
     pub text: String,
 }
@@ -110,11 +114,22 @@ impl Several {
         outputs: Vec<Kind>,
         make: impl Fn(&[Outlook], &Spot) -> Joined + Send + Sync + 'static,
     ) -> Self {
-        Several { inputs, outputs, prefers_rgb: false, make: Arc::new(make), text: String::new() }
+        Several {
+            inputs,
+            outputs,
+            prefers_rgb: false,
+            has_own_layouts: false,
+            make: Arc::new(make),
+            text: String::new(),
+        }
     }
 
     pub fn in_rgb(self) -> Self {
         Several { prefers_rgb: true, ..self }
+    }
+
+    pub fn with_own_layouts(self) -> Self {
+        Several { has_own_layouts: true, ..self }
     }
 
     /// The samples of an input. Those that take any have to come in the same

@@ -66,6 +66,7 @@ impl Times {
 }
 
 /// Reads macroblocks one after the other.
+#[derive(Clone)]
 pub struct Reader<'a> {
     pub header: &'a PictureHeader,
     pub layer: &'a Layer,
@@ -301,7 +302,7 @@ impl Reader<'_> {
         }
         bits.need(24);
         if bits.flag() {
-            new.motion = self.direct(other, [0; 2]);
+            new.motion = self.moved_like(other, [0; 2]);
             return Ok(new);
         }
         let has_pattern = !bits.flag();
@@ -343,7 +344,7 @@ impl Reader<'_> {
         }
         if is_direct {
             let more = read_vector(bits, [0; 2], 1)?;
-            new.motion = self.direct(other, more);
+            new.motion = self.moved_like(other, more);
             return Ok(new);
         }
         for (direction, is_there) in [forward, backward].into_iter().enumerate() {
@@ -372,30 +373,26 @@ impl Reader<'_> {
         Ok(new)
     }
 
+    fn moved_like(&self, other: &Motion, more: Vector) -> [Option<Motion>; 2] {
+        Self::direct(self.header, self.layer, &self.times, other, more)
+    }
+
     /// The vectors of a macroblock that moves like the one at its place in the
     /// next picture. `more` is what it moves in addition.
-    fn direct(&self, other: &Motion, more: Vector) -> [Option<Motion>; 2] {
-        let split = |vector: Vector, since: i32, distance: i32| -> [Vector; 2] {
-            let mut both = [[0; 2]; 2];
-            for part in 0..2 {
-                let whole = i32::from(vector[part]);
-                let forward = since.wrapping_mul(whole) / distance + i32::from(more[part]);
-                let backward = if more[part] == 0 {
-                    (since - distance).wrapping_mul(whole) / distance
-                } else {
-                    forward - whole
-                };
-                both[0][part] = forward as i16;
-                both[1][part] = backward as i16;
-            }
-            both
-        };
+    pub fn direct(
+        header: &PictureHeader,
+        layer: &Layer,
+        times: &Times,
+        other: &Motion,
+        more: Vector,
+    ) -> [Option<Motion>; 2] {
+        let split = |vector, since, distance| split(vector, more, since, distance);
         if let Mode::Fields(parities) = other.mode {
             // How much later or earlier each field is than its frame, table
             // 7-13.
-            let sign = if self.header.top_field_first { -1 } else { 1 };
+            let sign = if header.top_field_first { -1 } else { 1 };
             let more = [i32::from(parities[0]) * sign, (i32::from(parities[1]) - 1) * sign];
-            let [since, distance] = self.times.frames;
+            let [since, distance] = times.frames;
             let both = [0, 1].map(|i| {
                 split(other.fields[i], 2 * since + more[i], (2 * distance + more[i]).max(1))
             });
@@ -404,7 +401,13 @@ impl Reader<'_> {
                 Some(Motion::of_fields([both[0][1], both[1][1]], [false, true])),
             ];
         }
-        let Times { since, distance, .. } = self.times;
+        let Times { since, distance, .. } = *times;
+        if other.mode != Mode::Four && !layer.has_quarter_samples {
+            // One vector for all of it gives the same samples and takes less
+            // time. Quarter samples are filtered block by block.
+            let both = split(other.vectors[0], since, distance.max(1));
+            return both.map(|vector| Some(Motion::one(vector)));
+        }
         let mut motions = [Motion { mode: Mode::Four, ..Motion::default() }; 2];
         for (block, &vector) in other.vectors.iter().enumerate() {
             let both = split(vector, since, distance.max(1));
@@ -415,21 +418,41 @@ impl Reader<'_> {
     }
 }
 
+/// What a movement between two pictures is for one between them: from the first
+/// one to there, and from there back to it. That is `since` of the `distance`
+/// after the first picture. `more` is a correction.
+#[inline(always)]
+pub fn split(vector: Vector, more: Vector, since: i32, distance: i32) -> [Vector; 2] {
+    let mut both = [[0; 2]; 2];
+    for part in 0..2 {
+        let whole = i32::from(vector[part]);
+        let forward = since.wrapping_mul(whole) / distance + i32::from(more[part]);
+        let backward = if more[part] == 0 {
+            (since - distance).wrapping_mul(whole) / distance
+        } else {
+            forward - whole
+        };
+        both[0][part] = forward as i16;
+        both[1][part] = backward as i16;
+    }
+    both
+}
+
 /// The vectors around a macroblock, 7.5.5.
-struct Around<'a> {
-    motion: &'a [Motion],
-    number: usize,
-    x: usize,
-    across: usize,
+pub struct Around<'a> {
+    pub motion: &'a [Motion],
+    pub number: usize,
+    pub x: usize,
+    pub across: usize,
     /// Nothing before this one counts.
-    first: usize,
+    pub first: usize,
 }
 
 impl Around<'_> {
     /// What the vector of a block is coded against: in the middle between those
     /// to the left, above, and above to the right.
     #[inline(always)]
-    fn predicted(&self, block: usize, own: &[Vector; 4]) -> Vector {
+    pub fn predicted(&self, block: usize, own: &[Vector; 4]) -> Vector {
         let other = |is_inside: bool, back: usize, block: usize| -> Option<Vector> {
             // `back` before this one, if that is in the packet.
             let is_there = is_inside && self.number >= self.first + back;

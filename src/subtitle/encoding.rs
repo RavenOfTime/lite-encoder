@@ -8,6 +8,11 @@
 /// if it can be that, and otherwise Windows-1252, as most programs in western Europe and
 /// America wrote it.
 pub(super) fn decode(data: &[u8]) -> String {
+    decode_with(data, "")
+}
+
+/// The same with `zero` for each zero.
+pub(super) fn decode_with(data: &[u8], zero: &str) -> String {
     let text = match data {
         [0xef, 0xbb, 0xbf, rest @ ..] => utf8_or_windows(rest),
         [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
@@ -21,7 +26,7 @@ pub(super) fn decode(data: &[u8]) -> String {
     if !text.contains(['\r', '\0']) {
         return text;
     }
-    text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', "")
+    text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', zero)
 }
 
 /// In UTF-16 every other byte of text in Latin letters is zero, and so is that of the digits
@@ -102,6 +107,7 @@ mod tests {
             assert_eq!(decode(data), plain, "{n}");
         }
         assert_eq!(decode(b"a\rb\r\nc\0"), "a\nb\nc");
+        assert_eq!(decode_with(b"a\0b\r\n", "?"), "a?b\n");
         assert_eq!(decode(b""), "");
     }
 

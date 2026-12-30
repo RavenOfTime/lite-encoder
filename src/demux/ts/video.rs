@@ -15,9 +15,9 @@ use super::pes::Pes;
 
 /// When a picture is shown and decoded, in ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp {
-    pub(super) pts: i64,
-    pub(super) dts: i64,
+pub(in crate::demux) struct Stamp {
+    pub(in crate::demux) pts: i64,
+    pub(in crate::demux) dts: i64,
 }
 
 /// A picture.
@@ -355,7 +355,7 @@ pub(super) struct Traits {
     pub(super) has_untimed: bool,
 }
 
-pub(super) struct Video {
+pub(in crate::demux) struct Video {
     pub(super) codec: Codec,
     pub(super) traits: Traits,
     splitter: Splitter,

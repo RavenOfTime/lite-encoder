@@ -378,10 +378,12 @@ pub fn access_units(stream: &[u8]) -> Vec<&[u8]> {
     // Where each one starts.
     let mut starts = Vec::new();
     let mut fields = FieldPairs::default();
+    let mut planes = ColourPlanes::default();
     let mut seen_vcl = false;
 
     for (offset, nal) in located_nal_units(stream) {
-        if starts.is_empty() || starts_picture(nal, seen_vcl) {
+        let is_another_plane = planes.next(nal, seen_vcl);
+        if starts.is_empty() || (starts_picture(nal, seen_vcl) && !is_another_plane) {
             // Include the start code, which a decoder needs to resynchronise.
             starts.push(offset);
             seen_vcl = false;
@@ -444,6 +446,57 @@ impl FieldPairs {
             _ => false,
         }
     }
+}
+
+/// Finds the slices that start a plane of a picture, and not a picture, in
+/// streams that code the three planes of 4:4:4 video apart.
+#[derive(Default)]
+struct ColourPlanes {
+    /// Whether the last sequence parameter set says that they are.
+    separate: bool,
+    /// Those of the picture that have begun, one bit each.
+    begun: u8,
+}
+
+impl ColourPlanes {
+    /// Takes the next NAL unit and tells whether the first slice of another
+    /// plane starts with it. `seen_vcl` says whether the picture has any slices
+    /// yet.
+    fn next(&mut self, nal: &[u8], seen_vcl: bool) -> bool {
+        if !seen_vcl {
+            self.begun = 0;
+        }
+        match nal_unit_type(nal) {
+            Some(7) => {
+                let bits = RefNal::new(nal, &[], true).rbsp_bits();
+                if let Ok(sps) = SeqParameterSet::from_bits(bits) {
+                    self.separate = sps.chroma_info.separate_colour_plane_flag;
+                }
+                false
+            }
+            Some(1 | 5) if self.separate => {
+                let plane = first_of_plane(nal).unwrap_or(0);
+                let is_another = seen_vcl && self.begun & plane == 0;
+                // A plane that has begun already is one of the next picture.
+                self.begun = if is_another { self.begun | plane } else { plane };
+                is_another
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The bit of the plane that starts with this slice, or none if the slice is
+/// further down in its plane. Only for slices that name their plane.
+fn first_of_plane(nal: &[u8]) -> Option<u8> {
+    let mut bits = RefNal::new(nal, &[], true).rbsp_bits();
+    if bits.read_ue("first_mb_in_slice").ok()? != 0 {
+        return None;
+    }
+    bits.read_ue("slice_type").ok()?;
+    bits.read_ue("pic_parameter_set_id").ok()?;
+    let plane: u8 = bits.read(2, "colour_plane_id").ok()?;
+    Some(1 << plane)
 }
 
 /// Whether `nal` is the first NAL of a new picture.

@@ -24,6 +24,7 @@ use filterbank::ChannelFilter;
 use ics::{ChannelStream, IcsInfo, MAX_BANDS};
 use spectrum::{MidSideMask, NoiseGenerator};
 
+use crate::avx2::{self, Kernel};
 use crate::Error;
 
 /// Samples per channel in one frame.
@@ -157,16 +158,12 @@ impl AacDecoder {
         }
 
         let channels = self.config.channels;
-        let mut samples = vec![0f32; channels * FRAME_LENGTH];
-        let mut output = vec![0f32; FRAME_LENGTH];
+        let mut planes = vec![[0f32; FRAME_LENGTH]; channels];
         let mut emit = |filter: &mut ChannelFilter,
                         stream: &ChannelStream,
                         spectrum: &[f32],
                         channel: usize| {
-            filter.synthesise(stream.info.sequence, stream.info.kbd, spectrum, &mut output);
-            for (n, &value) in output.iter().enumerate() {
-                samples[n * channels + channel] = value;
-            }
+            filter.synthesise(stream.info.sequence, stream.info.kbd, spectrum, &mut planes[channel]);
         };
 
         for ((element, outputs), (mut spectrum, mut right_spectrum)) in
@@ -198,7 +195,7 @@ impl AacDecoder {
         }
 
         Ok(AudioBlock {
-            samples,
+            samples: interleave(&planes),
             channels: channels as u16,
             sample_rate: self.config.sample_rate,
         })
@@ -301,6 +298,38 @@ impl AacDecoder {
     }
 }
 
+/// One sample of each channel, then the next of each.
+fn interleave(planes: &[[f32; FRAME_LENGTH]]) -> Vec<f32> {
+    let mut samples = vec![0f32; planes.len() * FRAME_LENGTH];
+    if let [left, right] = planes {
+        avx2::run(Pairs { left, right, out: samples.as_chunks_mut().0 });
+        return samples;
+    }
+    for (channel, plane) in planes.iter().enumerate() {
+        for (out, &sample) in samples[channel..].iter_mut().step_by(planes.len()).zip(plane) {
+            *out = sample;
+        }
+    }
+    samples
+}
+
+struct Pairs<'a> {
+    left: &'a [f32],
+    right: &'a [f32],
+    out: &'a mut [[f32; 2]],
+}
+
+impl Kernel for Pairs<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        for ((out, &left), &right) in self.out.iter_mut().zip(self.left).zip(self.right) {
+            *out = [left, right];
+        }
+    }
+}
+
 /// `channel_pair_element()`, after its id.
 fn read_pair(r: &mut BitReader<'_>, sampling_index: usize) -> Result<Element, Error> {
     let tag = r.read(4)? as u8;
@@ -341,4 +370,19 @@ fn read_pair(r: &mut BitReader<'_>, sampling_index: usize) -> Result<Element, Er
         left,
         right,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channels_take_turns() {
+        for channels in 1..=6 {
+            let planes: Vec<[f32; FRAME_LENGTH]> =
+                (0..channels).map(|channel| std::array::from_fn(|n| (n * channels + channel) as f32)).collect();
+            let expected: Vec<f32> = (0..channels * FRAME_LENGTH).map(|place| place as f32).collect();
+            assert_eq!(interleave(&planes), expected);
+        }
+    }
 }

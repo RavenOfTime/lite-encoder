@@ -21,6 +21,8 @@ use crate::Error;
 #[derive(Debug)]
 pub struct SliceHeader {
     pub first_mb: usize,
+    /// Which plane this is of, if they are coded apart.
+    pub colour_plane: usize,
     pub kind: SliceKind,
     /// An SP or SI slice, of which `kind` only tells which lists it has.
     pub switching: bool,
@@ -71,8 +73,12 @@ impl SliceHeader {
             invalid(format!("no sequence parameter set {:?}", pps.seq_parameter_set_id))
         })?;
         let separate_planes = sps.chroma_info.separate_colour_plane_flag;
-        if separate_planes {
-            bits.skip(2, "colour_plane_id").map_err(unreadable)?;
+        let colour_plane: u8 = match separate_planes {
+            true => bits.read(2, "colour_plane_id").map_err(unreadable)?,
+            false => 0,
+        };
+        if colour_plane > 2 {
+            return Err(invalid(format!("colour_plane_id {colour_plane}")));
         }
         let frame_num = bits
             .read(u32::from(sps.log2_max_frame_num()), "frame_num")
@@ -124,8 +130,9 @@ impl SliceHeader {
             return Err(decode("cabac_init_idc outside 0..=2"));
         }
         let slice_qp = i64::from(se(bits, "slice_qp_delta")?) + 26 + i64::from(pps.pic_init_qp_minus26);
-        if !(0..=51).contains(&slice_qp) {
-            return Err(decode("slice quantiser outside 0..=51"));
+        let below_zero = 6 * i64::from(sps.chroma_info.bit_depth_luma_minus8);
+        if !(-below_zero..=51).contains(&slice_qp) {
+            return Err(decode(format!("slice quantiser outside {}..=51", -below_zero)));
         }
         if switching {
             if kind == SliceKind::P {
@@ -143,6 +150,7 @@ impl SliceHeader {
         }
         let header = Self {
             first_mb,
+            colour_plane: colour_plane.into(),
             kind,
             switching,
             frame_num,
@@ -154,7 +162,7 @@ impl SliceHeader {
             weights,
             marking,
             cabac_init_idc: cabac_init_idc as u8,
-            slice_qp: slice_qp as u8,
+            slice_qp: (slice_qp + below_zero) as u8,
             deblocking,
         };
         Ok((header, sps, pps))

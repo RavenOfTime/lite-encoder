@@ -56,3 +56,14 @@ sound 0 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,sho
 sound 0 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showspectrumpic=s=64x64:legend=0:mode=separate:color=fire:scale=sqrt:orientation=horizontal
 sound 20,36 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showspectrum=s=48x64:slide=scroll:color=magma:scale=log
 sound 0,6 aevalsrc='0.8*sin(2*PI*300*t*(1+t))|0.4*sin(2*PI*90*t)':s=8000:d=0.6,showspectrum=s=48x64:win_func=flattop:overlap=1:saturation=0
+
+# Grids, formulas, and pictures that are the same as the last one.
+yuv 0,8 drawgrid=w=16:h=12:t=2:c=red@0.5
+yuv 0,8 drawgrid=x=-3:y=5:w=iw/3:h=ih/3:t=1:c=invert
+yuv 0,12 geq=lum=p(W-1-X\,Y):cb=p(X/2+1.5\,Y/2):cr=128+60*sin(X/SW/9+T)
+yuv 2,14 geq=lum=(lumsum(X+2\,Y+2)-lumsum(X-3\,Y+2)-lumsum(X+2\,Y-3)+lumsum(X-3\,Y-3))/25
+yuv 2,14 geq=lum=if(gt(X\,W/2)\,lum(X\,Y)*1.2\,cr(X*SW\,Y/2)+N*5):cb=cr(X\,Y):i=nearest
+rgb 0,12 gblur=3,geq=r=X+rsum(X\,Y)/((X+1)*(Y+1)):g=b(X/2\,Y/2):b=g(X\,Y)
+yuv 0,3 mpdecimate
+yuv 0,5 mpdecimate=max=2:hi=2000:lo=900:frac=0.6
+yuv 0,5 mpdecimate=max=-3:keep=1

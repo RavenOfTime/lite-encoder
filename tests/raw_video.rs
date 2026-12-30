@@ -506,11 +506,11 @@ fn what_cannot_be_read_is_refused_before_the_output_exists() {
         "the input has raw pictures, which matroska doesn't hold; name a codec with -c:v",
     );
     assert_refused(
-        &mpeg4_mkv(),
+        &theora_mkv(),
         "mkv",
         &raw_flags,
         "out.y4m",
-        "cannot decode mpeg2video; this build decodes h264, h265, vp8, vp9, mpeg4, av1 and mjpeg",
+        "cannot decode theora; this build decodes h264, h265, vp8, vp9, av1, mpeg1video, mpeg2video",
     );
 }
 
@@ -541,9 +541,9 @@ fn av1_and_vp9_decode_the_same_on_any_number_of_threads() {
     }
 }
 
-fn mpeg4_mkv() -> Vec<u8> {
+fn theora_mkv() -> Vec<u8> {
     let (mut track, packets) = annexb_packets(HEVC_PB);
-    track.codec = Codec::Carried(Carried::Mpeg2Video);
+    track.codec = Codec::Carried(Carried::Theora);
     track.extra_data = Vec::new();
     mkv(track, &packets)
 }

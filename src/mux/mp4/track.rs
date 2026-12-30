@@ -52,7 +52,7 @@ pub(super) enum Setup {
     MpegAudio,
     /// A codec that is only copied. Of sound, how long the last packet was that
     /// said so.
-    Carried(Carried, u32),
+    Carried(Codec, u32),
 }
 
 /// A track of a file being written.
@@ -100,9 +100,7 @@ impl TrackWriter {
             Codec::Mp3 => ("MP3", false),
             Codec::Mp2 => ("MP2", false),
             Codec::Pcm(_) | Codec::Pcmu | Codec::Pcma => (track.codec.name(), false),
-            Codec::Carried(Carried::Mpeg1Video | Carried::Mpeg2Video) => {
-                (track.codec.name(), true)
-            }
+            Codec::Mpeg1Video | Codec::Mpeg2Video => (track.codec.name(), true),
             Codec::Alac => ("ALAC", false),
             Codec::Carried(Carried::Dts) => (track.codec.name(), false),
             other => {
@@ -204,7 +202,7 @@ impl TrackWriter {
                 };
                 (Setup::Samples(pcm::width(&track).unwrap_or(1)), rate)
             }
-            Codec::Carried(codec) => {
+            codec @ (Codec::Mpeg1Video | Codec::Mpeg2Video | Codec::Carried(_)) => {
                 let rate = match track.kind {
                     TrackKind::Video { .. } => VIDEO_TIMESCALE,
                     TrackKind::Audio { sample_rate: 0, .. } => {

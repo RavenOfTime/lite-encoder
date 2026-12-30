@@ -32,11 +32,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use h264_reader::nal::pps::PicParameterSet;
-use h264_reader::nal::sps::{ChromaFormat, SeqParameterSet};
+use h264_reader::nal::sps::SeqParameterSet;
 use h264_reader::nal::{Nal, RefNal, UnitType};
 use h264_reader::Context;
 
+use crate::codec::ffv1::{AnyPicture, Form, Planar};
 use crate::codec::frame_threads::{Stash, Task, Workers};
+use crate::codec::jpeg::YuvKind;
 use crate::media::{Decoder, Frame, Packet};
 use crate::Error;
 
@@ -49,6 +51,7 @@ use super::poc::{OrderInfo, Poc, PocState, PocSyntax};
 use super::scan::{self, Scan};
 use super::slice::{self, PictureConfig, Slice, SliceInfo, SliceKind};
 use super::turns::Turns;
+use super::wide::output::Wanted;
 
 /// Decodes one H.264 elementary stream.
 ///
@@ -75,6 +78,8 @@ pub struct Frontend {
     ready: VecDeque<Result<Shown, Error>>,
     /// See [`Self::scans`].
     scans: Vec<Scan>,
+    /// The form to return pictures in, see [`Self::set_form`].
+    wanted: Wanted,
     /// Test hook for exercising an output delay the stream does not declare.
     #[cfg(test)]
     forced_delay: Option<super::output::OutputDelay>,
@@ -122,7 +127,7 @@ struct Buffers {
 /// A frame that is ready to be shown.
 #[derive(Debug)]
 struct Shown {
-    frame: Frame,
+    picture: AnyPicture,
     scan: Scan,
 }
 
@@ -171,7 +176,9 @@ enum InFlight {
 #[derive(Debug)]
 struct Planned {
     /// For the frame, or one for each field of it that there is.
-    tasks: Vec<(Structure, Task<Frame>)>,
+    tasks: Vec<(Structure, Task<AnyPicture>)>,
+    /// The form of the frame. That of fields does not matter.
+    wanted: Wanted,
     poc: Poc,
     scan: Scan,
     config: PictureConfig,
@@ -244,6 +251,12 @@ impl Frontend {
         &self.scans
     }
 
+    /// The form of the pictures that [`Self::decode_any`] returns from now on,
+    /// [`Form::Eight`] without this. `rgb` is what YUV to make of RGB.
+    pub fn set_form(&mut self, form: Form, rgb: YuvKind) {
+        self.wanted = Wanted { form, rgb };
+    }
+
     /// Registers parameter sets then returns CABAC payloads from `access_unit`.
     ///
     /// Input must use Annex B start codes. Parameter sets can arrive in this
@@ -314,11 +327,25 @@ impl Frontend {
     ///
     /// The two fields of a frame can come in one access unit or in two. They
     /// give one frame, at the time of the first one.
+    ///
+    /// The frames have 8 bits a sample and 4:2:0 chroma whatever the stream
+    /// has. [`Self::decode_any`] can return all of it.
     pub fn decode_access_unit(
         &mut self,
         access_unit: &[u8],
         pts: Duration,
     ) -> Result<Vec<Frame>, Error> {
+        self.wanted.form = Form::Eight;
+        self.decode_any(access_unit, pts).map(frames)
+    }
+
+    /// [`Self::decode_access_unit`] for pictures in any form, see
+    /// [`Self::set_form`].
+    pub fn decode_any(
+        &mut self,
+        access_unit: &[u8],
+        pts: Duration,
+    ) -> Result<Vec<AnyPicture>, Error> {
         let pictures = self.parse(access_unit).and_then(|(slices, pic_struct)| {
             let pictures = split_fields(slices);
             pictures.iter().try_for_each(|slices| check_agreement(slices))?;
@@ -433,6 +460,7 @@ impl Frontend {
             config,
             after_failure: frame.after_failure,
             tasks: frame.tasks,
+            wanted: self.wanted,
             marking: frame.marking,
         }))
     }
@@ -523,6 +551,7 @@ impl Frontend {
             broken,
             references,
             writer,
+            wanted: self.wanted,
             #[cfg(test)]
             panics: self.panicking_id == Some(frame.id),
         };
@@ -560,10 +589,11 @@ impl Frontend {
                 .buffers
                 .missing
                 .get_or_insert_with(|| {
-                    Picture::new(config.width_mbs, config.height_mbs, &self.buffers.bands).0
+                    let (width, height) = (config.width_mbs, config.height_mbs);
+                    Picture::of(config.format, width, height, &self.buffers.bands).0
                 })
                 .clone();
-            picture.id = self.sequence.next_id;
+            picture.set_id(self.sequence.next_id);
             self.sequence.next_id = picture.id.wrapping_add(1);
             // Its order count follows from its number, or is not known.
             let poc = match next.order.syntax {
@@ -588,14 +618,14 @@ impl Frontend {
                 return;
             }
         };
-        let decoded = finish_tasks(planned.tasks);
+        let decoded = finish_tasks(planned.tasks, planned.wanted);
         match decoded {
-            Ok(frame) => {
+            Ok(picture) => {
                 #[cfg(test)]
                 let delay = self.forced_delay.unwrap_or(planned.config.delay);
                 #[cfg(not(test))]
                 let delay = planned.config.delay;
-                let frame = Shown { frame, scan: planned.scan };
+                let frame = Shown { picture, scan: planned.scan };
                 let shown = planned
                     .marking
                     .and_then(|()| self.queue.push(frame, planned.poc, delay));
@@ -631,7 +661,7 @@ impl Frontend {
                 InFlight::Unreadable(error) => Err(error),
                 InFlight::Picture { unit, plan } => {
                     if let Ok(Some(planned)) = plan {
-                        let _ = finish_tasks(planned.tasks);
+                        let _ = finish_tasks(planned.tasks, planned.wanted);
                     }
                     Ok(unit)
                 }
@@ -647,23 +677,36 @@ impl Frontend {
 
     /// Takes the pictures that are ready up to the first error, or that error
     /// if it is next.
-    fn take_ready(&mut self) -> Result<Vec<Frame>, Error> {
-        let mut frames = Vec::new();
+    fn take_ready(&mut self) -> Result<Vec<AnyPicture>, Error> {
+        let mut pictures = Vec::new();
         self.scans.clear();
         while let Some(next) = self.ready.pop_front() {
             match next {
-                Ok(Shown { frame, scan }) => {
-                    frames.push(frame);
+                Ok(Shown { picture, scan }) => {
+                    pictures.push(picture);
                     self.scans.push(scan);
                 }
-                Err(error) if frames.is_empty() => return Err(error),
+                Err(error) if pictures.is_empty() => return Err(error),
                 Err(error) => {
                     self.ready.push_front(Err(error));
                     break;
                 }
             }
         }
-        Ok(frames)
+        Ok(pictures)
+    }
+
+    /// Returns every picture that is left, see [`Decoder::flush`]: call it until
+    /// it returns none.
+    pub fn flush_any(&mut self) -> Result<Vec<AnyPicture>, Error> {
+        self.start_waiting();
+        while !self.in_flight.is_empty() {
+            self.finish_oldest();
+        }
+        if self.ready.iter().all(Result::is_ok) {
+            self.ready.extend(self.queue.flush().into_iter().map(Ok));
+        }
+        self.take_ready()
     }
 
     fn put_sps(&mut self, nal: &RefNal<'_>) -> Result<(), Error> {
@@ -692,22 +735,26 @@ impl Decoder for Frontend {
     /// errors among the last ones: this then returns the pictures before the
     /// error, the next call the error, and so on. An empty list is the end.
     fn flush(&mut self) -> Result<Vec<Frame>, Error> {
-        self.start_waiting();
-        while !self.in_flight.is_empty() {
-            self.finish_oldest();
-        }
-        if self.ready.iter().all(Result::is_ok) {
-            self.ready.extend(self.queue.flush().into_iter().map(Ok));
-        }
-        self.take_ready()
+        self.flush_any().map(frames)
     }
+}
+
+/// The pictures with 8 bits a sample and 4:2:0 chroma. That is what they are
+/// already if nobody has asked for another form.
+fn frames(pictures: Vec<AnyPicture>) -> Vec<Frame> {
+    let to_frame = |picture| match picture {
+        AnyPicture::Eight(frame) => Some(frame),
+        AnyPicture::Whole(planar) => Some(planar.to_frame(Wanted::default().rgb)),
+        AnyPicture::Deep(_) => None,
+    };
+    pictures.into_iter().filter_map(to_frame).collect()
 }
 
 /// What becomes of a frame while it is planned, one or two pictures of it.
 #[derive(Debug)]
 struct NewFrame {
     id: u32,
-    tasks: Vec<(Structure, Task<Frame>)>,
+    tasks: Vec<(Structure, Task<AnyPicture>)>,
     /// Its order counts, `None` before the first picture.
     poc: Option<Poc>,
     /// See [`Frontend::plan`].
@@ -751,13 +798,13 @@ impl NewFrame {
         let id = self.id;
         let (picture, writers) = self.picture.get_or_insert_with(|| {
             let (mut picture, writers) = if part == Structure::Frame {
-                let (picture, writer) = Picture::new(width, height, bands);
+                let (picture, writer) = Picture::of(config.format, width, height, bands);
                 (picture, [Some(writer), None])
             } else {
-                let (picture, writers) = Picture::in_fields(width, height, bands);
+                let (picture, writers) = Picture::in_fields(config.format, width, height, bands);
                 (picture, writers.map(Some))
             };
-            picture.id = id;
+            picture.set_id(id);
             (picture, writers)
         });
         (picture.clone(), writers[part.parity()].take())
@@ -774,7 +821,10 @@ fn pictures_at_once(threads: usize) -> usize {
 }
 
 /// Waits for the jobs of a frame, and gives the frame or the first error.
-fn finish_tasks(tasks: Vec<(Structure, Task<Frame>)>) -> Result<Frame, Error> {
+fn finish_tasks(
+    tasks: Vec<(Structure, Task<AnyPicture>)>,
+    wanted: Wanted,
+) -> Result<AnyPicture, Error> {
     let mut parts = Vec::with_capacity(tasks.len());
     let mut failed = None;
     for (part, task) in tasks {
@@ -788,13 +838,13 @@ fn finish_tasks(tasks: Vec<(Structure, Task<Frame>)>) -> Result<Frame, Error> {
     }
     match failed {
         Some(error) => Err(error),
-        None => Ok(weave(parts)),
+        None => Ok(weave(parts, wanted)),
     }
 }
 
 /// Puts the fields of a frame together. If there is only one, its lines are
 /// shown twice.
-fn weave(mut parts: Vec<(Structure, Frame)>) -> Frame {
+fn weave(mut parts: Vec<(Structure, AnyPicture)>, wanted: Wanted) -> AnyPicture {
     if let [(Structure::Frame, _)] = parts[..] {
         return parts.remove(0).1;
     }
@@ -802,25 +852,42 @@ fn weave(mut parts: Vec<(Structure, Frame)>) -> Frame {
         let found = parts.iter().find(|(part, _)| part.parity() == parity);
         &found.unwrap_or(&parts[0]).1
     };
-    let fields = [field(0), field(1)];
-    let planes = std::array::from_fn(|plane| {
-        let [top, bottom] = fields.map(|field| &field.planes[plane]);
-        let width = fields[0].strides[plane];
-        let mut lines = Vec::with_capacity(top.len() + bottom.len());
-        for (top, bottom) in top.chunks_exact(width).zip(bottom.chunks_exact(width)) {
-            lines.extend_from_slice(top);
-            lines.extend_from_slice(bottom);
+    let both = parts.len() == 2;
+    match [field(0), field(1)] {
+        [AnyPicture::Eight(top), AnyPicture::Eight(bottom)] => AnyPicture::Eight(Frame {
+            height: 2 * top.height,
+            planes: std::array::from_fn(|plane| {
+                weave_lines(&top.planes[plane], &bottom.planes[plane], top.strides[plane])
+            }),
+            concealed_macroblocks: top.concealed_macroblocks
+                + if both { bottom.concealed_macroblocks } else { 0 },
+            ..*top
+        }),
+        [AnyPicture::Whole(top), AnyPicture::Whole(bottom)] => {
+            let field_size = (top.width as usize, top.height as usize);
+            let width = |plane| top.layout.plane_size(plane, field_size).0;
+            wanted.of_planar(Planar {
+                height: 2 * top.height,
+                planes: (0..top.planes.len())
+                    .map(|plane| weave_lines(&top.planes[plane], &bottom.planes[plane], width(plane)))
+                    .collect(),
+                concealed_macroblocks: top.concealed_macroblocks
+                    + if both { bottom.concealed_macroblocks } else { 0 },
+                ..*top
+            })
         }
-        lines
-    });
-    Frame {
-        pts: fields[0].pts,
-        width: fields[0].width,
-        height: 2 * fields[0].height,
-        planes,
-        strides: fields[0].strides,
-        concealed_macroblocks: parts.iter().map(|(_, field)| field.concealed_macroblocks).sum(),
+        _ => unreachable!("both fields of a frame have the same form"),
     }
+}
+
+/// Lines of `width` samples, in turn from both planes.
+fn weave_lines<S: Copy>(top: &[S], bottom: &[S], width: usize) -> Vec<S> {
+    let mut lines = Vec::with_capacity(top.len() + bottom.len());
+    for (top, bottom) in top.chunks_exact(width).zip(bottom.chunks_exact(width)) {
+        lines.extend_from_slice(top);
+        lines.extend_from_slice(bottom);
+    }
+    lines
 }
 
 /// Takes the slices of an access unit apart where a field ends and the other
@@ -871,19 +938,7 @@ fn check_agreement(slices: &[Slice]) -> Result<(), Error> {
 }
 
 fn validate_sps(sps: &SeqParameterSet) -> Result<(), Error> {
-    if sps.chroma_info.chroma_format != ChromaFormat::YUV420
-        || sps.chroma_info.separate_colour_plane_flag
-    {
-        return Err(Error::Decode("only 4:2:0 pictures are supported".into()));
-    }
-    if sps.chroma_info.bit_depth_luma_minus8 != 0 || sps.chroma_info.bit_depth_chroma_minus8 != 0 {
-        return Err(Error::Decode("only 8-bit pictures are supported".into()));
-    }
-    // With this flag a quantiser of 0 means samples coded without a
-    // transform, which would decode to wrong pictures here.
-    if sps.chroma_info.qpprime_y_zero_transform_bypass_flag {
-        return Err(Error::Decode("lossless pictures are unsupported".into()));
-    }
+    slice::sample_format(sps)?;
     // The cropping has to leave something to show, 7.4.2.1.1.
     let (width, height) = sps
         .pixel_dimensions()
@@ -921,7 +976,7 @@ fn validate_pps(pps: &PicParameterSet) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use h264_reader::nal::sps::FrameMbsFlags;
+    use h264_reader::nal::sps::{ChromaFormat, FrameMbsFlags};
 
     use super::*;
 
@@ -1027,34 +1082,28 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_sps_and_pps_features_are_rejected() {
+    fn only_unsupported_sps_and_pps_features_are_rejected() {
         let (sps, mut pps) = camera_parameter_sets();
 
+        // Every shape of chroma and every depth up to 14 bits decodes, without
+        // loss too; 15 bits are in no profile.
         for chroma in [
             ChromaFormat::Monochrome,
             ChromaFormat::YUV422,
             ChromaFormat::YUV444,
         ] {
-            let mut unsupported = sps.clone();
-            unsupported.chroma_info.chroma_format = chroma;
-            assert!(validate_sps(&unsupported)
-                .unwrap_err()
-                .to_string()
-                .contains("only 4:2:0"));
+            let mut wide = sps.clone();
+            wide.chroma_info.chroma_format = chroma;
+            wide.chroma_info.qpprime_y_zero_transform_bypass_flag = true;
+            wide.chroma_info.bit_depth_luma_minus8 = 6;
+            validate_sps(&wide).unwrap();
+            wide.chroma_info.bit_depth_luma_minus8 = 7;
+            let refused = validate_sps(&wide).unwrap_err().to_string();
+            assert!(refused.contains("samples of 15 bits"), "{refused}");
         }
-        let mut high_depth = sps.clone();
-        high_depth.chroma_info.bit_depth_luma_minus8 = 2;
-        assert!(validate_sps(&high_depth)
-            .unwrap_err()
-            .to_string()
-            .contains("only 8-bit"));
-
-        let mut lossless = sps.clone();
-        lossless.chroma_info.qpprime_y_zero_transform_bypass_flag = true;
-        assert!(validate_sps(&lossless)
-            .unwrap_err()
-            .to_string()
-            .contains("lossless"));
+        let mut deep_chroma = sps.clone();
+        deep_chroma.chroma_info.bit_depth_chroma_minus8 = 9;
+        assert!(validate_sps(&deep_chroma).is_err());
 
         for mb_adaptive_frame_field_flag in [false, true] {
             let mut fields = sps.clone();

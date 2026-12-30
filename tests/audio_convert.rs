@@ -863,7 +863,7 @@ fn what_cannot_be_done_is_refused_by_name() {
         (video_only, &[], "out.flac", 3, "no sound"),
         // No encoder, or no place in the container.
         (MP3, &["-c:a", "mp3"], "out.webm", 3, "cannot write mp3 into webm"),
-        (MP3, &["-c:a", "vorbis"], "out.webm", 3, "no vorbis encoder"),
+        (MP3, &["-c:a", "eac3"], "out.mkv", 3, "no eac3 encoder"),
         (MP3, &["-c:a", "copy"], "out.webm", 3, "cannot write mp3 into webm"),
         (MP3, &["-c:a", "pcm_s16le"], "out.flv", 3, "cannot write pcm_s16le into flv"),
         (MP3, &["-c:a", "pcm_u8"], "out.mp4", 3, "no samples of 8 bits; a .mov file does"),
@@ -1004,5 +1004,5 @@ fn probe_and_formats_know_the_sound_formats() {
     assert!(line("wav        write").ends_with("pcm_f64le"), "{formats}");
     assert!(line("mp3        read").ends_with("mp3 mp2"), "{formats}");
     assert!(line("decode:").contains("aac mp3 mp2 ac3 eac3 opus vorbis flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
-    assert!(line("encode:").contains("rawvideo aac mp3 opus ac3 flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
+    assert!(line("encode:").contains("rawvideo aac mp3 opus vorbis ac3 flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
 }

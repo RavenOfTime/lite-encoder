@@ -44,6 +44,25 @@ impl DrawBox {
         Ok(())
     }
 
+    /// The lines of a grid instead, whose first cell is the box: each has its
+    /// line at the left and at the top.
+    pub fn run_grid(&self, picture: &mut Picture) -> Result<()> {
+        check_planar(picture)?;
+        let (width, height) = (self.width.max(1), self.height.max(1));
+        let line = self.line.clamp(0, width);
+        for y in 0..i64::from(picture.height) {
+            if (y - self.y).rem_euclid(height) < self.line || line == width {
+                self.span(picture, y, 0, i64::from(picture.width));
+                continue;
+            }
+            let first = self.x.rem_euclid(width) - width;
+            for left in (first..i64::from(picture.width)).step_by(width as usize) {
+                self.span(picture, y, left, left + line);
+            }
+        }
+        Ok(())
+    }
+
     /// One row of luma, and the chroma that belongs to it.
     ///
     /// Chroma is blended once for every sample of luma that it covers. That is
