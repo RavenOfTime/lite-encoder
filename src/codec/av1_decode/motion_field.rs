@@ -58,7 +58,8 @@ pub fn save(frame: &Frame, header: &FrameHeader, order_hint_bits: u32, saved: &m
         })
         .collect();
     for row in (1..frame.mi_rows).step_by(2) {
-        saved.extend(frame.block_numbers(row).iter().skip(1).step_by(2).map(|&at| {
+        let numbers = frame.block_numbers(row).as_chunks().0;
+        saved.extend(numbers.iter().map(|&[_, at]| {
             of_block.get(at as usize).copied().unwrap_or_default()
         }));
     }
@@ -373,6 +374,24 @@ mod tests {
         header.order_hints[GOLDEN_FRAME] = 3;
         field.estimate(&header, BITS, &references);
         assert!(field.at(0, 0).is_none());
+    }
+
+    #[test]
+    fn of_four_small_blocks_the_last_one_counts() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let header = testing::inter_header(&parts);
+        let mut frame = Frame::default();
+        frame.start(&parts.seq, &header);
+        let block = |mv| testing::block_info(BLOCK_8X8, LAST_FRAME as i8, mv);
+        frame.add_block(0, 0, (2 * COLS, 2 * ROWS), block([0; 2]));
+        for (i, (row, col)) in [(2, 4), (2, 5), (3, 4), (3, 5)].into_iter().enumerate() {
+            frame.add_block(row, col, (1, 1), block([1 + i as i16, 7]));
+        }
+        let mut saved = Vec::new();
+        save(&frame, &header, BITS, &mut saved);
+        let others = saved.iter().enumerate().filter(|(_, entry)| entry.mv != [0; 2]);
+        let others: Vec<_> = others.map(|(at, entry)| (at, entry.mv)).collect();
+        assert_eq!(others, [(COLS + 2, [4, 7])]);
     }
 
     #[test]

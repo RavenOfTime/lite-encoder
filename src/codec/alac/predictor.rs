@@ -4,6 +4,8 @@
 //! every sample its factors move one step in the direction that would have made the
 //! prediction better, so a packet only says where they start.
 
+use std::hint::black_box;
+
 use crate::avx2::{self, Kernel};
 
 /// The most factors that a filter can have.
@@ -199,6 +201,207 @@ impl<const N: usize> Kernel for Predict<'_, N> {
     }
 }
 
+/// A channel to predict.
+pub(super) struct Channel<'a> {
+    pub(super) samples: &'a [i32],
+    /// Takes what the filter leaves of them, and is as long.
+    pub(super) left: &'a mut [i32],
+    /// These start the filter.
+    pub(super) factors: &'a mut [i32],
+    pub(super) shift: u32,
+}
+
+/// [`Predict`] for one channel, or two at once, with 4, 8, 12 or 16 factors, from
+/// [`SMALL_SHIFT`] on, and samples that fit in 16 bits. Everything about the factors then
+/// fits in one row of 16 numbers.
+///
+/// How the factors change depends on what is left of a sample, and that on how they
+/// changed before, so one sample has to wait for the other. While it does, the processor can
+/// go on with the other channel. And all that depends on the samples alone is worked out ahead
+/// for a block of them, for what is left above and below 0.
+struct PredictSmall<'a, const CHANNELS: usize> {
+    channels: [Channel<'a>; CHANNELS],
+    /// The samples with [`BLOCK`] and twice [`WIDTH`] more behind the end.
+    small: [&'a [i16]; CHANNELS],
+    spare: u32,
+}
+
+const WIDTH: usize = 16;
+const BLOCK: usize = 16;
+
+/// From here on 16 steps of the largest distance, times 16, fit in 16 bits.
+const SMALL_SHIFT: u32 = 5;
+
+/// Numbers of one sample for each factor, the one for the oldest sample first.
+type Row<T> = [T; WIDTH];
+
+/// What is known ahead of a block of samples.
+struct Ahead {
+    /// How far each sample behind the oldest one is from it.
+    differences: [Row<i16>; BLOCK],
+    /// The way to go for each factor.
+    directions: [Row<i16>; BLOCK],
+    /// The steps in front of each one added up, behind as many zeros: rounded down, as it is
+    /// for what is left above 0, and up. The second half is for work in between.
+    sums: [[[[u16; 2 * WIDTH]; 2]; BLOCK]; 2],
+    /// Whether all differences fit in 16 bits.
+    is_near: bool,
+}
+
+impl Ahead {
+    const EMPTY: Ahead = Ahead {
+        differences: [[0; WIDTH]; BLOCK],
+        directions: [[0; WIDTH]; BLOCK],
+        sums: [[[[0; 2 * WIDTH]; 2]; BLOCK]; 2],
+        is_near: true,
+    };
+
+    /// `samples` begin with the oldest that the first of the block needs.
+    #[inline(always)]
+    fn look(&mut self, samples: &[i16; BLOCK + WIDTH], order: usize, shift: u32) {
+        let is_used: Row<i16> = std::array::from_fn(|i| if i < order { -1 } else { 0 });
+        let [sums, other] = &mut self.sums;
+        let mut most = [0; WIDTH];
+        let rows = sums.iter_mut().zip(&mut self.differences).zip(&mut self.directions);
+        for (window, ((sums, differences), directions)) in samples.array_windows::<{ WIDTH + 1 }>().zip(rows) {
+            let oldest = window[0];
+            let Some(&before) = window.last_chunk::<WIDTH>() else { return };
+            let (mut down, mut up) = ([0; WIDTH], [0; WIDTH]);
+            let (mut difference, mut direction) = ([0; WIDTH], [0; WIDTH]);
+            for i in 0..WIDTH {
+                let distance = before[i].abs_diff(oldest);
+                let one = distance.min(1);
+                most[i] |= distance & is_used[i] as u16;
+                down[i] = (distance >> shift) * (i as u16 + 1);
+                up[i] = (((distance - one) >> shift) + one) * (i as u16 + 1);
+                difference[i] = before[i].wrapping_sub(oldest);
+                direction[i] = (i16::from(oldest > before[i]) - i16::from(oldest < before[i])) & is_used[i];
+            }
+            sums[0][WIDTH..].copy_from_slice(&down);
+            sums[1][WIDTH..].copy_from_slice(&up);
+            *differences = difference;
+            *directions = direction;
+        }
+        self.is_near = most.iter().fold(0, |all, distance| all | distance) < 0x8000;
+        // Sums of two, of four, of eight and of all.
+        add_up(sums, other, 1, 1);
+        add_up(other, sums, 2, 0);
+        add_up(sums, other, 4, 0);
+        add_up(other, sums, 8, 0);
+    }
+}
+
+/// Each number and the one `back` before it are added up, or the largest number is taken.
+#[inline(always)]
+fn add_up(from: &[[[u16; 2 * WIDTH]; 2]; BLOCK], to: &mut [[[u16; 2 * WIDTH]; 2]; BLOCK], back: usize, skip: usize) {
+    for (from, to) in from.as_flattened().iter().zip(to.as_flattened_mut()) {
+        black_box(());
+        for i in WIDTH..2 * WIDTH {
+            to[i] = from[i - skip].saturating_add(from[i - skip - back]);
+        }
+    }
+}
+
+/// The sum of the products.
+#[inline(always)]
+fn dot(a: &Row<i16>, b: &Row<i16>) -> i32 {
+    // Read as rows, not one by one.
+    let (a, b) = (black_box(a), black_box(b));
+    let mut sum = 0_i32;
+    for i in 0..WIDTH {
+        sum = sum.wrapping_add(i32::from(a[i]) * i32::from(b[i]));
+    }
+    sum
+}
+
+/// Take steps in these `directions`, turned round if `turn` is -1, as long as the `sums` in
+/// front of them are less than `size`.
+#[inline(always)]
+fn learn(row: &mut Row<i16>, directions: &Row<i16>, sums: &Row<u16>, turn: i16, size: u16) {
+    let (now, directions, sums) = (*row, *directions, *sums);
+    let mut next = [0; WIDTH];
+    for i in 0..WIDTH {
+        let step = (directions[i] ^ turn) - turn;
+        next[i] = now[i].wrapping_sub(if sums[i] < size { step } else { 0 });
+    }
+    *row = next;
+}
+
+/// [`learn`] from what is left when that is one more than fits: -65,536.
+#[cold]
+fn learn_slowly(row: &mut Row<i16>, before: &[i16], shift: u32, left: i32) {
+    let order = before.len() - 1;
+    let mut factors: Vec<i32> = row[..order].iter().rev().map(|&factor| factor.into()).collect();
+    let before: Vec<i32> = before.iter().map(|&sample| sample.into()).collect();
+    Filter { factors: &mut factors, shift }.learn(&before, left);
+    for (to, factor) in row.iter_mut().zip(factors.iter().rev()) {
+        *to = *factor as i16;
+    }
+}
+
+impl<const CHANNELS: usize> Kernel for PredictSmall<'_, CHANNELS> {
+    type Output = ();
+
+    #[inline(always)]
+    fn run(self) {
+        let PredictSmall { mut channels, small, spare } = self;
+        // In memory, or the compiler would keep each number on its own.
+        let mut memory = [const { Ahead::EMPTY }; CHANNELS];
+        let ahead = black_box(&mut memory);
+        let mut memory = [[0_i16; WIDTH]; CHANNELS];
+        let rows = black_box(&mut memory);
+        for (row, channel) in rows.iter_mut().zip(&channels) {
+            for (to, &factor) in row.iter_mut().zip(channel.factors.iter().rev()) {
+                *to = factor as i16;
+            }
+        }
+        // The one with fewer factors begins earlier and ends later.
+        let length = channels.iter().map(|channel| channel.samples.len() - channel.factors.len() - 1).max();
+        for start in (0..length.unwrap_or(0)).step_by(BLOCK) {
+            let mut blocks = [&[0_i16; BLOCK + 2 * WIDTH]; CHANNELS];
+            for ((block, small), (ahead, channel)) in blocks.iter_mut().zip(small).zip(ahead.iter_mut().zip(&channels)) {
+                let Some(samples) = small[start..].first_chunk() else { return };
+                *block = samples;
+                let Some(samples) = samples.first_chunk() else { return };
+                ahead.look(samples, channel.factors.len(), channel.shift);
+            }
+            let mut left = [[0; BLOCK]; CHANNELS];
+            for at in 0..BLOCK {
+                for channel in 0..CHANNELS {
+                    let (samples, ahead, row) = (blocks[channel], &ahead[channel], &mut rows[channel]);
+                    let Channel { factors, shift, .. } = &channels[channel];
+                    let oldest = i32::from(samples[at]);
+                    let sum = if ahead.is_near {
+                        dot(row, &ahead.differences[at])
+                    } else {
+                        let before = row.iter().zip(&samples[at + 1..]);
+                        before.fold(0_i32, |sum, (&factor, &sample)| {
+                            sum.wrapping_add(i32::from(factor).wrapping_mul(i32::from(sample) - oldest))
+                        })
+                    };
+                    let predicted = oldest + (sum.wrapping_add((1 << shift) >> 1) >> shift);
+                    let sample = i32::from(samples[(at + factors.len() + 1).min(BLOCK + 2 * WIDTH - 1)]);
+                    let rest = wrap(sample - predicted, spare);
+                    left[channel][at] = rest;
+
+                    let Ok(size) = u16::try_from(rest.unsigned_abs()) else {
+                        learn_slowly(row, &samples[at..][..=factors.len()], *shift, rest);
+                        continue;
+                    };
+                    let sums = &ahead.sums[0][at][usize::from(rest < 0)];
+                    let Some(sums) = sums.last_chunk::<WIDTH>() else { return };
+                    learn(row, &ahead.directions[at], sums, (rest >> 31) as i16, size);
+                }
+            }
+            for (left, channel) in left.iter().zip(&mut channels) {
+                let to = &mut channel.left[(channel.factors.len() + 1 + start).min(channel.samples.len())..];
+                let count = to.len().min(BLOCK);
+                to[..count].copy_from_slice(&left[..count]);
+            }
+        }
+    }
+}
+
 /// Call a function with the number of factors as a constant.
 macro_rules! with_order {
     ($order:expr, $run:ident!($($argument:tt)*)) => {
@@ -238,19 +441,46 @@ fn sum_up(values: &mut [i32], count: usize, spare: u32) {
     }
 }
 
-/// The other way round: what is `left` of `samples`. It fits in `bits` bits.
-pub(super) fn predict(samples: &[i32], left: &mut [i32], factors: &mut [i32], shift: u32, bits: u32) {
+/// The other way round: what is left of the samples of one channel or two, which are equally
+/// long. It fits in `bits` bits.
+pub(super) fn predict<const CHANNELS: usize>(mut channels: [Channel; CHANNELS], bits: u32) {
     let spare = 32 - bits;
-    let order = factors.len();
-    let mut last = 0;
-    for (left, &sample) in left.iter_mut().zip(samples).take(order + 1) {
-        *left = wrap(sample.wrapping_sub(last), spare);
-        last = sample;
+    for Channel { samples, left, factors, .. } in &mut channels {
+        let mut last = 0;
+        for (left, &sample) in left.iter_mut().zip(*samples).take(factors.len() + 1) {
+            *left = wrap(sample.wrapping_sub(last), spare);
+            last = sample;
+        }
     }
+    if channels.iter().all(is_small) {
+        let small = channels.each_ref().map(|channel| {
+            let mut small = Vec::with_capacity(channel.samples.len() + BLOCK + 2 * WIDTH);
+            small.extend(channel.samples.iter().map(|&sample| sample as i16));
+            small.resize(channel.samples.len() + BLOCK + 2 * WIDTH, 0);
+            small
+        });
+        let small = small.each_ref().map(|small| &small[..]);
+        return avx2::run(PredictSmall { channels, small, spare });
+    }
+    channels.into_iter().for_each(|channel| predict_any(channel, spare));
+}
+
+/// The part with the filter, for one channel of any kind.
+fn predict_any(channel: Channel, spare: u32) {
+    let Channel { samples, left, factors, shift } = channel;
+    let order = factors.len();
     if samples.len() > order + 1 {
         let filter = Filter { factors, shift };
         with_order!(order, Predict!(samples, left, filter, spare));
     }
+}
+
+/// Whether [`PredictSmall`] can do it.
+fn is_small(channel: &Channel) -> bool {
+    matches!(channel.factors.len(), 4 | 8 | 12 | 16)
+        && channel.samples.len() > channel.factors.len() + 1
+        && channel.shift >= SMALL_SHIFT
+        && channel.samples.iter().fold(true, |fits, &sample| fits & (i32::from(sample as i16) == sample))
 }
 
 #[cfg(test)]
@@ -281,9 +511,10 @@ mod tests {
                     let start: Vec<i32> = (0..order as i32).map(|at| [900, -400, 30, 5][at as usize % 4]).collect();
                     let mut left = vec![0; length];
                     let mut ends = [start.clone(), start.clone()];
-                    predict(&samples[..length], &mut left, &mut ends[0], 9, bits);
+                    let (samples, factors) = (&samples[..length], &mut ends[0][..]);
+                    predict([Channel { samples, left: &mut left, factors, shift: 9 }], bits);
                     restore(&mut left, &mut ends[1], 9, bits);
-                    assert!(left == samples[..length], "{bits} bits, {order} factors, {length} samples");
+                    assert!(left == samples, "{bits} bits, {order} factors, {length} samples");
                 }
             }
         }
@@ -307,12 +538,64 @@ mod tests {
         }
     }
 
+    /// Two channels at a time, with rows of 16-bit numbers, against one at a time without.
+    #[test]
+    fn small_samples_are_predicted_alike() {
+        let mut state = 1_u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as i32
+        };
+        let kinds: [Vec<i32>; 5] = [
+            wave(16),
+            (0..4096).map(|_| random() - 32_768).collect(),
+            // As far from each other as can be.
+            (0..4096).map(|_| if random() % 3 == 0 { -32_768 } else { 32_767 }).collect(),
+            (0..4096).map(|at| if at % 300 < 250 { 0 } else { random() % 5 - 2 }).collect(),
+            wave(16).iter().map(|sample| sample / 3).collect(),
+        ];
+        let starts: Vec<i32> = (0..16).map(|at| [9000, -4000, 32_767, 5, -32_768, 77, 0, -1][at % 8]).collect();
+        // What is left at its largest, which takes a way of its own.
+        let mut largest = 0;
+        for round in 0..200 {
+            let orders = [round % 4, round / 4 % 4].map(|at| 4 * at + 4);
+            let shifts = [SMALL_SHIFT + round as u32 % 11, SMALL_SHIFT + round as u32 / 7 % 11];
+            let length = [4096, 4096, 18, 19, 40, 100, 1001][round % 7];
+            let samples = [&kinds[round % 5][..length], &kinds[round / 5 % 5][4096 - length..]];
+            let bits = 16 + round as u32 / 3 % 2;
+            let (mut left, mut expected) = ([0, 1].map(|_| vec![0; length]), [0, 1].map(|_| vec![0; length]));
+            for (at, left) in expected.iter_mut().enumerate() {
+                let (samples, mut factors) = (samples[at], starts[..orders[at]].to_vec());
+                left[0] = samples[0];
+                for (left, pair) in left[1..=orders[at]].iter_mut().zip(samples.windows(2)) {
+                    *left = wrap(pair[1] - pair[0], 32 - bits);
+                }
+                predict_any(Channel { samples, left, factors: &mut factors, shift: shifts[at] }, 32 - bits);
+                largest += left.iter().filter(|&&left| left == -65_536).count();
+            }
+            let mut factors = orders.map(|order| starts[..order].to_vec());
+            let [first, second] = &mut left;
+            let [one, other] = &mut factors;
+            let first = Channel { samples: samples[0], left: first, factors: one, shift: shifts[0] };
+            let second = Channel { samples: samples[1], left: second, factors: other, shift: shifts[1] };
+            assert!(is_small(&first) && is_small(&second));
+            if round % 5 == 4 {
+                predict([first], bits);
+                predict([second], bits);
+            } else {
+                predict([first, second], bits);
+            }
+            assert!(left == expected, "{round}: {orders:?} factors, shifts {shifts:?}, {length} samples");
+        }
+        assert!(largest > 0);
+    }
+
     #[test]
     fn it_learns() {
         let samples = wave(16);
         let mut left = vec![0; 4096];
         // Nothing but the oldest sample to start with.
-        predict(&samples, &mut left, &mut [0; 8], 9, 16);
+        predict([Channel { samples: &samples, left: &mut left, factors: &mut [0; 8], shift: 9 }], 16);
         let size = |left: &[i32]| left.iter().map(|&value| f64::from(value).abs()).sum::<f64>();
         assert!(size(&left[3096..]) * 4.0 < size(&left[8..1008]));
     }

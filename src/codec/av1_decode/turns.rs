@@ -16,6 +16,15 @@ pub struct Turns {
     given: Condvar,
 }
 
+/// The right to work. Dropping it gives it away, also if there is a panic.
+pub struct Turn<'a>(&'a Turns);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.give();
+    }
+}
+
 impl Turns {
     pub fn new(count: usize) -> Turns {
         Turns { free: Mutex::new(count), given: Condvar::new() }
@@ -23,16 +32,16 @@ impl Turns {
 
     /// Does `work` as soon as there is a turn for it.
     pub fn work<R>(&self, work: impl FnOnce() -> R) -> R {
-        /// Gives the turn away even if there is a panic.
-        struct Turn<'a>(&'a Turns);
-        impl Drop for Turn<'_> {
-            fn drop(&mut self) {
-                self.0.give();
-            }
-        }
         self.take();
         let _turn = Turn(self);
         work()
+    }
+
+    /// A turn that nobody uses, if there is one.
+    pub fn spare(&self) -> Option<Turn<'_>> {
+        let mut free = self.lock();
+        *free = free.checked_sub(1)?;
+        Some(Turn(self))
     }
 
     /// Waits for something in the middle of [`Self::work`], while others work.
@@ -106,6 +115,18 @@ mod tests {
             scope.spawn(|| turns.work(move || sender.send(7).unwrap()));
             assert_eq!(first.join().unwrap(), Ok(7));
         });
+    }
+
+    #[test]
+    fn a_spare_turn_is_one_that_nobody_has() {
+        let turns = Turns::new(2);
+        turns.work(|| {
+            let spare = turns.spare();
+            assert!(spare.is_some() && turns.spare().is_none());
+            drop(spare);
+            assert!(turns.spare().is_some());
+        });
+        assert_eq!(*turns.lock(), 2);
     }
 
     #[test]

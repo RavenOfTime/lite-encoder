@@ -46,7 +46,7 @@ use crate::maps::{self, Choice, Kind};
 use crate::output::can_trim_sound;
 use crate::raw::transcode_to_raw;
 use crate::frame_rate::{stated_rate, Times};
-use crate::say::{caution, note};
+use crate::say::{answer, answer_line, caution, note};
 use crate::several;
 use crate::subtitles::{self, Films, TextFiles};
 use crate::video::{h264_frame_rate, Stated, VideoDecoder};
@@ -118,11 +118,11 @@ impl From<Error> for Failure {
 pub fn run(command: Command) -> Result<(), Failure> {
     match command {
         Command::Help => {
-            println!("{}", crate::args::USAGE);
+            answer_line!("{}", crate::args::USAGE);
             Ok(())
         }
         Command::Version => {
-            println!("liteenc {}", env!("CARGO_PKG_VERSION"));
+            answer_line!("liteenc {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         Command::Formats => {
@@ -140,7 +140,7 @@ pub fn run(command: Command) -> Result<(), Failure> {
 /// Print the support matrix, read straight out of [`registry`] so this can
 /// never drift from what the code will actually accept.
 fn print_formats() {
-    println!("container  direction  codecs");
+    answer_line!("container  direction  codecs");
     for container in Container::ALL {
         for (direction, supported) in [
             ("read", registry::can_read as fn(Container, Codec) -> bool),
@@ -164,16 +164,16 @@ fn print_formats() {
             } else {
                 codecs.join(" ")
             };
-            println!("{:<10} {:<10} {codecs}", container.name(), direction);
+            answer_line!("{:<10} {:<10} {codecs}", container.name(), direction);
         }
     }
-    println!();
-    println!(
+    answer_line!();
+    answer_line!(
         "decode: {} {}",
         codec_names(VideoDecoder::CODECS),
         codec_names(SoundDecoder::CODECS)
     );
-    println!("encode: {}", encoders_in_this_build());
+    answer_line!("encode: {}", encoders_in_this_build());
 }
 
 fn encoders_in_this_build() -> String {
@@ -238,24 +238,24 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
         caution!("{damage}");
     }
 
-    println!(
+    answer_line!(
         "Input #0, {container}, from '{}':",
         args.input.display()
     );
-    print!("{}", about::describe_tags(&about.tags));
-    println!(
+    answer!("{}", about::describe_tags(&about.tags));
+    answer_line!(
         "  Duration: {}, streams: {}, packets: {total}, size: {}",
         format_timestamp(duration),
         tracks.len() + subtitles.len() + skipped.len(),
         format_size(data.len()),
     );
-    print!("{}", about::describe_chapters(&about.chapters));
+    answer!("{}", about::describe_chapters(&about.chapters));
     let info = |index| about.tracks.get(index).map(about::describe_track).unwrap_or_default();
     for (index, (track, stat)) in tracks.iter().zip(&stats).enumerate() {
-        println!("    {}{}", describe_stream(index, track, stat), info(index));
+        answer_line!("    {}{}", describe_stream(index, track, stat), info(index));
     }
     for (offset, (track, read)) in subtitles.iter().enumerate() {
-        println!(
+        answer_line!(
             "    Stream #0:{} (track {}): Subtitle: {}, {}{}",
             tracks.len() + offset,
             track.id,
@@ -275,7 +275,7 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
             SkippedKind::Other => "Other",
         };
         let is_read = track.kind == SkippedKind::Chapters;
-        println!(
+        answer_line!(
             "    Stream #0:{} (track {}): {kind}: {}{}{}",
             tracks.len() + subtitles.len() + offset,
             track.id,
@@ -284,7 +284,7 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
             info(tracks.len() + offset)
         );
     }
-    print!("{}", about::describe_covers(&about.covers));
+    answer!("{}", about::describe_covers(&about.covers));
     Ok(())
 }
 

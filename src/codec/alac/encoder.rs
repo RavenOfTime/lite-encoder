@@ -185,10 +185,14 @@ impl AlacEncoder {
         // The difference of two channels takes a bit more than each of them.
         let size = 16 + (count as u32 - 1);
         let mean = Mean::new(&self.setup, FACTOR);
-        for (channel, mut filter) in self.channels.iter_mut().zip(filters).take(count) {
-            channel.other.resize(length, 0);
-            let factors = &mut filter.factors[..filter.order];
-            predictor::predict(&channel.samples, &mut channel.other, factors, filter.shift, size);
+        let [first, second] = &mut self.channels;
+        let [mut one, mut other] = filters;
+        if count == 2 {
+            predictor::predict([first.predict(&mut one), second.predict(&mut other)], size);
+        } else {
+            predictor::predict([first.predict(&mut one)], size);
+        }
+        for channel in &self.channels[..count] {
             golomb::write(out, mean, size, &channel.other);
         }
     }
@@ -235,6 +239,15 @@ impl AlacEncoder {
             }
         }
         best
+    }
+}
+
+impl Channel {
+    /// Let what is left of the samples go to `other`.
+    fn predict<'a>(&'a mut self, filter: &'a mut Filter) -> predictor::Channel<'a> {
+        self.other.resize(self.samples.len(), 0);
+        let factors = &mut filter.factors[..filter.order];
+        predictor::Channel { samples: &self.samples, left: &mut self.other, factors, shift: filter.shift }
     }
 }
 

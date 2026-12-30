@@ -2,6 +2,8 @@
 //! know about each block (`YModes`, `MiSizes`, `SegmentIds` and the other
 //! arrays that 5.11.5 fills), and the form that samples are kept in.
 
+use std::ops::Range;
+
 use super::header::FrameHeader;
 use super::lanes::fill_few;
 use super::sample::Sample;
@@ -126,6 +128,9 @@ pub struct Frame {
     pub segment_ids: Vec<u8>,
     /// `cdef_idx` of each 64x64 luma block.
     pub cdef_idx: Vec<i8>,
+    /// Where blocks have a residual (`skip` is 0): for 8 luma rows and 64
+    /// columns, a bit for each 8x8 block, the first one the lowest.
+    coded: Vec<u8>,
     pub restoration: [RestorationUnits; 3],
 }
 
@@ -164,6 +169,15 @@ impl Frame {
         }
         self.cdef_idx.clear();
         self.cdef_idx.resize(mi_cols.div_ceil(16) * mi_rows.div_ceil(16), -1);
+        self.coded.clear();
+        self.coded.resize(mi_cols.div_ceil(16) * mi_rows.div_ceil(2), 0);
+    }
+
+    /// Which 8x8 blocks with their first row of 4x4 blocks at `row` have a
+    /// residual, 64 luma columns after the other.
+    pub fn coded_blocks(&self, row: usize) -> &[u8] {
+        let cols = self.mi_cols.div_ceil(16);
+        &self.coded[row / 2 * cols..][..cols]
     }
 
     /// The subsampling shifts of a plane.
@@ -191,6 +205,56 @@ impl Frame {
         &self.map[row * self.mi_cols..][..self.mi_cols]
     }
 
+    /// Adds tiles that were parsed into another frame. `places` has the rows and
+    /// columns of 4x4 blocks in each.
+    pub fn add_tiles(
+        &mut self,
+        from: &Frame,
+        places: impl Iterator<Item = (Range<usize>, Range<usize>)>,
+    ) {
+        let first = self.blocks.len() as u32;
+        self.blocks.extend_from_slice(&from.blocks);
+        for (rows, cols) in places {
+            for row in rows.clone() {
+                let row = row * self.mi_cols;
+                let part = row + cols.start..row + cols.end;
+                for (to, number) in self.map[part.clone()].iter_mut().zip(&from.map[part.clone()]) {
+                    *to = first + number;
+                }
+                if !self.segment_ids.is_empty() {
+                    self.segment_ids[part.clone()].copy_from_slice(&from.segment_ids[part]);
+                }
+            }
+            for plane in 0..self.plane_count {
+                let (sx, sy) = self.subsampling(plane);
+                for row in rows.start >> sy..rows.end >> sy {
+                    let row = row * (self.mi_cols >> sx);
+                    let part = row + (cols.start >> sx)..row + (cols.end >> sx);
+                    self.tx_sizes[plane][part.clone()].copy_from_slice(&from.tx_sizes[plane][part]);
+                }
+            }
+            // Tiles start with whole superblocks.
+            for row in rows.start / 16..rows.end.div_ceil(16) {
+                let row = row * self.mi_cols.div_ceil(16);
+                let part = row + cols.start / 16..row + cols.end.div_ceil(16);
+                self.cdef_idx[part.clone()].copy_from_slice(&from.cdef_idx[part]);
+            }
+            for row in rows.start / 2..rows.end.div_ceil(2) {
+                let row = row * self.mi_cols.div_ceil(16);
+                let part = row + cols.start / 16..row + cols.end.div_ceil(16);
+                self.coded[part.clone()].copy_from_slice(&from.coded[part]);
+            }
+        }
+        // Each unit is read in one tile, which need not be the one it lies in.
+        for (own, from) in self.restoration.iter_mut().zip(&from.restoration) {
+            for (own, from) in own.units.iter_mut().zip(&from.units) {
+                if *from != RestorationUnit::None {
+                    *own = *from;
+                }
+            }
+        }
+    }
+
     /// Records a block of `w` by `h` 4x4 blocks.
     pub fn add_block(&mut self, row: usize, col: usize, (w, h): (usize, usize), info: BlockInfo) {
         let index = self.blocks.len() as u32;
@@ -203,5 +267,63 @@ impl Frame {
                 fill_few(&mut self.segment_ids[row + cols.start..row + cols.end], info.segment_id);
             }
         }
+        if !info.skip {
+            let (first, end) = (cols.start / 2, cols.end.div_ceil(2));
+            // At most two bytes in a row, the size of the largest block.
+            for part in first / 8..end.div_ceil(8) {
+                let bit = |col: usize| col.clamp(part * 8, part * 8 + 8) - part * 8;
+                let bits = (0xffu32 << bit(first)) as u8 & !(0xffu32 << bit(end)) as u8;
+                for row in row / 2..(row + h).min(self.mi_rows).div_ceil(2) {
+                    self.coded[row * self.mi_cols.div_ceil(16) + part] |= bits;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing;
+    use super::*;
+
+    /// 7.15: a block of 8x8 is left out if all four of its 4x4 blocks are.
+    #[test]
+    fn coded_blocks_are_those_that_are_not_skipped() {
+        let parts = testing::first_frame(testing::DEFAULT);
+        let mut frame = Frame::default();
+        frame.start(&parts.seq, &parts.header);
+        let (cols, rows) = (frame.mi_cols, frame.mi_rows);
+        assert_eq!((cols, rows), (44, 36));
+        let skipped = BlockInfo { skip: true, ..testing::block_info(0, 0, [0; 2]) };
+        let coded = BlockInfo { skip: false, ..skipped };
+        frame.add_block(0, 0, (32, 32), skipped);
+        frame.add_block(0, 32, (32, 32), skipped);
+        frame.add_block(32, 0, (32, 32), coded);
+        frame.add_block(32, 32, (32, 32), skipped);
+        // Sizes up to 64x64, some of them past the edges, and single 4x4 blocks.
+        for (row, col, size) in [
+            (0, 16, (16, 16)),
+            (16, 40, (8, 2)),
+            (18, 40, (1, 1)),
+            (21, 43, (1, 1)),
+            (24, 8, (4, 8)),
+            (24, 14, (2, 1)),
+            (35, 32, (1, 1)),
+        ] {
+            frame.add_block(row, col, size, coded);
+        }
+        for row in (0..rows).step_by(2) {
+            let bits = frame.coded_blocks(row);
+            assert_eq!(bits.len(), 3);
+            for col in (0..cols).step_by(2) {
+                let four = [(0, 0), (0, 1), (1, 0), (1, 1)];
+                let is_coded = four.iter().any(|(y, x)| !frame.block(row + y, col + x).skip);
+                let bit = bits[col / 16] >> (col % 16 / 2) & 1;
+                assert_eq!(bit == 1, is_coded, "row {row}, column {col}");
+            }
+            assert_eq!(bits[2] >> 6, 0, "there is nothing beyond the picture");
+        }
+        frame.start(&parts.seq, &parts.header);
+        assert!((0..rows).step_by(2).all(|row| frame.coded_blocks(row) == [0; 3]));
     }
 }

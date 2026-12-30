@@ -11,7 +11,7 @@
 use super::tokens::{state_after, TokenPrices, AT_START, MOST};
 use crate::avx2::{self, Kernel};
 use crate::codec::vp8::tokens::ZIGZAG_Y2;
-use crate::codec::vp8::transform::{inverse_dct, times_cos, times_sin, turn};
+use crate::codec::vp8::transform::{inverse_dct, times_cos, times_sin};
 
 /// The values of a 4x4 block, row by row.
 pub type Block = [i16; 16];
@@ -36,6 +36,36 @@ fn pass(rows: &Lines) -> Lines {
         out[3][i] = times_sin(d) - times_cos(c);
     }
     out
+}
+
+/// Turns each of the four blocks on its side. A row of a block is one number of 64
+/// bits, and parts of those change places: that takes no moves between the lanes of
+/// a register, which the compiler is not good at.
+#[inline(always)]
+fn turn(rows: &Lines) -> Lines {
+    let mut rows = rows.map(|row| {
+        let four = |x: usize| (0..4).fold(0, |all, i| all | u64::from(row[4 * x + i] as u16) << (16 * i));
+        [four(0), four(1), four(2), four(3)]
+    });
+    let mut swap = |a: usize, b: usize, bits: u32, low: u64| {
+        let [upper, lower] = rows.get_disjoint_mut([a, b]).expect("two of four");
+        for (upper, lower) in upper.iter_mut().zip(lower) {
+            let changed = (*upper >> bits ^ *lower) & low;
+            *lower ^= changed;
+            *upper ^= changed << bits;
+        }
+    };
+    swap(0, 2, 32, 0xffff_ffff);
+    swap(1, 3, 32, 0xffff_ffff);
+    swap(0, 1, 16, 0xffff_0000_ffff);
+    swap(2, 3, 16, 0xffff_0000_ffff);
+    rows.map(|row| {
+        let mut out = [0; 16];
+        for (four, bits) in out.as_chunks_mut::<4>().0.iter_mut().zip(row) {
+            *four = [0, 16, 32, 48].map(|at| (bits >> at) as i16);
+        }
+        out
+    })
 }
 
 /// The coefficients of four blocks of differences.
@@ -125,16 +155,24 @@ impl Steps {
 
     /// The sizes of the coefficients, divided and rounded.
     #[inline(always)]
-    fn divide(&self, block: &Block) -> [u16; 16] {
-        std::array::from_fn(|i| {
-            let size = u32::from(block[i].unsigned_abs() + self.halves[i]);
-            ((size * u32::from(self.inverses[i])) >> 16) as u16
-        })
+    fn divide<const N: usize>(&self, blocks: &[Block; N]) -> [[u16; 16]; N] {
+        let (halves, inverses) = ([self.halves; N], [self.inverses; N]);
+        let factors = halves.as_flattened().iter().zip(inverses.as_flattened());
+        let mut sizes = [[0; 16]; N];
+        for ((size, value), (half, &inverse)) in
+            sizes.as_flattened_mut().iter_mut().zip(blocks.as_flattened()).zip(factors)
+        {
+            let rounded = u32::from(value.unsigned_abs() + half);
+            *size = ((rounded * u32::from(inverse)) >> 16) as u16;
+        }
+        sizes
     }
 
     #[inline(always)]
     pub fn multiply(&self, values: &Block) -> Block {
-        std::array::from_fn(|i| values[i].wrapping_mul(self.factors[i]))
+        let mut products = *values;
+        products.iter_mut().zip(&self.factors).for_each(|(value, &factor)| *value = value.wrapping_mul(factor));
+        products
     }
 }
 
@@ -146,28 +184,61 @@ pub struct Prepared {
     divided: [u16; 16],
     /// The sum of their squares.
     squares: i64,
-    /// Whether all of them are 0 when divided.
-    is_small: bool,
+    /// The same without those that are 0 when divided: what coding the block gains
+    /// at most.
+    gain: i64,
 }
 
 impl Prepared {
-    #[inline(always)]
     pub fn new(block: Block, steps: &Steps) -> Self {
-        let divided = steps.divide(&block);
-        let squares: i32 = block.iter().map(|&x| i32::from(x) * i32::from(x)).fold(0, i32::wrapping_add);
-        let any = divided.iter().fold(0, |any, &size| any | size);
+        let mut prepared = [Prepared::default()];
+        Prepared::fill(&mut prepared, &[block], steps);
+        prepared[0]
+    }
+
+    /// All of them at once: short loops one by one are not made into vectors.
+    #[inline(always)]
+    fn fill<const N: usize>(to: &mut [Prepared; N], blocks: &[Block; N], steps: &Steps) {
+        let divided = steps.divide(blocks);
+        let mut kept = *blocks;
+        for (value, &size) in kept.as_flattened_mut().iter_mut().zip(divided.as_flattened()) {
+            *value = if size == 0 { 0 } else { *value };
+        }
         // No more than 2^30 in all: the transform does not add to the squares of
         // the differences but for a factor of four.
-        Prepared { block, divided, squares: squares.into(), is_small: any == 0 }
+        let sums = |blocks: &[Block; N]| {
+            let mut squares = [[0; 16]; N];
+            for (square, &x) in squares.as_flattened_mut().iter_mut().zip(blocks.as_flattened()) {
+                *square = i32::from(x) * i32::from(x);
+            }
+            squares.map(|squares| i64::from(squares.into_iter().fold(0, i32::wrapping_add)))
+        };
+        let (squares, gains) = (sums(blocks), sums(&kept));
+        for (i, to) in to.iter_mut().enumerate() {
+            *to = Prepared {
+                block: blocks[i],
+                divided: divided[i],
+                squares: squares[i],
+                gain: gains[i],
+            };
+        }
+    }
+
+    /// The part of a score that it takes to leave all of them out.
+    #[inline(always)]
+    pub fn error(&self, steps: &Steps) -> i64 {
+        self.squares * steps.scale
     }
 
     /// Without the first one, which is returned.
     #[inline(always)]
     pub fn take_mean(&mut self) -> i16 {
         let mean = std::mem::take(&mut self.block[0]);
-        self.squares -= i64::from(mean) * i64::from(mean);
-        self.divided[0] = 0;
-        self.is_small = self.divided == [0; 16];
+        let square = i64::from(mean) * i64::from(mean);
+        self.squares -= square;
+        if std::mem::take(&mut self.divided[0]) != 0 {
+            self.gain -= square;
+        }
         mean
     }
 }
@@ -225,6 +296,14 @@ struct End {
 }
 
 impl Judge<'_> {
+    /// A score that no choice of coefficients gets below.
+    #[inline(always)]
+    pub fn least(&self, prepared: &Prepared, steps: &Steps, kind: usize, first: usize) -> i64 {
+        let least = self.prices.least_of[kind][first & 1];
+        let filled = (prepared.squares - prepared.gain) * steps.scale + self.lambda * i64::from(least);
+        filled.min(prepared.squares * steps.scale)
+    }
+
     /// The coefficients with the best score, from `first` on.
     ///
     /// What one costs depends on the size of the one before it, so all paths are
@@ -245,7 +324,8 @@ impl Judge<'_> {
         let bits = u32::from(ends[first][start & 3]);
         found.last = None;
         found.score = whole + self.lambda * i64::from(bits);
-        if prepared.is_small {
+        let least = i64::from(self.prices.least[kind][first & 1][start & 3]) - i64::from(bits);
+        if prepared.gain == 0 || prepared.gain * steps.scale <= self.lambda * least {
             return;
         }
         let divided = |n: usize| prepared.divided[usize::from(ORDER[n]) & 15];
@@ -324,13 +404,14 @@ pub struct Forward<'a> {
     pub source: [&'a [u8; 16]; 4],
     pub guess: [&'a [u8; 16]; 4],
     pub steps: &'a Steps,
+    pub to: &'a mut [Prepared; 4],
 }
 
 impl Kernel for Forward<'_> {
-    type Output = [Prepared; 4];
+    type Output = ();
 
     #[inline(always)]
-    fn run(self) -> [Prepared; 4] {
+    fn run(self) {
         let mut lines = [[0; 16]; 4];
         for ((line, source), guess) in lines.iter_mut().zip(self.source).zip(self.guess) {
             for i in 0..16 {
@@ -338,11 +419,7 @@ impl Kernel for Forward<'_> {
             }
         }
         let blocks = forward(&lines);
-        let mut prepared = [Prepared::default(); 4];
-        for (prepared, block) in prepared.iter_mut().zip(blocks) {
-            *prepared = Prepared::new(block, self.steps);
-        }
-        prepared
+        Prepared::fill(self.to, &blocks, self.steps);
     }
 }
 

@@ -96,7 +96,7 @@ pub(super) struct Tries {
 impl Tries {
     pub(super) fn new(effort: Effort) -> Self {
         let normal = Tries {
-            enough: 120.0,
+            enough: 180.0,
             by_depth: 0.05,
             shrinks: 0.0,
             by_size: 0.05,
@@ -135,7 +135,7 @@ impl Tries {
         };
         match effort {
             Effort::Fast => Tries {
-                enough: 150.0,
+                enough: 200.0,
                 reach: Reach { steps: 8, transformed: false, half: true, follows: true, cross: false, thorough: false },
                 reference_spread: 1.2,
                 pass_on: 2.0,

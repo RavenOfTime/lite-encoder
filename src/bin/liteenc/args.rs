@@ -257,7 +257,7 @@ transcode options:
                for the first and from 0 to 6 for the second
   -c SPEC      codec for every stream; `-c copy` remuxes without decoding
   -c:v SPEC    video codec: `copy`, `h264`, `hevc`, which takes longer and
-               makes smaller files, `vp9`, `mpeg4` for old players, whose quality
+               makes smaller files, `vp9`, `vp8`, `mpeg4` for old players, whose quality
                is -q:v or -b:v, `mjpeg` (.avi and .mkv), `png`
                (.avi), `ffv1` (.mkv, .avi and .mov), which loses nothing,
                `prores` (.mov, .mkv and .avi), which cutting programs like,
@@ -346,18 +346,18 @@ transcode options:
                compressed ones included
   -crf N       the same quality for all H.264 or H.265 pictures, from 0 (best)
                to 51 (smallest); 18 to 28 is usual. The default, with 23 for
-               H.264 and 28 for H.265. For VP9 it goes to 63, with 32 as the
-               default and 24 to 40 as usual
+               H.264 and 28 for H.265. For VP9 and VP8 it goes to 63, with 32
+               as the default and 24 to 40 as usual
   -b:v RATE    average video bitrate instead, e.g. `1M`, `800k` (for AV1 the
-               default, with 1M). For VP9 it may go with -crf, as the most the
-               video takes on average
+               default, with 1M). For VP9 and VP8 it may go with -crf, as the
+               most the video takes on average
   -maxrate RATE -bufsize SIZE
                for either: video that plays over a line of this rate, with a
                buffer of this many bits in the player
   -qp N        the same quantizer for all of the video, 0 to 51
   -preset NAME how long to look for a smaller H.264 or H.265 result:
                `veryfast`, `medium` (the default) or `slow`. ffmpeg's other
-               names stand for the nearest of these. VP9 takes it too, or
+               names stand for the nearest of these. VP9 and VP8 take it too, or
   -deadline good|best|realtime, -cpu-used N
                as libvpx has them: `good` with 4 or more is `veryfast`, with 2
                or 3 `medium`, with 0 or 1 `slow`, and so is `best`; `realtime`
@@ -365,7 +365,11 @@ transcode options:
   -lag-in-frames N, -tile-columns N
                for VP9: at most N pictures wait for later ones (up to 16 help),
                and 2 to the power of N columns that decoders can work on at the
-               same time
+               same time. VP8 has the first of them, and
+  -auto-alt-ref 0, -qmin N, -qmax N, -slices N
+               for VP8: no pictures that are sent ahead and not shown, the
+               finest and the coarsest quantizer (0 to 63), and how many parts
+               decoders can work on at the same time (1, 2, 4 or 8)
   -g N         at most N pictures from one key picture to the next
                (default 250)
   -keyint_min N, -sc_threshold 0
@@ -668,7 +672,7 @@ impl Part {
     }
 }
 
-/// What our VP9 encoder takes besides [`H264Options`], by libvpx's names.
+/// What our VP9 and VP8 encoders take besides [`H264Options`], by libvpx's names.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Vp9Options {
     /// `-deadline`, or `-quality` with a word.
@@ -679,6 +683,11 @@ pub struct Vp9Options {
     pub tile_columns: Option<u8>,
     /// `-lag-in-frames`: how many pictures may wait for later ones.
     pub lag: Option<u32>,
+    /// `-auto-alt-ref`: whether there may be hidden pictures, in VP8.
+    pub hidden: Option<bool>,
+    /// `-qmin` and `-qmax`, for VP8.
+    pub finest: Option<u8>,
+    pub coarsest: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,7 +711,19 @@ impl Vp9Options {
     }
 }
 
-/// The options that only our H.264, H.265, VP9 and MPEG-4 encoders take.
+impl Vp9Options {
+    /// The first of those that only VP8 has a use for.
+    pub fn first_of_vp8(&self) -> Option<&'static str> {
+        let own = [
+            (self.hidden.is_some(), "-auto-alt-ref"),
+            (self.finest.is_some(), "-qmin"),
+            (self.coarsest.is_some(), "-qmax"),
+        ];
+        own.into_iter().find_map(|(given, flag)| given.then_some(flag))
+    }
+}
+
+/// The options that only our H.264, H.265, VP9, VP8 and MPEG-4 encoders take.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct H264Options {
     /// `-crf`.
@@ -964,11 +985,11 @@ impl TranscodeArgs {
         self.is_video_named && self.video == CodecSpec::Copy
     }
 
-    /// Whether pictures that are converted become VP9.
-    fn makes_vp9(&self) -> bool {
+    /// Whether pictures that are converted become VP9 or VP8.
+    fn makes_vpx(&self) -> bool {
         let container = || self.output_format.or_else(|| container_from_path(&self.output));
         match self.video {
-            CodecSpec::To(codec) => codec == Codec::Vp9,
+            CodecSpec::To(codec) => matches!(codec, Codec::Vp9 | Codec::Vp8),
             _ => !self.is_video_named && matches!(container(), Some(Container::WebM | Container::Ivf)),
         }
     }
@@ -1860,9 +1881,12 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             "-stats_period" => {
                 value(&mut it, arg)?;
             }
-            "-qmin" | "-qmax" | "-qdiff" | "-qcomp" | "-trellis" | "-me_range" | "-subq"
+            "-qmin" => vp9.finest = Some(bound_of_quantizers(value(&mut it, arg)?, arg)?),
+            "-qmax" => vp9.coarsest = Some(bound_of_quantizers(value(&mut it, arg)?, arg)?),
+            "-auto-alt-ref" => vp9.hidden = Some(whole(value(&mut it, arg)?, arg, -1, 6)? != 0),
+            "-qdiff" | "-qcomp" | "-trellis" | "-me_range" | "-subq"
             // Of libvpx and libaom.
-            | "-tile-rows" | "-auto-alt-ref" => {
+            | "-tile-rows" => {
                 let value = value(&mut it, arg)?;
                 notes.push(format!("`{arg} {value}` changes nothing here"));
             }
@@ -2077,8 +2101,8 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     if parts.any(|part| is_empty(part.range())) || args.cut().is_some_and(is_empty) {
         return err("`-ss`, `-t` and `-to` leave nothing: the end is not after the start");
     }
-    let is_vp9 = args.makes_vp9();
-    if let (true, Some(max_rate), None) = (is_vp9, args.h264.max_rate, args.h264.buffer) {
+    let is_vpx = args.makes_vpx();
+    if let (true, Some(max_rate), None) = (is_vpx, args.h264.max_rate, args.h264.buffer) {
         // As much as with libvpx.
         args.h264.buffer = Some(max_rate.saturating_mul(6));
     }
@@ -2096,8 +2120,8 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     let sizes = [
         (h264.quality.is_some(), "-crf"),
         (h264.quantizer.is_some(), "-qp"),
-        // With VP9 it is the most that `-crf` may take.
-        (args.video_bitrate.is_some() && !(is_vp9 && h264.quality.is_some()), "-b:v"),
+        // With VP9 and VP8 it is the most that `-crf` may take.
+        (args.video_bitrate.is_some() && !(is_vpx && h264.quality.is_some()), "-b:v"),
     ];
     let sizes: Vec<&str> = sizes.iter().filter(|(given, _)| *given).map(|(_, f)| *f).collect();
     if let [first, second, ..] = sizes[..] {
@@ -2486,6 +2510,12 @@ fn sound_quality(value: &str) -> Result<f32, UsageError> {
              Vorbis, got `{value}`"
         )),
     }
+}
+
+/// A bound for quantizers. Codecs differ in how far theirs go, and most have no use
+/// for it here.
+fn bound_of_quantizers(value: &str, flag: &str) -> Result<u8, UsageError> {
+    whole(value, flag, -1, 1024).map(|bound| bound.clamp(0, 63) as u8)
 }
 
 #[cfg(test)]
@@ -3031,6 +3061,21 @@ mod tests {
         assert_eq!(video(&[]), CodecSpec::To(Codec::RawVideo(PixelFormat::Yuv420p)));
         assert_eq!(video(&["-c", "copy"]), CodecSpec::Copy);
         assert_eq!(video(&["-c:v", "h264"]), CodecSpec::To(Codec::H264));
+    }
+
+    #[test]
+    fn vp8_has_options_of_its_own() {
+        let of = |options: &[&str], output: &str| transcode(&[&["-i", "in.mp4"], options, &[output]].concat());
+        let given = of(&["-c:v", "libvpx", "-crf", "10", "-b:v", "1M", "-qmin", "4", "-qmax", "50"], "o.webm");
+        assert_eq!(given.video, CodecSpec::To(Codec::Vp8));
+        assert_eq!((given.h264.quality, given.video_bitrate), (Some(10.0), Some(1_000_000)));
+        assert_eq!((given.vp9.finest, given.vp9.coarsest, given.vp9.first()), (Some(4), Some(50), None));
+        assert_eq!(of(&["-c:v", "vp8", "-auto-alt-ref", "0"], "o.webm").vp9.hidden, Some(false));
+        // As much as with VP9 if nobody says.
+        assert_eq!(of(&["-c:v", "vp8", "-maxrate", "1M"], "o.mkv").h264.buffer, Some(6_000_000));
+        for bad in [["-qmin", "-2"], ["-qmax", "many"], ["-auto-alt-ref", "yes"]] {
+            assert!(parse_args(&["-i", "in.mp4", bad[0], bad[1], "o.webm"]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

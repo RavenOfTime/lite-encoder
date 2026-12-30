@@ -6,6 +6,7 @@
 //! It reads every frame type, so a stream's headers can be walked from start
 //! to end without decoding a picture.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::bits::BitReader;
@@ -182,6 +183,14 @@ impl TileInfo {
     /// `NumTiles`.
     pub fn count(&self) -> usize {
         self.cols() * self.rows()
+    }
+
+    /// The rows and columns of 4x4 blocks in a tile: `MiRowStart` to
+    /// `MiRowEnd` and `MiColStart` to `MiColEnd`.
+    pub fn place(&self, number: usize) -> (Range<usize>, Range<usize>) {
+        let range = |starts: &[u32], i: usize| starts[i] as usize..starts[i + 1] as usize;
+        let (row, col) = (number / self.cols(), number % self.cols());
+        (range(&self.row_starts, row), range(&self.col_starts, col))
     }
 }
 

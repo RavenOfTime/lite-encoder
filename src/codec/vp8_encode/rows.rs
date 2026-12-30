@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::macroblock::{code_hidden, Around, Choice, Coder, Quantizer, Samples, Side, Tries};
+use super::macroblock::{code_hidden, Around, Choice, Coder, IntraPrices, Quantizer, Samples, Side, Tries};
 use super::segments::Segments;
 use super::tokens::{Counts, Decision, TokenPrices};
 
@@ -93,6 +93,7 @@ pub struct Job<'a> {
     pub segments: &'a Segments,
     pub quantizers: &'a [Quantizer; 4],
     pub prices: &'a TokenPrices,
+    pub modes: &'a IntraPrices,
     pub tries: Tries,
     /// How many bits each macroblock may take to say how it is predicted, taken
     /// over its row. Beyond that all its blocks are predicted in the same way.
@@ -129,7 +130,7 @@ impl Job<'_> {
                 let is_frugal = self.mode_bits.is_some_and(|bits| used > bits * column as f32);
                 let tries = if is_frugal { Tries { blocks: 0, ..self.tries } } else { self.tries };
                 let quantizer = &self.quantizers[usize::from(segment)];
-                Coder { quantizer, prices: self.prices, tries }.code(&source, &around, &mut done.tape)
+                Coder { quantizer, prices: self.prices, modes: self.modes, tries }.code(&source, &around, &mut done.tape)
             };
             if self.mode_bits.is_some() {
                 used += choice.mode_bits(side.modes, left.modes);

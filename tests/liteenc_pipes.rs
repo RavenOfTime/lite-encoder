@@ -233,3 +233,37 @@ fn bare_samples_go_out_and_in_again() {
     let is = is.replace("s16le", "f32le");
     assert!(raw(&format!("{is} -i - -f s16le -"), &floats) == bare);
 }
+
+/// A pipe whose other end is closed already, as after `| head -1`.
+fn unread() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[test]
+fn a_reader_that_has_seen_enough_is_no_error() {
+    let film = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/x264-aac-352x288.mp4");
+    for args in [&["--help"][..], &["-version"], &["formats"], &["probe", film]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_liteenc"));
+        let run = command.args(args).stdout(unread()).stderr(Stdio::piped()).output().unwrap();
+        let message = String::from_utf8(run.stderr).unwrap();
+        assert!(run.status.success() && message.is_empty(), "{args:?}: {} {message}", run.status);
+    }
+}
+
+#[test]
+fn a_film_is_finished_even_if_nobody_reads_the_messages() {
+    let film = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/x264-aac-352x288.mp4");
+    let path = std::env::temp_dir().join(format!("liteenc-pipes-{}-unread.mkv", std::process::id()));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_liteenc"));
+    command.args(["-y", "-i", film, "-frames:v", "5"]).arg(&path);
+    let run = command.stderr(unread()).status().unwrap();
+    assert!(run.success(), "{run}");
+    let data = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(!packets(MkvDemuxer::new(&data).unwrap()).is_empty());
+    // What is wrong with the arguments is in the exit code too.
+    let wrong = Command::new(env!("CARGO_BIN_EXE_liteenc")).arg("-nonsense").stderr(unread()).status().unwrap();
+    assert_eq!(wrong.code(), Some(2));
+}
