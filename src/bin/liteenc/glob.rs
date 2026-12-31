@@ -1,17 +1,20 @@
 //! `-pattern_type glob`: file names with `*`, `?` and `[a-z]`.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{is_separator, Path, PathBuf};
 
 /// The files that go with `pattern`, by name.
 pub fn files(pattern: &str) -> io::Result<Vec<PathBuf>> {
-    let mut found = vec![PathBuf::from(if pattern.starts_with('/') { "/" } else { "" })];
-    for part in pattern.split('/').filter(|part| !part.is_empty()) {
+    let is_from_root = pattern.starts_with(is_separator);
+    let mut found = vec![PathBuf::from(if is_from_root { "/" } else { "" })];
+    for part in pattern.split(is_separator).filter(|part| !part.is_empty()) {
         let wanted: Vec<char> = part.chars().collect();
         let mut next = Vec::new();
         for folder in found {
             if !part.contains(['*', '?', '[']) {
-                next.push(folder.join(part));
+                // Without what is behind it `C:` is the folder one was in last there.
+                let is_drive = cfg!(windows) && part.ends_with(':');
+                next.push(if is_drive { PathBuf::from(format!("{part}\\")) } else { folder.join(part) });
                 continue;
             }
             let place = if folder.as_os_str().is_empty() { Path::new(".") } else { &folder };

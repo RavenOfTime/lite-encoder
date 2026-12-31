@@ -128,12 +128,15 @@ impl NamePattern {
     /// if they are not in it.
     pub fn seen_from(&self, folder: &Path) -> NamePattern {
         let absolute = |path: &Path| std::path::absolute(path).unwrap_or(path.to_path_buf());
-        let start = self.before.rfind('/').map_or(0, |slash| slash + 1);
+        let start = self.before.rfind(std::path::is_separator).map_or(0, |slash| slash + 1);
         let (parent, name) = self.before.split_at(start);
         let parent = absolute(&Path::new(".").join(parent));
         let folder = absolute(&Path::new(".").join(folder));
         let parent = parent.strip_prefix(&folder).unwrap_or(&parent);
-        NamePattern { before: parent.join(name).to_string_lossy().into_owned(), ..self.clone() }
+        let before = parent.join(name).to_string_lossy().into_owned();
+        // In a playlist it is a part of an address, on every system.
+        let before = if cfg!(windows) { before.replace('\\', "/") } else { before };
+        NamePattern { before, ..self.clone() }
     }
 
     /// The file with this number. A single file has every number.
@@ -482,9 +485,16 @@ mod tests {
         assert_eq!(seen("out/%d.ts", "./out/"), "7.ts");
         assert_eq!(seen("out/a/%d.ts", "out"), "a/7.ts");
         assert_eq!(seen("/x/s%d.ts", "/x"), "s7.ts");
-        assert_eq!(seen("/y/s%d.ts", "/x"), "/y/s7.ts");
-        let here = std::env::current_dir().unwrap();
-        assert_eq!(seen("s%d.ts", "out"), here.join("s7.ts").to_string_lossy());
+        // On Windows with the letter of the drive.
+        let whole = |name: &str| {
+            let name = std::path::absolute(name).unwrap().to_string_lossy().into_owned();
+            if cfg!(windows) { name.replace('\\', "/") } else { name }
+        };
+        assert_eq!(seen("/y/s%d.ts", "/x"), whole("/y/s7.ts"));
+        assert_eq!(seen("s%d.ts", "out"), whole("s7.ts"));
+        if cfg!(windows) {
+            assert_eq!(seen("out\\a\\%d.ts", "out"), "a/7.ts");
+        }
         assert!(NamePattern::new("a%d%d.png").is_err());
         assert!(NamePattern::new("a%4d.png").is_err());
         assert!(NamePattern::new("a%0999999999999999999999d.png").is_err());

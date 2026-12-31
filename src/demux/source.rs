@@ -39,6 +39,19 @@ impl From<Bytes> for Source {
     }
 }
 
+/// Whether `file` is one on a disk, which has a length and can be read from
+/// any place, and not a pipe or a device.
+pub fn is_plain_file(file: &File) -> std::io::Result<bool> {
+    let about = file.metadata()?;
+    // Windows calls a pipe a file too, as long as what waits in it, and even
+    // seems to go to another place in it. But nobody ever wrote it at a time.
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::last_write_time(&about) == 0 {
+        return Ok(false);
+    }
+    Ok(about.is_file())
+}
+
 impl Source {
     /// The file at `path`. What isn't a plain file can only be read once and in
     /// order, so all of it is read into memory; [`Pipe`] can do without that.
@@ -48,10 +61,9 @@ impl Source {
 
     /// What `file` holds; see [`Self::open`].
     pub fn from_file(mut file: File) -> std::io::Result<Self> {
-        let about = file.metadata()?;
-        if about.is_file() {
+        if is_plain_file(&file)? {
             return Ok(Source {
-                length: about.len(),
+                length: file.metadata()?.len(),
                 place: Place::File(Arc::new(Mutex::new(file))),
             });
         }

@@ -50,7 +50,7 @@ pub use ps::{MpegVideoDemuxer, PsDemuxer};
 pub use raw::RawVideoDemuxer;
 pub use hls::HlsDemuxer;
 pub use ogg::OggDemuxer;
-pub use source::{Pipe, Source};
+pub use source::{is_plain_file, Pipe, Source};
 pub use subtitles::SubtitleDemuxer;
 pub use ts::TsDemuxer;
 pub use wav::WavDemuxer;

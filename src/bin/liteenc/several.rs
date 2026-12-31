@@ -11,6 +11,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
+use lite_encoder::demux::is_plain_file;
 
 use crate::args::{InputArgs, TranscodeArgs};
 use crate::complex::{Complex, Exit, Origin};
@@ -246,8 +247,9 @@ fn pipe(input: &InputArgs) -> Option<File> {
     }
     // Where that fails, each output says so.
     let file = open_file(Path::new(&input.path)).ok()?;
-    let is_file = file.metadata().is_ok_and(|about| about.is_file() || about.is_dir());
-    (!is_file).then_some(file)
+    let is_file = is_plain_file(&file).is_ok_and(|is_file| is_file);
+    let is_folder = file.metadata().is_ok_and(|about| about.is_dir());
+    (!is_file && !is_folder).then_some(file)
 }
 
 fn share(mut pipe: impl Read, mut ways: Vec<Way>) {

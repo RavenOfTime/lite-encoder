@@ -18,8 +18,8 @@ use lite_encoder::codec::h265::{annexb as hevc_annexb, info as hevc_info};
 use lite_encoder::codec::mpeg4::stream as mpeg4;
 use lite_encoder::demux::images::ImageFormat;
 use lite_encoder::demux::{
-    Ac3Demuxer, AdtsDemuxer, AiffDemuxer, AnnexBDemuxer, AviDemuxer, Demuxer, FlacDemuxer,
-    FlvDemuxer, HlsDemuxer, IvfReader, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, MpegVideoDemuxer,
+    is_plain_file, Ac3Demuxer, AdtsDemuxer, AiffDemuxer, AnnexBDemuxer, AviDemuxer, Demuxer,
+    FlacDemuxer, FlvDemuxer, HlsDemuxer, IvfReader, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, MpegVideoDemuxer,
     OggDemuxer, PacketInfo, Pipe, PsDemuxer, RawVideoDemuxer, SkippedKind, SkippedTrack, Source,
     SubtitleDemuxer, TsDemuxer, WavDemuxer,
 };
@@ -1352,7 +1352,7 @@ pub fn open_input(input: &InputArgs) -> Result<Opened, Failure> {
         return Ok(Opened::File(bytes::Bytes::new().into()));
     }
     let opened = open_file(path).and_then(|file| {
-        if file.metadata()?.is_file() {
+        if is_plain_file(&file)? {
             return Source::from_file(file).map(Opened::File);
         }
         Ok(Opened::Pipe(Pipe::new(file)))
@@ -1417,6 +1417,25 @@ fn standard_output() -> std::io::Result<File> {
     std::io::stdout().as_handle().try_clone_to_owned().map(File::from)
 }
 
+/// The same for two names that are there. The standard library has no number of
+/// a file on Windows. But while somebody has a file open and lets nobody else
+/// write, it can't be opened for that by any of its names.
+#[cfg(windows)]
+fn is_same_on_disk(one: &Path, other: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // This changes nothing in the file.
+    let open_to_write = || File::options().write(true).open(other);
+    if open_to_write().is_err() {
+        return false;
+    }
+    let Ok(_held) = File::options().read(true).share_mode(FILE_SHARE_READ).open(one) else {
+        return false;
+    };
+    open_to_write().is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
 /// Whether both names lead to one file, through links as well.
 pub fn is_same_file(one: &Path, other: &Path) -> bool {
     let (Ok(one), Ok(other)) = (one.canonicalize(), other.canonicalize()) else {
@@ -1430,6 +1449,10 @@ pub fn is_same_file(one: &Path, other: &Path) -> bool {
     if let (Ok(one), Ok(other)) = (one.metadata(), other.metadata()) {
         use std::os::unix::fs::MetadataExt;
         return (one.dev(), one.ino()) == (other.dev(), other.ino());
+    }
+    #[cfg(windows)]
+    if is_same_on_disk(&one, &other) {
+        return true;
     }
     one == other
 }

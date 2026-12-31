@@ -20,7 +20,8 @@ fn files_with(word: &str, folder: &Path, found: &mut Vec<String>) {
             let name = format!("\"{word}\"");
             if code.into_iter().any(|line| line.replace(&name, "").contains(word)) {
                 let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-                found.push(path.strip_prefix(root).expect("inside").display().to_string());
+                let name = path.strip_prefix(root).expect("inside").display().to_string();
+                found.push(name.replace('\\', "/"));
             }
         }
     }

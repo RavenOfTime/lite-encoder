@@ -7,6 +7,7 @@ use std::time::Duration;
 use lite_encoder::audio::{decoded_rate, frames_to_time};
 use lite_encoder::codec::opus::OpusHead;
 use lite_encoder::codec::vorbis;
+use lite_encoder::demux::is_plain_file;
 use lite_encoder::demux::ogg::is_setup;
 use lite_encoder::media::{Codec, Cover, Metadata, Packet, Track, TrackId};
 use lite_encoder::mux::{
@@ -179,8 +180,10 @@ impl Output {
         };
         // A pipe can't go back to fill in sizes. What a shell connects may be
         // a file, but one that something else stands in already.
+        // Windows says that it can in a pipe as well.
+        let is_pipe = |file: &File| cfg!(windows) && !is_plain_file(file).unwrap_or(false);
         let can_seek = !args.is_to_stdout()
-            && file.as_mut().is_some_and(|file| file.stream_position().is_ok());
+            && file.as_mut().is_some_and(|file| file.stream_position().is_ok() && !is_pipe(file));
         for &(id, trim) in &trims {
             let has = |codec| tracks.iter().any(|t| t.id == id && t.codec == codec);
             let is_opus = has(Codec::Opus);
