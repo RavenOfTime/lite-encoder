@@ -68,11 +68,16 @@ fn percent_decoded(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Whether a name begins with the letter of a drive, as `C:\films\a.ts` does.
+fn has_drive(name: &str) -> bool {
+    cfg!(windows) && name.starts_with(|c: char| c.is_ascii_alphabetic()) && name[1..].starts_with(':')
+}
+
 /// Whether `name`, seen from `depth` folders below the root, stays below it.
 fn stays_inside(name: &str, depth: usize) -> bool {
     let mut depth = depth;
     // What is a separator on one system must not be a surprise on another.
-    if name.starts_with(['/', '\\']) || name.contains('\0') {
+    if name.starts_with(['/', '\\']) || name.contains('\0') || has_drive(name) {
         return false;
     }
     for part in name.split(['/', '\\']) {
@@ -92,7 +97,7 @@ impl Files {
     /// The file that `uri` names in a playlist in the folder `base`.
     fn find(&self, base: &Path, uri: &str) -> Result<PathBuf, Error> {
         let scheme = uri.split(['/', '?', '#']).next().and_then(|start| start.split_once(':'));
-        if let Some((scheme, _)) = scheme {
+        if let Some((scheme, _)) = scheme.filter(|_| !has_drive(uri)) {
             return Err(Error::Demux(format!(
                 "the HLS playlist names {uri:?}, and nothing is read from {scheme} addresses"
             )));

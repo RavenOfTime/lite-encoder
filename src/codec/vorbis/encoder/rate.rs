@@ -105,8 +105,9 @@ mod tests {
     fn a_better_quality_has_a_lower_price() {
         let prices: Vec<f32> = (-10..=100).map(|q| control(VorbisRate::Quality(q as f32 / 10.0)).price()).collect();
         assert!(prices.windows(2).all(|pair| pair[0] > pair[1]), "{prices:?}");
-        assert_eq!(prices[0], PRICES[0].exp2());
-        assert_eq!(prices[110], PRICES[11].exp2());
+        // The last digit depends on the system.
+        let is_near = |price: f32, wanted: f32| (price / wanted.exp2() - 1.0).abs() < 1e-6;
+        assert!(is_near(prices[0], PRICES[0]) && is_near(prices[110], PRICES[11]), "{prices:?}");
     }
 
     /// Sound that takes far more or fewer bits than expected, and changes,
