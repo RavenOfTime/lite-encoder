@@ -15,13 +15,16 @@ use bytes::Bytes;
 
 pub(crate) mod comments;
 pub(crate) mod date;
+pub mod ffmetadata;
 pub(crate) mod id3;
 pub(crate) mod ilst;
 pub(crate) mod info;
 pub mod language;
 pub(crate) mod matroska;
+pub mod timecode;
 
 pub use id3::Id3Version;
+pub use timecode::Timecode;
 
 /// Everything a file says about itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,15 +38,18 @@ pub struct Metadata {
     /// In the order of their times.
     pub chapters: Vec<Chapter>,
     pub covers: Vec<Cover>,
+    /// Only Matroska has them.
+    pub attachments: Vec<Attachment>,
 }
 
 impl Metadata {
     /// Whether there is nothing to write.
     pub fn is_empty(&self) -> bool {
-        let Metadata { tags, tracks, chapters, covers } = self;
+        let Metadata { tags, tracks, chapters, covers, attachments } = self;
         tags.is_empty()
             && chapters.is_empty()
             && covers.is_empty()
+            && attachments.is_empty()
             && tracks.iter().all(|track| *track == TrackInfo::default())
     }
 
@@ -85,6 +91,9 @@ pub struct TrackInfo {
     pub is_forced: bool,
     /// Somebody talks about the film.
     pub is_commentary: bool,
+    /// What the first picture is counted as. A tag `timecode` of the file says it for
+    /// all tracks, and comes before this one.
+    pub timecode: Option<Timecode>,
 }
 
 /// A part of the file with a name.
@@ -111,6 +120,17 @@ pub(crate) fn close_chapters(chapters: &mut [Chapter], end_of_file: Option<Durat
             chapter.end = next.max(chapter.start);
         }
     }
+}
+
+/// A file that goes along with a film, such as a font for its subtitles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// Whoever made the file chose this: it can be any text.
+    pub name: String,
+    /// Such as `application/x-truetype-font`.
+    pub mime: String,
+    pub description: String,
+    pub data: Bytes,
 }
 
 /// A picture that belongs to the file as a whole.

@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use super::header::Sequence;
+use crate::codec::crew;
 use crate::codec::frame_threads::{BandWriter, Bands, Stash};
 
 /// The size of a frame in all its planes.
@@ -48,7 +49,9 @@ impl Layout {
     }
 }
 
-/// Some rows of macroblocks of one picture, all three planes.
+/// Some rows of macroblocks of one picture, all three planes. In front of them
+/// are, in every band but the first, the lines of the row above once more. So
+/// nearly every block lies in one band as a whole, wherever it begins.
 #[derive(Debug)]
 pub struct Band {
     pub planes: [Vec<u8>; 3],
@@ -73,65 +76,105 @@ impl Band {
         }
         band
     }
+
+    /// Copies the last row of `before` to the front.
+    pub fn repeat_last_row(&mut self, layout: &Layout, before: &Band) {
+        for (plane, samples) in self.planes.iter_mut().enumerate() {
+            let size = layout.lines_per_row(plane) * layout.stride(plane);
+            let before = &before.planes[plane];
+            samples[..size].copy_from_slice(&before[before.len() - size..]);
+        }
+    }
 }
 
 /// One coded picture, a frame or a field.
 #[derive(Debug, Clone)]
 pub struct Stored {
     bands: Arc<Bands<Band>>,
-    /// Rows of macroblocks in every band but the last.
-    rows_per_band: usize,
+    /// Rows of macroblocks in every band but the last: 2 to this power. If
+    /// there is only one band it is some large number.
+    band_shift: u32,
     /// Rows of macroblocks altogether.
     rows: usize,
     layout: Layout,
 }
 
 impl Stored {
-    /// A picture of `rows` rows, and what publishes them.
+    /// A picture of `rows` rows, and what publishes them: `rows_per_band` at a
+    /// time, a power of 2, or all together.
     pub fn new(
         layout: Layout,
         rows: usize,
-        rows_per_band: usize,
+        rows_per_band: Option<usize>,
         stash: &Arc<Stash<Band>>,
     ) -> (Self, BandWriter<Band>) {
-        let rows_per_band = rows_per_band.clamp(1, rows);
-        let rows_in = move |band: usize| (rows - band * rows_per_band).min(rows_per_band);
-        let (bands, writer) = Bands::new(rows.div_ceil(rows_per_band), Arc::clone(stash), {
-            move |band| Band::grey(&layout, rows_in(band), None)
+        let band_shift = match rows_per_band {
+            Some(count) if count < rows => count.trailing_zeros(),
+            _ => usize::BITS / 2,
+        };
+        let sizes = Sizes { band_shift, rows };
+        let (bands, writer) = Bands::new(sizes.bands(), Arc::clone(stash), move |band| {
+            Band::grey(&layout, sizes.repeated(band) + sizes.rows_in(band), None)
         });
-        (Self { bands, rows_per_band, rows, layout }, writer)
+        (Self { bands, band_shift, rows, layout }, writer)
     }
 
-    pub fn rows(&self) -> usize {
-        self.rows
+    pub fn sizes(&self) -> Sizes {
+        Sizes { band_shift: self.band_shift, rows: self.rows }
     }
 
-    pub fn rows_per_band(&self) -> usize {
-        self.rows_per_band
-    }
-
-    /// How many rows the band at `index` has.
-    pub fn rows_in(&self, index: usize) -> usize {
-        (self.rows - index * self.rows_per_band).min(self.rows_per_band)
-    }
-
-    /// Lines `from` to `to` of a plane, which are all in one band. Waits for
-    /// that band.
+    /// Lines `from` to `to` of a plane, where they are all in one band: the
+    /// band, and where the first of them is in its plane. Waits for that band.
     #[inline(always)]
-    fn run(&self, plane: usize, from: usize, to: usize) -> Option<&[u8]> {
-        let per_band = self.rows_per_band * self.layout.lines_per_row(plane);
-        let band = if self.bands.len() == 1 { 0 } else { from / per_band };
-        let (from, to) = (from - band * per_band, to - band * per_band);
-        if to > per_band {
-            return None;
-        }
-        let stride = self.layout.stride(plane);
-        self.bands.wait(band).planes[plane].get(from * stride..to * stride)
+    fn run(&self, plane: usize, from: usize, to: usize) -> Option<(&Band, usize)> {
+        let shift = if self.layout.lines_per_row(plane) == 16 { 4 } else { 3 };
+        let band = (to - 1) >> (self.band_shift + shift);
+        // The first line in the band.
+        let first = ((band << self.band_shift) - usize::from(band > 0)) << shift;
+        let line = from.checked_sub(first)?;
+        Some((crew::band(&self.bands, band), line * self.layout.stride(plane)))
     }
 
     #[inline(always)]
     fn line(&self, plane: usize, line: usize) -> &[u8] {
-        self.run(plane, line, line + 1).unwrap_or(&[])
+        match self.run(plane, line, line + 1) {
+            Some((band, at)) => &band.planes[plane][at..at + self.layout.stride(plane)],
+            None => &[],
+        }
+    }
+}
+
+/// How the rows of a picture are spread over its bands.
+#[derive(Debug, Clone, Copy)]
+pub struct Sizes {
+    band_shift: u32,
+    /// All rows of the picture.
+    pub rows: usize,
+}
+
+impl Sizes {
+    /// A picture of which only one row is kept at a time.
+    pub fn single_rows(rows: usize) -> Self {
+        Self { band_shift: 0, rows }
+    }
+
+    fn bands(self) -> usize {
+        ((self.rows - 1) >> self.band_shift) + 1
+    }
+
+    /// The rows that become final with a band.
+    pub fn rows_in(self, band: usize) -> usize {
+        self.rows.saturating_sub(band << self.band_shift).min(1 << self.band_shift)
+    }
+
+    /// The rows in front of them that are there once more.
+    pub fn repeated(self, band: usize) -> usize {
+        usize::from(band > 0)
+    }
+
+    /// Whether a band ends with the row before `row`.
+    pub fn is_band_full(self, row: usize) -> bool {
+        row == self.rows || row & ((1 << self.band_shift) - 1) == 0
     }
 }
 
@@ -142,6 +185,15 @@ pub struct Lines {
     /// The first line, and how far it is to the next.
     first: usize,
     step: usize,
+    /// How many there are, in luma and in chroma.
+    heights: [usize; 2],
+}
+
+impl Lines {
+    fn new(picture: &Stored, first: usize, step: usize) -> Self {
+        let height = |plane| picture.rows * picture.layout.lines_per_row(plane) / step;
+        Self { picture: picture.clone(), first, step, heights: [height(0), height(1)] }
+    }
 }
 
 /// A frame that others are predicted from, or that is shown.
@@ -154,16 +206,14 @@ pub enum Reference {
 impl Reference {
     pub fn field(&self, parity: usize) -> Lines {
         match self {
-            Self::Frame(picture) => Lines { picture: picture.clone(), first: parity, step: 2 },
-            Self::Fields(fields) => Lines { picture: fields[parity].clone(), first: 0, step: 1 },
+            Self::Frame(picture) => Lines::new(picture, parity, 2),
+            Self::Fields(fields) => Lines::new(&fields[parity], 0, 1),
         }
     }
 
     pub fn frame(&self) -> FrameLines {
         match self {
-            Self::Frame(picture) => {
-                FrameLines::Whole(Lines { picture: picture.clone(), first: 0, step: 1 })
-            }
+            Self::Frame(picture) => FrameLines::Whole(Lines::new(picture, 0, 1)),
             Self::Fields(_) => FrameLines::Woven([self.field(0), self.field(1)]),
         }
     }
@@ -182,8 +232,9 @@ pub const LARGEST: usize = 17;
 /// Room for a block whose lines do not lie behind each other.
 pub type Room = [u8; LARGEST * LARGEST];
 
-/// Samples of a block, and how far it is from one line to the next.
-pub type Block<'a> = (&'a [u8], usize);
+/// Where a block is: its band, its first sample in the plane there, and how far
+/// it is from one line to the next. Chroma planes have the same places.
+pub type Found<'a> = (&'a Band, usize, usize);
 
 /// What a prediction reads from.
 pub trait Source {
@@ -192,47 +243,30 @@ pub trait Source {
 
     fn line(&self, plane: usize, line: usize) -> &[u8];
 
-    /// The block if its lines are at hand as they are.
-    fn at_once(&self, plane: usize, at: (usize, usize), size: (usize, usize)) -> Option<Block<'_>>;
+    /// The block of `size` (across, down) at `at` if its lines are at hand as
+    /// they are. It has to be inside the picture.
+    fn at_once(&self, plane: usize, at: (usize, usize), size: (usize, usize)) -> Option<Found<'_>>;
 
-    /// A block of `size` (across, down) at `at`. Whatever lies outside of the
-    /// picture has the sample at its edge that is nearest: no valid stream
-    /// asks for that, but a damaged one can.
+    /// The same for a block that can lie anywhere.
     #[inline(always)]
-    fn block<'a>(
-        &'a self,
+    fn find(
+        &self,
         plane: usize,
         stride: usize,
         (x, y): (i32, i32),
         size: (usize, usize),
-        room: &'a mut Room,
-    ) -> Block<'a> {
-        let (width, height) = size;
-        let is_inside = x >= 0
-            && y >= 0
-            && x as usize + width <= stride
-            && y as usize + height <= self.height(plane);
-        if is_inside {
-            let at = (x as usize, y as usize);
-            if let Some(block) = self.at_once(plane, at, size) {
-                return block;
-            }
-            let lines = room.as_chunks_mut::<LARGEST>().0;
-            for (line, out) in lines[..height].iter_mut().enumerate() {
-                let line = &self.line(plane, at.1 + line)[at.0..];
-                match line.first_chunk::<LARGEST>() {
-                    Some(samples) => *out = *samples,
-                    None => out[..width].copy_from_slice(&line[..width]),
-                }
-            }
-        } else {
-            self.block_over_edge(plane, stride, (x, y), size, room);
-        }
-        (room, LARGEST)
+    ) -> Option<Found<'_>> {
+        // Negative numbers become very large ones.
+        let at = (x as u32 as usize, y as u32 as usize);
+        let is_inside = at.0 + size.0 <= stride && at.1 + size.1 <= self.height(plane);
+        if is_inside { self.at_once(plane, at, size) } else { None }
     }
 
-    #[cold]
-    fn block_over_edge(
+    /// Copies a block that [`Self::find`] has not found. Whatever lies outside
+    /// of the picture has the sample at its edge that is nearest: no valid
+    /// stream asks for that, but a damaged one can.
+    #[inline(never)]
+    fn gather(
         &self,
         plane: usize,
         stride: usize,
@@ -244,6 +278,10 @@ pub trait Source {
         let lines = room.as_chunks_mut::<LARGEST>().0;
         for (dy, out) in lines.iter_mut().take(height).enumerate() {
             let line = self.line(plane, y.saturating_add(dy as i32).clamp(0, last) as usize);
+            if x >= 0 && x as usize + width <= stride {
+                out[..width].copy_from_slice(&line[x as usize..][..width]);
+                continue;
+            }
             for (dx, out) in out[..width].iter_mut().enumerate() {
                 *out = line[x.saturating_add(dx as i32).clamp(0, stride as i32 - 1) as usize];
             }
@@ -254,7 +292,7 @@ pub trait Source {
 impl Source for Lines {
     #[inline(always)]
     fn height(&self, plane: usize) -> usize {
-        self.picture.rows * self.picture.layout.lines_per_row(plane) / self.step
+        self.heights[usize::from(plane > 0)]
     }
 
     #[inline(always)]
@@ -268,11 +306,11 @@ impl Source for Lines {
         plane: usize,
         (x, y): (usize, usize),
         (_, height): (usize, usize),
-    ) -> Option<Block<'_>> {
+    ) -> Option<Found<'_>> {
         let first = self.first + y * self.step;
         let end = first + (height - 1) * self.step + 1;
-        let lines = self.picture.run(plane, first, end)?;
-        Some((lines.get(x..)?, self.picture.layout.stride(plane) * self.step))
+        let (band, at) = self.picture.run(plane, first, end)?;
+        Some((band, at + x, self.picture.layout.stride(plane) * self.step))
     }
 }
 
@@ -294,7 +332,7 @@ impl Source for FrameLines {
     }
 
     #[inline(always)]
-    fn at_once(&self, plane: usize, at: (usize, usize), size: (usize, usize)) -> Option<Block<'_>> {
+    fn at_once(&self, plane: usize, at: (usize, usize), size: (usize, usize)) -> Option<Found<'_>> {
         match self {
             Self::Whole(lines) => lines.at_once(plane, at, size),
             Self::Woven(_) => None,

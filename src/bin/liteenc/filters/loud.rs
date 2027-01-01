@@ -5,15 +5,33 @@ use std::collections::VecDeque;
 
 use lite_encoder::audio::{
     Compression, Compressor, Cuts, Detection, Leveller, Levelling, Limiter, Loudness, Measured,
-    Normalizer, Quiet, SilenceCutter, Target,
+    Moment, Normalizer, Quiet, SilenceCutter, Stored, Target,
 };
 
+use super::more::time_text;
 use super::sounds::{Changed, Later, Stream, Streamed};
-use super::stage::{Sound, SoundLink, Stage};
+use super::sounds::parts::{Both, Cutter};
+use super::stage::{Sound, SoundLink, Spot, Stage};
 use super::{Names, Options};
 use crate::run::Failure;
 use crate::say::note;
 use crate::sound_filters::gain;
+
+/// The options of `acompressor` and `sidechaincompress`.
+pub const COMPRESSOR_OPTIONS: &[Names] = &[
+    &["level_in"],
+    &["mode"],
+    &["threshold"],
+    &["ratio"],
+    &["attack"],
+    &["release"],
+    &["makeup"],
+    &["knee"],
+    &["link"],
+    &["detection"],
+    &["level_sc"],
+    &["mix"],
+];
 
 /// Each filter with its options, in the order in which they can be given
 /// without a name.
@@ -49,20 +67,7 @@ pub const FILTERS: &[(&str, &[Names])] = &[
     ),
     (
         "acompressor",
-        &[
-            &["level_in"],
-            &["mode"],
-            &["threshold"],
-            &["ratio"],
-            &["attack"],
-            &["release"],
-            &["makeup"],
-            &["knee"],
-            &["link"],
-            &["detection"],
-            &["level_sc"],
-            &["mix"],
-        ],
+        COMPRESSOR_OPTIONS,
     ),
     (
         "alimiter",
@@ -87,7 +92,22 @@ pub const FILTERS: &[(&str, &[Names])] = &[
     ),
     ("silencedetect", &[&["noise", "n"], &["duration", "d"], &["mono", "m"]]),
     ("volumedetect", &[]),
-    ("ebur128", &[&["peak"], &["framelog"], &["dualmono"], &["target"]]),
+    (
+        "ebur128",
+        &[
+            &["video"],
+            &["size"],
+            &["meter"],
+            &["framelog"],
+            &["metadata"],
+            &["peak"],
+            &["dualmono"],
+            &["panlaw"],
+            &["target"],
+            &["gauge"],
+            &["scale"],
+        ],
+    ),
 ];
 
 /// How the results of `loudnorm` are written.
@@ -115,7 +135,6 @@ pub enum Loud {
     Compress {
         compression: Compression,
         before: f64,
-        listen: f64,
         after: f64,
         mix: f64,
     },
@@ -143,9 +162,46 @@ pub enum Loud {
         has_true_peak: bool,
         has_sample_peak: bool,
         is_log: bool,
-        is_doubled: bool,
+        /// How much louder one channel counts, as if it came from two speakers.
+        doubled: Option<f64>,
+        has_tags: bool,
+        /// Whether levels are those above the target.
+        is_relative: bool,
         target: f64,
     },
+}
+
+/// A level like `0.1` or `-20dB` within its limits.
+pub fn level_within(options: &Options, name: &str, usual: f64, least: f64, most: f64) -> Result<f64, String> {
+    let level = options.get(name).map_or(Ok(usual), gain).map_err(|e| options.wrong(name, &e))?;
+    match (least..=most).contains(&level) {
+        true => Ok(level),
+        false => Err(options.wrong(name, &format!("{level} is not from {least} to {most}"))),
+    }
+}
+
+/// What `acompressor` and `sidechaincompress` are told: how to work, the factors
+/// for what comes in, what is heard and what goes out, and how much of it counts.
+pub fn compression(options: &Options) -> Result<(Compression, [f64; 3], f64), String> {
+    let modes = [("downward", false), ("upward", true), ("0", false), ("1", true)];
+    let links = [("average", true), ("maximum", false), ("0", true), ("1", false)];
+    let detections = [("peak", false), ("rms", true), ("0", false), ("1", true)];
+    let compression = Compression {
+        threshold: level_within(options, "threshold", 0.125, 0.000_976_563, 1.0)?,
+        is_upward: options.choice("mode", false, &modes)?,
+        ratio: options.number("ratio", 2.0, 1.0, 20.0)?,
+        knee: options.number("knee", 2.828_43, 1.0, 8.0)?,
+        attack: options.number("attack", 20.0, 0.01, 2000.0)? / 1000.0,
+        release: options.number("release", 250.0, 0.01, 9000.0)? / 1000.0,
+        is_mean: options.choice("link", true, &links)?,
+        is_power: options.choice("detection", true, &detections)?,
+    };
+    let factors = [
+        level_within(options, "level_in", 1.0, 0.015_625, 64.0)?,
+        level_within(options, "level_sc", 1.0, 0.015_625, 64.0)?,
+        level_within(options, "makeup", 1.0, 1.0, 64.0)?,
+    ];
+    Ok((compression, factors, options.number("mix", 1.0, 0.0, 1.0)?))
 }
 
 impl Loud {
@@ -180,25 +236,10 @@ impl Loud {
                 },
             },
             "acompressor" => {
-                let modes = [("downward", false), ("upward", true), ("0", false), ("1", true)];
-                let links = [("average", true), ("maximum", false), ("0", true), ("1", false)];
-                let detections = [("peak", false), ("rms", true), ("0", false), ("1", true)];
-                Loud::Compress {
-                    compression: Compression {
-                        threshold: within("threshold", 0.125, 0.000_976_563, 1.0)?,
-                        is_upward: options.choice("mode", false, &modes)?,
-                        ratio: options.number("ratio", 2.0, 1.0, 20.0)?,
-                        knee: options.number("knee", 2.828_43, 1.0, 8.0)?,
-                        attack: options.number("attack", 20.0, 0.01, 2000.0)? / 1000.0,
-                        release: options.number("release", 250.0, 0.01, 9000.0)? / 1000.0,
-                        is_mean: options.choice("link", true, &links)?,
-                        is_power: options.choice("detection", true, &detections)?,
-                    },
-                    before: within("level_in", 1.0, 0.015_625, 64.0)?,
-                    listen: within("level_sc", 1.0, 0.015_625, 64.0)?,
-                    after: within("makeup", 1.0, 1.0, 64.0)?,
-                    mix: options.number("mix", 1.0, 0.0, 1.0)?,
-                }
+                // Without a sound of its own to listen to, `level_sc` does nothing in
+                // ffmpeg either.
+                let (compression, [before, _, after], mix) = compression(options)?;
+                Loud::Compress { compression, before, after, mix }
             }
             "alimiter" => {
                 // The sound is never late, whether it is asked for or not.
@@ -267,13 +308,23 @@ impl Loud {
                         }
                     }
                 }
+                if options.flag("video", false)? {
+                    return Err(options.wrong("video", "the picture is not done here"));
+                }
                 let logs = [("quiet", false), ("info", true), ("verbose", false)];
+                let has_tags = options.flag("metadata", false)?;
+                let pan_law = options.number("panlaw", -3.010_299_956_639_81, -10.0, 0.0)?;
+                let scales =
+                    [("absolute", false), ("LUFS", false), ("relative", true), ("LU", true)];
                 Loud::Meter {
                     has_true_peak: peaks[0],
                     has_sample_peak: peaks[1],
-                    is_log: options.choice("framelog", true, &logs)?,
-                    is_doubled: options.flag("dualmono", false)?,
+                    // Who wants it in metadata does not want to read it.
+                    is_log: options.choice("framelog", !has_tags, &logs)?,
+                    has_tags,
+                    doubled: options.flag("dualmono", false)?.then_some(-pan_law),
                     target: options.number("target", -23.0, -23.0, 0.0)?,
+                    is_relative: options.choice("scale", false, &scales)?,
                 }
             }
         })
@@ -325,7 +376,7 @@ impl Loud {
         !matches!(self, Loud::Cut { .. })
     }
 
-    pub fn stage(&self, link: SoundLink) -> Box<dyn Stage<Sound>> {
+    pub fn stage(&self, link: SoundLink, spot: &Spot) -> Box<dyn Stage<Sound>> {
         let SoundLink { layout, rate } = link;
         let channels = link.channels();
         let samples = |seconds: f64| (seconds * f64::from(rate)).round() as usize;
@@ -355,9 +406,9 @@ impl Loud {
                 let levelling = Levelling { frame: samples(*frame), ..*levelling };
                 Later::stage(Leveller::new(channels, levelling))
             }
-            Loud::Compress { compression, before, listen, after, mix } => {
+            Loud::Compress { compression, before, after, mix } => {
                 // A level that it listens at is another threshold.
-                let threshold = compression.threshold / (before * listen);
+                let threshold = compression.threshold / before;
                 let compression = Compression { threshold, ..*compression };
                 let mut compressor = Compressor::new(channels, rate, compression);
                 let (before, after, mix) = (*before as f32, *after, *mix);
@@ -391,23 +442,48 @@ impl Loud {
             Loud::FindSilence { level, duration, by_channel } => Box::new(Listening::new(FindSilence {
                 channels,
                 level: *level,
+                stored: Stored::S16,
                 least: (samples(*duration) as i64).max(1),
                 rate,
                 lanes: vec![None; if *by_channel { channels } else { 1 }],
                 by_channel: *by_channel,
                 end: 0,
+                spot: *spot,
             })),
-            Loud::Volume => Box::new(Listening::new(Volume { counts: vec![0; 32_769] })),
-            Loud::Meter { has_true_peak, has_sample_peak, is_log, is_doubled, target } => {
+            Loud::Volume => Box::new(Listening::new(Volume { counts: vec![0; 32_769], spot: *spot })),
+            Loud::Meter {
+                has_true_peak,
+                has_sample_peak,
+                is_log,
+                has_tags,
+                doubled,
+                target,
+                is_relative,
+            } => {
                 let meter = Loudness::new(layout, rate, *has_true_peak);
-                Box::new(Listening::new(Meter {
-                    meter: if *is_doubled { meter.doubled() } else { meter },
+                let listening = Box::new(Listening::new(Meter {
+                    meter: match doubled {
+                        Some(decibels) => meter.louder(*decibels),
+                        None => meter,
+                    },
                     rate,
                     start: None,
                     has_peaks: [*has_true_peak, *has_sample_peak],
                     is_log: *is_log,
+                    has_tags: *has_tags,
                     target: *target,
-                }))
+                    is_relative: *is_relative,
+                    last: Moment { momentary: None, short: None, integrated: -70.0, range: 0.0 },
+                    spot: *spot,
+                }));
+                // Each piece ends with a measure, so that it can have it.
+                match has_tags {
+                    true => Box::new(Both {
+                        first: Box::new(Cutter::new(channels, (rate / 10) as usize, false)),
+                        second: listening,
+                    }),
+                    false => listening,
+                }
             }
         }
     }
@@ -571,9 +647,9 @@ impl Stream for Limited {
     }
 }
 
-/// Something that hears sound and leaves it as it is.
-trait Listener {
-    fn hear(&mut self, sound: &Sound);
+/// Something that hears sound and leaves it as it is. It can put tags on it.
+pub trait Listener {
+    fn hear(&mut self, sound: &mut Sound);
 
     /// Say what is known at the end.
     fn report(&mut self);
@@ -581,21 +657,21 @@ trait Listener {
 
 /// A [`Listener`] on the way of the sound. It reports as well if nobody wants the
 /// rest of the sound.
-struct Listening<L: Listener> {
+pub struct Listening<L: Listener> {
     listener: L,
     has_heard: bool,
 }
 
 impl<L: Listener> Listening<L> {
-    fn new(listener: L) -> Self {
+    pub fn new(listener: L) -> Self {
         Listening { listener, has_heard: false }
     }
 }
 
 impl<L: Listener> Stage<Sound> for Listening<L> {
-    fn push(&mut self, sound: Sound, out: &mut VecDeque<Sound>) -> Result<(), Failure> {
+    fn push(&mut self, mut sound: Sound, out: &mut VecDeque<Sound>) -> Result<(), Failure> {
         self.has_heard = true;
-        self.listener.hear(&sound);
+        self.listener.hear(&mut sound);
         out.push_back(sound);
         Ok(())
     }
@@ -609,15 +685,11 @@ impl<L: Listener> Drop for Listening<L> {
     }
 }
 
-/// A time with as many digits as it needs.
-fn time_text(seconds: f64) -> String {
-    let text = format!("{seconds:.6}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
 struct FindSilence {
     channels: usize,
     level: f64,
+    /// What the samples seem to come from.
+    stored: Stored,
     /// So many samples of silence count.
     least: i64,
     rate: u32,
@@ -625,12 +697,13 @@ struct FindSilence {
     /// Where the silence of each channel started, and whether it was said.
     lanes: Vec<Option<(i64, bool)>>,
     end: i64,
+    spot: Spot,
 }
 
 impl FindSilence {
     fn say(&self, lane: usize, text: &str) {
         let channel = if self.by_channel { format!("channel: {lane} | ") } else { String::new() };
-        note!("[Parsed_silencedetect_0] {channel}{text}");
+        note!("[Parsed_silencedetect_{}] {channel}{text}", self.spot.number);
     }
 
     fn end(&self, lane: usize, from: i64, to: i64) {
@@ -641,19 +714,24 @@ impl FindSilence {
 }
 
 impl Listener for FindSilence {
-    fn hear(&mut self, sound: &Sound) {
+    fn hear(&mut self, sound: &mut Sound) {
         let lanes = self.lanes.len();
+        self.stored = Stored::of(&sound.samples).max(self.stored);
+        let level = self.stored.level(self.level);
         self.end = sound.start + (sound.samples.len() / self.channels) as i64;
+        let mut found = Vec::new();
         for (n, frame) in sound.samples.chunks_exact(self.channels).enumerate() {
             let at = sound.start + n as i64;
             for lane in 0..lanes {
                 let mut own = frame.iter().skip(lane).step_by(lanes);
-                let is_silent = own.all(|sample| f64::from(sample.abs()) < self.level);
+                let is_silent = own.all(|sample| f64::from(sample.abs()) < level);
                 match (is_silent, self.lanes[lane]) {
                     (true, None) => self.lanes[lane] = Some((at, false)),
                     (false, Some((from, is_said))) => {
                         if is_said {
                             self.end(lane, from, at);
+                            found.push(("silence_end", lane, at));
+                            found.push(("silence_duration", lane, at - from));
                         }
                         self.lanes[lane] = None;
                     }
@@ -666,9 +744,15 @@ impl Listener for FindSilence {
                             &format!("silence_start: {}", time_text(from as f64 / f64::from(self.rate))),
                         );
                         self.lanes[lane] = Some((from, true));
+                        found.push(("silence_start", lane, from));
                     }
                 }
             }
+        }
+        for (name, lane, samples) in found {
+            let channel = if self.by_channel { format!(".{}", lane + 1) } else { String::new() };
+            let time = time_text(samples as f64 / f64::from(self.rate));
+            sound.tag(&format!("lavfi.{name}{channel}"), time);
         }
     }
 
@@ -684,10 +768,11 @@ impl Listener for FindSilence {
 /// How many samples there are of each level that 16 bits can have.
 struct Volume {
     counts: Vec<u64>,
+    spot: Spot,
 }
 
 impl Listener for Volume {
-    fn hear(&mut self, sound: &Sound) {
+    fn hear(&mut self, sound: &mut Sound) {
         for sample in &sound.samples {
             let level = (sample.abs() * 32_768.0).round_ties_even().min(32_768.0);
             self.counts[level as usize] += 1;
@@ -700,7 +785,8 @@ impl Listener for Volume {
         let count: u64 = self.counts.iter().sum();
         let square = |level: usize| (level * level) as f64;
         let power: f64 = self.counts.iter().enumerate().map(|(n, count)| square(n) * *count as f64).sum();
-        let say = |text: String| note!("[Parsed_volumedetect_0] {text}");
+        let number = self.spot.number;
+        let say = |text: String| note!("[Parsed_volumedetect_{number}] {text}");
         say(format!("n_samples: {count}"));
         say(format!("mean_volume: {:.1} dB", decibels(power / count.max(1) as f64)));
         let highest = self.counts.iter().rposition(|count| *count > 0).unwrap_or(0);
@@ -730,35 +816,78 @@ struct Meter {
     /// In dBTP and in dBFS.
     has_peaks: [bool; 2],
     is_log: bool,
+    has_tags: bool,
     target: f64,
+    is_relative: bool,
+    last: Moment,
+    spot: Spot,
+}
+
+/// That is what the formula gives for next to nothing.
+fn loud(loudness: Option<f64>) -> f64 {
+    loudness.unwrap_or(-120.691).max(-120.691)
+}
+
+impl Meter {
+    fn tag(&self, sound: &mut Sound) {
+        let Moment { momentary, short, integrated, range } = self.last;
+        let measured = self.meter.measured();
+        let (low, high) = if range > 0.0 { (measured.low, measured.high) } else { (0.0, 0.0) };
+        let mut tag = |name: &str, value: f64| {
+            sound.tag(&format!("lavfi.r128.{name}"), format!("{value:.3}"));
+        };
+        tag("M", loud(momentary));
+        tag("S", loud(short));
+        tag("I", integrated.max(-70.0));
+        tag("LRA", range);
+        tag("LRA.low", low);
+        tag("LRA.high", high);
+        for (which, name) in [(1, "sample_peak"), (0, "true_peak")] {
+            if self.has_peaks[which] {
+                let level = |decibels: f64| 10_f64.powf(decibels / 20.0);
+                let mut highest = 0.0_f64;
+                for (channel, peaks) in self.meter.peaks().enumerate() {
+                    tag(&format!("{name}s_ch{channel}"), level(peaks[which]));
+                    highest = highest.max(level(peaks[which]));
+                }
+                tag(name, highest);
+            }
+        }
+    }
 }
 
 impl Listener for Meter {
-    fn hear(&mut self, sound: &Sound) {
+    fn hear(&mut self, sound: &mut Sound) {
         let start = *self.start.get_or_insert(sound.start);
         let mut moments = Vec::new();
-        self.meter.push_with(&sound.samples, |moment, count| moments.push((moment, count)));
+        self.meter.push_with(&sound.samples, |moment, count, peaks| moments.push((moment, count, peaks)));
+        self.last = moments.last().map_or(self.last, |(moment, ..)| *moment);
+        // The end of the sound that is too short for one more measure has none.
+        if self.has_tags && !moments.is_empty() {
+            self.tag(sound);
+        }
         if !self.is_log {
             return;
         }
-        for (moment, count) in moments {
+        for (moment, count, channels) in moments {
             let time = time_text((start + count as i64 - 1) as f64 / f64::from(self.rate));
-            // That is what the formula gives for next to nothing.
-            let loud = |loudness: Option<f64>| loudness.unwrap_or(-120.7).max(-120.7);
+            let (unit, zero) = if self.is_relative { ("LU  ", self.target) } else { ("LUFS", 0.0) };
             let mut peaks = String::new();
-            for (which, name, unit) in [(1, "SPK", "dBFS"), (0, "TPK", "dBFS")] {
-                if self.has_peaks[which] {
-                    let each = self.meter.peaks().map(|peaks| format!(" {:5.1}", peaks[which]));
-                    peaks += &format!("  {name}:{} {unit}", each.collect::<String>());
+            let [has_true, has_sample] = self.has_peaks;
+            for (has, which, name) in [(has_sample, 1, "SPK"), (has_true, 2, "FTPK"), (has_true, 0, "TPK")] {
+                if has {
+                    let each = channels.iter().map(|peaks| format!(" {:5.1}", peaks[which]));
+                    peaks += &format!("  {name}:{} dBFS", each.collect::<String>());
                 }
             }
             note!(
-                "[Parsed_ebur128_0] t: {time:<10} TARGET:{} LUFS    M:{:6.1} S:{:6.1}     I:{:6.1} LUFS \
-                 \x20     LRA:{:6.1} LU{peaks}",
+                "[Parsed_ebur128_{}] t: {time:<10} TARGET:{} LUFS    M:{:6.1} S:{:6.1}     \
+                 I:{:6.1} {unit}       LRA:{:6.1} LU{peaks}",
+                self.spot.number,
                 self.target,
-                loud(moment.momentary),
-                loud(moment.short),
-                moment.integrated.max(-70.0),
+                loud(moment.momentary) - zero,
+                loud(moment.short) - zero,
+                moment.integrated.max(-70.0) - zero,
                 moment.range
             );
         }
@@ -767,9 +896,10 @@ impl Listener for Meter {
     fn report(&mut self) {
         let measured = self.meter.measured();
         let mut text = format!(
-            "[Parsed_ebur128_0] Summary:\n\n  Integrated loudness:\n    I:         {:5.1} LUFS\n    \
+            "[Parsed_ebur128_{}] Summary:\n\n  Integrated loudness:\n    I:         {:5.1} LUFS\n    \
              Threshold: {:5.1} LUFS\n\n  Loudness range:\n    LRA:       {:5.1} LU\n    \
              Threshold: {:5.1} LUFS\n    LRA low:   {:5.1} LUFS\n    LRA high:  {:5.1} LUFS",
+            self.spot.number,
             measured.integrated.max(-70.0),
             measured.threshold,
             measured.range(),

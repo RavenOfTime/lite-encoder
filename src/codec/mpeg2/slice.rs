@@ -1,13 +1,15 @@
 //! One picture: its slices, their macroblocks, and what is missing. ITU-T
 //! H.262, 6.2.4 to 6.2.6 and 7.2 to 7.6.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::bits::Bits;
-use super::dct::{self, Coefficients, Place};
+use super::dct::{self, Coefficients, Place, Shape};
 use super::header::{Matrices, PictureHeader, PictureKind, Structure};
-use super::motion::{predict, Target, Vector};
-use super::picture::{Band, FrameLines, Layout, Lines, Room, Source, Stored, LARGEST};
+use super::motion::{predict, Move, Vector};
+use super::output::Rows;
+use super::picture::{Band, FrameLines, Layout, Lines, Room, Sizes, Source, LARGEST};
 use super::tables::{self, kind, Codes, CoefficientCodes, Step};
 use crate::codec::frame_threads::{BandWriter, Stop};
 use crate::Error;
@@ -46,24 +48,29 @@ pub struct PictureJob {
     /// Forward and backward. An intra picture can have the first one too, for
     /// macroblocks that are missing.
     pub sides: [Option<Side>; 2],
-    pub target: Stored,
-    pub writer: BandWriter<Band>,
+    pub sizes: Sizes,
+    /// What publishes the rows. `None` if nothing is predicted from this
+    /// picture.
+    pub writer: Option<BandWriter<Band>>,
 }
 
 impl PictureJob {
-    /// Decodes the picture and publishes its rows. Returns how many macroblocks
-    /// were missing, which are then as in the picture before.
-    pub fn run(self, stop: &Stop) -> Result<u32, Error> {
-        let Self { header, layout, matrices, data, slices, sides, target, mut writer } = self;
-        let band = Band::any(&layout, target.rows_in(0), writer.spare());
+    /// Decodes the picture, publishes its rows and copies them to `rows`, if
+    /// there is something for either. Returns how many macroblocks were
+    /// missing, which are then as in the picture before.
+    pub fn run(self, rows: Option<&mut Rows>, stop: &Stop) -> Result<u32, Error> {
+        let Self { header, layout, matrices, data, slices, sides, sizes, mut writer } = self;
+        let spare = writer.as_ref().and_then(BandWriter::spare);
+        let band = Band::any(&layout, sizes.rows_in(0), spare);
         let mut picture = Picture {
-            rules: Rules::new(&header, &matrices),
+            rules: Rules::new(&header, &matrices, &layout),
             header: &header,
             layout,
             sides: &sides,
-            target: &target,
-            canvas: Canvas { band, first_row: 0, layout, room: [0; LARGEST * LARGEST] },
-            writer: &mut writer,
+            sizes,
+            canvas: Canvas { band, number: 0, first_row: 0, layout, room: [0; LARGEST * LARGEST] },
+            writer: writer.as_mut(),
+            rows,
             row: 0,
             has_row: vec![false; layout.across],
             missing: 0,
@@ -72,46 +79,91 @@ impl PictureJob {
         for slice in slices {
             stop.check()?;
             // The end of a slice can lie in a later row, but only in MPEG-1.
-            if slice.row < picture.row || slice.row >= target.rows() {
+            if slice.row < picture.row || slice.row >= sizes.rows {
                 continue;
             }
             picture.finish_rows(slice.row);
             // Whatever is wrong in a slice, the next one starts afresh.
-            let _ = picture.slice(&mut state, &data[slice.start..slice.end]);
+            if picture.slice(&mut state, &data[slice.start..slice.end]).is_err() {
+                // Blocks of the last macroblock that were not transformed.
+                *state.coefficients = [[0; 64]; 8];
+            }
         }
-        picture.finish_rows(target.rows());
+        picture.finish_rows(sizes.rows);
         Ok(picture.missing)
     }
 }
 
+/// Where a block of a macroblock goes: its plane, how far its first sample is
+/// from that of the macroblock, and how far it is to its next line.
+#[derive(Debug, Clone, Copy, Default)]
+struct Position {
+    plane: usize,
+    offset: usize,
+    step: usize,
+}
+
+impl Position {
+    /// The positions of all blocks, first for blocks that have the lines of the
+    /// frame and then for those with the lines of one field each.
+    fn all(layout: &Layout) -> [[Self; 8]; 2] {
+        let position = |has_field_blocks: bool, block: usize| {
+            let plane = if block < 4 { 0 } else { 1 + block % 2 };
+            let stride = layout.stride(plane);
+            // How far down the block is, in halves of the macroblock.
+            let down = if block < 4 { block / 2 } else { (block - 4) / 2 };
+            let is_field = has_field_blocks && layout.lines_per_row(plane) == 16;
+            let (line, step) = if is_field { (down, 2) } else { (8 * down, 1) };
+            let across = if block < 4 { block % 2 * 8 } else { 0 };
+            Self { plane, offset: line * stride + across, step: step * stride }
+        };
+        [false, true].map(|is_field| std::array::from_fn(|block| position(is_field, block)))
+    }
+}
+
+/// What becomes of one level of a block.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    /// Its place in the [`Coefficients`].
+    to: u8,
+    weight: u8,
+}
+
 /// How the levels of blocks are read and scaled.
 struct Rules {
-    /// Where each coefficient of the stream goes.
-    scan: [u8; 64],
-    /// What it is multiplied by, for intra blocks and others, for luma and
-    /// chroma.
-    weights: [[[u16; 64]; 2]; 2],
+    /// Where each coefficient of the stream goes and what it is multiplied by,
+    /// for intra blocks and others, for luma and chroma.
+    entries: [[[Entry; 64]; 2]; 2],
     /// The codes of intra blocks.
     intra_codes: &'static CoefficientCodes,
     /// What the DC is multiplied by, and what it is predicted from at first.
     dc_scale: i32,
     dc_start: i32,
+    positions: [[Position; 8]; 2],
 }
 
 impl Rules {
-    fn new(header: &PictureHeader, matrices: &Matrices) -> Self {
+    fn new(header: &PictureHeader, matrices: &Matrices, layout: &Layout) -> Self {
         let scan = if header.has_alternate_scan { tables::ALTERNATE } else { tables::ZIGZAG };
-        let weights = |matrix: &[u8; 64]| scan.map(|place| u16::from(matrix[usize::from(place)]));
+        // The transform wants columns where the matrices have rows.
+        let entries = |matrix: &[u8; 64]| {
+            scan.map(|place| Entry {
+                to: place % 8 * 8 + place / 8,
+                weight: matrix[usize::from(place)],
+            })
+        };
         Self {
-            // The transform wants columns where the matrices have rows.
-            scan: scan.map(|place| place % 8 * 8 + place / 8),
-            weights: [
-                [weights(&matrices.intra[0]), weights(&matrices.intra[1])],
-                [weights(&matrices.other[0]), weights(&matrices.other[1])],
+            entries: [
+                [entries(&matrices.intra[0]), entries(&matrices.intra[1])],
+                [entries(&matrices.other[0]), entries(&matrices.other[1])],
             ],
-            intra_codes: if header.has_intra_codes { &tables::ONE } else { &tables::ZERO },
+            intra_codes: match header.has_intra_codes {
+                true => &tables::ONE_INTRA,
+                false => &tables::ZERO_INTRA,
+            },
             dc_scale: 8 >> header.dc_precision,
             dc_start: 128 << header.dc_precision,
+            positions: Position::all(layout),
         }
     }
 }
@@ -153,9 +205,10 @@ struct Picture<'a> {
     layout: Layout,
     rules: Rules,
     sides: &'a [Option<Side>; 2],
-    target: &'a Stored,
+    sizes: Sizes,
     canvas: Canvas,
-    writer: &'a mut BandWriter<Band>,
+    writer: Option<&'a mut BandWriter<Band>>,
+    rows: Option<&'a mut Rows>,
     /// The first row that can still change.
     row: usize,
     /// Which of its macroblocks are done.
@@ -166,7 +219,10 @@ struct Picture<'a> {
 /// The band that is being filled.
 struct Canvas {
     band: Band,
-    /// Its first row of macroblocks.
+    /// Which of the picture's bands it is.
+    number: usize,
+    /// The row of macroblocks at its front, which can be one of the band
+    /// before.
     first_row: usize,
     layout: Layout,
     room: Room,
@@ -192,7 +248,8 @@ impl Canvas {
         line * layout.stride(plane) + x * if plane == 0 { 16 } else { 8 }
     }
 
-    /// Predicts all three planes of a macroblock, or a part of them.
+    /// Predicts all three planes of a macroblock, or a part of them. With
+    /// `is_second` the result is the mean of this and what is there already.
     #[inline(always)]
     fn compensate(
         &mut self,
@@ -202,32 +259,61 @@ impl Canvas {
         vector: Vector,
         is_second: bool,
     ) {
-        let layout = self.layout;
-        for plane in 0..3 {
-            let lines = layout.lines_per_row(plane);
-            let stride = layout.stride(plane);
-            let width = if plane == 0 { 16 } else { 8 };
-            // Chroma vectors are rounded towards zero, 7.6.3.7.
-            let vector = match (plane, lines) {
-                (0, _) => vector,
-                (_, 16) => [vector[0] / 2, vector[1]],
-                _ => [vector[0] / 2, vector[1] / 2],
-            };
-            let (height, skipped, step, y) = match part {
-                Part::Whole => (lines, 0, 1, place.1 * lines),
-                Part::Field(parity) => (lines / 2, parity, 2, place.1 * lines / 2),
-                Part::Half(half) => {
-                    (lines / 2, half * lines / 2, 1, place.1 * lines + half * lines / 2)
+        if is_second {
+            self.compensate_all::<true>(source, place, part, vector);
+        } else {
+            self.compensate_all::<false>(source, place, part, vector);
+        }
+    }
+
+    fn compensate_all<const SECOND: bool>(
+        &mut self,
+        source: &impl Source,
+        place: (usize, usize),
+        part: Part,
+        vector: Vector,
+    ) {
+        self.compensate_planes::<16, SECOND>(0..1, source, place, part, vector);
+        // Chroma vectors are rounded towards zero, 7.6.3.7.
+        let down = if self.layout.has_all_chroma_lines { vector[1] } else { vector[1] / 2 };
+        self.compensate_planes::<8, SECOND>(1..3, source, place, part, [vector[0] / 2, down]);
+    }
+
+    /// Predicts blocks `WIDTH` across at the same place of some planes, which
+    /// all have the same size.
+    #[inline(always)]
+    fn compensate_planes<const WIDTH: usize, const SECOND: bool>(
+        &mut self,
+        planes: Range<usize>,
+        source: &impl Source,
+        (x, row): (usize, usize),
+        part: Part,
+        vector: Vector,
+    ) {
+        let first = planes.start;
+        let lines = self.layout.lines_per_row(first);
+        let stride = self.layout.stride(first);
+        let (height, skipped, step, y) = match part {
+            Part::Whole => (lines, 0, 1, row * lines),
+            Part::Field(parity) => (lines / 2, parity, 2, row * lines / 2),
+            Part::Half(half) => (lines / 2, half * lines / 2, 1, row * lines + half * lines / 2),
+        };
+        let at = self.at(first, (x, row)) + skipped * stride;
+        let halves = vector.map(|part| part & 1 != 0);
+        let from = ((x * WIDTH) as i32 + (vector[0] >> 1), y as i32 + (vector[1] >> 1));
+        let size = (WIDTH + usize::from(halves[0]), height + usize::from(halves[1]));
+        let found = source.find(first, stride, from, size);
+        for plane in planes {
+            let (from, from_step) = match found {
+                Some((band, at, step)) => (&band.planes[plane][at..], step),
+                None => {
+                    source.gather(plane, stride, from, size, &mut self.room);
+                    (&self.room[..], LARGEST)
                 }
             };
-            let at = self.at(plane, place) + skipped * stride;
-            let target = Target {
-                samples: &mut self.band.planes[plane][at..],
-                stride: step * stride,
-                size: (width, height),
-            };
-            let from = (place.0 * width, y);
-            predict(target, source, plane, stride, from, vector, is_second, &mut self.room);
+            let to = &mut self.band.planes[plane][at..];
+            let to_step = step * stride;
+            predict::<WIDTH, SECOND>(Move { to, to_step, from, step: from_step, height, halves });
         }
     }
 }
@@ -235,23 +321,39 @@ impl Canvas {
 impl Picture<'_> {
     /// Fills in what is missing in the rows before `row`, and publishes them.
     fn finish_rows(&mut self, row: usize) {
-        while self.row < row.min(self.target.rows()) {
+        while self.row < row.min(self.sizes.rows) {
             if self.has_row.contains(&false) {
                 self.conceal();
             }
             self.has_row.fill(false);
+            if let Some(rows) = &mut self.rows {
+                rows.take(&self.canvas.band, self.row - self.canvas.first_row);
+            }
             self.row += 1;
-            let next_band = self.row.div_ceil(self.target.rows_per_band());
-            let is_full = self.row == self.target.rows()
-                || self.row == self.canvas.first_row + self.target.rows_per_band();
-            if is_full {
-                let rows = if self.row == self.target.rows() { 0 } else { self.target.rows_in(next_band) };
-                let spare = if rows == 0 { None } else { self.writer.spare() };
-                let next = Band::any(&self.layout, rows, spare);
-                self.writer.publish(std::mem::replace(&mut self.canvas.band, next));
-                self.canvas.first_row = self.row;
+            if self.sizes.is_band_full(self.row) {
+                self.next_band();
             }
         }
+    }
+
+    /// Publishes the band that is full, and goes on with an empty one.
+    fn next_band(&mut self) {
+        let canvas = &mut self.canvas;
+        canvas.number += 1;
+        canvas.first_row = self.row;
+        // Without anyone to read it, the same band will do.
+        let Some(writer) = &mut self.writer else { return };
+        let rows = self.sizes.rows_in(canvas.number);
+        if rows == 0 {
+            let nothing = Band { planes: Default::default() };
+            writer.publish(std::mem::replace(&mut canvas.band, nothing));
+            return;
+        }
+        let repeated = self.sizes.repeated(canvas.number);
+        let mut next = Band::any(&self.layout, repeated + rows, writer.spare());
+        next.repeat_last_row(&self.layout, &canvas.band);
+        canvas.first_row -= repeated;
+        writer.publish(std::mem::replace(&mut canvas.band, next));
     }
 
     /// Fills in the macroblocks that this row has not got.
@@ -355,7 +457,7 @@ impl Picture<'_> {
     #[inline(always)]
     fn place(&mut self, x: &mut usize) -> Parsed<(usize, usize)> {
         while *x >= self.layout.across {
-            if !self.header.is_mpeg1 || self.row + 1 >= self.target.rows() {
+            if !self.header.is_mpeg1 || self.row + 1 >= self.sizes.rows {
                 return Err(Damaged);
             }
             *x -= self.layout.across;
@@ -401,6 +503,7 @@ impl Picture<'_> {
         if self.header.is_full_pel[direction] { vector.map(|part| 2 * part) } else { vector }
     }
 
+    #[inline(always)]
     fn macroblock(
         &mut self,
         state: &mut State,
@@ -466,25 +569,24 @@ impl Picture<'_> {
         } else {
             return Ok(());
         };
+        let positions = &self.rules.positions[usize::from(has_field_blocks)];
+        // Where the macroblock is in luma and in chroma.
+        let origins = [0, 1].map(|plane| self.canvas.at(plane, place));
         let mut places = Places::default();
-        for block in (0..4 + chroma).filter(|block| coded >> block & 1 != 0) {
-            let plane = if block < 4 { 0 } else { 1 + block % 2 };
-            let is_flat = self.block(state, bits, block, plane, is_intra)?;
-            let stride = self.layout.stride(plane);
-            // How far down the block is, in halves of the macroblock.
-            let down = if block < 4 { block / 2 } else { (block - 4) / 2 };
-            let is_field = has_field_blocks && self.layout.lines_per_row(plane) == 16;
-            let (line, step) = if is_field { (down, 2) } else { (8 * down, 1) };
-            let across = if block < 4 { block % 2 * 8 } else { 0 };
-            let at = self.canvas.at(plane, place) + line * stride + across;
-            let place = Place { block, plane, at, step: step * stride };
-            if is_flat {
+        let mut left = coded & ((1 << (4 + chroma)) - 1);
+        while left != 0 {
+            let block = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let Position { plane, offset, step } = positions[block & 7];
+            let content = self.block(state, bits, block, plane, is_intra)?;
+            let at = origins[usize::from(plane > 0)] + offset;
+            if let Content::Of(shape) = content {
+                places.push((Place { block, plane, at, step }, shape));
+            } else {
                 let dc = i32::from(std::mem::take(&mut state.coefficients[block][0]));
                 state.coefficients[block][63] = 0;
                 let samples = &mut self.canvas.band.planes[plane][at..];
-                dct::put_flat(samples, place.step, (dc + 4) >> 3, is_intra);
-            } else {
-                places.push(place);
+                dct::put_flat(samples, step, (dc + 4) >> 3, is_intra);
             }
         }
         if places.count > 0 {
@@ -504,6 +606,7 @@ impl Picture<'_> {
     }
 
     /// Reads the vectors of a macroblock, 6.2.5.2 and 7.6.3, and predicts it.
+    #[inline(always)]
     fn inter(
         &mut self,
         state: &mut State,
@@ -560,7 +663,7 @@ impl Picture<'_> {
                     }
                 }
                 (_, Some(3)) if directions == kind::FORWARD => {
-                    self.dual_prime(state, bits, place)?;
+                    *bits = self.dual_prime(state, *bits, place)?;
                 }
                 _ => return Err(Damaged),
             }
@@ -569,13 +672,14 @@ impl Picture<'_> {
         Ok(())
     }
 
-    /// Two predictions from one vector and a small difference, 7.6.3.6.
-    fn dual_prime(
+    /// Two predictions from one vector and a small difference, 7.6.3.6. Returns
+    /// what is behind them.
+    fn dual_prime<'b>(
         &mut self,
         state: &mut State,
-        bits: &mut Bits,
+        mut bits: Bits<'b>,
         place: (usize, usize),
-    ) -> Parsed<()> {
+    ) -> Parsed<Bits<'b>> {
         let mut difference = [0; 2];
         let old = state.predictors[0][0];
         let Some(side) = &self.sides[0] else { return Err(Damaged) };
@@ -590,7 +694,7 @@ impl Picture<'_> {
         };
         match self.header.structure {
             Structure::Frame => {
-                let vector = self.field_vector(bits, old, 0, Some(&mut difference))?;
+                let vector = self.field_vector(&mut bits, old, 0, Some(&mut difference))?;
                 state.predictors[0][0] = [vector[0], 2 * vector[1]];
                 for parity in 0..2 {
                     let is_first_field = (parity == 0) == self.header.top_field_first;
@@ -604,7 +708,7 @@ impl Picture<'_> {
                 }
             }
             Structure::Field(parity) => {
-                let vector = self.vector(bits, old, 0, Some(&mut difference))?;
+                let vector = self.vector(&mut bits, old, 0, Some(&mut difference))?;
                 state.predictors[0][0] = vector;
                 let shift = if parity == 0 { -1 } else { 1 };
                 let canvas = &mut self.canvas;
@@ -614,7 +718,7 @@ impl Picture<'_> {
             }
         }
         state.predictors[1][0] = state.predictors[0][0];
-        Ok(())
+        Ok(bits)
     }
 
     /// The vector of a field in a frame. The predictors count lines of the
@@ -652,8 +756,7 @@ impl Picture<'_> {
         Ok(vector)
     }
 
-    /// Reads a block into its coefficients. Returns whether all samples of the
-    /// result are the same.
+    /// Reads a block into its coefficients.
     #[inline(always)]
     fn block(
         &self,
@@ -662,13 +765,12 @@ impl Picture<'_> {
         block: usize,
         plane: usize,
         is_intra: bool,
-    ) -> Parsed<bool> {
+    ) -> Parsed<Content> {
         let rules = &self.rules;
         let out = &mut state.coefficients[block];
         let is_chroma = usize::from(plane > 0);
         let levels = Levels {
-            scan: &rules.scan,
-            weights: &rules.weights[usize::from(!is_intra)][is_chroma],
+            entries: &rules.entries[usize::from(!is_intra)][is_chroma],
             scale: state.scale,
         };
         let is_done = if is_intra {
@@ -678,8 +780,8 @@ impl Picture<'_> {
             let dc = *dc * rules.dc_scale;
             out[0] = dc.clamp(-2048, 2047) as i16;
             match (self.header.kind, self.header.is_mpeg1) {
-                (PictureKind::DcOnly, _) => Ok(true),
-                (_, true) => levels.read::<true, true>(bits, &tables::ZERO, out),
+                (PictureKind::DcOnly, _) => Ok(Content::Flat),
+                (_, true) => levels.read::<true, true>(bits, &tables::ZERO_INTRA, out),
                 (_, false) => levels.read::<true, false>(bits, rules.intra_codes, out),
             }
         } else if self.header.is_mpeg1 {
@@ -697,18 +799,18 @@ impl Picture<'_> {
 /// The blocks of a macroblock that go through the transform.
 #[derive(Default)]
 struct Places {
-    places: [Place; 8],
+    places: [(Place, Shape); 8],
     count: usize,
 }
 
 impl Places {
     #[inline(always)]
-    fn push(&mut self, place: Place) {
+    fn push(&mut self, place: (Place, Shape)) {
         self.places[self.count & 7] = place;
         self.count += 1;
     }
 
-    fn all(&self) -> &[Place] {
+    fn all(&self) -> &[(Place, Shape)] {
         &self.places[..self.count]
     }
 }
@@ -772,23 +874,29 @@ fn read_dc_difference(bits: &mut Bits, is_chroma: bool) -> Parsed<i32> {
     Ok(if value >> (size - 1) != 0 { value } else { value + 1 - (1 << size) })
 }
 
+/// What a block of coefficients is for the transform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Content {
+    /// All samples of the result are the same.
+    Flat,
+    Of(Shape),
+}
+
 /// What turns the levels of a block into coefficients.
 struct Levels<'a> {
-    scan: &'a [u8; 64],
-    weights: &'a [u16; 64],
+    entries: &'a [Entry; 64],
     scale: i32,
 }
 
 impl Levels<'_> {
     /// Reads the levels of a block, 7.2.2, and scales them, 7.4. The DC of an
-    /// intra block is in `out` already. Returns whether all samples of the
-    /// result are the same.
+    /// intra block is in `out` already.
     fn read<const INTRA: bool, const MPEG1: bool>(
         &self,
         bits: &mut Bits,
         codes: &CoefficientCodes,
         out: &mut Coefficients,
-    ) -> Parsed<bool> {
+    ) -> Parsed<Content> {
         // A copy that nothing else points to can stay in registers.
         let mut local = *bits;
         let result = self.read_from::<INTRA, MPEG1>(&mut local, codes, out);
@@ -802,10 +910,12 @@ impl Levels<'_> {
         bits: &mut Bits,
         codes: &CoefficientCodes,
         out: &mut Coefficients,
-    ) -> Parsed<bool> {
+    ) -> Parsed<Content> {
         // One less than the place of the next coefficient.
         let mut last = 0;
         let mut is_odd = if INTRA { i32::from(out[0]) } else { 0 };
+        // All places of coefficients, one over the other.
+        let mut reach = 0;
         if !INTRA {
             bits.need(32);
             // At the start of a block a 1 can't be the end of it, so it is the
@@ -813,74 +923,77 @@ impl Levels<'_> {
             if bits.window() >> 63 != 0 {
                 let is_negative = bits.window() << 1 >> 63 != 0;
                 bits.skip(2);
-                let value = self.scaled::<INTRA, MPEG1>(0, 1, is_negative);
+                let value = self.scaled::<MPEG1>(self.entries[0], if is_negative { -3 } else { 3 });
                 is_odd = value;
                 out[0] = value as i16;
             } else {
-                last = usize::MAX;
+                last = u32::MAX;
             }
         }
         loop {
             bits.need(32);
             let step = codes.find(bits.window());
-            let place = last.wrapping_add(step.advance());
-            let (place, level, is_negative) = if place < 64 {
-                let is_negative = bits.window() << step.length() >> 63 != 0;
-                bits.skip(step.length() + 1);
-                (place, step.level(), is_negative)
+            let mut place = last.wrapping_add(step.advance());
+            let mut doubled_level = step.doubled_level();
+            if place < 64 {
+                bits.skip(step.length());
             } else if step.advance() == Step::END_ADVANCE {
                 bits.skip(step.length());
                 break;
             } else if step.advance() == Step::ESCAPE_ADVANCE {
-                let (run, level) = read_escape::<MPEG1>(bits);
-                let place = last.wrapping_add(run + 1);
+                let (run, level, rest) = read_escape::<MPEG1>(*bits);
+                *bits = rest;
+                place = last.wrapping_add(run + 1);
                 if place >= 64 || level == 0 {
                     return Err(Damaged);
                 }
-                (place, level.abs(), level < 0)
+                doubled_level = 2 * level + if INTRA { 0 } else { level.signum() };
             } else {
                 return Err(Damaged);
-            };
-            let value = self.scaled::<INTRA, MPEG1>(place, level, is_negative);
+            }
+            let entry = self.entries[place as usize];
+            let value = self.scaled::<MPEG1>(entry, doubled_level);
             is_odd ^= value;
-            out[usize::from(self.scan[place])] = value as i16;
+            out[usize::from(entry.to & 63)] = value as i16;
+            reach |= entry.to;
             last = place;
         }
+        let content =
+            if last == 0 { Content::Flat } else { Content::Of(Shape::reaching(reach)) };
         if MPEG1 {
-            return Ok(last == 0);
+            return Ok(content);
         }
         // Mismatch control, 7.4.4.
-        if is_odd & 1 == 0 {
-            out[63] ^= 1;
+        if is_odd & 1 != 0 {
+            return Ok(content);
         }
+        out[63] ^= 1;
         // The last coefficient changes no sample by more than a quarter.
-        Ok(last == 0 && (is_odd & 1 != 0 || out[0] & 7 == 0))
+        let is_flat = content == Content::Flat && out[0] & 7 == 0;
+        Ok(if is_flat { Content::Flat } else { Content::Of(Shape::reaching(reach)) })
     }
 
     /// The coefficient of a level, 7.4.2.3 and 7.4.3.
     #[inline(always)]
-    fn scaled<const INTRA: bool, const MPEG1: bool>(
-        &self,
-        place: usize,
-        level: i32,
-        is_negative: bool,
-    ) -> i32 {
-        let weight = i32::from(self.weights[place]) * self.scale;
-        let mut value = ((2 * level + i32::from(!INTRA)) * weight) >> 5;
-        if MPEG1 && value > 0 {
+    fn scaled<const MPEG1: bool>(&self, entry: Entry, doubled_level: i32) -> i32 {
+        let product = doubled_level * i32::from(entry.weight) * self.scale;
+        // Divided by 32 and rounded towards zero: 31 more if it is negative. No
+        // product has more than 27 bits.
+        let mut value = (product + (product as u32 >> 27) as i32) >> 5;
+        if MPEG1 && value & 1 == 0 {
             // Even values move towards zero by one, ISO/IEC 11172-2, 2.4.4.
-            value = (value - 1) | 1;
+            value -= value.signum();
         }
-        let value = value.min(2047 + i32::from(is_negative));
-        if is_negative { -value } else { value }
+        value.clamp(-2048, 2047)
     }
 }
 
-/// A run and a level that have no code, 7.2.2.3. MPEG-1 has its own way.
+/// A run and a level that have no code, 7.2.2.3, and the bits behind them.
+/// MPEG-1 has its own way.
 #[cold]
-fn read_escape<const MPEG1: bool>(bits: &mut Bits) -> (usize, i32) {
+fn read_escape<const MPEG1: bool>(mut bits: Bits) -> (u32, i32, Bits) {
     bits.skip(6);
-    let run = bits.read(6) as usize;
+    let run = bits.read(6);
     let level = if MPEG1 {
         match bits.read(8) as i32 {
             0 => bits.read(8) as i32,
@@ -890,7 +1003,7 @@ fn read_escape<const MPEG1: bool>(bits: &mut Bits) -> (usize, i32) {
     } else {
         (bits.read(12) as i32) << 20 >> 20
     };
-    (run, level)
+    (run, level, bits)
 }
 
 #[cfg(test)]
@@ -910,45 +1023,46 @@ mod tests {
     fn read<const INTRA: bool, const MPEG1: bool>(
         dc: i16,
         text: &str,
-    ) -> Option<(Vec<(usize, i16)>, bool)> {
-        let scan = tables::ZIGZAG;
-        let levels = Levels { scan: &scan, weights: &[16; 64], scale: 16 };
+    ) -> Option<(Vec<(usize, i16)>, Content)> {
+        let entries = tables::ZIGZAG.map(|to| Entry { to, weight: 16 });
+        let levels = Levels { entries: &entries, scale: 16 };
+        let codes = if INTRA { &tables::ZERO_INTRA } else { &tables::ZERO };
         let mut out = [0; 64];
         out[0] = dc;
         let data = pack(text);
-        let is_flat = levels.read::<INTRA, MPEG1>(&mut Bits::new(&data), &tables::ZERO, &mut out);
+        let shape = levels.read::<INTRA, MPEG1>(&mut Bits::new(&data), codes, &mut out);
         let set = out.iter().copied().enumerate().filter(|(_, value)| *value != 0).collect();
-        Some((set, is_flat.ok()?))
+        Some((set, shape.ok()?))
     }
 
     #[test]
     fn the_sum_of_a_block_is_made_odd() {
         // Level 1 at the start, by its short code: (2 + 1) * 16 * 16 / 32.
-        assert_eq!(read::<false, false>(0, "10 10"), Some((vec![(0, 24), (63, 1)], true)));
+        assert_eq!(read::<false, false>(0, "10 10"), Some((vec![(0, 24), (63, 1)], Content::Flat)));
         // A run of 1 and level -1: even again.
-        assert_eq!(read::<false, false>(0, "0111 10"), Some((vec![(1, -24), (63, 1)], false)));
+        assert_eq!(read::<false, false>(0, "0111 10"), Some((vec![(1, -24), (63, 1)], Content::Of(Shape::Small))));
         // Intra levels get no half more. An odd DC keeps the sum odd.
-        assert_eq!(read::<true, false>(1001, "110 10"), Some((vec![(0, 1001), (1, 16)], false)));
+        assert_eq!(read::<true, false>(1001, "110 10"), Some((vec![(0, 1001), (1, 16)], Content::Of(Shape::Small))));
         // 1004 / 8 is in the middle between two values, which the last
         // coefficient then decides.
-        assert_eq!(read::<true, false>(1004, "10"), Some((vec![(0, 1004), (63, 1)], false)));
-        assert_eq!(read::<true, false>(1008, "10"), Some((vec![(0, 1008), (63, 1)], true)));
+        assert_eq!(read::<true, false>(1004, "10"), Some((vec![(0, 1004), (63, 1)], Content::Of(Shape::Small))));
+        assert_eq!(read::<true, false>(1008, "10"), Some((vec![(0, 1008), (63, 1)], Content::Flat)));
     }
 
     #[test]
     fn mpeg_1_makes_every_level_odd_instead() {
-        assert_eq!(read::<false, true>(0, "10 10"), Some((vec![(0, 23)], true)));
-        assert_eq!(read::<false, true>(0, "0111 10"), Some((vec![(1, -23)], false)));
-        assert_eq!(read::<true, true>(1024, "110 10"), Some((vec![(0, 1024), (1, 15)], false)));
+        assert_eq!(read::<false, true>(0, "10 10"), Some((vec![(0, 23)], Content::Flat)));
+        assert_eq!(read::<false, true>(0, "0111 10"), Some((vec![(1, -23)], Content::Of(Shape::Small))));
+        assert_eq!(read::<true, true>(1024, "110 10"), Some((vec![(0, 1024), (1, 15)], Content::Of(Shape::Small))));
     }
 
     #[test]
     fn levels_without_a_code_and_too_large_ones() {
         // Run 0 and level 2047 or -2047: too large for a coefficient.
         let high = read::<true, false>(1, "000001 000000 011111111111 10");
-        assert_eq!(high, Some((vec![(0, 1), (1, 2047), (63, 1)], false)));
+        assert_eq!(high, Some((vec![(0, 1), (1, 2047), (63, 1)], Content::Of(Shape::Small))));
         let low = read::<true, false>(1, "000001 000000 100000000001 10");
-        assert_eq!(low, Some((vec![(0, 1), (1, -2048)], false)));
+        assert_eq!(low, Some((vec![(0, 1), (1, -2048)], Content::Of(Shape::Small))));
         // In MPEG-1 eight bits, or eight more: 5, -5, 200 and -200.
         for (code, level) in [
             ("00000101", 5),
@@ -959,7 +1073,7 @@ mod tests {
             let block = read::<true, true>(8, &format!("000001 000001 {code} 10"));
             let value: i16 = 16 * level;
             let value = (value - value.signum()).clamp(-2048, 2047);
-            assert_eq!(block, Some((vec![(0, 8), (8, value)], false)), "{code}");
+            assert_eq!(block, Some((vec![(0, 8), (8, value)], Content::Of(Shape::Small))), "{code}");
         }
         // Level 0, and a run out of the block.
         assert_eq!(read::<true, false>(8, "000001 000000 000000000000 10"), None);

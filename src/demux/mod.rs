@@ -9,7 +9,7 @@
 //! bare VP9 and AV1, and for files that are only sound [`wav::WavDemuxer`],
 //! [`flac::FlacDemuxer`],
 //! [`mpeg_audio::MpegAudioDemuxer`] (MP3 and MP2), [`adts::AdtsDemuxer`]
-//! (AAC), [`ac3::Ac3Demuxer`] and [`ogg::OggDemuxer`] (Opus, Vorbis and FLAC).
+//! (AAC), [`ac3::Ac3Demuxer`], [`dts::DtsDemuxer`] and [`ogg::OggDemuxer`] (Opus, Vorbis and FLAC).
 //! [`subtitles::SubtitleDemuxer`] is for files with nothing but subtitles.
 
 pub mod ac3;
@@ -18,6 +18,8 @@ pub mod aiff;
 pub mod annexb;
 pub mod avi;
 pub(crate) mod av1;
+pub mod dts;
+pub mod ffmetadata;
 pub mod flac;
 pub mod flv;
 pub mod hls;
@@ -27,6 +29,7 @@ pub mod mkv;
 pub mod mp4;
 pub mod mpeg_audio;
 pub mod ogg;
+pub mod picture_stream;
 pub mod ps;
 pub mod raw;
 pub(crate) mod samples;
@@ -38,14 +41,17 @@ pub mod wav;
 pub use ac3::Ac3Demuxer;
 pub use ivf::IvfReader;
 pub use adts::AdtsDemuxer;
+pub use dts::DtsDemuxer;
 pub use aiff::AiffDemuxer;
 pub use annexb::AnnexBDemuxer;
 pub use avi::AviDemuxer;
+pub use ffmetadata::FfmetadataDemuxer;
 pub use flac::FlacDemuxer;
 pub use flv::FlvDemuxer;
 pub use mkv::MkvDemuxer;
 pub use mp4::Mp4Demuxer;
 pub use mpeg_audio::MpegAudioDemuxer;
+pub use picture_stream::PictureStreamDemuxer;
 pub use ps::{MpegVideoDemuxer, PsDemuxer};
 pub use raw::RawVideoDemuxer;
 pub use hls::HlsDemuxer;

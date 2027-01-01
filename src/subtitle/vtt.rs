@@ -102,6 +102,11 @@ fn parts(data: &str) -> (&str, &str, &str) {
     (next().trim(), next().trim(), next())
 }
 
+/// A time as it is written in the head of a file.
+pub(crate) fn time(text: &str) -> Option<Duration> {
+    times::read(text, Fraction::Thousandths).map(|(time, _)| time)
+}
+
 /// A cue in which the times within the text count from `start`, when they count from the
 /// start of the file.
 pub(crate) fn counted_from(data: &Bytes, start: Duration) -> Bytes {

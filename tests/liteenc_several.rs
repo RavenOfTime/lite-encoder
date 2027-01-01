@@ -160,3 +160,41 @@ fn a_pipe_goes_into_every_output() {
     assert_eq!(TsDemuxer::new(&folder.read("a.ts")).unwrap().tracks().len(), 2);
     assert!(Path::new(&folder.0).join("c.mp4").metadata().unwrap().len() > 0);
 }
+
+#[test]
+fn tee_writes_the_same_as_one_command_for_each_file() {
+    let folder = Folder::new("tee");
+    let alone = |args: &[&str]| folder.works(&[&["-i", H264_AAC][..], args].concat());
+    alone(&["-c", "copy", "one.mp4"]);
+    alone(&["-c", "copy", "-an", "one.ts"]);
+    alone(&["-c", "copy", "-vn", "one.m4a"]);
+    alone(&["-c", "copy", "-movflags", "frag_keyframe", "one-frag.mp4"]);
+
+    let outputs = r"all.mp4|[f=mpegts:select=v]all.ts|[select=\'a:0\']all.m4a|[movflags=frag_keyframe]all-frag.mp4";
+    let said = alone(&["-c", "copy", "-f", "tee", outputs]);
+    assert_eq!(said.matches("Output #").count(), 1, "{said}");
+    for (tee, one) in
+        [("all.mp4", "one.mp4"), ("all.ts", "one.ts"), ("all.m4a", "one.m4a"), ("all-frag.mp4", "one-frag.mp4")]
+    {
+        assert_eq!(folder.read(tee), folder.read(one), "{tee}");
+    }
+}
+
+#[test]
+fn an_output_of_tee_may_fail_if_nobody_needs_it() {
+    let folder = Folder::new("tee-fails");
+    let to = |outputs: &'static str| ["-i", H264_AAC, "-c", "copy", "-f", "tee", outputs];
+    let said = folder.works(&to("[onfail=ignore]nowhere/a.mp4|b.mp4"));
+    assert!(said.contains("one output of `tee` is left out"), "{said}");
+    assert_eq!(folder.names(), ["b.mp4"]);
+
+    folder.fails(&to("nowhere/a.mp4|c.mp4"), 1, "cannot write 'nowhere/a.mp4'");
+    // What is there is only written over with -y, whichever of them it is.
+    folder.fails(&to("c.mp4|b.mp4"), 4, "'b.mp4' already exists");
+    folder.fails(&to("c.mp4|c.mp4"), 2, "two outputs of `tee` are 'c.mp4'");
+    folder.fails(&to("[select=x]c.mp4"), 2, "`select=x` needs streams");
+    folder.fails(&to(r"[select=\'a:5\']c.mp4"), 2, "leaves no stream for 'c.mp4'");
+    folder.fails(&to("[crf=5]c.mp4"), 2, "no option `crf=5`");
+    folder.fails(&to("[f=mp4"), 2, "has no `]`");
+    folder.fails(&to("c.png"), 2, "`tee` can't write");
+}

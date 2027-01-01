@@ -15,7 +15,7 @@ use lite_encoder::demux::is_plain_file;
 
 use crate::args::{InputArgs, TranscodeArgs};
 use crate::complex::{Complex, Exit, Origin};
-use crate::run::{check, goes_nowhere, is_same_file, open_file, transcode, Failure};
+use crate::run::{check, goes_nowhere, is_same_place, open_file, transcode, Failure};
 use crate::{images, say};
 
 /// Do all of it, even where one of them fails.
@@ -68,10 +68,7 @@ fn is_one_file(one: &TranscodeArgs, other: &TranscodeArgs) -> bool {
     if [one, other].iter().any(|job| job.is_to_nowhere()) {
         return false;
     }
-    let place = |job: &TranscodeArgs| std::path::absolute(&job.output).ok();
-    one.output == other.output
-        || place(one).is_some_and(|path| Some(path) == place(other))
-        || is_same_file(&one.output, &other.output)
+    is_same_place(&one.output, &other.output)
 }
 
 // ---------------------------------------------------------------- filters --

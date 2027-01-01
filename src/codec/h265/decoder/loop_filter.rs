@@ -12,7 +12,7 @@ mod sao;
 
 use super::filter_map::{FilterMap, Sao};
 use super::sample::Sample;
-use super::window::{Window, ABOVE, SHIFT};
+use super::window::Window;
 use deblock::{horizontal_edges, vertical_edges};
 use sao::{Offsetter, Plane};
 
@@ -25,7 +25,7 @@ pub struct LoopFilter<S> {
 impl<S: Sample> LoopFilter<S> {
     /// Deblocks a row of coding tree blocks and the edge above it, and applies
     /// sample adaptive offset to the lines that are deblocked then: all of the
-    /// row but the last [`ABOVE`], and as many above it.
+    /// row but the last [`ABOVE`](super::window::ABOVE), and as many above it.
     ///
     /// The rows of a picture have to come in order, each once it and those
     /// above it are reconstructed. The result is then that of the standard,
@@ -66,11 +66,11 @@ impl<S: Sample> LoopFilter<S> {
             0 => &[],
             _ => &map.ctbs[((top >> map.log2_ctb) - 1) * ctb_columns..][..ctb_columns],
         };
-        for component in 0..3 {
-            let shift = SHIFT[component];
-            let height = map.height >> shift;
-            let behind = ABOVE[component];
-            let (top, bottom) = (top >> shift, bottom >> shift);
+        for component in 0..map.chroma.count::<S>() {
+            let (across, down) = map.chroma.shifts::<S>(component);
+            let height = map.height >> down;
+            let behind = map.chroma.above::<S>(component);
+            let (top, bottom) = (top >> down, bottom >> down);
             let end = if bottom == height { bottom } else { bottom - behind };
             let any = [ctbs_above, ctbs]
                 .map(|ctbs| ctbs.iter().any(|ctb| ctb.sao[component] != Sao::Off));
@@ -81,7 +81,10 @@ impl<S: Sample> LoopFilter<S> {
                     let (stride, depth) = (window.strides[component], window.depths[component]);
                     let at = window.at(component, 0, rows.start);
                     let samples = &mut window.plane(component)[at..];
-                    let mut plane = Plane { samples, depth, stride, width: map.width >> shift, height, component };
+                    let log2_scale = if S::LONG { map.log2_sao_scale[component.min(1)] } else { 0 };
+                    let width = map.width >> across;
+                    let mut plane =
+                        Plane { samples, depth, stride, width, height, component, across, down, log2_scale };
                     self.offsetters[component].offset_rows::<KEEP>(&mut plane, map, rows);
                 }
             }
@@ -109,7 +112,9 @@ fn fits<S: Sample>(window: &Window<S>, map: &FilterMap, row: usize) -> bool {
         && holds(map.qp_y.len(), map.block_stride, width / 8, height / 8)
         && holds(map.keep.len(), map.block_stride, width / 8, height / 8)
         && map.ctbs.len() >= ctbs
-        && (0..3).all(|plane| window.strides[plane] >= width >> SHIFT[plane])
+        && (S::COMMON || window.chroma == map.chroma)
+        && (0..map.chroma.count::<S>())
+            .all(|plane| window.strides[plane] >= width >> map.chroma.shifts::<S>(plane).0)
         && row < height.div_ceil(side)
         && window.holds(row * side..(row * side + side).min(height))
 }
@@ -119,16 +124,16 @@ fn fits<S: Sample>(window: &Window<S>, map: &FilterMap, row: usize) -> bool {
 mod random {
     use super::super::filter_map::{CtbFilter, NEIGHBOURS};
     use super::super::noise::Noise;
-    use super::super::reference::{BandLayout, Format};
+    use super::super::reference::{BandLayout, Chroma, Format};
     use super::super::sample::Depth;
     use super::*;
 
     /// Puts whole lines of the planes into the window, which has to hold them.
     pub fn put<S: Sample>(window: &mut Window<S>, planes: &[Vec<S>; 3], luma: std::ops::Range<usize>) {
-        let first = SHIFT.map(|shift| luma.start >> shift);
-        let strides = window.strides;
-        for (plane, to) in window.starting_at(first).into_iter().enumerate() {
-            let lines = first[plane] * strides[plane]..(luma.end >> SHIFT[plane]) * strides[plane];
+        let (strides, chroma) = (window.strides, window.chroma);
+        for (plane, to) in window.starting_at(luma.start).into_iter().enumerate().take(chroma.count::<S>()) {
+            let down = chroma.shifts::<S>(plane).1;
+            let lines = (luma.start >> down) * strides[plane]..(luma.end >> down) * strides[plane];
             to[..lines.len()].copy_from_slice(&planes[plane][lines]);
         }
     }
@@ -138,7 +143,8 @@ mod random {
     pub fn bands(map: &FilterMap, bit_depths: [u32; 2], rows: usize) -> BandLayout {
         let count = map.height.div_ceil(1 << map.log2_ctb);
         let ends: Vec<usize> = (0..count).map(|row| (row / rows * rows + rows).min(count)).collect();
-        BandLayout::new(Format { width: map.width, height: map.height, bit_depths }, map.log2_ctb, &ends)
+        let format = Format { width: map.width, height: map.height, bit_depths, chroma: map.chroma };
+        BandLayout::new(format, map.log2_ctb, &ends)
     }
 
     /// A window with the whole picture in it.
@@ -172,7 +178,7 @@ mod random {
             let [dc, across, down] = blocks[y / 8 * columns + x / 8];
             let slope = across * (x % 8) as i32 + down * (y % 8) as i32;
             let grain = noise.between(-grain, grain);
-            *sample = depth.clip(((level + dc + slope) * scale + grain) as i16);
+            *sample = depth.clip_long((level + dc + slope) * scale + grain);
         }
         plane
     }
@@ -184,9 +190,12 @@ mod random {
         bit_depths: [u32; 2],
         kind: usize,
     ) -> Planes<S> {
-        let strides = [map.width, map.width / 2, map.width / 2];
+        let strides = [0, 1, 2].map(|i| map.width >> map.chroma.shifts::<S>(i).0);
         let planes = [0, 1, 2].map(|i| {
-            let height = if i == 0 { map.height } else { map.height / 2 };
+            if i >= map.chroma.count::<S>() {
+                return Vec::new();
+            }
+            let height = map.height >> map.chroma.shifts::<S>(i).1;
             let depth = Depth::new(bit_depths[i.min(1)]);
             match kind % 4 {
                 0 => noise.samples(strides[i] * height, false, depth),
@@ -208,9 +217,9 @@ mod random {
         }
     }
 
-    /// A map with anything in it, for a picture of any size. The strides are
-    /// longer than they have to be.
-    pub fn map(noise: &mut Noise) -> FilterMap {
+    /// A map with anything in it, for a picture of any size that can be kept as
+    /// `S`. The strides are longer than they have to be.
+    pub fn map<S: Sample>(noise: &mut Noise, bit_depths: [u32; 2]) -> FilterMap {
         let (width, height) = (8 * noise.between(1, 24) as usize, 8 * noise.between(1, 20) as usize);
         let log2_ctb = noise.between(4, 6) as u32;
         let side = 1 << log2_ctb;
@@ -249,7 +258,12 @@ mod random {
             }
         });
         let ctbs = ctbs.collect();
+        let chroma = if S::COMMON { Chroma::QUARTER } else { Chroma::of_type(noise.between(0, 3) as u8) };
+        // The largest scales that 7.4.3.3.2 allows, or less.
+        let log2_sao_scale = bit_depths.map(|bits| noise.between(0, bits.saturating_sub(10) as i32) as u32);
         FilterMap {
+            chroma,
+            log2_sao_scale,
             width,
             height,
             log2_ctb,
@@ -271,6 +285,8 @@ mod tests {
     use super::super::filter_map::CtbFilter;
     use super::deblock::plain::plain_deblock;
     use super::super::noise::Noise;
+    use super::super::reference::Chroma;
+    use super::super::sample::{Full, Wide};
     use super::sao::plain::plain_sao;
     use super::*;
     use std::ops::Range;
@@ -286,6 +302,12 @@ mod tests {
         for bit_depths in [[9, 9], [10, 10], [10, 8]] {
             pictures_match::<u16>(bit_depths, 200);
         }
+        for bit_depths in [[8, 8], [10, 10], [8, 9]] {
+            pictures_match::<Wide>(bit_depths, 200);
+        }
+        for bit_depths in [[8, 12], [12, 12], [16, 16]] {
+            pictures_match::<Full>(bit_depths, 200);
+        }
     }
 
     fn pictures_match<S: Sample>(bit_depths: [u32; 2], rounds: usize) {
@@ -293,8 +315,9 @@ mod tests {
         let mut filter = LoopFilter::<S>::default();
         let mut window = Window::default();
         for round in 0..rounds {
-            let map = random::map(&mut noise);
+            let map = random::map::<S>(&mut noise, bit_depths);
             let (planes, strides) = random::planes(&mut noise, &map, bit_depths, round);
+            let (count, down) = (map.chroma.count::<S>(), |plane| map.chroma.shifts::<S>(plane).1);
             let mut expected = planes.clone();
             plain_deblock(&mut expected, strides, &map, bit_depths);
             plain_sao(&mut expected, strides, &map, bit_depths);
@@ -309,8 +332,8 @@ mod tests {
                     window.begin_picture(&layout, spare.take());
                 } else {
                     spare = Some(window.slide(&layout, index, spare.take()));
-                    for plane in 0..3 {
-                        let y = (start >> SHIFT[plane]) - 1;
+                    for plane in 0..count {
+                        let y = (start >> down(plane)) - 1;
                         let above = &planes[plane][y * strides[plane]..][..strides[plane]];
                         assert_eq!(window.lines(plane, y..y + 1), above, "round {round}, plane {plane}, line {y}");
                     }
@@ -320,9 +343,10 @@ mod tests {
                 window.restore_filtered();
                 for row in start / side..end.div_ceil(side) {
                     filter.filter_row(&mut window, &map, row);
-                    for plane in 0..3 {
-                        let bottom = line(row + 1) >> SHIFT[plane];
-                        let final_end = if line(row + 1) == map.height { bottom } else { bottom - ABOVE[plane] };
+                    for plane in 0..count {
+                        let bottom = line(row + 1) >> down(plane);
+                        let above = map.chroma.above::<S>(plane);
+                        let final_end = if line(row + 1) == map.height { bottom } else { bottom - above };
                         let lines = std::mem::replace(&mut done[plane], final_end)..final_end;
                         let stride = strides[plane];
                         let expected = &expected[plane][lines.start * stride..lines.end * stride];
@@ -333,7 +357,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(done, SHIFT.map(|shift| map.height >> shift));
+            assert_eq!(done, [0, 1, 2].map(|plane| if plane < count { map.height >> down(plane) } else { 0 }));
         }
     }
 
@@ -342,12 +366,14 @@ mod tests {
     fn impossible_maps_do_no_harm() {
         try_impossible_maps::<u8>([8, 8]);
         try_impossible_maps::<u16>([10, 10]);
+        try_impossible_maps::<Wide>([10, 10]);
+        try_impossible_maps::<Full>([16, 16]);
     }
 
     fn try_impossible_maps<S: Sample>(bit_depths: [u32; 2]) {
         let mut noise = Noise::new(2);
         for round in 0..60 {
-            let mut map = random::map(&mut noise);
+            let mut map = random::map::<S>(&mut noise, bit_depths);
             let (planes, _) = random::planes::<S>(&mut noise, &map, bit_depths, round);
             // Edges at the picture's own edges cannot be filtered.
             map.vertical.iter_mut().for_each(|bs| *bs = noise.next() as u8);
@@ -379,7 +405,7 @@ mod tests {
     #[test]
     fn maps_of_another_size_are_refused() {
         let mut noise = Noise::new(3);
-        let map = random::map(&mut noise);
+        let map = random::map::<u8>(&mut noise, [8, 8]);
         let (planes, _) = random::planes::<u8>(&mut noise, &map, [8, 8], 0);
         let window = random::whole(&planes, &map, [8, 8]);
         let last = (map.height - 1) >> map.log2_ctb;
@@ -403,5 +429,14 @@ mod tests {
         assert!(refused(&|map| map.qp_y.clear()));
         assert!(refused(&|map| map.keep.clear()));
         assert!(refused(&|map| map.ctbs.clear()));
+
+        // Planes of another shape.
+        let map = random::map::<Wide>(&mut noise, [8, 8]);
+        let (planes, _) = random::planes::<Wide>(&mut noise, &map, [8, 8], 0);
+        let window = random::whole(&planes, &map, [8, 8]);
+        assert!(fits(&window, &map, 0));
+        for chroma in [0, 1, 2, 3].map(Chroma::of_type) {
+            assert_eq!(fits(&window, &FilterMap { chroma, ..map.clone() }, 0), chroma == map.chroma);
+        }
     }
 }

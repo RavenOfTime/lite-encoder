@@ -974,7 +974,7 @@ impl Concat {
             while lane.sample < end && !ports.output(number).is_closed {
                 let count = (end - lane.sample).min(i64::from(link.rate));
                 let samples = vec![0.0; count as usize * link.channels()];
-                ports.output(number).push(Sound { samples, start: lane.sample });
+                ports.output(number).push(Sound { samples, start: lane.sample, tags: None });
                 lane.sample += count;
             }
         }
@@ -1101,7 +1101,7 @@ impl Worker for Mix {
                 frame.iter_mut().for_each(|sample| *sample *= gain);
             }
         }
-        ports.output(0).push(Sound { samples, start: lanes.at });
+        ports.output(0).push(Sound { samples, start: lanes.at, tags: None });
         lanes.at += count as i64;
         Ok(Work::Some)
     }
@@ -1141,7 +1141,7 @@ impl Worker for Merge {
             let whole = samples.chunks_exact(lanes.channels.iter().sum());
             samples = whole.flat_map(|frame| places.iter().map(|&place| frame[place])).collect();
         }
-        ports.output(0).push(Sound { samples, start: lanes.at });
+        ports.output(0).push(Sound { samples, start: lanes.at, tags: None });
         lanes.at += count as i64;
         Ok(Work::Some)
     }

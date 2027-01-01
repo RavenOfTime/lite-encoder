@@ -51,6 +51,8 @@ pub struct FragmentOptions {
     /// A fragment that got this long ends without a key frame: in a file with
     /// only sound, or where key frames are far apart.
     pub max_duration: Duration,
+    /// What kind of file it says that it is, as in [`Mp4Muxer::set_brand`](super::Mp4Muxer::set_brand).
+    pub brand: Option<[u8; 4]>,
 }
 
 impl Default for FragmentOptions {
@@ -58,6 +60,7 @@ impl Default for FragmentOptions {
         FragmentOptions {
             min_duration: Duration::ZERO,
             max_duration: Duration::from_secs(5),
+            brand: None,
         }
     }
 }
@@ -85,7 +88,8 @@ struct FragmentTrack {
     /// How far presentation times are moved up in the track, so that no
     /// picture is shown before it is decoded. The edit list takes it off.
     shift: u64,
-    /// Where the last fragment's decode time ends.
+    /// Where the last fragment's decode time starts and ends.
+    last_decode: u64,
     next_decode: u64,
     /// The last sample's duration in the last fragment.
     last_duration: u32,
@@ -126,6 +130,11 @@ pub struct FragmentedMp4Muxer<W: Write> {
     /// The earliest packet time in the open fragment.
     fragment_start: Option<Duration>,
     pending_bytes: usize,
+    /// The time 0 that it has in common with other files; see
+    /// [`Self::share_start`].
+    shared_start: Option<Duration>,
+    /// The next packet starts a fragment.
+    is_over: bool,
     /// Whether `ftyp` and `moov` are written.
     has_header: bool,
     /// How many bytes and how many fragments are written.
@@ -156,6 +165,7 @@ impl<W: Write> FragmentedMp4Muxer<W> {
                     latest: Duration::ZERO,
                     zero: 0,
                     shift: 0,
+                    last_decode: 0,
                     next_decode: 0,
                     last_duration: 0,
                     roll: 0,
@@ -172,6 +182,8 @@ impl<W: Write> FragmentedMp4Muxer<W> {
             leader,
             fragment_start: None,
             pending_bytes: 0,
+            shared_start: None,
+            is_over: false,
             has_header: false,
             about: Metadata::default(),
             position: 0,
@@ -183,6 +195,30 @@ impl<W: Write> FragmentedMp4Muxer<W> {
     /// written.
     pub fn set_metadata(&mut self, metadata: Metadata) {
         self.about = metadata;
+    }
+
+    /// Count times from `start`, the packet time at which the first of several
+    /// files is seen or heard. This comes before the first fragment is written.
+    pub(crate) fn share_start(&mut self, start: Duration) {
+        self.shared_start = Some(start);
+    }
+
+    /// End the open fragment before the next packet, whatever the options say.
+    pub(crate) fn end_before_next(&mut self) {
+        self.is_over = true;
+    }
+
+    /// When the last fragment of the first track starts and ends, and how many
+    /// ticks of that a second has.
+    pub(crate) fn last_fragment(&self) -> (u64, u64, u32) {
+        let track = &self.tracks[0];
+        (track.last_decode, track.next_decode, track.writer.timescale)
+    }
+
+    /// How long the first track goes on before it is heard.
+    pub(crate) fn pre_skip(&self) -> Duration {
+        let writer = &self.tracks[0].writer;
+        Duration::from_secs(u64::from(writer.pre_skip())) / writer.timescale
     }
 
     /// Add a packet, after writing the fragment before it if it starts a new
@@ -210,7 +246,7 @@ impl<W: Write> FragmentedMp4Muxer<W> {
         if self.has_header {
             self.tracks[index].check_against_header(prepared.pts, had_vp9_key, pkt)?;
         }
-        if self.starts_fragment(index, pkt, prepared.data.len()) {
+        if std::mem::take(&mut self.is_over) || self.starts_fragment(index, pkt, prepared.data.len()) {
             self.write_fragment(Some((index, prepared.pts)))?;
         }
 
@@ -315,7 +351,8 @@ impl<W: Write> FragmentedMp4Muxer<W> {
             let pre_skip = Duration::from_secs(u64::from(t.writer.pre_skip()));
             t.earliest?.checked_add(pre_skip / t.writer.timescale)
         };
-        let start = self.tracks.iter().filter_map(audible).min().unwrap_or_default();
+        let first = self.tracks.iter().filter_map(audible).min().unwrap_or_default();
+        let start = self.shared_start.unwrap_or(first);
         for t in &mut self.tracks {
             // Pictures' times are cut to whole ticks and sound's are rounded,
             // and this time has to go the same way.
@@ -382,7 +419,7 @@ impl<W: Write> FragmentedMp4Muxer<W> {
         moov.extend_from_slice(&bx(b"mvex", &mvex));
         moov.extend_from_slice(&ilst::write(&self.about.clone().counted_from(start)));
 
-        let ftyp = boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), true, false);
+        let ftyp = boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), true, false, self.options.brand);
         self.write(&ftyp)?;
         self.write(&bx(b"moov", &moov))?;
         self.has_header = true;
@@ -729,6 +766,7 @@ impl FragmentTrack {
         traf_number: u32,
     ) {
         let total: u64 = timing.durations.iter().map(|&d| u64::from(d)).sum();
+        self.last_decode = timing.first_decode;
         self.next_decode = timing.first_decode + total;
         self.last_duration = timing.durations.last().copied().unwrap_or(0);
         self.latest = Duration::ZERO;

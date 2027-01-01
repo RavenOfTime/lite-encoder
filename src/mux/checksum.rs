@@ -1,35 +1,71 @@
 //! Checksums in place of a file, for telling whether two files hold the same
-//! thing: ffmpeg's formats `md5`, `framemd5` and `framecrc`.
+//! thing: ffmpeg's formats `md5`, `crc`, `hash`, `streamhash`, `framemd5`,
+//! `framehash` and `framecrc`.
+
+mod digest;
 
 use std::io::Write;
 use std::time::Duration;
 
 use crate::audio::ChannelLayout;
-use crate::codec::flac::md5::Md5;
 use crate::media::{Codec, Packet, Track, TrackId, TrackKind};
 use crate::Error;
 
 use super::Muxer;
+pub use digest::Digest;
+use digest::Sum;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Checksum {
     /// One MD5 of all packets, in the order they come.
     Md5,
-    /// The MD5 of each packet.
+    /// The same as an Adler-32, or any [`Digest`].
+    Crc,
+    Hash,
+    /// One of each track.
+    StreamHash,
+    /// The MD5 of each packet, or any other sum.
     FrameMd5,
+    FrameHash,
     /// The Adler-32 of each packet.
     FrameCrc,
 }
 
 impl Checksum {
-    pub const ALL: [Checksum; 3] = [Checksum::Md5, Checksum::FrameMd5, Checksum::FrameCrc];
+    pub const ALL: [Checksum; 7] = [
+        Checksum::Md5,
+        Checksum::Crc,
+        Checksum::Hash,
+        Checksum::StreamHash,
+        Checksum::FrameMd5,
+        Checksum::FrameHash,
+        Checksum::FrameCrc,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Checksum::Md5 => "md5",
+            Checksum::Crc => "crc",
+            Checksum::Hash => "hash",
+            Checksum::StreamHash => "streamhash",
             Checksum::FrameMd5 => "framemd5",
+            Checksum::FrameHash => "framehash",
             Checksum::FrameCrc => "framecrc",
         }
+    }
+
+    /// Which sum it is if nobody says.
+    fn usual(self) -> Digest {
+        match self {
+            Checksum::Md5 | Checksum::FrameMd5 => Digest::Md5,
+            Checksum::Crc | Checksum::FrameCrc => Digest::Adler32,
+            Checksum::Hash | Checksum::StreamHash | Checksum::FrameHash => Digest::Sha256,
+        }
+    }
+
+    /// Whether every packet has a line.
+    fn is_for_frames(self) -> bool {
+        matches!(self, Checksum::FrameMd5 | Checksum::FrameHash | Checksum::FrameCrc)
     }
 }
 
@@ -37,8 +73,9 @@ impl Checksum {
 pub struct ChecksumMuxer<W: Write> {
     out: W,
     kind: Checksum,
+    digest: Digest,
     tracks: Vec<Listed>,
-    all: Md5,
+    all: Sum,
     bytes_written: u64,
     has_head: bool,
     /// The time of the first packet, from which all others are counted.
@@ -49,6 +86,7 @@ struct Listed {
     track: Track,
     /// Units of time in a second, as a fraction.
     clock: (u32, u32),
+    sum: Sum,
 }
 
 impl Listed {
@@ -74,25 +112,30 @@ impl Listed {
 }
 
 impl<W: Write> ChecksumMuxer<W> {
-    /// With the frame rate of the pictures times are counted in pictures.
+    /// With the frame rate of the pictures times are counted in pictures. `digest` takes
+    /// the place of the usual sum of `kind`, but for the CRCs.
     pub fn new(
         out: W,
         kind: Checksum,
+        digest: Option<Digest>,
         tracks: Vec<Track>,
         frame_rate: Option<(u32, u32)>,
     ) -> ChecksumMuxer<W> {
+        let usual = kind.usual();
+        let digest = digest.filter(|_| usual != Digest::Adler32).unwrap_or(usual);
         let tracks = tracks.into_iter().map(|track| {
             let clock = match track.kind {
                 TrackKind::Video { .. } => frame_rate.unwrap_or((90_000, 1)),
                 TrackKind::Audio { sample_rate, .. } => (sample_rate.max(1), 1),
             };
-            Listed { track, clock }
+            Listed { track, clock, sum: Sum::new(digest) }
         });
         ChecksumMuxer {
             out,
             kind,
+            digest,
             tracks: tracks.collect(),
-            all: Md5::new(),
+            all: Sum::new(digest),
             bytes_written: 0,
             has_head: false,
             start: None,
@@ -106,24 +149,25 @@ impl<W: Write> ChecksumMuxer<W> {
     }
 
     fn write_head(&mut self) -> Result<(), Error> {
-        if std::mem::replace(&mut self.has_head, true) || self.kind == Checksum::Md5 {
+        if std::mem::replace(&mut self.has_head, true) || !self.kind.is_for_frames() {
             return Ok(());
         }
-        let has_md5 = self.kind == Checksum::FrameMd5;
+        let has_name = self.kind != Checksum::FrameCrc;
         let mut lines = Vec::new();
-        if has_md5 {
-            lines.extend(["#format: frame checksums", "#version: 2", "#hash: MD5"].map(String::from));
+        if has_name {
+            lines.extend(["#format: frame checksums", "#version: 2"].map(String::from));
+            lines.push(format!("#hash: {}", self.digest.name()));
         }
         for (number, Listed { track, .. }) in self.tracks.iter().enumerate() {
             let is_raw = matches!(track.codec, Codec::Pcm(_) | Codec::RawVideo(_));
             if !track.extra_data.is_empty() && !is_raw {
                 let size = track.extra_data.len();
-                let sum = sum(self.kind, &track.extra_data);
+                let sum = self.sum(&track.extra_data);
                 lines.push(format!("#extradata {number}, {size:31}, {sum}"));
             }
         }
         lines.push(format!("#software: lite-encoder {}", env!("CARGO_PKG_VERSION")));
-        for (number, Listed { track, clock }) in self.tracks.iter().enumerate() {
+        for (number, Listed { track, clock, .. }) in self.tracks.iter().enumerate() {
             lines.push(format!("#tb {number}: {}/{}", clock.1, clock.0));
             let kind = if track.codec.is_video() { "video" } else { "audio" };
             lines.push(format!("#media_type {number}: {kind}"));
@@ -145,7 +189,7 @@ impl<W: Write> ChecksumMuxer<W> {
                 }
             }
         }
-        if has_md5 {
+        if has_name {
             lines.push("#stream#, dts,        pts, duration,     size, hash".into());
         }
         lines.iter().try_for_each(|line| self.write_line(line))
@@ -153,11 +197,15 @@ impl<W: Write> ChecksumMuxer<W> {
 
     pub fn write_packet(&mut self, packet: &Packet) -> Result<(), Error> {
         self.write_head()?;
-        if self.kind == Checksum::Md5 {
-            self.all.update(&packet.data);
+        let number = self.number(packet.track)?;
+        if !self.kind.is_for_frames() {
+            let sum = match self.kind {
+                Checksum::StreamHash => &mut self.tracks[number].sum,
+                _ => &mut self.all,
+            };
+            sum.update(&packet.data);
             return Ok(());
         }
-        let number = self.number(packet.track)?;
         let listed = &self.tracks[number];
         // There is no other time here than the one it is shown at.
         let start = *self.start.get_or_insert(packet.pts);
@@ -166,9 +214,17 @@ impl<W: Write> ChecksumMuxer<W> {
             "{number}, {time:10}, {time:10}, {:8}, {:8}, {}",
             listed.length(packet),
             packet.data.len(),
-            sum(self.kind, &packet.data)
+            self.sum(&packet.data)
         );
         self.write_line(&line)
+    }
+
+    fn sum(&self, data: &[u8]) -> String {
+        match self.kind {
+            // Starting from 0 and not from 1, as ffmpeg has it here, and only here.
+            Checksum::FrameCrc => format!("0x{}", Sum::Adler32(0, 0).with(data)),
+            _ => self.digest.of(data),
+        }
     }
 
     fn number(&self, id: TrackId) -> Result<usize, Error> {
@@ -179,9 +235,20 @@ impl<W: Write> ChecksumMuxer<W> {
     /// Returns the number of bytes written.
     pub fn finalize(mut self) -> Result<u64, Error> {
         self.write_head()?;
-        if self.kind == Checksum::Md5 {
-            let line = format!("MD5={}", hex(&self.all.clone().finish()));
-            self.write_line(&line)?;
+        let all = self.all.clone().finish();
+        let name = self.digest.name();
+        match self.kind {
+            Checksum::Crc => self.write_line(&format!("CRC=0x{all}"))?,
+            Checksum::Md5 | Checksum::Hash => self.write_line(&format!("{name}={all}"))?,
+            Checksum::StreamHash => {
+                for number in 0..self.tracks.len() {
+                    let Listed { track, sum, .. } = &self.tracks[number];
+                    let kind = if track.codec.is_video() { 'v' } else { 'a' };
+                    let line = format!("{number},{kind},{name}={}", sum.clone().finish());
+                    self.write_line(&line)?;
+                }
+            }
+            Checksum::FrameMd5 | Checksum::FrameHash | Checksum::FrameCrc => {}
         }
         self.out.flush()?;
         Ok(self.bytes_written)
@@ -198,34 +265,6 @@ impl<W: Write> Muxer for ChecksumMuxer<W> {
     }
 }
 
-fn sum(kind: Checksum, data: &[u8]) -> String {
-    if kind == Checksum::FrameCrc {
-        return format!("0x{:08x}", adler32(data));
-    }
-    let mut md5 = Md5::new();
-    md5.update(data);
-    hex(&md5.finish())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Adler-32 (RFC 1950), but starting from 0, which is how ffmpeg has it here.
-fn adler32(data: &[u8]) -> u32 {
-    const PRIME: u32 = 65_521;
-    let (mut a, mut b) = (0u32, 0u32);
-    // So many can't get over 32 bits.
-    for part in data.chunks(5552) {
-        for &byte in part {
-            a += u32::from(byte);
-            b += a;
-        }
-        (a, b) = (a % PRIME, b % PRIME);
-    }
-    b << 16 | a
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +273,10 @@ mod tests {
     use crate::media::Display;
 
     fn text(kind: Checksum) -> String {
+        text_with(kind, None)
+    }
+
+    fn text_with(kind: Checksum, digest: Option<Digest>) -> String {
         let video = Track {
             id: TrackId(1),
             codec: Codec::RawVideo(PixelFormat::Yuv420p),
@@ -247,7 +290,7 @@ mod tests {
             extra_data: Vec::new(),
         };
         let mut out = Vec::new();
-        let mut muxer = ChecksumMuxer::new(&mut out, kind, vec![video, sound], Some((30_000, 1001)));
+        let mut muxer = ChecksumMuxer::new(&mut out, kind, digest, vec![video, sound], Some((30_000, 1001)));
         for (track, millis, data) in [(1, 21, &b"abcdef"[..]), (2, 21, b"abcd"), (1, 54, b"abcdeg")] {
             let packet = Packet {
                 track: TrackId(track),
@@ -266,6 +309,17 @@ mod tests {
     fn one_sum_is_for_everything() {
         // Of `abcdefabcdabcdeg`, from coreutils.
         assert_eq!(text(Checksum::Md5), "MD5=ad296e562dbd179f08527e2615f6c03b\n");
+        assert_eq!(text_with(Checksum::Crc, Some(Digest::Sha512)), text(Checksum::Crc));
+        let sum = "eda34ca993c83c5b0578a1181d4a704802ca290c782bf33e266f1b23b6fe5a29";
+        assert_eq!(text(Checksum::Hash), format!("SHA256={sum}\n"));
+        assert_eq!(text_with(Checksum::Hash, Some(Digest::Sha160)), "SHA160=833b7d738cc924d63f8c036f593779381213c46e\n");
+        assert!(text(Checksum::Crc).starts_with("CRC=0x"));
+    }
+
+    #[test]
+    fn every_track_has_a_sum() {
+        let expected = "0,v,MD5=035e9885477b48a930b9f8680f7f78ec\n1,a,MD5=e2fc714c4727ee9395f324cd2e7f331f\n";
+        assert_eq!(text_with(Checksum::StreamHash, Some(Digest::Md5)), expected);
     }
 
     #[test]

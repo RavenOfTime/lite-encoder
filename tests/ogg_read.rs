@@ -11,7 +11,7 @@ use lite_encoder::audio::PacketCounter;
 use lite_encoder::codec::opus::{OpusDecoder, OpusHead};
 use lite_encoder::codec::vorbis::VorbisDecoder;
 use lite_encoder::demux::ogg::is_setup;
-use lite_encoder::demux::{Audible, Demuxer, OggDemuxer, SkippedKind, Source};
+use lite_encoder::demux::{Audible, Demuxer, OggDemuxer, Source};
 use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
 use ogg_tools::{file, pages, same, Page, CONTINUED, FIRST, LAST};
 
@@ -123,14 +123,13 @@ fn tracks_say_what_is_heard() {
     // Three streams of 0.5 s that start at 32 ms. The packets of FLAC end where
     // the sound does.
     let (demuxer, _) = read(MULTIPLEXED);
-    assert_eq!(heard(&demuxer, 0), (256, Some(256 + 4000)));
-    assert_eq!(heard(&demuxer, 1), (1536, Some(1536 + 24_000)));
-    assert_eq!(demuxer.audible(TrackId(4)), Audible::ALL);
-    // The pictures count, though they are not carried.
-    let ids: Vec<u32> = demuxer.tracks().iter().map(|track| track.id.0).collect();
-    assert_eq!(ids, [2, 3, 4]);
-    let [skipped] = demuxer.skipped() else { panic!("{:?}", demuxer.skipped()) };
-    assert_eq!((skipped.id, skipped.kind, &skipped.format[..]), (1, SkippedKind::Video, "theora"));
+    assert_eq!(heard(&demuxer, 1), (256, Some(256 + 4000)));
+    assert_eq!(heard(&demuxer, 2), (1536, Some(1536 + 24_000)));
+    // Nothing of the pictures is left out either.
+    assert_eq!([1, 4].map(|id| demuxer.audible(TrackId(id))), [Audible::ALL; 2]);
+    let tracks: Vec<_> = demuxer.tracks().iter().map(|track| (track.id.0, track.codec.name())).collect();
+    assert_eq!(tracks, [(1, "theora"), (2, "vorbis"), (3, "opus"), (4, "flac")]);
+    assert!(demuxer.skipped().is_empty());
 }
 
 /// Any stretch of the file can be read by itself.

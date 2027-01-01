@@ -40,6 +40,9 @@ pub(super) enum Setup {
     /// With the name of its kind.
     ProRes(&'static [u8; 4]),
     Ffv1,
+    /// Pictures that need no other: QuickTime's name for them, and the number that
+    /// MPEG-4 has.
+    Stills(&'static [u8; 4], u8),
     Aac(AudioSpecificConfig),
     Opus(opus::OpusConfig),
     Flac(StreamInfo),
@@ -92,6 +95,7 @@ impl TrackWriter {
             Codec::Mpeg4 => ("MPEG-4 Part 2", true),
             Codec::ProRes => ("ProRes", true),
             Codec::FFV1 => ("FFV1", true),
+            Codec::Mjpeg | Codec::Png => (track.codec.name(), true),
             Codec::Aac => ("AAC", false),
             Codec::Opus => ("Opus", false),
             Codec::Flac => ("FLAC", false),
@@ -160,6 +164,8 @@ impl TrackWriter {
                 (Setup::ProRes(name), VIDEO_TIMESCALE)
             }
             Codec::FFV1 => (Setup::Ffv1, VIDEO_TIMESCALE),
+            Codec::Mjpeg => (Setup::Stills(b"jpeg", 0x6c), VIDEO_TIMESCALE),
+            Codec::Png => (Setup::Stills(b"png ", 0x6d), VIDEO_TIMESCALE),
             Codec::Aac => {
                 let config = AudioSpecificConfig::parse(&track.extra_data)
                     .map_err(|e| Error::Mux(format!("invalid AAC AudioSpecificConfig: {e}")))?;
@@ -283,7 +289,7 @@ impl TrackWriter {
         let mut data = pkt.data.clone();
         let mut length = 0;
         match &mut self.setup {
-            Setup::H264 | Setup::Mpeg4 | Setup::ProRes(_) | Setup::Ffv1 => {}
+            Setup::H264 | Setup::Mpeg4 | Setup::ProRes(_) | Setup::Ffv1 | Setup::Stills(..) => {}
             Setup::H265 { length_size } => {
                 if hvcc::sample_has_parameter_sets(&data, *length_size) {
                     self.has_in_band_sets = true;

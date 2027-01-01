@@ -1,10 +1,13 @@
-//! Reading Ogg files (`.ogg`, `.oga`, `.opus`): RFC 3533 for the container, RFC
-//! 7845 for Opus in it, the Vorbis I specification for Vorbis, and
-//! <https://xiph.org/flac/ogg_mapping.html> for FLAC.
+//! Reading Ogg files (`.ogg`, `.oga`, `.opus`, `.ogv`): RFC 3533 for the
+//! container, RFC 7845 for Opus in it, the Vorbis I specification for Vorbis,
+//! <https://xiph.org/flac/ogg_mapping.html> for FLAC, and appendix A of the
+//! Theora specification for Theora.
 //!
 //! Pages say where the last packet that ends on them ends, in samples from the
 //! start of the stream. The time of every other packet comes from counting the
-//! samples in the packets, which their first bytes tell.
+//! samples in the packets, which their first bytes tell. Of Theora each packet is
+//! a picture, and pictures are what positions count. A packet without a byte shows
+//! the last picture once more. Such packets are not given out, and time passes.
 //!
 //! # Several streams
 //!
@@ -12,11 +15,12 @@
 //! has no use for them. Files can also have several parts, one after the other,
 //! each with streams of its own (*chained* files, such as a recording of a radio
 //! station, which starts a new part for each song). The tracks are those of the
-//! first part with sound. In a later part each of them goes on with a stream of
-//! the same codec and sample rate, right after the sound of the part before.
-//! There, in front of the sound, come its header packets, which take no time:
-//! decoders of this crate switch to the new stream with them. Vorbis has three,
-//! Opus has one, an `OpusHead`, and FLAC has what [`super::flac::setup_data`]
+//! first part with something to play. In a later part each of them goes on with a
+//! stream of the same codec and rate, right after the end of the part before.
+//! Pictures may also come at another rate then.
+//! There, in front of the others, come its header packets, which take no time:
+//! decoders of this crate switch to the new stream with them. Vorbis and Theora
+//! have three, Opus has one, an `OpusHead`, and FLAC has what [`super::flac::setup_data`]
 //! gives.
 
 pub(crate) mod page;
@@ -27,30 +31,31 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::audio::frames_to_time;
 use crate::codec::flac::metadata::MARKER;
+use crate::codec::theora;
 use crate::media::tags::{comments, language};
 use crate::media::{Codec, Metadata, Packet, Track, TrackId, TrackInfo};
 use crate::Error;
 
 use super::{flac, no_usable_track, Audible, Demuxer, SkippedKind, SkippedTrack, Source};
 use page::{Page, Pages, FIRST};
-use stream::{Placed, Setup, Sound, State, Stream};
+use stream::{kind_of, nanos_to_time, Placed, Rate, Setup, State, Stream, Timed};
 
-/// Whether `packet` is setup data for the packets after it instead of sound, as
-/// [every part but the first](self) starts with. No packet of sound looks like
-/// it.
+/// Whether `packet` is setup data for the packets after it instead of sound or a
+/// picture, as [every part but the first](self) starts with. No other packet looks
+/// like it.
 pub fn is_setup(codec: Codec, packet: &[u8]) -> bool {
     match codec {
         Codec::Opus => packet.starts_with(b"OpusHead"),
         Codec::Vorbis => packet.first().is_some_and(|first| first & 1 == 1),
         Codec::Flac => packet.starts_with(MARKER),
+        Codec::THEORA => theora::is_setup(packet),
         _ => false,
     }
 }
 
-/// Reads the sound of an Ogg file. The whole file is read once in advance, for
-/// where its sound ends, and only the page in use is kept.
+/// Reads the sound and pictures of an Ogg file. The whole file is read once in
+/// advance, for where its sound ends, and only the page in use is kept.
 pub struct OggDemuxer {
     walk: Walk,
     lanes: Vec<Lane>,
@@ -151,7 +156,7 @@ struct Lane {
 
 impl Lane {
     /// On `stream`, in the first part.
-    fn new(serial: u32, sound: &Sound) -> Self {
+    fn new(serial: u32, sound: &Timed) -> Self {
         let start = sound.start().map_or(0, |start| start.heard.saturating_sub(start.packets));
         Lane {
             setup: sound.setup.clone(),
@@ -166,7 +171,16 @@ impl Lane {
 
     fn time_of(&self, sample: i64) -> Duration {
         let samples = u64::try_from(sample).unwrap_or(0);
-        self.time.saturating_add(frames_to_time(samples, self.setup.rate()))
+        self.time.saturating_add(self.setup.rate.time_of(samples))
+    }
+
+    /// From here on positions count at this rate.
+    fn set_rate(&mut self, rate: Rate) {
+        if self.setup.rate != rate {
+            self.time = self.time_of(self.start);
+            (self.start, self.earliest, self.end) = (0, 0, 0);
+            self.setup.rate = rate;
+        }
     }
 
     /// What is heard as long as the end is not known.
@@ -176,7 +190,7 @@ impl Lane {
     }
 
     /// Where in this lane something is that is at `position` in `sound`.
-    fn place(&self, sound: &Sound, position: i64) -> i64 {
+    fn place(&self, sound: &Timed, position: i64) -> i64 {
         let heard = sound.start().map_or(0, |start| start.heard);
         self.start.saturating_add(position.saturating_sub(heard)).max(self.earliest)
     }
@@ -260,7 +274,7 @@ impl OggDemuxer {
         for stream in streams {
             let id = self.next_id();
             match &stream.state {
-                State::Sound(sound) => {
+                State::Timed(sound) => {
                     self.lanes.push(Lane::new(stream.serial, sound));
                     self.about.push(sound.setup.about.clone());
                     self.tracks.push(Track {
@@ -272,8 +286,11 @@ impl OggDemuxer {
                 }
                 State::Headers(codec, _) => self.skipped.push(SkippedTrack {
                     id,
-                    kind: SkippedKind::Audio,
-                    format: format!("{} (without sound)", codec.name()),
+                    kind: kind_of(*codec),
+                    format: match kind_of(*codec) {
+                        SkippedKind::Video => format!("{} (without pictures)", codec.name()),
+                        _ => format!("{} (without sound)", codec.name()),
+                    },
                 }),
                 State::Skipped(Some(kind), format) => {
                     self.skipped.push(SkippedTrack { id, kind: *kind, format: format.clone() });
@@ -282,20 +299,22 @@ impl OggDemuxer {
             }
         }
         // The packet that starts first of all is at 0.
-        let nanos = |sound: &Sound| {
+        let nanos = |sound: &Timed| {
             // What isn't heard comes before the time that positions count from.
             let samples = i128::from(sound.start()?.packets) - i128::from(sound.setup.skip);
-            Some((samples * 1_000_000_000).div_euclid(sound.setup.rate().into()))
+            let rate = sound.setup.rate;
+            let nanos = samples * i128::from(rate.seconds) * 1_000_000_000;
+            Some(nanos.div_euclid(rate.count.into()))
         };
         let sounds = streams.iter().filter_map(|stream| match &stream.state {
-            State::Sound(sound) => Some(sound),
+            State::Timed(sound) => Some(sound),
             _ => None,
         });
         let times: Vec<Option<i128>> = sounds.map(|sound| nanos(sound)).collect();
         let first = times.iter().flatten().min().copied().unwrap_or(0);
         for (lane, time) in self.lanes.iter_mut().zip(times) {
             let time = time.map_or(0, |time| time - first);
-            lane.time = Duration::from_nanos(u64::try_from(time).unwrap_or(u64::MAX));
+            lane.time = nanos_to_time(time.unsigned_abs());
         }
     }
 
@@ -310,13 +329,13 @@ impl OggDemuxer {
     fn note_skipped(&mut self, streams: &[Stream]) {
         for stream in streams {
             let (kind, format) = match &stream.state {
-                State::Sound(sound) => {
+                State::Timed(sound) => {
                     let has_lane = |lane: &Lane| lane.serial == Some(stream.serial);
                     if sound.start().is_none() || self.lanes.iter().any(has_lane) {
                         continue;
                     }
-                    let (codec, rate) = (sound.setup.codec.name(), sound.setup.rate());
-                    (SkippedKind::Audio, format!("{codec} at {rate} Hz in a later part"))
+                    let what = sound.setup.describe();
+                    (kind_of(sound.setup.codec), format!("{what} in a later part"))
                 }
                 State::Skipped(Some(kind), format) => (*kind, format.clone()),
                 _ => continue,
@@ -336,7 +355,7 @@ impl OggDemuxer {
         for lane in &mut self.lanes {
             let serial = lane.serial.take();
             let stream = streams.iter().rfind(|stream| Some(stream.serial) == serial);
-            if let Some(State::Sound(sound)) = stream.map(|stream| &stream.state) {
+            if let Some(State::Timed(sound)) = stream.map(|stream| &stream.state) {
                 if sound.start().is_some() {
                     lane.end = lane.place(sound, sound.end()).max(lane.start);
                     lane.is_trimmed = sound.is_trimmed();
@@ -350,8 +369,7 @@ impl OggDemuxer {
             lane.start = if lane.time_of(lane.end) == end {
                 lane.end
             } else {
-                let samples = (end - lane.time).as_nanos() * u128::from(lane.setup.rate());
-                i64::try_from((samples + 500_000_000) / 1_000_000_000).unwrap_or(i64::MAX)
+                lane.setup.rate.count_in(end - lane.time)
             };
             lane.earliest = lane.start;
         }
@@ -360,18 +378,18 @@ impl OggDemuxer {
     /// Queues packets that were found.
     fn add_packets(&mut self, place: usize, packets: Vec<Placed>) {
         let stream = &self.walk.streams[place];
-        let State::Sound(sound) = &stream.state else {
+        let State::Timed(sound) = &stream.state else {
             return;
         };
         let lanes = &mut self.lanes;
         let mut number = lanes.iter().position(|lane| lane.serial == Some(stream.serial));
         let mut headers = Vec::new();
         if number.is_none() {
-            // The first sound of a stream in a later part.
+            // The start of a stream in a later part.
             number = lanes.iter().position(|lane| {
                 lane.serial.is_none()
                     && lane.setup.codec == sound.setup.codec
-                    && lane.setup.rate() == sound.setup.rate()
+                    && (lane.setup.rate == sound.setup.rate || lane.setup.codec.is_video())
             });
             headers = sound.setup.packets();
         }
@@ -380,11 +398,12 @@ impl OggDemuxer {
         };
         let lane = &mut lanes[number];
         lane.serial = Some(stream.serial);
+        lane.set_rate(sound.setup.rate);
         let track = self.tracks[number].id;
-        let packet = |sample, data| Packet {
+        let packet = |sample, data: Bytes| Packet {
             track,
             pts: lane.time_of(sample),
-            keyframe: true,
+            keyframe: lane.setup.codec != Codec::THEORA || theora::is_key_frame(&data) == Some(true),
             data,
         };
         self.queue.extend(headers.into_iter().map(|header| packet(lane.start, header)));
@@ -392,7 +411,7 @@ impl OggDemuxer {
         // last one, readers may want to see it.
         let is_last = self.part + 1 == self.parts;
         let end = if is_last || !sound.is_trimmed() { i64::MAX } else { sound.end() };
-        let packets = packets.into_iter().filter(|placed| placed.start < end);
+        let packets = packets.into_iter().filter(|placed| placed.start < end && !placed.data.is_empty());
         self.queue.extend(packets.map(|placed| packet(lane.place(sound, placed.start), placed.data)));
     }
 }

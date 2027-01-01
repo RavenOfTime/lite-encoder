@@ -6,7 +6,7 @@ use crate::mux::mp4::av1;
 use crate::mux::ts::nal::ParameterSets;
 
 /// The name of a track's codec. `sets` are those of its pictures.
-pub(super) fn codec_name(track: &Track, sets: Option<&ParameterSets>) -> Option<String> {
+pub(in crate::mux) fn codec_name(track: &Track, sets: Option<&ParameterSets>) -> Option<String> {
     let setup = &track.extra_data;
     Some(match track.codec {
         // Profile, constraints and level: RFC 6381, 3.3.
@@ -47,7 +47,7 @@ pub(super) fn codec_name(track: &Track, sets: Option<&ParameterSets>) -> Option<
 }
 
 /// ISO/IEC 14496-15, annex E.3, from an `hvcC` record's bytes 1 to 12.
-fn hevc_name(general: &[u8]) -> Option<String> {
+pub(in crate::mux) fn hevc_name(general: &[u8]) -> Option<String> {
     let &[profile, a, b, c, d, ref constraints @ .., level] = general else {
         return None;
     };

@@ -11,11 +11,14 @@ use crate::audio::format::SampleFormat;
 use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::g711::Law;
 use crate::codec::mp3::FrameHeader;
+use crate::codec::still::StillKind;
 use crate::codec::{mpeg2, webp};
 use crate::demux::ac3::is_ac3;
+use crate::demux::dts::is_dts;
 use crate::demux::id3v2_length;
 use crate::demux::images::{ImageFormat, NamePattern};
 use crate::demux::ps::is_programme_stream;
+use crate::media::tags::ffmetadata;
 use crate::mux::Checksum;
 use crate::demux::ts::packets;
 use crate::subtitle::Format;
@@ -41,6 +44,8 @@ pub enum Container {
     Flv,
     /// An HTTP Live Streaming playlist, and the segments it lists.
     Hls,
+    /// MPEG-DASH: a manifest and its segments.
+    Dash,
     /// YUV4MPEG2: raw pictures behind a one-line text header.
     Y4m,
     /// Raw pictures and nothing else. A reader has to be told what they are.
@@ -59,12 +64,16 @@ pub enum Container {
     Ogg,
     /// AC-3 or E-AC-3 frames without a container.
     Ac3,
+    /// DTS frames without a container, or in a WAV file in place of samples.
+    Dts,
     /// Samples and nothing else. A reader has to be told the rest.
     Pcm(SampleFormat),
     /// The same for telephone sound, one byte a sample.
     G711(Law),
     /// JPEG, PNG or BMP files, one or numbered ones.
     Image,
+    /// The same one behind the other, in a file or through a pipe.
+    ImagePipe,
     /// A GIF file, still or moving.
     Gif,
     /// A WebP file with several pictures, or one that is to be written.
@@ -73,6 +82,8 @@ pub enum Container {
     Srt,
     WebVtt,
     Ass,
+    /// ffmpeg's text files with tags and chapters, and no streams.
+    Ffmetadata,
     /// No file at all: whatever goes in is thrown away. For finding out whether
     /// an input can be read, and how fast.
     Null,
@@ -94,6 +105,7 @@ impl Container {
         Container::Avi,
         Container::Flv,
         Container::Hls,
+        Container::Dash,
         Container::Y4m,
         Container::RawVideo,
         Container::Wav,
@@ -103,6 +115,7 @@ impl Container {
         Container::Adts,
         Container::Ogg,
         Container::Ac3,
+        Container::Dts,
         Container::Pcm(SampleFormat::U8),
         Container::Pcm(SampleFormat::S16),
         Container::Pcm(SampleFormat::S24),
@@ -112,14 +125,20 @@ impl Container {
         Container::G711(Law::A),
         Container::G711(Law::Mu),
         Container::Image,
+        Container::ImagePipe,
         Container::Gif,
         Container::Webp,
         Container::Srt,
         Container::WebVtt,
         Container::Ass,
+        Container::Ffmetadata,
         Container::Null,
         Container::Checksum(Checksum::Md5),
+        Container::Checksum(Checksum::Crc),
+        Container::Checksum(Checksum::Hash),
+        Container::Checksum(Checksum::StreamHash),
         Container::Checksum(Checksum::FrameMd5),
+        Container::Checksum(Checksum::FrameHash),
         Container::Checksum(Checksum::FrameCrc),
     ];
 
@@ -137,6 +156,7 @@ impl Container {
             Container::Avi => "avi",
             Container::Flv => "flv",
             Container::Hls => "hls",
+            Container::Dash => "dash",
             Container::Y4m => "y4m",
             Container::RawVideo => "rawvideo",
             Container::Wav => "wav",
@@ -146,6 +166,7 @@ impl Container {
             Container::Adts => "adts",
             Container::Ogg => "ogg",
             Container::Ac3 => "ac3",
+            Container::Dts => "dts",
             Container::Pcm(SampleFormat::U8) => "u8",
             Container::Pcm(SampleFormat::S16) => "s16le",
             Container::Pcm(SampleFormat::S24) => "s24le",
@@ -155,11 +176,13 @@ impl Container {
             Container::G711(Law::A) => "alaw",
             Container::G711(Law::Mu) => "mulaw",
             Container::Image => "image2",
+            Container::ImagePipe => "image2pipe",
             Container::Gif => "gif",
             Container::Webp => "webp",
             Container::Srt => "srt",
             Container::WebVtt => "webvtt",
             Container::Ass => "ass",
+            Container::Ffmetadata => "ffmetadata",
             Container::Null => "null",
             Container::Checksum(kind) => kind.name(),
         }
@@ -183,6 +206,7 @@ impl Container {
                 | Container::Adts
                 | Container::Ogg
                 | Container::Ac3
+                | Container::Dts
                 | Container::Pcm(_)
                 | Container::G711(_)
         )
@@ -203,6 +227,7 @@ impl Container {
                 | Container::MpegVideo
                 | Container::Y4m
                 | Container::RawVideo
+                | Container::ImagePipe
         )
     }
 
@@ -253,7 +278,9 @@ pub fn container_from_path(path: &Path) -> Option<Container> {
 /// is too short to carry them (an empty or truncated capture, for instance).
 pub fn probe(data: &[u8], path: Option<&Path>) -> Result<Container, Error> {
     if let Some(c) = sniff_magic(data) {
-        return Ok(c);
+        // One picture looks like the first of many.
+        let is_stream = c == Container::Image && path.and_then(sniff_extension) == Some(Container::ImagePipe);
+        return Ok(if is_stream { Container::ImagePipe } else { c });
     }
     if let Some(c) = path.and_then(sniff_extension) {
         return Ok(c);
@@ -273,6 +300,10 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
             Container::Matroska
         });
     }
+    // A photo of a phone has the boxes of a film.
+    if StillKind::from_bytes(data) == Some(StillKind::Heif) {
+        return Some(Container::Image);
+    }
     if data.len() >= 8 && &data[4..8] == b"ftyp" {
         return Some(Container::Mp4);
     }
@@ -288,8 +319,14 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
     if data.starts_with(b"YUV4MPEG2") {
         return Some(Container::Y4m);
     }
+    if data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data).starts_with(ffmetadata::START.as_bytes()) {
+        return Some(Container::Ffmetadata);
+    }
     if data.starts_with(b"#EXTM3U") {
         return Some(Container::Hls);
+    }
+    if is_dash(data) {
+        return Some(Container::Dash);
     }
     match ImageFormat::from_bytes(data) {
         Some(ImageFormat::Gif) => return Some(Container::Gif),
@@ -321,7 +358,7 @@ fn sniff_magic(data: &[u8]) -> Option<Container> {
 fn sniff_sound(data: &[u8]) -> Option<Container> {
     let is_riff = [&b"RIFF"[..], b"RF64", b"BW64"].iter().any(|id| data.starts_with(id));
     if is_riff && data.get(8..12) == Some(b"WAVE") {
-        return Some(Container::Wav);
+        return Some(if is_dts(data) { Container::Dts } else { Container::Wav });
     }
     if data.starts_with(b"FORM") && matches!(data.get(8..12), Some(b"AIFF" | b"AIFC")) {
         return Some(Container::Aiff);
@@ -336,6 +373,9 @@ fn sniff_sound(data: &[u8]) -> Option<Container> {
     // there have to be two frames, one right after the other.
     if is_ac3(data) {
         return Some(Container::Ac3);
+    }
+    if is_dts(data) {
+        return Some(Container::Dts);
     }
     let is_adts = |data: &[u8]| data.get(1).is_some_and(|byte| byte & 0x06 == 0);
     if let Some(header) = AdtsHeader::parse(data).ok().filter(|_| is_adts(data)) {
@@ -364,6 +404,12 @@ fn starts_with_annexb_code(data: &[u8]) -> bool {
     data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
 }
 
+/// An XML document whose outermost element is `MPD`. Remarks may stand in front of it.
+fn is_dash(data: &[u8]) -> bool {
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data).trim_ascii_start();
+    data.starts_with(b"<") && contains(&data[..data.len().min(4096)], b"<MPD")
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -378,15 +424,17 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
             Some(Container::AnnexB)
         }
         "ivf" => Some(Container::Ivf),
+        "mjpeg" | "mjpg" => Some(Container::ImagePipe),
         "webm" => Some(Container::WebM),
         "mkv" | "mka" | "mks" => Some(Container::Matroska),
-        "mp4" | "m4v" | "m4a" | "mov" => Some(Container::Mp4),
+        "mp4" | "m4v" | "m4a" | "m4b" | "m4r" | "mov" | "qt" | "3gp" | "3g2" | "f4v" | "ipod" => Some(Container::Mp4),
         "ts" | "m2ts" | "m2t" | "mts" => Some(Container::MpegTs),
-        "mpg" | "mpeg" | "vob" | "m2p" => Some(Container::MpegPs),
-        "m2v" | "m1v" | "mpv" => Some(Container::MpegVideo),
+        "mpg" | "mpeg" | "vob" | "m2p" | "dvd" | "svcd" | "vcd" => Some(Container::MpegPs),
+        "m2v" | "m1v" | "mpv" | "mpeg1video" | "mpeg2video" => Some(Container::MpegVideo),
         "avi" => Some(Container::Avi),
         "flv" => Some(Container::Flv),
         "m3u8" => Some(Container::Hls),
+        "mpd" => Some(Container::Dash),
         "y4m" => Some(Container::Y4m),
         "yuv" | "rgb" => Some(Container::RawVideo),
         "wav" => Some(Container::Wav),
@@ -396,15 +444,16 @@ fn sniff_extension_str(ext: &str) -> Option<Container> {
         "flac" => Some(Container::Flac),
         "mp3" | "mp2" | "mp1" | "mpga" => Some(Container::Mp3),
         "aac" | "adts" => Some(Container::Adts),
-        "ogg" | "oga" | "opus" => Some(Container::Ogg),
+        "ogg" | "oga" | "opus" | "ogv" => Some(Container::Ogg),
         "ac3" | "eac3" | "ec3" => Some(Container::Ac3),
+        "dts" | "dtshd" => Some(Container::Dts),
         "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "bmp" | "dib" => Some(Container::Image),
         "gif" => Some(Container::Gif),
         "webp" => Some(Container::Webp),
         "srt" => Some(Container::Srt),
         "vtt" => Some(Container::WebVtt),
         "ass" | "ssa" => Some(Container::Ass),
-        _ => None,
+        other => StillKind::from_ending(other).map(|_| Container::Image),
     }
 }
 
@@ -546,6 +595,7 @@ mod tests {
             ("a.aac", Container::Adts),
             ("a.ac3", Container::Ac3),
             ("a.eac3", Container::Ac3),
+            ("a.dts", Container::Dts),
             ("a.mka", Container::Matroska),
             ("a.m4a", Container::Mp4),
         ] {

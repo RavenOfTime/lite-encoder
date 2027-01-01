@@ -6,6 +6,7 @@ use crate::Error;
 
 /// A reader over one block of bytes. Every read past the end is an error, so
 /// a damaged length can never read memory it does not own.
+#[derive(Clone)]
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     /// Position in bits from the start of `data`.
@@ -23,7 +24,6 @@ impl<'a> BitReader<'a> {
     }
 
     /// Bits read so far.
-    #[cfg(test)]
     pub(crate) fn position(&self) -> usize {
         self.position
     }

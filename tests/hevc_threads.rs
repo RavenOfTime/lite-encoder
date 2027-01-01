@@ -130,6 +130,7 @@ fn outcomes_come_in_decoding_order() {
                 format!("{} {:x}", picture.pic_order_cnt, fingerprint(&picture.frame.planes))
             }
             Ok(Outcome::DeepPicture(_)) => "more than 8 bits".into(),
+            Ok(Outcome::PlanarPicture(_)) => "not 4:2:0".into(),
             Ok(Outcome::NoPicture) => "no picture".into(),
             Ok(Outcome::SkippedRasl) => "skipped".into(),
             Err(error) => error.to_string(),

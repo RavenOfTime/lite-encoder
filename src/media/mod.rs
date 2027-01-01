@@ -6,11 +6,12 @@
 pub mod tags;
 pub mod time;
 
-pub use tags::{Chapter, Cover, Id3Version, Metadata, Tags, TrackInfo};
+pub use tags::{Attachment, Chapter, Cover, Id3Version, Metadata, Tags, Timecode, TrackInfo};
 
 use std::time::Duration;
 
 use crate::audio::format::SampleFormat;
+use crate::codec::still::StillKind;
 use crate::filter::PixelFormat;
 
 /// Codecs we can carry. Narrow by design.
@@ -36,6 +37,8 @@ pub enum Codec {
     Gif,
     Bmp,
     Webp,
+    /// Those that hold their pixels more or less as they are.
+    Still(StillKind),
     // Ingest-side audio.
     Aac,
     /// G.711 mu-law.
@@ -75,12 +78,13 @@ pub enum Codec {
     Mpeg1Video,
     /// MPEG-2 video, also known as H.262: DVDs and television.
     Mpeg2Video,
-    /// One that can be copied, and nothing else but [`Codec::FFV1`].
+    /// One that can be copied, and nothing else but [`Codec::DTS`], [`Codec::FFV1`]
+    /// and [`Codec::THEORA`].
     Carried(Carried),
 }
 
-/// Codecs whose packets go from one file into another as they are. Only FFV1 has
-/// a decoder. `extra_data` is what Matroska has as `CodecPrivate`.
+/// Codecs whose packets go from one file into another as they are. Only DTS, FFV1
+/// and Theora have a decoder. `extra_data` is what Matroska has as `CodecPrivate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Carried {
     Theora,
@@ -130,9 +134,14 @@ impl Carried {
 }
 
 impl Codec {
-    /// The one of the copied codecs that can be decoded as well. `extra_data` is
+    /// One of the copied codecs that can be decoded as well. `extra_data` is
     /// its setup record, which versions before 3 don't have.
     pub const FFV1: Codec = Codec::Carried(Carried::Ffv1);
+    /// Another one. It has no `extra_data`.
+    pub const DTS: Codec = Codec::Carried(Carried::Dts);
+    /// A third one. `extra_data` is the three header packets, put together as those of Vorbis are
+    /// ([`split_headers`](crate::codec::vorbis::split_headers)).
+    pub const THEORA: Codec = Codec::Carried(Carried::Theora);
 
     /// Whether a WebM (Matroska subset) file may legally contain this codec.
     ///
@@ -173,7 +182,10 @@ impl Codec {
 
     /// Whether each packet is a whole picture file, or a JPEG of a stream.
     pub fn is_picture(self) -> bool {
-        matches!(self, Codec::Mjpeg | Codec::Png | Codec::Gif | Codec::Bmp | Codec::Webp)
+        matches!(
+            self,
+            Codec::Mjpeg | Codec::Png | Codec::Gif | Codec::Bmp | Codec::Webp | Codec::Still(_)
+        )
     }
 
     /// The codec of an AC-3 packet, by whether any of its frames is E-AC-3.
@@ -201,6 +213,20 @@ impl Codec {
         Codec::Gif,
         Codec::Bmp,
         Codec::Webp,
+        Codec::Still(StillKind::Ppm),
+        Codec::Still(StillKind::Pgm),
+        Codec::Still(StillKind::Pbm),
+        Codec::Still(StillKind::Pam),
+        Codec::Still(StillKind::Pfm),
+        Codec::Still(StillKind::Tga),
+        Codec::Still(StillKind::Tiff),
+        Codec::Still(StillKind::Qoi),
+        Codec::Still(StillKind::Icon),
+        Codec::Still(StillKind::Pcx),
+        Codec::Still(StillKind::Sgi),
+        Codec::Still(StillKind::Sun),
+        Codec::Still(StillKind::Psd),
+        Codec::Still(StillKind::Heif),
         Codec::Aac,
         Codec::Opus,
         Codec::Vorbis,
@@ -242,6 +268,7 @@ impl Codec {
             Codec::Gif => "gif",
             Codec::Bmp => "bmp",
             Codec::Webp => "webp",
+            Codec::Still(kind) => kind.name(),
             Codec::Aac => "aac",
             Codec::Pcmu => "pcm_mulaw",
             Codec::Pcma => "pcm_alaw",
@@ -281,6 +308,7 @@ impl Codec {
             "libaom-av1" | "librav1e" | "libsvtav1" => Codec::Av1,
             "av1_nvenc" | "av1_qsv" | "av1_vaapi" | "av1_amf" => Codec::Av1,
             "libvpx" => Codec::Vp8,
+            "libtheora" => Codec::THEORA,
             "libxvid" => Codec::Mpeg4,
             "prores_aw" | "prores_ks" | "prores_videotoolbox" => Codec::ProRes,
             "libwebp" | "libwebp_anim" => Codec::Webp,
@@ -335,7 +363,8 @@ impl Codec {
             Codec::Pcm(SampleFormat::F32 | SampleFormat::F64) => "A_PCM/FLOAT/IEEE",
             Codec::Pcm(_) => "A_PCM/INT/LIT",
             // Only as files of their own.
-            Codec::Png | Codec::Gif | Codec::Bmp | Codec::Webp | Codec::RawVideo(_) => return None,
+            Codec::Png | Codec::Gif | Codec::Bmp | Codec::Webp | Codec::Still(_) => return None,
+            Codec::RawVideo(_) => return None,
         })
     }
 }

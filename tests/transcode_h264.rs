@@ -314,8 +314,8 @@ fn the_options_set_size_and_key_pictures() {
 fn what_cannot_be_done_is_refused_by_name() {
     for (input, args, output, code, reason) in [
         (AVC_AAC, &["-an", "-c:v", "h264"][..], "out.webm", 3, "cannot write h264 into webm"),
-        (AVC_AAC, &["-c:v", "h264"], "out.wav", 3, "wav format only holds sound"),
-        (AVC_AAC, &["-c:v", "mpeg2video"], "out.mp4", 3, "no mpeg2video encoder"),
+        (AVC_AAC, &["-map", "0", "-c:v", "h264"], "out.wav", 3, "wav format only holds sound"),
+        (AVC_AAC, &["-c:v", "theora"], "out.mp4", 3, "no theora encoder"),
         (
             AVC_AAC,
             &["-c:v", "h264", "-b:v", "2M", "-maxrate", "1M", "-bufsize", "1M"],

@@ -418,7 +418,7 @@ impl Format {
                 0x56 => Some(other(Other, "teletext")),
                 0x59 => Some(other(Other, "dvb subtitles")),
                 0x6a | 0x7a => Some(Format::Ac3),
-                0x7b => Some(other(Audio, "dts")),
+                0x7b => Some(Format::Dts),
                 0x7c => Some(other(Audio, "aac")),
                 0xb0 => Some(other(Video, "dolby vision enhancement layer")),
                 _ => None,
@@ -436,7 +436,7 @@ impl Format {
             b"HEVC" => return Format::H265,
             b"AC-3" | b"EAC3" => return Format::Ac3,
             b"AC-4" => return other(Audio, "ac-4"),
-            b"DTS1" | b"DTS2" | b"DTS3" => return other(Audio, "dts"),
+            b"DTS1" | b"DTS2" | b"DTS3" => return Format::Dts,
             b"BSSD" => return other(Audio, "smpte 302m"),
             b"VC-1" => return other(Video, "vc-1"),
             b"AV01" => return other(Video, "av1"),
@@ -455,7 +455,10 @@ impl Format {
             // E-AC-3 is 0x84 on Blu-ray and 0x87 in ATSC, AC-3 the same in both.
             0x81 | 0x84 | 0x87 => Format::Ac3,
             0xa1 if is_blu_ray => Format::Ac3,
-            0x82 | 0x85 | 0x86 if is_blu_ray => other(Audio, "dts"),
+            // The sound itself, its two high definition forms, and secondary sound.
+            0x82 | 0x85 | 0x86 | 0xa2 if is_blu_ray => Format::Dts,
+            // As ATSC does it.
+            0x88 => Format::Dts,
             0x83 if is_blu_ray => other(Audio, "truehd"),
             0x86 => other(Other, "scte-35"),
             0x90 if is_blu_ray => other(Other, "pgs subtitles"),

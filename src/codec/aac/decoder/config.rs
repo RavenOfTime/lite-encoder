@@ -45,12 +45,34 @@ pub(crate) struct Slot {
     pub outputs: [usize; 2],
 }
 
+/// Whether a stream has spectral band replication (SBR), as far as its setup data
+/// says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replication {
+    /// It says that there is none. Data for it is left alone.
+    Never,
+    /// It says nothing. The first frame decides, as in ffmpeg.
+    AsFound { is_half: bool },
+    /// `is_half` is for a stream whose setup data gives the output the rate of the
+    /// core: only the lower half of the bands is put together. Every other output
+    /// has twice the rate of the core, whatever the setup data says.
+    Always { is_half: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecoderConfig {
     /// Index into the rate-dependent tables, 0 to 12.
     pub sampling_index: usize,
     pub sample_rate: u32,
+    /// Channels of the core.
     pub channels: usize,
+    /// Samples of the core in a frame.
+    pub frame: usize,
+    pub replication: Replication,
+    /// Whether one channel can become two through parametric stereo. Without a word
+    /// about that in the setup data it can, and ffmpeg gives two channels then,
+    /// whether the frames have any data for it or not.
+    pub may_split: bool,
     /// The elements every frame carries, in the order the bitstream must
     /// send them when `tag` is `None`.
     pub slots: Vec<Slot>,
@@ -329,18 +351,27 @@ fn placed_program_layout(pce: &ProgramConfig) -> Option<Vec<Placed>> {
 
 impl DecoderConfig {
     /// Read an `AudioSpecificConfig` and refuse what this decoder does not
-    /// play: anything but AAC-LC with 1024-sample frames and a channel layout
-    /// it can place.
+    /// play: anything but AAC-LC with 1024-sample frames, with or without the tools
+    /// of HE-AAC, and a channel layout it can place.
     pub(crate) fn parse(data: &[u8]) -> Result<DecoderConfig, Error> {
         let mut r = BitReader::new(data);
-        let object_type = read_object_type(&mut r)?;
+        let mut object_type = read_object_type(&mut r)?;
+        let (sampling_index, sample_rate) = read_sampling(&mut r)?;
+        let configuration = r.read(4)?;
+        let mut replication = Replication::AsFound { is_half: false };
+        let mut may_split = true;
+        // HE-AAC, version 1 or 2: what the core is comes after the output rate.
+        let is_explicit = matches!(object_type, 5 | 29);
+        if is_explicit {
+            let (_, extended) = read_sampling(&mut r)?;
+            replication = Replication::Always { is_half: extended == sample_rate };
+            object_type = read_object_type(&mut r)?;
+        }
         if object_type != 2 {
             return Err(refuse(match object_type {
                 1 => "AAC Main",
                 3 => "AAC SSR",
                 4 => "AAC LTP",
-                5 => "HE-AAC (SBR)",
-                29 => "HE-AAC v2 (PS)",
                 17 => "ER AAC-LC",
                 19 => "ER AAC LTP",
                 23 => "AAC-LD",
@@ -349,8 +380,6 @@ impl DecoderConfig {
                 other => return Err(refuse(&format!("audio object type {other}"))),
             }));
         }
-        let (sampling_index, sample_rate) = read_sampling(&mut r)?;
-        let configuration = r.read(4)?;
         if configuration > 7 {
             return Err(refuse(&format!("AAC channel configuration {configuration}")));
         }
@@ -375,12 +404,24 @@ impl DecoderConfig {
             r.skip(1)?;
         }
 
-        // Backward-compatible signalling of SBR: syncExtensionType 0x2b7,
-        // then the extension's object type and whether it is present.
-        if r.bits_left() >= 16 && r.read(11)? == 0x2b7 {
+        // The signalling that decoders without these tools don't see:
+        // syncExtensionType 0x2b7, then the extension's object type, whether it is
+        // present, and the output rate. Behind that comes another one, 0x548, for
+        // parametric stereo.
+        if !is_explicit && r.bits_left() >= 16 && r.read(11)? == 0x2b7 {
             let extension_type = read_object_type(&mut r)?;
-            if extension_type == 5 && r.read_bit()? {
-                return Err(refuse("HE-AAC (SBR)"));
+            if extension_type == 5 && !r.read_bit()? {
+                replication = Replication::Never;
+            } else if extension_type == 5 {
+                let (_, extended) = read_sampling(&mut r)?;
+                // Where both rates are the same, ffmpeg looks at the first frame.
+                replication = match extended == sample_rate {
+                    true => Replication::AsFound { is_half: true },
+                    false => Replication::Always { is_half: false },
+                };
+                if r.bits_left() >= 12 && r.read(11)? == 0x548 {
+                    may_split = r.read_bit()?;
+                }
             }
         }
 
@@ -389,6 +430,9 @@ impl DecoderConfig {
             sampling_index,
             sample_rate,
             channels,
+            frame: 1024,
+            replication,
+            may_split: may_split && channels == 1,
             slots,
         })
     }

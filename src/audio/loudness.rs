@@ -259,8 +259,9 @@ pub struct Loudness {
     blocks: Histogram,
     shorts: Histogram,
     /// Of each channel, between the samples and at them.
-    highest: Vec<[f32; 2]>,
-    is_doubled: bool,
+    highest: Vec<[f32; 3]>,
+    /// What the power of one channel is multiplied by.
+    share: f64,
 }
 
 /// How loud sound is at a moment, in LUFS and LU.
@@ -311,41 +312,54 @@ impl Loudness {
             powers: Vec::new(),
             blocks: Histogram::new(),
             shorts: Histogram::new(),
-            highest: vec![[0.0; 2]; channels],
-            is_doubled: false,
+            highest: vec![[0.0; 3]; channels],
+            share: 1.0,
         }
     }
 
     /// Count one channel as if it came from two speakers.
-    pub fn doubled(mut self) -> Self {
-        self.is_doubled = self.ear.weights.len() == 1;
+    pub fn doubled(self) -> Self {
+        self.louder(10.0 * 2.0_f64.log10())
+    }
+
+    /// Count one channel as so many decibels louder.
+    pub fn louder(mut self, decibels: f64) -> Self {
+        if self.ear.weights.len() == 1 {
+            self.share = 10_f64.powf(decibels / 10.0);
+        }
         self
     }
 
     /// The next interleaved samples.
     pub fn push(&mut self, samples: &[f32]) {
-        self.push_with(samples, |_, _| ());
+        self.push_with(samples, |_, _, _| ());
     }
 
-    /// The same, and after each tenth of a second `see` gets what is known then
-    /// and the number of samples so far.
-    pub fn push_with(&mut self, mut samples: &[f32], mut see: impl FnMut(Moment, u64)) {
+    /// The same, and after each tenth of a second `see` gets what is known then,
+    /// the number of samples so far, and the highest points of each channel: in
+    /// dBTP, in dBFS, and that of this tenth in dBTP.
+    pub fn push_with(&mut self, mut samples: &[f32], mut see: impl FnMut(Moment, u64, Vec<[f64; 3]>)) {
         let channels = self.highest.len();
-        for (channel, [_, highest]) in self.highest.iter_mut().enumerate() {
-            let samples = samples.iter().skip(channel).step_by(channels);
-            *highest = samples.fold(*highest, |most, sample| most.max(sample.abs()));
-        }
-        if let Some(peak) = &mut self.peak {
-            let highest = &mut self.highest;
-            peak.look(samples, |channel, _, peak| highest[channel][0] = highest[channel][0].max(peak));
-        }
         while !samples.is_empty() {
             let (now, later, over) = self.steps.cut(samples);
             samples = later;
-            self.sum += self.ear.hear(now) * if self.is_doubled { 2.0 } else { 1.0 };
+            for (channel, [_, highest, _]) in self.highest.iter_mut().enumerate() {
+                let samples = now.iter().skip(channel).step_by(channels);
+                *highest = samples.fold(*highest, |most, sample| most.max(sample.abs()));
+            }
+            if let Some(peak) = &mut self.peak {
+                let highest = &mut self.highest;
+                peak.look(now, |channel, _, peak| {
+                    let [all, _, latest] = &mut highest[channel];
+                    (*all, *latest) = (all.max(peak), latest.max(peak));
+                });
+            }
+            self.sum += self.ear.hear(now) * self.share;
             if let Some(size) = over {
                 self.powers.push(std::mem::take(&mut self.sum) / size.max(1) as f64);
-                see(self.step(), self.steps.count * self.steps.rate / STEPS);
+                let peaks = self.highest.iter().map(|peaks| peaks.map(decibels)).collect();
+                see(self.step(), self.steps.count * self.steps.rate / STEPS, peaks);
+                self.highest.iter_mut().for_each(|peaks| peaks[2] = 0.0);
             }
         }
     }
@@ -384,7 +398,7 @@ impl Loudness {
 
     /// The highest point of each channel in dBTP and in dBFS.
     pub fn peaks(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
-        self.highest.iter().map(|peaks| peaks.map(decibels))
+        self.highest.iter().map(|[all, sample, _]| [*all, *sample].map(decibels))
     }
 }
 
@@ -575,7 +589,7 @@ impl Normalizer {
         // The limiter takes something away, and loud parts count for more. That is
         // made up for bit by bit.
         let loud = &mut self.loud;
-        self.heard.push_with(&output[from..], |moment, _| *loud = moment.integrated);
+        self.heard.push_with(&output[from..], |moment, _, _| *loud = moment.integrated);
         if self.done > SHORT && self.loud.is_finite() {
             let missing = (3.0 * (self.target.integrated - self.loud)).clamp(-4.0, 4.0);
             self.correction += (missing - self.correction) / SHORT as f64;

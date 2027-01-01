@@ -6,11 +6,13 @@
 //! probe line in its old `hevc, WxH` form.
 
 use super::annexb::nal_units;
-use super::decoder::unit::{check_format, check_range_extension};
+use super::decoder::unit::{check_pps, check_sps};
 use super::hvcc;
 use super::nal::NalHeader;
 use super::params::{parse_sps, parse_vps, sps_vps_id, ParameterSets, Sps};
 use super::bits::Bits;
+use super::decoder::reference::Chroma;
+use crate::codec::h264::format::{self as formats, SampleFormat};
 use crate::media::{Colour, PixelAspect};
 use crate::Error;
 
@@ -21,7 +23,10 @@ pub struct Info {
     pub colour: Colour,
     pub pixel_aspect: Option<PixelAspect>,
     pub profile: String,
-    pub pixel_format: &'static str,
+    /// The usual name, as `yuv422p10le`, see [`SampleFormat::name`].
+    pub pixel_format: String,
+    /// Whether the planes are green, blue and red.
+    pub rgb: bool,
     pub frame_rate: Option<u32>,
     pub log2_max_pic_order_cnt_lsb_minus4: u8,
 }
@@ -133,42 +138,35 @@ fn profile_name(idc: u8) -> String {
     }
 }
 
-fn pixel_format(sps: &Sps) -> &'static str {
-    if sps.bit_depth_luma_minus8 != sps.bit_depth_chroma_minus8 {
-        return "unknown";
+/// Whether the planes of a picture are green, blue and red (table E.5).
+pub fn is_rgb(sps: &Sps) -> bool {
+    sps.chroma_array_type() == 3 && sps_colour(sps).is_some_and(|colour| colour.matrix == 0)
+}
+
+/// What the samples of the pictures are. H.265 and H.264 have the same formats,
+/// so they have the same description and the same names.
+fn format_of(sps: &Sps) -> SampleFormat {
+    let chroma = Chroma::of_type(sps.chroma_format_idc);
+    let mut depths = sps.bit_depths();
+    if chroma.planes == 1 {
+        // Chroma that is not there has a depth too.
+        depths[1] = depths[0];
     }
-    let depth = u32::from(sps.bit_depth_luma_minus8) + 8;
-    let base = match sps.chroma_format_idc {
-        0 => "gray",
-        1 => "yuv420p",
-        2 => "yuv422p",
-        3 => "yuv444p",
-        _ => return "unknown",
-    };
-    match depth {
-        8 => base,
-        9 => match sps.chroma_format_idc {
-            0 => "gray9le",
-            1 => "yuv420p9le",
-            2 => "yuv422p9le",
-            3 => "yuv444p9le",
-            _ => "unknown",
+    sample_format(chroma, depths, is_rgb(sps))
+}
+
+/// The same from what the decoder knows of a picture.
+pub(crate) fn sample_format(chroma: Chroma, depths: [u32; 2], rgb: bool) -> SampleFormat {
+    SampleFormat {
+        chroma: match chroma {
+            _ if chroma.planes == 1 => formats::Chroma::Absent,
+            Chroma::QUARTER => formats::Chroma::Quarter,
+            _ if chroma.is_half() => formats::Chroma::Half,
+            _ => formats::Chroma::Full,
         },
-        10 => match sps.chroma_format_idc {
-            0 => "gray10le",
-            1 => "yuv420p10le",
-            2 => "yuv422p10le",
-            3 => "yuv444p10le",
-            _ => "unknown",
-        },
-        12 => match sps.chroma_format_idc {
-            0 => "gray12le",
-            1 => "yuv420p12le",
-            2 => "yuv422p12le",
-            3 => "yuv444p12le",
-            _ => "unknown",
-        },
-        _ => "unknown",
+        depths: depths.map(|bits| bits as u8),
+        rgb,
+        ..SampleFormat::COMMON
     }
 }
 
@@ -180,7 +178,8 @@ fn info_from_sps(sps: &Sps) -> Info {
         colour: sps_colour(sps).unwrap_or_default(),
         pixel_aspect: sps_pixel_aspect(sps),
         profile: profile_name(resolved_profile_idc(sps)),
-        pixel_format: pixel_format(sps),
+        pixel_format: format_of(sps).name(),
+        rgb: is_rgb(sps),
         frame_rate: sps_frame_rate(sps),
         log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
     }
@@ -376,13 +375,13 @@ pub fn check_decodable(extra_data: &[u8]) -> Result<(), Error> {
         let _ = sets.parse_nal(&nal);
         if !sps_checked {
             if let Some(sps) = sets.sps.iter().flatten().next() {
-                check_format(sps)?;
+                check_sps(sps)?;
                 sps_checked = true;
             }
         }
         if !pps_checked {
             if let Some(pps) = sets.pps.iter().flatten().next() {
-                check_range_extension(pps)?;
+                check_pps(pps)?;
                 pps_checked = true;
             }
         }

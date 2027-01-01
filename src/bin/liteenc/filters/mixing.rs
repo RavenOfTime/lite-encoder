@@ -551,7 +551,7 @@ impl SoundFade {
     fn send(&mut self, samples: Vec<f32>, ports: &mut Ports) {
         let start = self.out;
         self.out += (samples.len() / self.channels) as i64;
-        ports.output(0).push(Sound { samples, start });
+        ports.output(0).push(Sound { samples, start, tags: None });
     }
 
     /// How loud each of the two is at a sample of the change.

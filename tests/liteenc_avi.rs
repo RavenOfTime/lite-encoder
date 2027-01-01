@@ -93,6 +93,29 @@ fn pictures_can_be_files_of_their_own() {
 }
 
 #[test]
+fn pictures_can_be_left_as_they_are() {
+    let folder = Folder::new("raw");
+    // A width that isn't a multiple of four, and an odd height.
+    let input = ["-i", H264_AAC, "-an", "-frames:v", "3", "-vf", "scale=90:51"];
+    let (mut copy, file) = folder.avi(&[&input[..], &["-c:v", "rawvideo"]].concat());
+    assert!(matches!(codecs(&copy)[..], [Codec::RawVideo(_)]), "{:?}", codecs(&copy));
+    assert_eq!(rate(&file), (25, 1));
+    assert!(file.windows(4).any(|bytes| bytes == b"I420"));
+    let packets = packets(&mut copy);
+
+    let plain = folder.0.join("out.yuv");
+    let run = Command::new(env!("CARGO_BIN_EXE_liteenc"))
+        .args(input)
+        .args(["-f", "rawvideo"])
+        .arg(&plain)
+        .status();
+    assert!(run.unwrap().success());
+    let plain = std::fs::read(plain).unwrap();
+    assert_eq!(plain.len(), 3 * (90 * 51 + 2 * 45 * 26));
+    assert!(packets.iter().map(|packet| &packet.data[..]).eq(plain.chunks(plain.len() / 3)));
+}
+
+#[test]
 fn every_picture_has_a_place_at_its_time() {
     let folder = Folder::new("times");
     let mut source = Mp4Demuxer::new(&std::fs::read(H264_AAC).unwrap()).unwrap();

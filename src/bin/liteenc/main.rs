@@ -13,14 +13,17 @@
 
 mod about;
 mod args;
+mod attached;
 mod audio;
 mod chain;
+mod changed;
 mod clock;
 mod colours;
 mod complex;
 mod convert;
 mod covers;
 mod cut;
+mod dash;
 mod encode;
 mod expression;
 mod filters;
@@ -30,7 +33,9 @@ mod graph;
 mod images;
 mod inputs;
 mod maps;
+mod mpeg2;
 mod output;
+mod programme;
 mod progress;
 mod raw;
 mod run;
@@ -41,6 +46,7 @@ mod sources;
 mod sound_filters;
 mod stills;
 mod subtitles;
+mod tee;
 mod video;
 
 fn main() {

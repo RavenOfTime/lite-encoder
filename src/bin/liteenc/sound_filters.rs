@@ -89,6 +89,15 @@ pub const SPEAKERS: [(&str, Speaker); 11] = [
 impl SoundFilters {
     /// The filters of an `-af`, which are separated by commas.
     pub fn new(text: &str) -> Result<Self, String> {
+        Self::of(split(text, ',')?)
+    }
+
+    /// One filter of a graph, whose quotes are gone: a comma belongs to its options.
+    pub fn one(text: &str) -> Result<Self, String> {
+        Self::of(vec![text.to_string()])
+    }
+
+    fn of(filters: Vec<String>) -> Result<Self, String> {
         let plain = SoundFilters {
             gain: 1.0,
             sample_rate: None,
@@ -96,15 +105,22 @@ impl SoundFilters {
             fills_start: false,
             ordered: Vec::new(),
         };
-        let filters = split(text, ',')?;
         let name = |filter: &str| filter.split('=').next().unwrap_or("").trim().to_string();
-        let is_simple = |filter: &String| FILTERS.iter().any(|(known, _)| *known == name(filter));
+        let is_simple = |filter: &String| match name(filter).as_str() {
+            // The rest of its options is known to the one among the others.
+            "volume" => {
+                let options = filter.split_once('=').map(|(_, options)| options);
+                Options::new("volume", &[&["volume"]], options)
+                    .is_ok_and(|options| options.get("enable").is_none())
+            }
+            name => FILTERS.iter().any(|(known, _)| *known == name),
+        };
         if filters.len() > 1 && !filters.iter().all(is_simple) {
             let mut ordered = Vec::new();
             for filter in &filters {
                 // Each simple one is a step of its own.
                 ordered.push(match is_simple(filter) {
-                    true => SoundFilter::Simple(Box::new(SoundFilters::new(filter)?)),
+                    true => SoundFilter::Simple(Box::new(SoundFilters::one(filter)?)),
                     false => SoundFilter::new(filter)?,
                 });
             }
@@ -116,7 +132,8 @@ impl SoundFilters {
                 Some((name, options)) => (name.trim(), Some(options)),
                 None => (filter.trim(), None),
             };
-            let Some(&(name, option)) = FILTERS.iter().find(|(known, _)| *known == name) else {
+            let mut simple = FILTERS.iter().filter(|_| is_simple(&filter));
+            let Some(&(name, option)) = simple.find(|(known, _)| *known == name) else {
                 all.ordered.push(SoundFilter::new(&filter)?);
                 continue;
             };
@@ -125,7 +142,8 @@ impl SoundFilters {
                 // It has a grammar of its own.
                 "pan" => options.map(str::to_string),
                 "volume" => {
-                    Options::new(name, &[&["volume"]], options)?.get(option).map(str::to_string)
+                    let options = Options::new(name, &[&["volume"]], options)?;
+                    Some(options.get(option).unwrap_or("1").to_string())
                 }
                 _ => match all.resampling(name, options)? {
                     Some(rate) => Some(rate),
@@ -134,7 +152,7 @@ impl SoundFilters {
             };
             let value = value.ok_or_else(|| wrong(format!("{option} is missing")))?;
             match name {
-                "volume" => all.gain *= gain(&value).map_err(wrong)?,
+                "volume" => all.gain *= signed_gain(&value).map_err(wrong)?,
                 "aresample" => {
                     let rate = value.parse().ok().filter(|rate| *rate > 0);
                     all.sample_rate =
@@ -195,10 +213,18 @@ impl SoundFilters {
 
 /// `0.5`, `2*0.7` or `-6dB`.
 pub fn gain(text: &str) -> Result<f64, String> {
+    signed_gain(text).and_then(|gain| match gain >= 0.0 {
+        true => Ok(gain),
+        false => Err(format!("`{text}` is not a volume")),
+    })
+}
+
+/// The same, and a number below 0 turns the sound over.
+pub fn signed_gain(text: &str) -> Result<f64, String> {
     let decibels = text.strip_suffix("dB");
     let value = Expression::new(decibels.unwrap_or(text), &[])?.value(&[]);
     let gain = if decibels.is_some() { 10_f64.powf(value / 20.0) } else { value };
-    if !(0.0..=1e6).contains(&gain) {
+    if !(-1e10..=1e10).contains(&gain) {
         return Err(format!("`{text}` is not a volume"));
     }
     Ok(gain)
@@ -334,6 +360,8 @@ mod tests {
             ("volume=0.5", &[0.25, -0.125][..]),
             ("volume=volume=2*1.5,volume=0.5", &[0.75, -0.375]),
             ("volume=1", &[0.5, -0.25]),
+            ("volume", &[0.5, -0.25]),
+            ("volume=-1", &[-0.5, 0.25]),
             ("aresample=8000", &[0.5, -0.25]),
             ("aresample=async=1:first_pts=0:resampler=soxr", &[0.5, -0.25]),
             ("pan=stereo|c0=c1|c1=c0", &[-0.25, 0.5]),
@@ -372,11 +400,12 @@ mod tests {
             ("echo", "no sound filter `echo`; there are volume, aresample, pan, anull, atempo"),
             ("volume=2,echo", "no sound filter `echo`"),
             ("volume=x,anull", "`x` is not known"),
-            ("volume", "`volume`: volume is missing"),
-            ("volume=-1", "`-1` is not a volume"),
+            ("volume", ""),
+            ("volume=t", "`t` is not known"),
             ("volume=1/0", "is not a volume"),
             ("volume=x", "`x` is not known"),
-            ("volume=1:precision=fixed", "no option `precision`"),
+            ("volume=1:precision=9", "there are fixed"),
+            ("volume=1:loud=9", "no option `loud`"),
             ("aresample=0", "`0` is not a rate"),
             ("aresample", "sample_rate is missing"),
             ("aresample=async=yes", "async"),

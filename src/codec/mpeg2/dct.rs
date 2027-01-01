@@ -37,14 +37,62 @@ pub struct Place {
     pub step: usize,
 }
 
+/// Which coefficients of a block can be anything but 0. The last one, of the
+/// highest frequency each way, always can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shape {
+    /// Those of the lowest four frequencies each way. That is more than half of
+    /// all blocks.
+    Small,
+    /// Those of the lowest four frequencies across.
+    Tall,
+    /// Those of the lowest four frequencies down.
+    Wide,
+    #[default]
+    Any,
+}
+
+impl Shape {
+    /// `places` are those of all coefficients but the last one, one over the
+    /// other.
+    #[inline(always)]
+    pub fn reaching(places: u8) -> Self {
+        match (places & 0b100_000 != 0, places & 0b100 != 0) {
+            (false, false) => Self::Small,
+            (false, true) => Self::Tall,
+            (true, false) => Self::Wide,
+            (true, true) => Self::Any,
+        }
+    }
+}
+
+/// Where a block goes, with or without its shape.
+pub trait Shaped: Copy {
+    fn parts(self) -> (Place, Shape);
+}
+
+impl Shaped for Place {
+    #[inline(always)]
+    fn parts(self) -> (Place, Shape) {
+        (self, Shape::Any)
+    }
+}
+
+impl Shaped for (Place, Shape) {
+    #[inline(always)]
+    fn parts(self) -> (Place, Shape) {
+        self
+    }
+}
+
 /// Transforms blocks and sets them (`IS_INTRA`) or adds them to what is there.
 /// Leaves the coefficients all 0.
 pub fn put_blocks<const IS_INTRA: bool>(
     coefficients: &mut [Coefficients],
-    places: &[Place],
+    places: &[impl Shaped],
     planes: &mut [&mut [u8]; 3],
 ) {
-    avx2::run(PutBlocks::<IS_INTRA> { coefficients, places, planes });
+    avx2::run(PutBlocks::<_, IS_INTRA> { coefficients, places, planes });
 }
 
 /// Sets a block to one value or adds it, for a transform of which only that is
@@ -77,20 +125,27 @@ fn line_of(samples: &mut [u8], y: usize, step: usize) -> &mut [u8; 8] {
     samples[at..at + 8].as_mut_array().expect("it was cut to this length")
 }
 
-struct PutBlocks<'a, 'b, const IS_INTRA: bool> {
+struct PutBlocks<'a, 'b, P, const IS_INTRA: bool> {
     coefficients: &'a mut [Coefficients],
-    places: &'a [Place],
+    places: &'a [P],
     planes: &'a mut [&'b mut [u8]; 3],
 }
 
-impl<const IS_INTRA: bool> Kernel for PutBlocks<'_, '_, IS_INTRA> {
+impl<P: Shaped, const IS_INTRA: bool> Kernel for PutBlocks<'_, '_, P, IS_INTRA> {
     type Output = ();
 
     #[inline(always)]
     fn run(self) {
+        let factors = std::hint::black_box(&FACTORS);
         for place in self.places {
+            let (place, shape) = place.parts();
             let block = &mut self.coefficients[place.block];
-            let result = inverse(block);
+            let result = match shape {
+                Shape::Small => inverse_of_low::<4, 4>(block, factors),
+                Shape::Tall => inverse_of_low::<4, 8>(block, factors),
+                Shape::Wide => inverse_of_low::<8, 4>(block, factors),
+                Shape::Any => inverse(block),
+            };
             *block = [0; 64];
             let to = &mut self.planes[place.plane][place.at..];
             for (y, new) in result.as_chunks::<8>().0.iter().enumerate() {
@@ -177,22 +232,122 @@ fn inverse(coefficients: &Coefficients) -> [i16; 64] {
     let input = input.as_chunks::<8>().0.as_array().expect("8 times 8 is 64");
     // The first pass goes across: `input[u]` has all coefficients of the
     // horizontal frequency `u`, one for each vertical frequency.
-    let result = pass(&turned(&pass(input)));
+    rounded(&pass(&turned(&pass(input))))
+}
+
+/// What the coefficients of each horizontal frequency are multiplied by for
+/// each column.
+///
+/// This goes to [`inverse_of_low`] through a reference that the compiler can't
+/// see through. If it knew the numbers it would save multiplications with
+/// equal ones, and spend twice as much on moving the results to their places.
+struct Factors([[f32; 8]; 8]);
+
+static FACTORS: Factors = Factors([
+    [1.0; 8],
+    [C[1], C[3], C[5], C[7], -C[7], -C[5], -C[3], -C[1]],
+    [C[2], C[6], -C[6], -C[2], -C[2], -C[6], C[6], C[2]],
+    [C[3], -C[7], -C[1], -C[5], C[5], C[1], C[7], -C[3]],
+    [1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0],
+    [C[5], -C[1], C[7], C[3], -C[3], -C[7], C[1], -C[5]],
+    [C[6], -C[2], C[2], -C[6], -C[6], C[2], -C[2], C[6]],
+    [C[7], -C[5], C[3], -C[1], C[1], -C[3], C[5], -C[7]],
+]);
+
+/// [`inverse`] for coefficients that are all 0 but those of the lowest `ACROSS`
+/// and `DOWN` frequencies, each 4 or 8, and maybe the last one. It does the same
+/// sums in the same order and only leaves out zeros, so the result is the same
+/// to the last bit.
+#[inline(always)]
+fn inverse_of_low<const ACROSS: usize, const DOWN: usize>(
+    coefficients: &Coefficients,
+    Factors(factors): &Factors,
+) -> [i16; 64] {
+    let mut input = [[0.0; DOWN]; ACROSS];
+    for (u, input) in input.iter_mut().enumerate() {
+        for (v, input) in input.iter_mut().enumerate() {
+            *input = f32::from(coefficients[8 * u + v]);
+        }
+    }
+    // From memory each number can go to a whole register at once.
+    let input = &*std::hint::black_box(&mut input);
+    let last = f32::from(coefficients[63]);
+    // Each vertical frequency on its own, for all columns at once. That saves
+    // turning the block around.
+    let mut lines = [[0.0; 8]; 8];
+    for v in 0..DOWN {
+        for x in 0..8 {
+            let product = |u: usize| input[u][v] * factors[u][x];
+            let (mut even, mut odd) = (input[0][v], product(1) + product(3));
+            if ACROSS == 8 {
+                even = (even + product(4)) + (product(2) + product(6));
+                odd += product(5) + product(7);
+            } else {
+                even += product(2);
+            }
+            lines[v][x] = even + odd;
+        }
+    }
+    // The last coefficient is the highest frequency each way.
+    if ACROSS == 4 || DOWN == 4 {
+        for x in 0..8 {
+            lines[7][x] = match (ACROSS, DOWN) {
+                (4, 8) => {
+                    let product = |u: usize| input[u][7] * factors[u][x];
+                    let odd = (product(1) + product(3)) + last * factors[7][x];
+                    (input[0][7] + product(2)) + odd
+                }
+                _ => last * factors[7][x],
+            };
+        }
+    }
+    rounded(&if DOWN == 8 { pass(&lines) } else { pass_of_low(&lines) })
+}
+
+/// [`pass`] for frequencies 0 to 3 and 7 only.
+#[inline(always)]
+fn pass_of_low(input: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let mut out = [[0.0; 8]; 8];
+    for i in 0..8 {
+        let x = [input[0][i], input[1][i], input[2][i], input[3][i]];
+        let last = input[7][i];
+        let (outer, inner) = (x[2] * C[2], x[2] * C[6]);
+        let even = [x[0] + outer, x[0] + inner, x[0] - inner, x[0] - outer];
+        let odd = [
+            (x[1] * C[1] + x[3] * C[3]) + last * C[7],
+            (x[1] * C[3] - x[3] * C[7]) - last * C[5],
+            (x[1] * C[5] - x[3] * C[1]) + last * C[3],
+            (x[1] * C[7] - x[3] * C[5]) - last * C[1],
+        ];
+        out[0][i] = even[0] + odd[0];
+        out[1][i] = even[1] + odd[1];
+        out[2][i] = even[2] + odd[2];
+        out[3][i] = even[3] + odd[3];
+        out[4][i] = even[3] - odd[3];
+        out[5][i] = even[2] - odd[2];
+        out[6][i] = even[1] - odd[1];
+        out[7][i] = even[0] - odd[0];
+    }
+    out
+}
+
+#[inline(always)]
+fn rounded(result: &[[f32; 8]; 8]) -> [i16; 64] {
     let mut samples = [0; 64];
     for (out, &value) in samples.iter_mut().zip(result.as_flattened()) {
-        *out = nearest(value * 0.125) as i16;
+        *out = nearest_eighth(value) as i16;
     }
     samples
 }
 
-/// The integer nearest to `value`, which is between -2^20 and 2^20.
+/// The integer nearest to an eighth of `value`, which is between -2^23 and 2^23.
 ///
-/// Numbers this large have 2^-2 as the last binary place of a 32-bit float, so
-/// what is behind that is rounded away by the addition.
+/// A 32-bit float as large as this constant has 2^3 as its last binary place, so
+/// what is below that is rounded away by the addition.
 #[inline(always)]
-fn nearest(value: f32) -> i32 {
-    // 2^23 + 2^22: a float this large has no binary places left.
-    const LARGE: f32 = 12_582_912.0;
+fn nearest_eighth(value: f32) -> i32 {
+    // 2^26 + 2^25.
+    const LARGE: f32 = 100_663_296.0;
     (value + LARGE).to_bits() as i32 - LARGE.to_bits() as i32
 }
 
@@ -278,6 +433,31 @@ mod tests {
             }
         }
         assert_eq!(inverse(&[0; 64]), [0; 64]);
+    }
+
+    /// The short ways give the same, whatever the last coefficient is.
+    #[test]
+    fn blocks_of_low_frequencies_take_a_short_way() {
+        let mut random = Random(3);
+        for number in 0..3000 {
+            let size = [2, 30, 2047][number % 3];
+            let (across, down) = [(4, 4), (4, 8), (8, 4)][number / 3 % 3];
+            let mut block = [0; 64];
+            let mut places = 0;
+            for i in (0..63).filter(|i| i / 8 < across && i % 8 < down) {
+                block[i] = random.next(size, size) as i16;
+                places |= i as u8;
+            }
+            block[63] = (number / 9 % 2) as i16;
+            let (shape, result) = match (across, down) {
+                (4, 4) => (Shape::Small, inverse_of_low::<4, 4>(&block, &FACTORS)),
+                (4, _) => (Shape::Tall, inverse_of_low::<4, 8>(&block, &FACTORS)),
+                _ => (Shape::Wide, inverse_of_low::<8, 4>(&block, &FACTORS)),
+            };
+            assert_eq!(result, inverse(&block), "{block:?}");
+            assert_eq!(Shape::reaching(places), shape);
+        }
+        assert_eq!(Shape::reaching(0b111_111), Shape::Any);
     }
 
     #[test]

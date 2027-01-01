@@ -275,11 +275,10 @@ fn sound_is_filtered() {
         ("-i in.wav -af volume=2 -c:a copy no.wav", "`-af` changes the sound"),
         ("-i in.wav -af echo no.wav", "there is no sound filter `echo`"),
         ("-i in.wav -af atempo=0.1 no.wav", "not a number from 0.5 to 100"),
-        ("-i in.wav -af volume=2,lowpass=30000 no.wav", "not between 0 and half"),
+        ("-i in.wav -af volume=2,lowpass=wide no.wav", "`wide` is not known"),
         ("-i in.wav -af areverse -c:a copy no.wav", "`-af` changes the sound"),
         ("-i in.wav -af pan=mono|c1=c0 no.wav", "no channel c1 in mono"),
         ("-af volume=2 -i in.wav no.wav", "`-af` goes after -i"),
-        ("-i in -an -af volume=2 -c:v copy no.mp4", "`-an` cannot"),
     ] {
         let (code, message) = folder.run(args);
         assert_eq!(code, 2, "{args}: {message}");
@@ -293,8 +292,6 @@ fn filters_that_nothing_goes_through_are_refused() {
     for (args, reason) in [
         ("-i in -c:v copy -vf hflip out.mp4", "`copy` leaves"),
         ("-i in -c copy -s 20x20 out.mp4", "name a codec with -c:v"),
-        ("-i in -vn -vf hflip out.mp4", "`-vn` leaves out"),
-        ("-i in -vf hflip out.wav", "only holds sound"),
         ("-vf hflip -i in -c:v h264 out.mp4", "`-vf` goes after -i"),
         ("-s 20x20 -i in -c:v h264 out.mp4", "for the output it goes after -i"),
         ("-i in -c:v h264 -vf blur out.mp4", "`-vf`: there is no filter `blur`"),
@@ -304,8 +301,16 @@ fn filters_that_nothing_goes_through_are_refused() {
         let (code, message) = folder.run(args);
         assert_eq!(code, 2, "{args}: {message}");
         assert!(message.contains(reason), "{args}: {message}");
-        for name in ["out.mp4", "out.wav"] {
-            assert!(!folder.0.join(name).exists(), "{args}");
-        }
+        assert!(!folder.0.join("out.mp4").exists(), "{args}");
+    }
+    // What is left out needs no filters, but scripts give them all the same.
+    for (args, reason) in [
+        ("-i in -an -af volume=2 -c:v copy out.mp4", "`-af` changes nothing: `-an` leaves out"),
+        ("-i in -vn -vf hflip out.mp4", "`-vf` changes nothing: `-vn` leaves out"),
+        ("-i in -vf hflip out.wav", "`-vf` changes nothing: a wav file only holds sound"),
+    ] {
+        let (code, message) = folder.run(&format!("-y {args}"));
+        assert_eq!(code, 0, "{args}: {message}");
+        assert!(message.contains(reason), "{args}: {message}");
     }
 }

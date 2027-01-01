@@ -12,13 +12,13 @@ mod header;
 mod huffman;
 mod huffman_tables;
 mod hybrid;
-mod layer12;
+pub(crate) mod layer12;
 mod layer3;
 mod reader;
 mod scale_factors;
 mod side_info;
 mod spectrum;
-mod synthesis;
+pub(crate) mod synthesis;
 
 pub use header::{FrameHeader, Layer, Mode, Version};
 pub use reader::{FrameReader, StreamInfo};

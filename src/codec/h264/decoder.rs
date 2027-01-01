@@ -37,7 +37,8 @@ use h264_reader::nal::{Nal, RefNal, UnitType};
 use h264_reader::Context;
 
 use crate::codec::ffv1::{AnyPicture, Form, Planar};
-use crate::codec::frame_threads::{Stash, Task, Workers};
+use crate::codec::crew::Crew;
+use crate::codec::frame_threads::{Stash, Task};
 use crate::codec::jpeg::YuvKind;
 use crate::media::{Decoder, Frame, Packet};
 use crate::Error;
@@ -50,7 +51,6 @@ use super::picture_decode::{PictureJob, SliceReferences, Workspace};
 use super::poc::{OrderInfo, Poc, PocState, PocSyntax};
 use super::scan::{self, Scan};
 use super::slice::{self, PictureConfig, Slice, SliceInfo, SliceKind};
-use super::turns::Turns;
 use super::wide::output::Wanted;
 
 /// Decodes one H.264 elementary stream.
@@ -68,12 +68,10 @@ pub struct Frontend {
     buffers: Buffers,
     /// Pictures being decoded, oldest first.
     ///
-    /// Before `workers`, so that dropping the decoder cancels the jobs first
+    /// Before `crew`, so that dropping the decoder cancels the jobs first
     /// and then only waits for threads that are about to end.
     in_flight: VecDeque<InFlight>,
-    workers: Workers,
-    /// How many of the workers do something at the same time.
-    turns: Arc<Turns>,
+    crew: Crew,
     /// What came out of finished pictures and was not returned yet.
     ready: VecDeque<Result<Shown, Error>>,
     /// See [`Self::scans`].
@@ -229,13 +227,8 @@ impl Frontend {
     /// [`flush`](Decoder::flush) at the end *until it returns no pictures*: an
     /// error in one of the last pictures takes a call of its own.
     pub fn with_threads(threads: usize) -> Self {
-        let threads = match threads {
-            0 => std::thread::available_parallelism().map_or(1, |count| count.get()),
-            threads => threads,
-        };
         Self {
-            workers: Workers::new(pictures_at_once(threads)),
-            turns: Arc::new(Turns::new(threads)),
+            crew: Crew::new(threads),
             ..Self::default()
         }
     }
@@ -400,7 +393,7 @@ impl Frontend {
     /// Waits until there is a worker for another picture. At most one picture
     /// per worker at any time bounds the memory.
     fn make_room(&mut self) {
-        while self.in_flight.iter().map(InFlight::jobs).sum::<usize>() >= self.workers.at_once() {
+        while self.in_flight.iter().map(InFlight::jobs).sum::<usize>() >= self.crew.at_once() {
             self.finish_oldest();
         }
     }
@@ -556,14 +549,11 @@ impl Frontend {
             panics: self.panicking_id == Some(frame.id),
         };
         let workspaces = Arc::clone(&self.buffers.workspaces);
-        let turn = self.turns.line_up();
-        let task = self.workers.run(move |stop| {
-            turn.run(|| {
-                let mut workspace = workspaces.take().unwrap_or_default();
-                let decoded = job.run(&mut workspace, stop);
-                workspaces.put(workspace);
-                decoded
-            })
+        let task = self.crew.run(move |stop| {
+            let mut workspace = workspaces.take().unwrap_or_default();
+            let decoded = job.run(&mut workspace, stop);
+            workspaces.put(workspace);
+            decoded
         });
         frame.tasks.push((structure, task));
         Ok(())
@@ -808,15 +798,6 @@ impl NewFrame {
             (picture, writers)
         });
         (picture.clone(), writers[part.parity()].take())
-    }
-}
-
-/// How many pictures to work on to keep `threads` processors busy, when some of
-/// them wait for others.
-fn pictures_at_once(threads: usize) -> usize {
-    match threads {
-        0 | 1 => 1,
-        threads => threads + threads.div_ceil(2),
     }
 }
 

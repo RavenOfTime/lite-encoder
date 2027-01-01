@@ -12,7 +12,9 @@
 use h264_reader::nal::sps::{ChromaFormat, SeqParameterSet};
 use h264_reader::nal::RefNal;
 
+use crate::audio::hear_aac;
 use crate::codec::ac3::PacketInfo;
+use crate::codec::dts;
 use crate::codec::h265::hvcc;
 use crate::codec::mp3::{FrameHeader, Layer};
 use crate::media::{Codec, TrackKind};
@@ -107,6 +109,14 @@ pub(super) fn read_mpeg_audio_header(
     Ok(())
 }
 
+/// The same for AAC, whose packets may have more in them than the sample entry says.
+pub(super) fn read_aac_packet(source: &Source, reader: &mut TrackReader) -> Result<(), Error> {
+    if let (Codec::Aac, Some(first)) = (reader.track.codec, reader.samples.first()) {
+        hear_aac(&mut reader.track, &first.bytes(source, 0)?);
+    }
+    Ok(())
+}
+
 /// Take the sample rate and channels of an AC-3 or E-AC-3 track from its first
 /// packet: the sample entry always says that there are two channels.
 pub(super) fn read_ac3_header(source: &Source, reader: &mut TrackReader) -> Result<(), Error> {
@@ -117,6 +127,23 @@ pub(super) fn read_ac3_header(source: &Source, reader: &mut TrackReader) -> Resu
         return Ok(());
     };
     if let Some(info) = PacketInfo::read(&first.bytes(source, 0)?) {
+        reader.track.kind = TrackKind::Audio {
+            sample_rate: info.sample_rate,
+            channels: info.channels(),
+        };
+    }
+    Ok(())
+}
+
+/// The same for DTS, of which the sample entry may only describe the core.
+pub(super) fn read_dts_header(source: &Source, reader: &mut TrackReader) -> Result<(), Error> {
+    if reader.track.codec != Codec::DTS {
+        return Ok(());
+    }
+    let Some(first) = reader.samples.first() else {
+        return Ok(());
+    };
+    if let Some(info) = dts::PacketInfo::read(&first.bytes(source, 0)?) {
         reader.track.kind = TrackKind::Audio {
             sample_rate: info.sample_rate,
             channels: info.channels(),

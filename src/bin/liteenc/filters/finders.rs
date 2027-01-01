@@ -13,9 +13,9 @@ use lite_encoder::filter::{
 };
 use lite_encoder::Error;
 
-use super::more::{short, Entry, More, Want};
-use super::stage::{Layer, Link, Samples, Shot, Spot, Stage};
-use super::Options;
+use super::more::{short, time_text, Entry, More, Want};
+use super::stage::{tag, Layer, Link, Samples, Shot, Spot, Stage, Tags};
+use super::{Names, Options};
 use crate::colours;
 use crate::expression::Expression;
 use crate::run::Failure;
@@ -75,15 +75,7 @@ pub const FILTERS: &[Entry] = &[
     },
     Entry {
         name: "metadata",
-        options: &[
-            &["mode"],
-            &["key"],
-            &["value"],
-            &["function"],
-            &["expr"],
-            &["file"],
-            &["direct"],
-        ],
+        options: PLAN_OPTIONS,
         has_enable: true,
         new: metadata,
     },
@@ -151,7 +143,7 @@ fn found<T: Finder + 'static>(finder: T) -> Box<dyn Stage> {
 
 /// A time as it is written behind `pts_time:`.
 fn seconds(time: f64) -> String {
-    short(time, 6)
+    time_text(time)
 }
 
 /// A time in the unit that ffmpeg would count in.
@@ -711,7 +703,11 @@ enum How {
     Computed,
 }
 
-fn metadata(options: &Options) -> Result<More, String> {
+/// The options that `metadata` and `ametadata` have.
+pub const PLAN_OPTIONS: &[Names] =
+    &[&["mode"], &["key"], &["value"], &["function"], &["expr"], &["file"], &["direct"]];
+
+pub fn plan(options: &Options) -> Result<Plan, String> {
     let modes = [
         ("select", Mode::Select),
         ("add", Mode::Add),
@@ -745,40 +741,53 @@ fn metadata(options: &Options) -> Result<More, String> {
         (How::Computed, _) => Some(options.expression("expr", "1", &names)?),
         _ => None,
     };
-    let make = move |link: Link, spot: &Spot| {
-        let out: Option<Box<dyn Write>> = match &file {
-            Some(name) if spot.speaks && mode == Mode::Print => Some(match name.as_str() {
-                "-" | "pipe:1" => Box::new(std::io::stdout()),
-                "pipe:2" => Box::new(std::io::stderr()),
-                name => Box::new(
-                    File::create(name).map_err(|e| format!("cannot write '{name}': {e}"))?,
-                ),
-            }),
-            _ => None,
-        };
-        let about = About {
-            mode,
-            how,
-            key: key.clone(),
-            value: value.clone(),
-            expression: expression.clone(),
-            out,
-            count: 0,
-            tick: link.tick,
-            spot: *spot,
-        };
-        Ok((found(about), link))
-    };
-    let filter = if mode == Mode::Select { More::of_times } else { More::new };
-    Ok(filter(Want::Any, make))
+    Ok(Plan { mode, how, key, value, file, expression })
 }
 
-struct About {
+/// `metadata` or `ametadata`, as it was asked for.
+#[derive(Clone)]
+pub struct Plan {
     mode: Mode,
     how: How,
     key: Option<String>,
     value: Option<String>,
+    file: Option<String>,
     expression: Option<Expression>,
+}
+
+impl Plan {
+    /// Whether only some pictures or pieces of sound go on.
+    pub fn chooses(&self) -> bool {
+        self.mode == Mode::Select
+    }
+
+    /// `tick` is what times are counted in, in seconds.
+    pub fn start(&self, name: &'static str, tick: f64, spot: &Spot) -> Result<About, String> {
+        let is_said = spot.speaks && self.mode == Mode::Print;
+        let out: Option<Box<dyn Write>> = match self.file.as_deref().filter(|_| is_said) {
+            Some("-" | "pipe:1") => Some(Box::new(std::io::stdout())),
+            Some("pipe:2") => Some(Box::new(std::io::stderr())),
+            Some(name) => {
+                let file = File::create(name).map_err(|e| format!("cannot write '{name}': {e}"))?;
+                Some(Box::new(file))
+            }
+            None => None,
+        };
+        Ok(About { plan: self.clone(), name, out, count: 0, tick, spot: *spot })
+    }
+}
+
+fn metadata(options: &Options) -> Result<More, String> {
+    let plan = plan(options)?;
+    let filter = if plan.chooses() { More::of_times } else { More::new };
+    Ok(filter(Want::Any, move |link: Link, spot: &Spot| {
+        Ok((found(plan.start("metadata", link.tick, spot)?), link))
+    }))
+}
+
+pub struct About {
+    plan: Plan,
+    name: &'static str,
     /// The file that it goes to.
     out: Option<Box<dyn Write>>,
     count: u64,
@@ -789,7 +798,7 @@ struct About {
 impl About {
     /// Whether a value is as asked for. Without that any will do.
     fn suits(&self, own: &str) -> bool {
-        let Some(wanted) = &self.value else {
+        let Some(wanted) = &self.plan.value else {
             return true;
         };
         let numbers = || -> Option<(f64, f64)> {
@@ -798,7 +807,7 @@ impl About {
         let holds = |test: fn(f64, f64) -> bool| numbers().is_some_and(|(a, b)| test(a, b));
         /// Two numbers that are no further apart are equal.
         const NEAR: f64 = f32::EPSILON as f64;
-        match self.how {
+        match self.plan.how {
             How::Same => own == wanted,
             How::Starts => own.starts_with(wanted.as_str()),
             How::Ends => own.ends_with(wanted.as_str()),
@@ -806,7 +815,7 @@ impl About {
             How::Equal => holds(|a, b| (a - b).abs() < NEAR),
             How::Greater => holds(|a, b| a > b + NEAR),
             How::Computed => numbers().is_some_and(|(a, b)| {
-                self.expression.as_ref().is_some_and(|e| e.of(&[a, b]) != 0.0)
+                self.plan.expression.as_ref().is_some_and(|e| e.of(&[a, b]) != 0.0)
             }),
         }
     }
@@ -815,36 +824,38 @@ impl About {
         match &mut self.out {
             Some(out) => Ok(writeln!(out, "{line}")?),
             None => {
-                self.spot.say("metadata", format_args!("{line}"));
+                self.spot.say(self.name, format_args!("{line}"));
                 Ok(())
             }
         }
     }
 }
 
-impl Finder for About {
-    fn see(&mut self, shot: &mut Shot, _: &Layer) -> Result<bool, Error> {
+impl About {
+    /// Look at what is known about a picture or a piece of sound that starts at
+    /// some time, change it, and return whether it goes on.
+    pub fn judge(&mut self, all: &mut Tags, seconds: f64) -> Result<bool, Error> {
         let number = self.count;
         self.count += 1;
-        let key = self.key.clone();
-        let tags = shot.tags.clone().unwrap_or_default();
+        let key = self.plan.key.clone();
+        let tags = all.clone().unwrap_or_default();
         let own = key.as_ref().and_then(|key| tags.iter().find(|(name, _)| name == key));
         let suits = own.is_some_and(|(_, own)| self.suits(own));
-        match self.mode {
+        match self.plan.mode {
             Mode::Select => return Ok(suits),
             Mode::Add | Mode::Modify => {
                 let is_new = own.is_none();
-                if let (Some(key), Some(value)) = (&key, &self.value) {
-                    if is_new == (self.mode == Mode::Add) {
-                        shot.tag(key, value.clone());
+                if let (Some(key), Some(value)) = (&key, &self.plan.value) {
+                    if is_new == (self.plan.mode == Mode::Add) {
+                        tag(all, key, value.clone());
                     }
                 }
             }
-            Mode::Delete if key.is_none() => shot.tags = None,
+            Mode::Delete if key.is_none() => *all = None,
             Mode::Delete => {
                 if suits {
                     let rest = tags.iter().filter(|(name, _)| Some(name) != key.as_ref());
-                    shot.tags = Some(Arc::new(rest.cloned().collect()));
+                    *all = Some(Arc::new(rest.cloned().collect()));
                 }
             }
             Mode::Print => {
@@ -852,7 +863,7 @@ impl Finder for About {
                 if !is_wanted || !self.spot.speaks {
                     return Ok(true);
                 }
-                let (pts, time) = (ticks(shot, self.tick), seconds(shot.seconds()));
+                let (pts, time) = ((seconds / self.tick).round() as i64, time_text(seconds));
                 self.write(&format!("frame:{number:<4} pts:{pts:<7} pts_time:{time}"))?;
                 for (name, value) in tags.iter() {
                     if key.as_ref().is_none_or(|key| key == name) {
@@ -863,8 +874,15 @@ impl Finder for About {
         }
         Ok(true)
     }
+}
+
+impl Finder for About {
+    fn see(&mut self, shot: &mut Shot, _: &Layer) -> Result<bool, Error> {
+        let seconds = shot.seconds();
+        self.judge(&mut shot.tags, seconds)
+    }
 
     fn chooses(&self) -> bool {
-        self.mode == Mode::Select
+        self.plan.chooses()
     }
 }

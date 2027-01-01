@@ -108,7 +108,7 @@ impl TsWriter {
             let (carriage, announcement) = Carriage::new(track)?;
             // `stream_id`: ISO/IEC 13818-1, table 2-22. There are 16 for
             // video and 32 for sound; a PID is what tells tracks apart.
-            let stream_id = if matches!(track.codec, Codec::Opus | Codec::Ac3 | Codec::Eac3) {
+            let stream_id = if matches!(track.codec, Codec::Opus | Codec::Ac3 | Codec::Eac3 | Codec::DTS) {
                 0xbd
             } else if track.codec.is_video() {
                 pictures += 1;

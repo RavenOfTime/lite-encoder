@@ -3,13 +3,15 @@
 //! `-map_chapters` and `-disposition` change, which mean what they do in ffmpeg.
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use lite_encoder::media::tags::language;
-use lite_encoder::media::{Chapter, Cover, Metadata, Tags, Track, TrackInfo};
+use lite_encoder::media::{Chapter, Cover, Metadata, Tags, Timecode, Track, TrackInfo};
 use lite_encoder::probe::Container;
 
 use crate::args::TranscodeArgs;
+use crate::attached;
 use crate::audio::target_codec;
 use crate::covers::{self, Placed};
 use crate::inputs::Inputs;
@@ -39,6 +41,8 @@ pub struct AboutArgs {
     chapters_from: Option<Option<usize>>,
     /// `-disposition`.
     flags: Vec<(Streams, Flags)>,
+    /// `-attach`.
+    attach: Vec<PathBuf>,
 }
 
 /// Where the tags of the file come from.
@@ -120,7 +124,8 @@ impl Streams {
             "v" | "V" => Some(Kind::Video),
             "a" => Some(Kind::Audio),
             "s" => Some(Kind::Subtitle),
-            "d" | "t" => Some(Kind::Other),
+            "d" => Some(Kind::Other),
+            "t" => Some(Kind::Attached),
             _ => None,
         });
         if kind.is_some() {
@@ -191,7 +196,7 @@ impl Flags {
 /// Whether [`AboutArgs::take`] is for this option.
 pub fn is_option(arg: &str) -> bool {
     let name = arg.split(':').next().unwrap_or(arg);
-    matches!(name, "-metadata" | "-map_metadata" | "-map_chapters" | "-disposition")
+    matches!(name, "-metadata" | "-map_metadata" | "-map_chapters" | "-disposition" | "-attach")
 }
 
 impl AboutArgs {
@@ -219,6 +224,7 @@ impl AboutArgs {
                 }
                 self.texts.push((place, name.to_string(), text.to_string()));
             }
+            "-attach" => self.attach.push(value.into()),
             "-disposition" => {
                 let streams = Streams::new(fields).ok_or_else(unknown)?;
                 self.flags.push((streams, Flags::new(value)?));
@@ -352,7 +358,7 @@ impl AboutArgs {
         let is_bare = matches!(self.tags_from, Some(From::Nowhere | From::Stream(..)));
         if is_bare {
             for info in &mut about.tracks {
-                (info.title, info.language) = (None, None);
+                (info.title, info.language, info.timecode) = (None, None, None);
             }
         }
         if self.tags_from == Some(From::Nowhere) {
@@ -363,6 +369,19 @@ impl AboutArgs {
             about.tracks.insert(place.min(about.tracks.len()), TrackInfo::default());
         }
         self.change(&mut about, &kinds);
+        if !self.attach.is_empty() && container != Container::Matroska {
+            return Err(attached::no_place(container));
+        }
+        about.attachments = attached::collect(inputs, args, &self.attach)?;
+        for (place, name, value) in &self.texts {
+            let Place::Streams(Streams { kind: Some(Kind::Attached), number }) = place else {
+                continue;
+            };
+            let files = about.attachments.iter_mut().enumerate();
+            for (_, file) in files.filter(|(n, _)| number.is_none_or(|number| number == *n)) {
+                attached::change(file, name, value);
+            }
+        }
         // From the last on, so that the places of the others stay right.
         let first = about.covers.len();
         for (place, cover) in covers.into_iter().rev() {
@@ -399,6 +418,8 @@ impl AboutArgs {
                             info.title = Some(value.clone()).filter(|value| !value.is_empty());
                         } else if name.eq_ignore_ascii_case("language") {
                             info.language = language::read(value);
+                        } else if name.eq_ignore_ascii_case("timecode") {
+                            info.timecode = Timecode::parse(value);
                         }
                     }
                 }
@@ -490,15 +511,19 @@ pub fn describe_chapters(chapters: &[Chapter]) -> String {
 }
 
 /// What it says behind the streams.
-pub fn describe_covers(covers: &[Cover]) -> String {
+pub fn describe_files(about: &Metadata) -> String {
     let mut text = String::new();
-    for cover in covers {
+    for cover in &about.covers {
         let size = match cover.dimensions() {
             (0, ..) | (_, 0, _) => String::new(),
             (width, height, _) => format!(", {width}x{height}"),
         };
         let bytes = format_size(cover.data.len() as u64);
         text += &format!("    Cover: {}{size}, {bytes}\n", printable(&cover.mime));
+    }
+    for file in &about.attachments {
+        let (name, mime) = (printable(&file.name), printable(&file.mime));
+        text += &format!("    Attached: {name}, {mime}, {}\n", format_size(file.data.len() as u64));
     }
     text
 }
@@ -507,6 +532,7 @@ pub fn describe_covers(covers: &[Cover]) -> String {
 pub fn describe_track(info: &TrackInfo) -> String {
     let mut parts = Vec::new();
     parts.extend(info.language.as_deref().map(printable));
+    parts.extend(info.timecode.map(|timecode| format!("timecode {timecode}")));
     parts.extend(info.title.as_deref().map(|title| format!("\"{}\"", printable(title))));
     let flags = [
         (info.is_default, "default"),

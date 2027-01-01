@@ -5,16 +5,18 @@
 //! 8.4.4.1 and 8.6.2 for the order of prediction and residual. What inter
 //! coding units have besides is in `inter_syntax.rs`.
 
+mod extended;
+
 use super::intra::{predict, IntraBlock};
-use super::intra_mode::{chroma_mode, luma_mode, CodedMode, INTRA_DC};
+use super::intra_mode::{chroma_mode, in_half_columns, luma_mode, CodedMode, INTRA_DC};
 use super::inter_syntax::PartMode;
 use super::picture::fill_8x8;
 use super::residual::{residual_coding, CodedBlock};
-use super::sample::Sample;
+use super::sample::{Coefficient, Sample};
 use super::scaling::{chroma_qp, Scaling};
 use super::scan::{DIAGONAL, HORIZONTAL, VERTICAL};
 use super::slice_data::{NearbyUnit, SliceDecoder};
-use super::transform::{add_residual, residual, Transform};
+use super::transform::{add_residual, Transform};
 use crate::codec::h265::slice::SLICE_I;
 use crate::Error;
 
@@ -31,9 +33,12 @@ pub struct CodingUnit {
     /// `CuPredMode` is `MODE_INTRA`.
     pub intra: bool,
     pub part_mode: PartMode,
-    /// `IntraPredModeY` of its prediction blocks, and `IntraPredModeC`.
+    /// `IntraPredModeY` of its prediction blocks, and `IntraPredModeC`. The
+    /// latter are all the same but in 4:4:4.
     luma_modes: [u8; 4],
-    chroma_mode: u8,
+    chroma_modes: [u8; 4],
+    /// Whether `intra_chroma_pred_mode` is 4: the mode is that of luma.
+    chroma_is_derived: [bool; 4],
     /// `MaxTrafoDepth`.
     max_trafo_depth: u32,
     /// `split_transform_flag` at depth 0 is not coded but 1:
@@ -80,7 +85,8 @@ impl<S: Sample> SliceDecoder<'_, S> {
             intra: true,
             part_mode: PartMode::PART_2Nx2N,
             luma_modes: [INTRA_DC; 4],
-            chroma_mode: INTRA_DC,
+            chroma_modes: [INTRA_DC; 4],
+            chroma_is_derived: [false; 4],
             max_trafo_depth: 0,
             split_at_root: false,
         };
@@ -164,8 +170,13 @@ impl<S: Sample> SliceDecoder<'_, S> {
     fn pcm_sample(&mut self, cu: &CodingUnit) -> Result<(), Error> {
         let Some(pcm) = &self.set.pcm else { return Ok(()) };
         let size = cu.size();
-        let luma_bits = (size * size) * pcm.luma_bits as usize;
-        let chroma_bits = (size * size / 2) * pcm.chroma_bits as usize;
+        let chroma = self.set.format.chroma;
+        let count = |component: usize| {
+            let (across, down) = chroma.shifts::<S>(component);
+            (size >> across) * (size >> down)
+        };
+        let luma_bits = count(0) * pcm.luma_bits as usize;
+        let chroma_bits = (1..chroma.count::<S>()).map(count).sum::<usize>() * pcm.chroma_bits as usize;
         let start = self.next_byte();
         let end = start + (luma_bits + chroma_bits).div_ceil(8);
         let Some(bytes) = self.data.get(start..end) else {
@@ -173,17 +184,17 @@ impl<S: Sample> SliceDecoder<'_, S> {
         };
         if self.reconstruct {
             let mut samples = PcmSamples { bytes, bit: 0 };
-            for component in 0..3 {
-                let (shift, bits) =
-                    if component == 0 { (0, pcm.luma_bits) } else { (1, pcm.chroma_bits) };
+            for component in 0..chroma.count::<S>() {
+                let (across, down) = chroma.shifts::<S>(component);
+                let bits = if component == 0 { pcm.luma_bits } else { pcm.chroma_bits };
                 let window = &mut self.pic.window;
                 let stride = window.strides[component];
-                let at = window.at(component, cu.x >> shift, cu.y >> shift);
+                let at = window.at(component, cu.x >> across, cu.y >> down);
                 // The parameter sets see to it that this is not below 0.
                 let shift_up = window.depths[component].bits() - bits;
                 let plane = &mut window.plane(component)[at..];
-                for row in plane.chunks_mut(stride).take(size >> shift) {
-                    for sample in &mut row[..size >> shift] {
+                for row in plane.chunks_mut(stride).take(size >> down) {
+                    for sample in &mut row[..size >> across] {
                         *sample = S::from_u16(samples.next(bits) << shift_up);
                     }
                 }
@@ -220,14 +231,29 @@ impl<S: Sample> SliceDecoder<'_, S> {
         if !split {
             cu.luma_modes = [cu.luma_modes[0]; 4];
         }
-        // Table 9-46: 4 is one bin, the others have two more.
-        let context = &mut self.contexts.intra_chroma_pred_mode[0];
-        let intra_chroma_pred_mode = if self.cabac.decode_decision(context) == 0 {
-            4
-        } else {
-            self.cabac.decode_fixed_bypass(2) as u8
+        let chroma = self.set.format.chroma;
+        let count = match chroma.count::<S>() {
+            1 => return,
+            _ if !S::COMMON && chroma.is_full() => count,
+            _ => 1,
         };
-        cu.chroma_mode = chroma_mode(intra_chroma_pred_mode, cu.luma_modes[0]);
+        for index in 0..count {
+            // Table 9-46: 4 is one bin, the others have two more.
+            let context = &mut self.contexts.intra_chroma_pred_mode[0];
+            let intra_chroma_pred_mode = if self.cabac.decode_decision(context) == 0 {
+                4
+            } else {
+                self.cabac.decode_fixed_bypass(2) as u8
+            };
+            let mode = chroma_mode(intra_chroma_pred_mode, cu.luma_modes[index]);
+            cu.chroma_modes[index] =
+                if !S::COMMON && chroma.is_half() { in_half_columns(mode) } else { mode };
+            cu.chroma_is_derived[index] = intra_chroma_pred_mode == 4;
+        }
+        if count == 1 {
+            cu.chroma_modes = [cu.chroma_modes[0]; 4];
+            cu.chroma_is_derived = [cu.chroma_is_derived[0]; 4];
+        }
     }
 
     /// Column and row of prediction block `index` of `cu` in the
@@ -248,6 +274,9 @@ impl<S: Sample> SliceDecoder<'_, S> {
 
     /// `transform_tree()` of a whole coding unit.
     fn transform_tree(&mut self, cu: &CodingUnit) -> Result<(), Error> {
+        if !S::COMMON {
+            return self.extended_tree(cu);
+        }
         self.transform_node(
             cu,
             TransformNode {
@@ -261,20 +290,26 @@ impl<S: Sample> SliceDecoder<'_, S> {
         )
     }
 
-    /// `transform_tree()` (7.3.8.8) from one node down.
-    fn transform_node(&mut self, cu: &CodingUnit, mut node: TransformNode) -> Result<(), Error> {
+    /// `split_transform_flag` of a node of the transform tree.
+    #[inline(always)]
+    fn splits(&mut self, cu: &CodingUnit, log2_size: u32, depth: u32) -> bool {
         let set = self.set;
-        let log2_size = node.log2_size;
-        let split_at_root = cu.split_at_root && node.depth == 0;
-        let split = if log2_size > set.log2_max_tb || split_at_root {
+        let split_at_root = cu.split_at_root && depth == 0;
+        if log2_size > set.log2_max_tb || split_at_root {
             true
-        } else if log2_size > set.log2_min_tb && node.depth < cu.max_trafo_depth {
+        } else if log2_size > set.log2_min_tb && depth < cu.max_trafo_depth {
             // Sizes 4x4 and 64x64 do not get here.
             let ctx_inc = 5 - log2_size as usize;
             self.cabac.decode_decision(&mut self.contexts.split_transform_flag[ctx_inc]) != 0
         } else {
             false
-        };
+        }
+    }
+
+    /// `transform_tree()` (7.3.8.8) from one node down.
+    fn transform_node(&mut self, cu: &CodingUnit, mut node: TransformNode) -> Result<(), Error> {
+        let log2_size = node.log2_size;
+        let split = self.splits(cu, log2_size, node.depth);
         // 4x4 luma blocks share the chroma blocks of the node above.
         if log2_size > 2 {
             for cbf in &mut node.cbf_chroma {
@@ -339,7 +374,7 @@ impl<S: Sample> SliceDecoder<'_, S> {
         if let Some((x, y, log2_size)) = chroma {
             for component in 1..3 {
                 let cbf = node.cbf_chroma[component - 1];
-                self.transform_block(cu, component, x, y, log2_size, cu.chroma_mode, cbf);
+                self.transform_block(cu, component, x, y, log2_size, cu.chroma_modes[0], cbf);
             }
         }
         if cu.intra {
@@ -432,9 +467,8 @@ impl<S: Sample> SliceDecoder<'_, S> {
             hide_signs: set.sign_data_hiding && !cu.transquant_bypass,
         };
         let samples = &mut self.work.coefficients[..size * size];
-        samples.fill(0);
-        let (columns, rows) =
-            residual_coding(&mut self.cabac, &mut self.contexts, &block, samples);
+        samples.fill(S::Coefficient::default());
+        let extent = residual_coding(&mut self.cabac, &mut self.contexts, &block, samples);
         if !self.reconstruct {
             return;
         }
@@ -446,7 +480,7 @@ impl<S: Sample> SliceDecoder<'_, S> {
             } else {
                 Transform::Dct
             };
-            residual(transform, log2_size, samples, columns, rows, depth.bits());
+            S::Coefficient::residual(transform, log2_size, samples, extent, depth.bits(), None);
         }
         add_residual(self.pic.window.plane(component), line * stride + x, stride, size, samples, depth);
     }

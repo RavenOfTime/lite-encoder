@@ -11,12 +11,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lite_encoder::codec::deflate;
+use lite_encoder::codec::{bitstream, deflate};
 use lite_encoder::codec::h264_encode::{Effort, Profile};
 use lite_encoder::codec::prores;
+use lite_encoder::codec::still::TiffPacking;
 use lite_encoder::demux::images::NamePattern;
 use lite_encoder::filter::PixelFormat;
-use lite_encoder::media::{Codec, Colour, Id3Version, PixelAspect};
+use lite_encoder::media::{Codec, Colour, Id3Version, PixelAspect, Timecode};
+use lite_encoder::mux::checksum::Digest;
+use lite_encoder::mux::dash::DashOptions;
 use lite_encoder::mux::hls::{HlsOptions, PlaylistKind, SegmentFormat, SegmentNames};
 use lite_encoder::probe::{container_from_path, Container};
 use lite_encoder::registry;
@@ -24,10 +27,16 @@ use lite_encoder::registry;
 use crate::about::{self, AboutArgs};
 use crate::colours;
 use crate::complex::{self, Complex};
+use crate::dash;
 use crate::filters::{self, Filter};
 use crate::maps::{Kind, Map};
+use crate::mpeg2::Mpeg2Args;
+use crate::programme::{self, ProgrammeArgs};
 use crate::say::Level;
+use crate::attached::{self, Dump};
+use crate::changed::Turn;
 use crate::segments::{ListFormat, SegmentArgs};
+use crate::tee;
 use crate::several::Share;
 use crate::sound_filters::SoundFilters;
 use crate::subtitles;
@@ -45,13 +54,26 @@ pub const DEFAULT_VIDEO_BITRATE: i32 = 1_000_000;
 const SEGMENT_FORMATS: [&str; 3] = ["segment", "stream_segment", "ssegment"];
 
 /// Bitstream filters of ffmpeg whose work is done here wherever it is needed.
-const NEEDLESS_FILTERS: [&str; 4] =
-    ["h264_mp4toannexb", "hevc_mp4toannexb", "aac_adtstoasc", "mpeg4_unpack_bframes"];
+const NEEDLESS_FILTERS: [&str; 9] = [
+    "h264_mp4toannexb",
+    "hevc_mp4toannexb",
+    "aac_adtstoasc",
+    "mpeg4_unpack_bframes",
+    "extract_extradata",
+    "vp9_superframe",
+    "vp9_superframe_split",
+    "av1_frame_merge",
+    "null",
+];
 
 /// Options of ffmpeg's that take a value, for things that need no option here:
 /// how much of the input is looked at, how streams wait for each other, and
 /// what is let through.
-const NO_EFFECT: [&str; 27] = [
+const NO_EFFECT: [&str; 29] = [
+    "-application",
+    "-apply_phase_inv",
+    "-mapping_family",
+    "-packet_loss",
     "-strict",
     "-fflags",
     "-err_detect",
@@ -63,8 +85,6 @@ const NO_EFFECT: [&str; 27] = [
     "-avoid_negative_ts",
     "-muxdelay",
     "-muxpreload",
-    "-minrate",
-    "-minrate:v",
     "-flush_packets",
     "-hwaccel",
     "-hwaccel_device",
@@ -107,10 +127,12 @@ A Rust-native ffmpeg alternative: demux, decode, encode, mux.
 
 transcode options:
   -i PATH      input file (required). With several, the streams of all go into
-               one output, all starting together. Without -map those are the
-               largest video and the sound with the most channels. What is
-               said to go before -i here goes before that of its input, all
-               else behind the last one
+               one output, all starting together. Without -map those are one
+               video, one sound and one track of subtitles: what a file marks
+               to be played, or else the largest video, the sound with the
+               most channels and the first subtitles. What is said to go
+               before -i here goes before that of its input, all else behind
+               the last one
   -itsoffset S
                before -i: play this input S seconds later than the others, or
                earlier with a minus
@@ -165,6 +187,11 @@ transcode options:
   -noautorotate
                before -i: converted pictures stay as they are stored, even if
                the file says to turn them
+  -display_rotation DEGREES [-display_hflip] [-display_vflip]
+               before -i: turn this input against the clock, whatever the file
+               says. Copied pictures are not touched: the output says it too
+  -skip_frame nokey
+               before -i: only key pictures, which is fast for thumbnails
   -stream_loop N
                before -i: play this input N times more, or with -1 without end;
                -t, -shortest or -frames:v says how long then
@@ -215,6 +242,10 @@ transcode options:
                                 words, with fontfile=F.ttf or font=Arial, borderw,
                                 shadowx, box=1, and %{pts\\:hms}, %{n} or
                                 %{localtime} in the text
+               subtitles=FILE, ass=FILE.ass
+                                subtitles drawn into the picture, also those of a
+                                film: si=1 is its second track, and
+                                force_style='FontSize=30,Outline=2' another look
                curves=preset=vintage, lutyuv=y=negval, lutrgb, lut3d=LOOK.cube,
                colorbalance=rs=.3, colorlevels=rimin=0.06, colortemperature=5000,
                vibrance=0.5, exposure=1, colorhold=red:0.3, vignette, noise=alls=20
@@ -248,24 +279,29 @@ transcode options:
   -fs SIZE     write no more once there are this many bytes, e.g. `10M`
   -frames:v N  stop after N pictures, and the sound with them
   -shortest    stop when the first of the streams ends
-  -q:v N       quality of .jpg files and of `mjpeg` and `mpeg4` video, from 1
-               (best) to 31 (default: 2 and 4), or of .webp files, from 0 to
+  -q:v N       quality of .jpg files and of `mjpeg`, `mpeg4`, `mpeg2video` and
+               `mpeg1video`, from 1 (best) to 31 (default: 2, and 4 of the
+               last three), or of .webp files, from 0 to
                100 (best; default: 75)
   -lossless 1  .webp files that keep every pixel as it is
+  -compression_algo packbits|raw|lzw|deflate
+               how .tiff files are packed (default: lzw)
   -compression_level N
                how long to look for smaller .png and .webp files, from 0 to 9
                for the first and from 0 to 6 for the second
   -c SPEC      codec for every stream; `-c copy` remuxes without decoding
   -c:v SPEC    video codec: `copy`, `h264`, `hevc`, which takes longer and
                makes smaller files, `vp9`, `vp8`, `mpeg4` for old players, whose quality
-               is -q:v or -b:v, `mjpeg` (.avi and .mkv), `png`
+               is -q:v or -b:v, `mpeg2video` for DVDs and `mpeg1video` for what
+               is older still, with the same, `mjpeg` (.avi and .mkv), `png`
                (.avi), `ffv1` (.mkv, .avi and .mov), which loses nothing,
                `prores` (.mov, .mkv and .avi), which cutting programs like,
                or `av1` on a build with --features av1. .y4m and .yuv files get decoded pictures, `rawvideo`
   -pix_fmt FMT how the pictures in a .yuv file or of -f rawvideo are stored:
                yuv420p (the default), rgb24, bgr24, rgba, bgra, gray, nv12,
-               yuv422p, yuv444p or yuv420p10le. Before -i the same for an input
-  -c:a SPEC    audio codec: `copy`, `aac`, `mp3`, `opus`, `vorbis`, `ac3`,
+               yuv422p, yuv444p or yuv420p10le. Before -i the same for an input.
+               `yuv422p` also goes with `-c:v mpeg2video`, for studios
+  -c:a SPEC    audio codec: `copy`, `aac`, `mp3`, `mp2`, `opus`, `vorbis`, `ac3`,
                `flac`, `alac`, or for a .wav, .aiff, .mov or .mkv file
                `pcm_u8`, `pcm_s16le`, `pcm_s24le`, `pcm_s32le`, `pcm_f32le`,
                `pcm_f64le`, and `pcm_alaw` or `pcm_mulaw` as telephones have it
@@ -282,13 +318,31 @@ transcode options:
                subtitles, which come behind all others. `-map 0` is for
                all, `-map -0:a` then takes the sound away again, and a `?`
                behind it, as in 0:a?, lets it pass if there is none.
-               1:a is the sound of the second input
+               1:a is the sound of the second input, 0:a:m:language:eng the
+               English sound, and 0:s:disp:forced the forced subtitles
   -metadata NAME=TEXT
                a tag of the output, such as title, artist, album, track or date.
                Those of the input stay, unless TEXT is empty. With `:s:a:0`
                behind it, as in -metadata:s:a:0 language=eng, it is the title or
                the language of the first sound track, and with `:c:0` the title
                of the first chapter
+  -timecode HH:MM:SS:FF
+               what the first picture is counted as, for editors, in .mov, .mp4,
+               .mkv and .avi files; with a `;` in front of the last number where
+               numbers are left out to keep up with the clock. Without it that
+               of the input stays
+  -brand NAME  what an .mp4 file calls itself (default: by its name: M4A, M4V,
+               3gp and so on, or isom)
+  -update 1    write one picture file again and again, not numbered ones
+  -attach FILE  put a file, such as a font, into a .mkv; -metadata:s:t:0
+               mimetype=TYPE says what it is, where its name doesn't. -map 0
+               and -map 0:t keep those of the input
+  -dump_attachment:t FILE
+               before -i: write the file that is attached to this input, or with
+               `t:1` the second, or with an empty name all of them by their names
+  -f ffmetadata FILE
+               the tags and chapters as text. Such a file is an input too, for
+               -map_metadata 1
   -map_metadata N, -map_chapters N
                take the tags and the cover, or the chapters, from input N and not
                from the first, or with -1 from none
@@ -308,6 +362,8 @@ transcode options:
                of -vf and -af, the sources of `-f lavfi`, and
                overlay=X:Y       one picture on top of another, such as a logo;
                                  with shortest=1, enable='between(t,1,5)'
+                                 [0:v][0:s]overlay draws in the subtitles of a DVD
+                                 or a Blu-ray disc
                hstack, vstack, xstack=grid=2x2
                                  next to each other: inputs=N
                concat=n=2:v=1:a=1
@@ -353,7 +409,14 @@ transcode options:
                most the video takes on average
   -maxrate RATE -bufsize SIZE
                for either: video that plays over a line of this rate, with a
-               buffer of this many bits in the player
+               buffer of this many bits in the player. With MPEG-1 and MPEG-2
+               `-minrate` of the same rate keeps it the same all the time
+  -flags +ildct+ilme, -top 1|0
+               for MPEG-2: pictures are two fields, taken one after the other as
+               cameras for television do. The first of them has the upper line
+               (1, the default) or the lower one
+  -dc N        for MPEG-2: 8, 9 or 10 bits for the mean of a block, instead of
+               what goes with its quality
   -qp N        the same quantizer for all of the video, 0 to 51
   -preset NAME how long to look for a smaller H.264 or H.265 result:
                `veryfast`, `medium` (the default) or `slow`. ffmpeg's other
@@ -381,9 +444,10 @@ transcode options:
   -profile:v NAME
                H.264 for decoders of this kind: `baseline`, `main` or `high`
                (the default)
-  -b:a RATE    bitrate of AAC, MP3, Opus, Vorbis or AC-3 sound, all channels
-               together, e.g. `192k` (default: 64k per channel; of AC-3 96k for
-               mono, 192k for stereo, 448k for 5.1; for Vorbis see -q:a)
+  -b:a RATE    bitrate of AAC, MP3, MP2, Opus, Vorbis or AC-3 sound, all channels
+               together, e.g. `192k` (default: 64k per channel, of MP2 192k; of
+               AC-3 96k for mono, 192k for stereo, 448k for 5.1; for Vorbis see
+               -q:a)
   -q:a N       quality in place of a bitrate: of MP3 from 0 (best) to 9
                (smallest) and of Vorbis from -1 (smallest) to 10 (best, default
                3), both as ffmpeg has them; of AAC from 0 (smallest) to 1 (best)
@@ -391,7 +455,17 @@ transcode options:
                scale. Receivers play sound softer by what it is above -31, the
                default
   -bf N        at most N B pictures in a row, 0 to 3 in H.264, to 7 in H.265
-               and to 4 in MPEG-4, where 0 is the default
+               and to 4 in MPEG-4, where 0 is the default, and in MPEG-1 and
+               MPEG-2, where 2 is
+  -target KIND everything that a disc for this kind of player asks for:
+               pal-dvd, ntsc-dvd or film-dvd, for 25, 30 and 24 pictures a
+               second, or the same with `svcd` and `vcd` behind it. What is
+               named after it counts more
+  -f mpeg, vob, dvd, svcd, vcd
+               which kind of .mpg or .vob file. `mpeg` is the older one
+  -muxrate RATE, -preload MICROSECONDS, -packetsize N
+               of such a file: how fast it is read, how long before the first
+               picture reading starts (default: 500000), and bytes in a pack
   -vtag xvid   makes `mpeg4` video that players take for one from XviD.
                `-c:v libxvid` does the same
   -flags +qpel quarter samples in `mpeg4` video: much smaller where detail moves
@@ -415,11 +489,26 @@ transcode options:
                those of x264's options that there are here: crf, qp, bitrate,
                vbv-maxrate, vbv-bufsize, keyint, bframes, ref, level, cabac.
                Others are named and left out
+  -bsf:v h264_metadata=OPTION=VALUE:..., -bsf:v hevc_metadata=...
+               change what H.264 or H.265 video says about itself, also with
+               -c copy: sample_aspect_ratio=4/3, video_full_range_flag,
+               colour_primaries, transfer_characteristics, matrix_coefficients,
+               tick_rate, level, crop_left, crop_right, crop_top, crop_bottom,
+               aud=insert or remove, delete_filler, sei_user_data. After a
+               comma: filter_units=remove_types=6 leaves out NAL units, and
+               dump_extra repeats the parameter sets at each key picture
   -f null -    write nothing: decode all of it, to find damage or to see how
                fast it goes
+  -f tee 'a.mp4|[f=mpegts:select=v]b.ts'
+               several files with the same packets, encoded once. In brackets:
+               f, select=v or a:0, onfail=ignore, movflags, bsfs/v and the
+               options of segments and playlists
   -f md5 -, -f framemd5 -, -f framecrc -
                a checksum of all decoded pictures and samples, or one of each,
                as ffmpeg has them; with -c copy of the packets
+  -f hash -, -f streamhash -, -f framehash - [-hash NAME]
+               the same with SHA-256 or another sum: sha512, sha160, crc32,
+               md5, ...; streamhash has one for each stream
   -f segment [-segment_time S] [-segment_list FILE] part%03d.mp4
                one file after the other: each starts with the first key picture
                that is S seconds (default 2) after the last start, or more. The
@@ -442,6 +531,12 @@ transcode options:
                read (default 4)
   -hls_time S  for .m3u8 output: seconds that a segment lasts at least. It ends
                at the next key picture after that (default 6)
+  -seg_duration S, -window_size N, -single_file 1, -hls_playlist 1
+               for .mpd output (DASH): seconds that a segment lasts at least
+               (default 5); only the last N segments, for a live stream; one
+               file for each stream; and playlists for HLS with the same
+               segments. -init_seg_name, -media_seg_name, -extra_window_size,
+               -use_timeline and -adaptation_sets are as in ffmpeg
   -hls_segment_type mpegts|fmp4
                what the segments are (default mpegts)
   -hls_playlist_type vod|event
@@ -472,10 +567,11 @@ them with a word about it.
 
 Streams are copied unless a codec is named, so `-i in.mp4 out.mkv` and
 `-i in.mp4 -c copy out.mkv` do the same thing. Pictures that the output cannot
-hold as they are, or that -vf, -s, -r, -b:v or -crf are to change, become `h264`, or `vp9` in .webm and .ivf files. Sound that it
+hold as they are, or that -vf, -s, -r, -b:v or -crf are to change, become `h264`, or `vp9` in .webm and .ivf files, `mpeg1video` in
+.mpg files and `mpeg2video` in .vob and .m2v files. Sound that it
 cannot hold becomes `aac` in .mp4, .m4a, .ts, .m3u8 and .aac files, `opus` in
-.opus, .ogg, .oga and .webm, `mp3` in .mp3 and .avi, `ac3` in .ac3, `flac` in
-.flac and `pcm_s16le` in .wav and .aiff.
+.opus, .ogg, .oga and .webm, `mp3` in .mp3 and .avi, `mp2` in .mpg, .vob and
+.mp2, `ac3` in .ac3, `flac` in .flac and `pcm_s16le` in .wav and .aiff.
 `liteenc formats` lists what this build can read and write.
 
 exit codes:
@@ -600,10 +696,16 @@ pub struct InputArgs {
     pub is_glob: bool,
     /// `-sseof`: how long before its end it starts.
     pub from_end: Option<Duration>,
+    /// `-display_rotation` and the like.
+    pub turn: Turn,
+    /// `-skip_frame nokey`: only decode pictures that need no other.
+    pub has_only_keys: bool,
     /// `-noautorotate`: converted pictures stay as they are stored.
     pub stays_turned: bool,
     /// `-re`: read no faster than it plays.
     pub is_paced: bool,
+    /// `-dump_attachment`.
+    pub dumps: Vec<Dump>,
     /// What comes through a pipe that other outputs read as well.
     pub share: Option<Share>,
 }
@@ -634,6 +736,10 @@ pub struct PictureOptions {
     pub level: Option<u8>,
     /// `-lossless`.
     pub lossless: Option<bool>,
+    /// `-compression_algo`, for TIFF.
+    pub tiff: TiffPacking,
+    /// `-update`: every picture goes into the same file.
+    pub overwrites: bool,
 }
 
 impl PictureOptions {
@@ -819,6 +925,18 @@ pub struct TranscodeArgs {
     pub output_format: Option<Container>,
     /// Whether an MP4 file is to be Apple's kind, `.mov`.
     pub is_quicktime: bool,
+    /// What there is to say about an MPEG programme stream.
+    pub programme: ProgrammeArgs,
+    /// What there is to say about MPEG-2 video.
+    pub mpeg2: Mpeg2Args,
+    /// What an MP4 file says that it is made for, if that is something special.
+    pub brand: Option<[u8; 4]>,
+    /// `-hash`, for the checksum formats that leave it open.
+    pub digest: Option<Digest>,
+    /// What is done to coded pictures on their way into the output.
+    pub bitstream: Vec<bitstream::Filter>,
+    /// The options for .mpd output.
+    pub dash: Option<DashOptions>,
     /// Whether somebody said what `video` is.
     pub is_video_named: bool,
     pub video: CodecSpec,
@@ -853,7 +971,7 @@ pub struct TranscodeArgs {
     pub key_times: Option<KeyTimes>,
     /// `-fs`: write no more once there are this many bytes.
     pub size_limit: Option<u64>,
-    /// `-map`. Without any, all streams go into the output.
+    /// `-map`. Without any, one stream of each kind goes into the output.
     pub maps: Vec<Map>,
     /// The part of what the inputs give to write.
     pub output_part: Part,
@@ -895,6 +1013,11 @@ pub struct TranscodeArgs {
     pub segments: Option<SegmentArgs>,
     /// The `-hls_` options, if there is any.
     pub hls: Option<HlsArgs>,
+    /// With `-f tee`, all files that get the same packets. `output` and
+    /// `output_format` are those of the first.
+    pub tee: Vec<tee::Part>,
+    /// There is no output but what `-dump_attachment` writes.
+    pub only_dumps: bool,
     pub overwrite: bool,
     pub verbose: bool,
     /// Whether to say how far it is, or `None` where somebody looks.
@@ -952,6 +1075,7 @@ impl TranscodeArgs {
         match output {
             Container::Hls if self.has_mp4_segments() => Container::Mp4,
             Container::Hls => Container::MpegTs,
+            Container::Dash => Container::Mp4,
             other => other,
         }
     }
@@ -1201,6 +1325,9 @@ fn split(argv: &[String], options: &[usize], outputs: &[usize], inputs: usize) -
 }
 
 fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
+    if let Some(argv) = programme::without_targets(argv).map_err(UsageError)? {
+        return parse_transcode(&argv);
+    }
     // Where each option starts, and which of them name an output.
     let mut options: Vec<usize> = Vec::new();
     let mut outputs: Vec<usize> = Vec::new();
@@ -1211,6 +1338,12 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     let mut output: Option<PathBuf> = None;
     let mut output_format = None;
     let mut is_quicktime = false;
+    let mut programme = ProgrammeArgs::default();
+    let mut mpeg2 = Mpeg2Args::default();
+    let mut brand = None;
+    let mut digest = None;
+    let mut bitstream = Vec::new();
+    let mut dash: Option<DashOptions> = None;
     let mut video = None;
     let mut audio = None;
     let mut output_frame_rate = None;
@@ -1237,6 +1370,7 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     let mut hls: Option<HlsArgs> = None;
     let mut segments: Option<SegmentArgs> = None;
     let mut is_segmented = false;
+    let mut is_tee = false;
     let mut playlist_type = None;
     let mut index_first = false;
     let mut audio_flag = false;
@@ -1277,6 +1411,13 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             about.take(arg, value(&mut it, arg)?).map_err(|e| in_option(arg, &e))?;
             continue;
         }
+        if attached::is_dump(arg) {
+            if for_output {
+                return err(format!("`{arg}` goes before the -i of the file with it"));
+            }
+            input.dumps.push(Dump::new(arg, value(&mut it, arg)?).map_err(UsageError)?);
+            continue;
+        }
         // There is one of each that can be converted.
         let is_first = arg.starts_with('-')
             && [":v:0", ":a:0", ":s:0"].iter().any(|end| arg.ends_with(end));
@@ -1302,6 +1443,7 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         match arg {
             "-i" => {
                 input.path = input_file(value(&mut it, "-i")?);
+                input.turn.check().map_err(UsageError)?;
                 if let Some(second) = input.second {
                     // As in ffmpeg: where it starts is a time in the file, and
                     // how much of it there is counts as it is played.
@@ -1365,11 +1507,17 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                 // Every file here starts at 0.
                 whole(value(&mut it, arg)?, arg, 0, 1)?;
             }
+            "-f" if for_output && it.as_slice().first().is_some_and(|name| name == "tee") => {
+                it.next();
+                is_tee = true;
+            }
             "-f" => {
                 let name = value(&mut it, "-f")?;
                 let c = container(name)?;
                 if for_output {
                     is_quicktime = name.eq_ignore_ascii_case("mov");
+                    programme.set_format(name);
+                    brand = brand.or(usual_brand(name));
                 }
                 *if for_output {
                     &mut output_format
@@ -1451,6 +1599,23 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                 };
             }
             "-noautorotate" => input.stays_turned = !for_output,
+            "-display_rotation" | "-display_hflip" | "-display_vflip" | "-skip_frame" if for_output => {
+                return err(format!("`{arg}` goes before the -i of the file that it is for"));
+            }
+            "-display_rotation" => {
+                input.turn.set_angle(value(&mut it, arg)?).map_err(|e| in_option(arg, &e))?;
+            }
+            "-display_hflip" => input.turn.mirrors[0] = true,
+            "-display_vflip" => input.turn.mirrors[1] = true,
+            "-skip_frame" => {
+                input.has_only_keys = match value(&mut it, arg)? {
+                    "none" | "default" => false,
+                    "nokey" | "nointra" => true,
+                    other => {
+                        return err(format!("`{arg}` is nokey or none here, not `{other}`"));
+                    }
+                };
+            }
             "-re" => input.is_paced = true,
             "-readrate" => {
                 let rate = value(&mut it, arg)?;
@@ -1534,6 +1699,18 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             "-compression_level" | "-compression_level:v" => {
                 pictures.level = Some(whole(value(&mut it, arg)?, arg, 0, 12)? as u8);
             }
+            "-compression_algo" | "-compression_algo:v" => {
+                pictures.tiff = match value(&mut it, arg)? {
+                    "raw" => TiffPacking::None,
+                    "packbits" => TiffPacking::PackBits,
+                    "lzw" => TiffPacking::Lzw,
+                    "deflate" => TiffPacking::Deflate,
+                    other => {
+                        let known = "packbits, raw, lzw or deflate";
+                        return Err(UsageError(format!("{arg} is {known}, not `{other}`")));
+                    }
+                };
+            }
             // Those of libvpx are words.
             "-quality" | "-quality:v" if it.clone().next().is_some_and(|value| value.parse::<f32>().is_ok()) => {
                 pictures.quality = Some(whole(value(&mut it, arg)?, arg, 0, 100)? as u8);
@@ -1583,6 +1760,16 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                         "`-c:s` is copy, srt, ass, webvtt or mov_text, not `{name}`"
                     ))
                 })?);
+            }
+            "-timecode" => {
+                let text = value(&mut it, arg)?;
+                let timecode = Timecode::parse(text).ok_or_else(|| {
+                    UsageError(format!(
+                        "`{arg}` is like 01:02:03:04, hours to pictures, or 01:02:03;04 where \
+                         numbers are left out to keep up with the clock, not `{text}`"
+                    ))
+                })?;
+                about.take("-metadata", &format!("timecode={timecode}")).map_err(UsageError)?;
             }
             "-shortest" => shortest = true,
             "-an" => no_audio = true,
@@ -1656,6 +1843,10 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                     }
                 }
             }
+            name if dash::is_option(name) => {
+                let options = dash.get_or_insert_default();
+                dash::take(options, arg, value(&mut it, arg)?).map_err(|e| in_option(arg, &e))?;
+            }
             "-hls_time" => {
                 let text = value(&mut it, "-hls_time")?;
                 let time = text.parse().ok().and_then(|s| Duration::try_from_secs_f64(s).ok());
@@ -1726,6 +1917,16 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             }
             "-crf" => h264.quality = Some(quality(value(&mut it, "-crf")?)?),
             "-qp" => h264.quantizer = Some(quantizer(value(&mut it, "-qp")?)?),
+            "-muxrate" => {
+                programme.mux_rate = Some(bitrate(value(&mut it, arg)?, arg)?.unsigned_abs());
+            }
+            "-preload" => {
+                let wait = whole(value(&mut it, arg)?, arg, 0, i32::MAX)?.unsigned_abs();
+                programme.preload = Some(Duration::from_micros(wait.into()));
+            }
+            "-packetsize" => {
+                programme.pack_size = Some(whole(value(&mut it, arg)?, arg, 512, 65_000)?.unsigned_abs());
+            }
             "-maxrate" | "-maxrate:v" => {
                 let rate = bitrate(value(&mut it, arg)?, arg)?;
                 h264.max_rate = Some(u64::from(rate.unsigned_abs()));
@@ -1824,12 +2025,43 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
             },
             // What these do in ffmpeg happens here where it is needed.
             "-bsf" | "-bsf:v" | "-bsf:a" => {
-                for name in value(&mut it, arg)?.split(',') {
-                    if !NEEDLESS_FILTERS.contains(&name) {
-                        return err(format!("there is no bitstream filter `{name}`"));
-                    }
+                let filters = bitstream_filters(value(&mut it, arg)?).map_err(|e| in_option(arg, &e))?;
+                if let (Some(filter), "-bsf:a") = (filters.first(), arg) {
+                    return err(format!("`{}` is for pictures: `-bsf:v`", filter.name()));
+                }
+                if arg != "-bsf:a" {
+                    bitstream = filters;
                 }
             }
+            "-brand" => {
+                let name = value(&mut it, arg)?;
+                let letters = format!("{name:<4}");
+                let is_brand = |b: &&[u8; 4]| b.iter().all(|byte| (0x20..0x7F).contains(byte));
+                brand = Some(*letters.as_bytes().as_array().filter(is_brand).ok_or_else(|| {
+                    UsageError(format!("`{arg}` has up to four letters, unlike `{name}`"))
+                })?);
+            }
+            "-hash" => {
+                let name = value(&mut it, arg)?;
+                digest = Some(Digest::from_name(name).ok_or_else(|| {
+                    let names = Digest::ALL.map(Digest::name).join(", ");
+                    UsageError(format!("`{arg}` is one of {names}, not `{name}`"))
+                })?);
+            }
+            "-update" => {
+                pictures.overwrites = whole(value(&mut it, arg)?, arg, 0, 1)? == 1;
+            }
+            "-vbr" => match value(&mut it, arg)? {
+                "on" | "constrained" => {}
+                "0" | "off" => {
+                    notes.push(format!("`{arg}`: the rate always goes up and down a little here"));
+                }
+                // The steps of the Fraunhofer encoder, as qualities of ours.
+                step => {
+                    let step = whole(step, arg, 1, 5)?;
+                    audio_quality = Some([0.2, 0.35, 0.5, 0.65, 0.85][step as usize - 1]);
+                }
+            },
             "-tag:v" | "-vtag" => {
                 let name = value(&mut it, arg)?;
                 if name.eq_ignore_ascii_case("xvid") {
@@ -1843,6 +2075,18 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
                 let flags = value(&mut it, arg)?;
                 if let Some(at) = flags.find("qpel") {
                     h264.has_quarter_samples = !flags[..at].ends_with('-');
+                }
+                mpeg2.set_flags(flags);
+            }
+            "-minrate" | "-minrate:v" => match value(&mut it, arg)? {
+                "0" => mpeg2.set_least_rate(0),
+                rate => mpeg2.set_least_rate(bitrate(rate, arg)?.unsigned_abs()),
+            },
+            name if Mpeg2Args::knows(name) => {
+                let value = value(&mut it, arg)?;
+                mpeg2.set(arg, value).map_err(UsageError)?;
+                if Mpeg2Args::is_idle(name) {
+                    notes.push(format!("`{arg} {value}` changes nothing here"));
                 }
             }
             name if NO_EFFECT.contains(&name) => {
@@ -1960,9 +2204,29 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         }
         _ => {}
     }
-    let Some(output) = output else {
+    let only_dumps = output.is_none() && inputs.iter().any(|input| !input.dumps.is_empty());
+    if only_dumps {
+        output = Some("-".into());
+        output_format = Some(Container::Null);
+    }
+    let Some(mut output) = output else {
         return err("no output given; pass a path, or -o PATH");
     };
+    let mut tee = Vec::new();
+    if is_tee {
+        let text = output.to_str().ok_or_else(|| UsageError("`-f tee` needs names in UTF-8".into()))?;
+        let one = |line: &[String]| match parse_transcode(line) {
+            Ok(Parsed::One(args)) => Ok(*args),
+            Ok(Parsed::Several(_)) => Err("an output of `tee` has one name".to_string()),
+            Err(UsageError(reason)) => Err(reason),
+        };
+        tee = tee::parts(text, one).map_err(|e| in_option("-f tee", &e))?;
+        // What is made for the first is what all of them get.
+        let first = &tee[0].args;
+        (output, output_format, is_quicktime) =
+            (first.output.clone(), first.output_format, first.is_quicktime);
+        programme = first.programme;
+    }
     if inputs.iter().any(|input| input.path == output) {
         return err("input and output are the same file");
     }
@@ -1971,18 +2235,39 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     if let Some(scale) = pictures.scale.filter(|scale| !is_webp && !(1..=31).contains(scale)) {
         return err(format!("`-q:v` is a number from 1 (best) to 31, not {scale}"));
     }
-    if no_audio && audio_flag {
-        return err("`-an` cannot be combined with `-c:a`");
-    }
-    if no_subtitles && subtitles.is_some() {
-        return err("`-sn` cannot be combined with `-c:s`");
-    }
     let holder = output_format.or_else(|| container_from_path(&output));
     if no_audio && no_video && (no_subtitles || holder.and_then(registry::usual_subtitles).is_none()) {
         return err("`-an` and `-vn` together leave nothing to write");
     }
-    if let (true, Some(flag)) = (no_video, video_flag) {
-        return err(format!("`-vn` cannot be combined with `{flag}`"));
+    // What is left out needs no options, but scripts give them all the same.
+    let mut is_idle = |flag: &str, reason: &str| {
+        notes.push(format!("`{flag}` changes nothing: {reason}"));
+    };
+    let is_sound = maps.is_empty() && holder.is_some_and(Container::is_sound_only);
+    if no_video || is_sound {
+        let reason = match holder.filter(|_| !no_video) {
+            Some(container) => format!("a {container} file only holds sound"),
+            None => "`-vn` leaves out the pictures".to_string(),
+        };
+        // The cover of a song can be one that is made.
+        let is_cover = matches!(video, Some(CodecSpec::To(codec)) if codec.is_picture());
+        if let Some(flag) = video_flag.filter(|_| no_video || !is_cover) {
+            is_idle(flag, &reason);
+            video = None;
+        }
+        let idle = [
+            (!filters.is_empty(), "-vf"),
+            (size.take().is_some(), "-s"),
+            (pictures.count.take().is_some(), "-frames:v"),
+        ];
+        idle.iter().filter(|(given, _)| *given).for_each(|(_, flag)| is_idle(flag, &reason));
+        filters.clear();
+    }
+    if no_subtitles && subtitles.take().is_some() {
+        is_idle("-c:s", "`-sn` leaves out the subtitles");
+    }
+    if no_audio && audio.take().is_some() && audio_flag {
+        is_idle("-c:a", "`-an` leaves out the sound");
     }
 
     if let Some(hls) = &hls {
@@ -2002,7 +2287,15 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     }
     let output_container = output_format.or_else(|| container_from_path(&output));
     if output_format.is_none() {
-        is_quicktime = output.extension().is_some_and(|name| name.eq_ignore_ascii_case("mov"));
+        let ending = output.extension().and_then(|ending| ending.to_str()).unwrap_or_default();
+        is_quicktime = ending.eq_ignore_ascii_case("mov");
+        brand = brand.or(usual_brand(ending));
+    }
+    if video.is_none() || video == Some(CodecSpec::Copy) {
+        // That is for a decoder, and there is none for copies. Without a codec it is not
+        // known yet, and whoever wants fewer pictures doesn't copy them.
+        let is_copy = video.is_some();
+        inputs.iter_mut().for_each(|input| input.has_only_keys &= !is_copy);
     }
     if segments.is_some() && !is_segmented {
         return err("the `-segment_` options are for `-f segment`");
@@ -2023,6 +2316,10 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
     match output_pixels {
         None | Some(PixelFormat::Yuv420p) => {}
         Some(_) if output_container == Some(Container::RawVideo) => {}
+        Some(PixelFormat::Yuv422p) if video == Some(CodecSpec::To(Codec::Mpeg2Video)) => {
+            // Its encoder makes them from what all others get.
+            (mpeg2.is_422, output_pixels) = (true, None);
+        }
         Some(format) => {
             return err(format!(
                 "`-pix_fmt {}` is for raw pictures (.yuv or -f rawvideo); everything else gets \
@@ -2039,12 +2336,22 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         output,
         output_format,
         is_quicktime,
+        programme,
+        mpeg2,
+        brand,
+        digest,
+        bitstream,
+        dash,
         // Copying is the default: it is the one thing every supported
         // container pair can do, and it never silently spends CPU. Raw
         // pictures can only be decoded ones.
         is_video_named: video.is_some(),
         video: match video {
             None | Some(CodecSpec::RawVideo) if is_for_tests => {
+                CodecSpec::To(Codec::RawVideo(PixelFormat::Yuv420p))
+            }
+            // As packets like any other, and not as a file of its own.
+            Some(CodecSpec::RawVideo) if output_container == Some(Container::Avi) => {
                 CodecSpec::To(Codec::RawVideo(PixelFormat::Yuv420p))
             }
             None if is_raw => CodecSpec::RawVideo,
@@ -2085,6 +2392,8 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         tag_version,
         segments,
         hls,
+        tee,
+        only_dumps,
         index_first,
         overwrite,
         verbose,
@@ -2136,13 +2445,18 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         return err("`-maxrate` cannot be kept with `-qp`; use -crf or -b:v");
     }
     if let Some(flag) = args.sound_change() {
-        if no_audio {
-            return err(format!("`-an` cannot be combined with `{flag}`"));
-        }
-        if args.audio == Some(CodecSpec::Copy) {
+        let is_copy = args.audio == Some(CodecSpec::Copy);
+        if is_copy && args.sound_filters.is_some() {
             return err(format!(
                 "`{flag}` changes the sound, which `copy` leaves as it is; name a codec with -c:a"
             ));
+        }
+        if no_audio || is_copy {
+            let reason = if no_audio { "`-an` leaves out the sound" } else { "the sound is copied" };
+            args.notes.push(format!("`{flag}` changes nothing: {reason}"));
+            (args.sound_filters, args.sample_rate, args.channels) = (None, None, None);
+            (args.sample_size, args.dialogue_level) = (None, None);
+            (args.audio_bitrate, args.audio_quality) = (None, None);
         }
     }
     if args.sample_size.is_some()
@@ -2154,6 +2468,31 @@ fn parse_transcode(argv: &[String]) -> Result<Parsed, UsageError> {
         return err("`-b:a` and `-q:a` are two ways to set the same thing; give one of them");
     }
     Ok(Parsed::One(Box::new(args)))
+}
+
+/// The changes to coded pictures that `-bsf` names, without those that happen here
+/// where they are needed.
+fn bitstream_filters(text: &str) -> Result<Vec<bitstream::Filter>, String> {
+    let names = text.split(',').filter(|name| !NEEDLESS_FILTERS.contains(name));
+    let filters = names.map(|text| {
+        let name = text.split('=').next().unwrap_or(text);
+        bitstream::Filter::parse(text)
+            .unwrap_or_else(|| Err(format!("there is no bitstream filter `{name}`")))
+    });
+    filters.collect()
+}
+
+/// What MP4 files of this format or with this ending say that they are.
+fn usual_brand(name: &str) -> Option<[u8; 4]> {
+    Some(match &name.to_ascii_lowercase()[..] {
+        "m4a" | "ipod" => *b"M4A ",
+        "m4b" => *b"M4B ",
+        "m4v" => *b"M4V ",
+        "3gp" => *b"3gp6",
+        "3g2" => *b"3g2b",
+        "f4v" => *b"f4v ",
+        _ => return None,
+    })
 }
 
 fn in_option(flag: &str, reason: &str) -> UsageError {
@@ -2892,12 +3231,16 @@ mod tests {
     }
 
     #[test]
-    fn dash_an_leaves_out_sound_and_conflicts_with_c_a() {
+    fn dash_an_leaves_out_sound_whatever_is_said_of_it() {
         let t = transcode(&["-i", "in.mp4", "-c:v", "av1", "-an", "out.webm"]);
         assert!(t.no_audio);
         assert_eq!(t.audio, None);
-        assert!(parse_args(&["-i", "in.mp4", "-an", "-c:a", "copy", "out.mkv"]).is_err());
-        assert!(parse_args(&["-i", "in.mp4", "-c:a", "copy", "-an", "out.mkv"]).is_err());
+        for args in [["-an", "-c:a", "aac"], ["-c:a", "copy", "-an"], ["-an", "-ar", "48000"]] {
+            let t = transcode(&[&["-i", "in.mp4"][..], &args, &["out.mkv"]].concat());
+            assert!(t.no_audio && t.sound_change().is_none() && t.audio.is_none(), "{args:?}");
+            assert!(t.notes[0].contains("`-an` leaves out the sound"), "{:?}", t.notes);
+        }
+        assert!(transcode(&["-i", "in.mp4", "-an", "-c", "copy", "out.mkv"]).notes.is_empty());
     }
 
     fn usage_error(args: &[&str]) -> String {
@@ -3132,25 +3475,31 @@ mod tests {
     }
 
     #[test]
-    fn copied_sound_cannot_be_changed() {
+    fn copied_sound_stays_as_it_is() {
         for change in [["-ar", "48000"], ["-ac", "1"], ["-sample_fmt", "s16"], ["-b:a", "96k"]] {
             for copy in ["-c", "-c:a"] {
-                let error = usage_error(&[copy, "copy", change[0], change[1], "out.mkv"]);
-                assert!(error.contains(change[0]) && error.contains("copy"), "{error}");
+                let t = transcode(&["-i", "in.mp4", copy, "copy", change[0], change[1], "out.mkv"]);
+                assert!(t.sound_change().is_none() && t.audio == Some(CodecSpec::Copy));
+                assert_eq!(t.notes, [format!("`{}` changes nothing: the sound is copied", change[0])]);
             }
-            assert!(usage_error(&["-an", change[0], change[1], "out.mkv"]).contains("-an"));
         }
+        // Whoever writes a filter expects something of it.
+        let error = usage_error(&["-c:a", "copy", "-af", "volume=2", "out.mkv"]);
+        assert!(error.contains("-af") && error.contains("copy"), "{error}");
         assert!(usage_error(&["-c:a", "pcm_s16le", "-sample_fmt", "s32", "out.wav"])
             .contains("-sample_fmt"));
     }
 
     #[test]
-    fn dash_vn_leaves_out_pictures_and_conflicts_with_an_and_c_v() {
+    fn dash_vn_leaves_out_pictures_whatever_is_said_of_them() {
         assert!(transcode(&["-i", "in.mp4", "-vn", "out.wav"]).no_video);
         assert!(transcode(&["-i", "in.mp4", "-vn", "-c", "copy", "out.mka"]).no_video);
         assert!(usage_error(&["-vn", "-an", "out.ts"]).contains("-an"));
-        assert!(usage_error(&["-vn", "-c:v", "av1", "out.mkv"]).contains("-c:v"));
-        assert!(usage_error(&["-vcodec", "copy", "-vn", "out.mkv"]).contains("-vcodec"));
+        for change in [["-c:v", "av1"], ["-vcodec", "copy"], ["-vf", "hflip"], ["-s", "64x48"]] {
+            let t = transcode(&["-i", "in.mp4", "-vn", change[0], change[1], "out.mkv"]);
+            assert!(t.no_video && t.video == CodecSpec::Copy && t.filters.is_empty(), "{change:?}");
+            assert!(!t.is_video_named && t.notes[0].contains(change[0]), "{:?}", t.notes);
+        }
     }
 
     #[test]
@@ -3166,7 +3515,7 @@ mod tests {
         // What is left then are the subtitles.
         assert!(of(&["-vn", "-an", "out.mkv"]).no_video && of(&["-vn", "-an", "out.srt"]).no_audio);
         assert!(usage_error(&["-vn", "-an", "-sn", "out.mkv"]).contains("-an"));
-        assert!(usage_error(&["-sn", "-c:s", "srt", "out.mkv"]).contains("-sn"));
+        assert_eq!(of(&["-sn", "-c:s", "srt", "out.mkv"]).subtitles, None);
         assert!(usage_error(&["-c:s", "pgs", "out.mkv"]).contains("mov_text"));
         assert!(parse_args(&["-itsoffset", "2", "-i", "a.srt", "b.srt"]).is_ok());
         assert!(parse_args(&["-itsoffset", "2", "-i", "a.mkv", "b.srt"]).is_err());

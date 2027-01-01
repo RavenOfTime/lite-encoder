@@ -35,10 +35,15 @@ pub struct PictureJob<S> {
 }
 
 /// The memory one picture is decoded in, kept for the next one.
-#[derive(Default)]
-pub struct JobMemory<S> {
+pub struct JobMemory<S: Sample> {
     picture: Picture<S>,
-    workspace: Workspace,
+    workspace: Workspace<S>,
+}
+
+impl<S: Sample> Default for JobMemory<S> {
+    fn default() -> Self {
+        JobMemory { picture: Picture::default(), workspace: Workspace::default() }
+    }
 }
 
 impl<S: Sample> PictureJob<S> {
@@ -68,7 +73,7 @@ fn decode_segments<S: Sample>(
     broken: Option<Error>,
     reconstruct: bool,
     picture: &mut Picture<S>,
-    workspace: &mut Workspace,
+    workspace: &mut Workspace<S>,
 ) -> Result<(), Error> {
     let settings = &coded.settings;
     // The tile scan address after the last coding tree block decoded, and how

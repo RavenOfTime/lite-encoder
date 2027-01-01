@@ -96,10 +96,10 @@ impl Pictures {
 
 /// Where the MP4 writer writes to, and the segments are taken from.
 #[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Vec<u8>>>);
+pub(in crate::mux) struct Shared(Arc<Mutex<Vec<u8>>>);
 
 impl Shared {
-    fn take(&self) -> Vec<u8> {
+    pub(in crate::mux) fn take(&self) -> Vec<u8> {
         std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
@@ -137,6 +137,7 @@ impl Fragments {
         let options = FragmentOptions {
             min_duration: Duration::ZERO,
             max_duration: Duration::MAX,
+            ..FragmentOptions::default()
         };
         let output = Shared::default();
         Ok(Fragments {
@@ -166,7 +167,7 @@ impl Fragments {
 }
 
 /// Where the first fragment of an MP4 file starts.
-fn setup_length(data: &[u8]) -> usize {
+pub(in crate::mux) fn setup_length(data: &[u8]) -> usize {
     let mut at = 0;
     while let Some(&[a, b, c, d, ref kind @ ..]) = data[at..].first_chunk::<8>() {
         // This crate's writer has no larger boxes in front.

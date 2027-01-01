@@ -6,16 +6,16 @@
 //! up, saved and restored). Coding units are in `coding_unit.rs`.
 
 use super::availability::{CtbNeighbours, Reconstructed};
-use super::contexts::{init_type, Contexts};
+use super::contexts::{init_type, Contexts, Extended};
 use super::edges::Edges;
 use super::filter_map::{CtbFilter, Sao, NEIGHBOURS};
 use super::inter::Scratch;
 use super::intra_mode::INTRA_DC;
 use super::motion::InterSlice;
-use super::reference::Format;
 use super::picture::{Picture, NOT_DECODED};
-use super::sample::{Sample, MAX_BIT_DEPTH};
-use super::scaling::ScalingFactors;
+use super::reference::{Chroma, Format};
+use super::sample::Sample;
+use super::scaling::{extended_range, ScalingFactors};
 use super::tiles::TileLayout;
 use crate::codec::h264::cabac::{ArithDecoder, Context};
 use crate::codec::h265::params::{Pps, Sps};
@@ -52,6 +52,77 @@ pub struct Settings {
     pub strong_intra_smoothing: bool,
     pub entropy_coding_sync: bool,
     pub loop_filter_across_tiles: bool,
+    pub tools: Tools,
+}
+
+/// The tools of the range extension (7.4.3.2.2, 7.4.3.3.2).
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Tools {
+    /// `transform_skip_rotation_enabled_flag`.
+    pub rotation: bool,
+    /// `transform_skip_context_enabled_flag`.
+    pub skip_context: bool,
+    /// `implicit_rdpcm_enabled_flag` and `explicit_rdpcm_enabled_flag`.
+    pub implicit_rdpcm: bool,
+    pub explicit_rdpcm: bool,
+    /// `log2TransformRange` for luma and for chroma, with
+    /// `extended_precision_processing_flag`.
+    pub ranges: Option<[u32; 2]>,
+    /// `intra_smoothing_disabled_flag`.
+    pub no_smoothing: bool,
+    /// `high_precision_offsets_enabled_flag`.
+    pub precise_offsets: bool,
+    /// `persistent_rice_adaptation_enabled_flag`.
+    pub persistent_rice: bool,
+    /// `cabac_bypass_alignment_enabled_flag`.
+    pub align_bypass: bool,
+    /// `Log2MaxTransformSkipSize`.
+    pub log2_max_skip: u32,
+    /// `cross_component_prediction_enabled_flag`.
+    pub cross_component: bool,
+    /// `Log2MinCuChromaQpOffsetSize`, and `cb_qp_offset_list` and
+    /// `cr_qp_offset_list` side by side.
+    pub log2_min_cu_chroma_qp_offset_size: u32,
+    pub chroma_qp_offsets: Vec<[i32; 2]>,
+    /// `log2OffsetScale` for luma and for chroma.
+    pub log2_sao_scale: [u32; 2],
+}
+
+impl Tools {
+    pub fn new(sps: &Sps, pps: &Pps) -> Tools {
+        let count = usize::from(pps.chroma_qp_offset_list_len_minus1) + 1;
+        let lists = pps.cb_qp_offset_list.iter().zip(&pps.cr_qp_offset_list);
+        Tools {
+            rotation: sps.transform_skip_rotation_enabled_flag != 0,
+            skip_context: sps.transform_skip_context_enabled_flag != 0,
+            implicit_rdpcm: sps.implicit_rdpcm_enabled_flag != 0,
+            explicit_rdpcm: sps.explicit_rdpcm_enabled_flag != 0,
+            ranges: (sps.extended_precision_processing_flag != 0)
+                .then(|| sps.bit_depths().map(extended_range)),
+            no_smoothing: sps.intra_smoothing_disabled_flag != 0,
+            precise_offsets: sps.high_precision_offsets_enabled_flag != 0,
+            persistent_rice: sps.persistent_rice_adaptation_enabled_flag != 0,
+            align_bypass: sps.cabac_bypass_alignment_enabled_flag != 0,
+            log2_max_skip: u32::from(pps.log2_max_transform_skip_block_size_minus2) + 2,
+            cross_component: pps.cross_component_prediction_enabled_flag != 0,
+            log2_min_cu_chroma_qp_offset_size: sps
+                .ctb_log2_size_y()
+                .saturating_sub(u32::from(pps.diff_cu_chroma_qp_offset_depth)),
+            chroma_qp_offsets: if pps.chroma_qp_offset_list_enabled_flag != 0 {
+                lists.take(count).map(|(&cb, &cr)| [i32::from(cb), i32::from(cr)]).collect()
+            } else {
+                Vec::new()
+            },
+            log2_sao_scale: [pps.log2_sao_offset_scale_luma, pps.log2_sao_offset_scale_chroma].map(u32::from),
+        }
+    }
+
+    /// Whether the picture uses any of them.
+    pub fn any(&self) -> bool {
+        // A size does nothing without the lists.
+        let Tools { log2_min_cu_chroma_qp_offset_size, .. } = *self;
+        *self != Tools { log2_max_skip: 2, log2_min_cu_chroma_qp_offset_size, ..Tools::default() }
+    }
 }
 
 /// The `pcm_` elements of an SPS with `pcm_enabled_flag`.
@@ -76,7 +147,13 @@ impl Settings {
             format: Format {
                 width: usize::from(sps.pic_width_in_luma_samples),
                 height: usize::from(sps.pic_height_in_luma_samples),
-                bit_depths: sps.bit_depths(),
+                bit_depths: match sps.bit_depths() {
+                    // Chroma that is not there has a depth too, which should
+                    // not make a difference.
+                    [luma, _] if sps.chroma_array_type() == 0 => [luma; 2],
+                    depths => depths,
+                },
+                chroma: Chroma::of_type(sps.chroma_array_type()),
             },
             qp_bd_offset: sps.bit_depths().map(|bits| 6 * (bits as i32 - 8)),
             log2_ctb,
@@ -106,6 +183,7 @@ impl Settings {
             strong_intra_smoothing: sps.strong_intra_smoothing_enabled_flag != 0,
             entropy_coding_sync: pps.entropy_coding_sync_enabled_flag != 0,
             loop_filter_across_tiles: pps.loop_filter_across_tiles_enabled_flag != 0,
+            tools: Tools::new(sps, pps),
         }
     }
 
@@ -136,7 +214,7 @@ pub struct NearbyUnit {
 }
 
 /// Working memory that outlasts a slice segment or a picture.
-pub struct Workspace {
+pub struct Workspace<S: Sample> {
     /// The last coding unit decoded in each column and row of 8 luma
     /// samples; the rows are those of the coding tree block. Where a
     /// neighbour is not available this holds the default, which counts for
@@ -151,15 +229,17 @@ pub struct Workspace {
     pub edges: Edges,
     pub scratch: Scratch,
     /// The coefficients of the current transform block, then its residual.
-    pub coefficients: Box<[i16; 1024]>,
-    /// `TableStateIdxWpp` and `TableMpsValWpp`.
-    after_second_ctb: Option<Contexts>,
-    /// `TableStateIdxDs` and `TableMpsValDs`, and the quantization
-    /// parameter that a dependent slice segment goes on from.
-    after_segment: Option<(Contexts, i32)>,
+    pub coefficients: Box<[S::Coefficient; 1024]>,
+    /// The residual of the luma block that cross-component prediction reads.
+    pub luma_residual: Box<[S::Coefficient; 1024]>,
+    /// `TableStateIdxWpp`, `TableMpsValWpp` and `TableStatCoeffWpp`.
+    after_second_ctb: Option<(Contexts, Extended)>,
+    /// `TableStateIdxDs`, `TableMpsValDs` and `TableStatCoeffDs`, and the
+    /// quantization parameter that a dependent slice segment goes on from.
+    after_segment: Option<(Contexts, Extended, i32)>,
 }
 
-impl Default for Workspace {
+impl<S: Sample> Default for Workspace<S> {
     fn default() -> Self {
         Workspace {
             units_above: Vec::new(),
@@ -169,14 +249,15 @@ impl Default for Workspace {
             reconstructed: Reconstructed::default(),
             edges: Edges::default(),
             scratch: Scratch::default(),
-            coefficients: Box::new([0; 1024]),
+            coefficients: Box::new([S::Coefficient::default(); 1024]),
+            luma_residual: Box::new([S::Coefficient::default(); 1024]),
             after_second_ctb: None,
             after_segment: None,
         }
     }
 }
 
-impl Workspace {
+impl<S: Sample> Workspace<S> {
     pub fn begin_picture(&mut self, settings: &Settings) {
         self.units_above.clear();
         self.units_above.resize(settings.format.width.div_ceil(8), NearbyUnit::default());
@@ -199,15 +280,16 @@ pub struct Segment<'a, S> {
 }
 
 /// Decodes the coding units of one slice segment.
-pub struct SliceDecoder<'a, S> {
+pub struct SliceDecoder<'a, S: Sample> {
     pub(super) cabac: ArithDecoder<'a>,
     pub(super) contexts: Contexts,
+    pub(super) extended: Extended,
     pub(super) data: &'a [u8],
     pub(super) set: &'a Settings,
     pub(super) header: &'a SliceHeader,
     pub(super) inter: &'a InterSlice<S>,
     pub(super) pic: &'a mut Picture<S>,
-    pub(super) work: &'a mut Workspace,
+    pub(super) work: &'a mut Workspace<S>,
     /// Whether samples are wanted, and not only the syntax parsed.
     pub(super) reconstruct: bool,
     pub(super) ctb: CtbNeighbours,
@@ -219,6 +301,9 @@ pub struct SliceDecoder<'a, S> {
     pub(super) last_qp_y: i32,
     /// `IsCuQpDeltaCoded`.
     is_cu_qp_delta_coded: bool,
+    /// `IsCuChromaQpOffsetCoded`, and `CuQpOffsetCb` and `CuQpOffsetCr`.
+    pub(super) is_cu_chroma_qp_offset_coded: bool,
+    pub(super) cu_chroma_qp_offset: [i32; 2],
 }
 
 fn damaged(what: &str) -> Error {
@@ -232,16 +317,18 @@ fn damaged(what: &str) -> Error {
 /// end at its trailing bits to the bit.
 pub fn decode_slice_segment<S: Sample>(
     pic: &mut Picture<S>,
-    work: &mut Workspace,
+    work: &mut Workspace<S>,
     set: &Settings,
     segment: &Segment<S>,
     reconstruct: bool,
 ) -> Result<usize, Error> {
     let header = segment.header;
     let slice_qp_y = set.init_qp + i32::from(header.slice_qp_delta);
+    let init_type = init_type(header.slice_type, header.cabac_init_flag);
     let mut decoder = SliceDecoder {
         cabac: ArithDecoder::new(segment.data).ok_or_else(|| damaged("is too short"))?,
-        contexts: Contexts::new(init_type(header.slice_type, header.cabac_init_flag), slice_qp_y),
+        contexts: Contexts::new(init_type, slice_qp_y),
+        extended: Extended::new(init_type, slice_qp_y),
         data: segment.data,
         set,
         header,
@@ -255,6 +342,8 @@ pub fn decode_slice_segment<S: Sample>(
         qp_y_pred: slice_qp_y,
         last_qp_y: slice_qp_y,
         is_cu_qp_delta_coded: false,
+        is_cu_chroma_qp_offset_coded: false,
+        cu_chroma_qp_offset: [0; 2],
     };
     decoder.slice_segment_data(segment.start)
 }
@@ -294,7 +383,7 @@ impl<S: Sample> SliceDecoder<'_, S> {
                 self.restart_at(self.next_byte())?;
             }
         }
-        self.work.after_segment = Some((self.contexts.clone(), self.last_qp_y));
+        self.work.after_segment = Some((self.contexts.clone(), self.extended.clone(), self.last_qp_y));
         if !self.reconstruct {
             self.check_trailing_bits()?;
         }
@@ -351,16 +440,18 @@ impl<S: Sample> SliceDecoder<'_, S> {
         } else if sync_row {
             // The coding tree block above and to the right is available, so
             // the row above has got past its second one.
-            if let Some(contexts) = &self.work.after_second_ctb {
+            if let Some((contexts, extended)) = &self.work.after_second_ctb {
                 self.contexts = contexts.clone();
+                self.extended = extended.clone();
             }
         } else if dependent {
-            let (contexts, last_qp_y) = self
+            let (contexts, extended, last_qp_y) = self
                 .work
                 .after_segment
                 .clone()
                 .ok_or_else(|| damaged("depends on a slice segment that is missing"))?;
             self.contexts = contexts;
+            self.extended = extended;
             self.last_qp_y = last_qp_y;
         }
 
@@ -388,6 +479,7 @@ impl<S: Sample> SliceDecoder<'_, S> {
     fn init_contexts(&mut self) {
         let init_type = init_type(self.header.slice_type, self.header.cabac_init_flag);
         self.contexts = Contexts::new(init_type, self.slice_qp_y);
+        self.extended = Extended::new(init_type, self.slice_qp_y);
     }
 
     fn end_ctb(&mut self, ts: usize) {
@@ -398,7 +490,7 @@ impl<S: Sample> SliceDecoder<'_, S> {
             let tiles = &self.set.tiles;
             let column = tiles.ts_to_rs[ts] as usize % tiles.width;
             if column == tiles.tile_start[column] as usize + 1 {
-                self.work.after_second_ctb = Some(self.contexts.clone());
+                self.work.after_second_ctb = Some((self.contexts.clone(), self.extended.clone()));
             }
         }
     }
@@ -487,9 +579,8 @@ impl<S: Sample> SliceDecoder<'_, S> {
                 self.bypass()
             }
         };
-        // log2OffsetScale is 0 without the range extension.
-        const { assert!(MAX_BIT_DEPTH <= 10, "the offsets would need scaling") };
-        let c_max = (1i8 << (self.pic.window.depths[component].bits() - 5)) - 1;
+        // These are not scaled yet: see `FilterMap::log2_sao_scale`.
+        let c_max = (1i8 << (self.pic.window.depths[component].bits().min(10) - 5)) - 1;
         let mut offsets = [0i8; 4];
         for offset in &mut offsets {
             while *offset < c_max && self.bypass() {
@@ -540,6 +631,9 @@ impl<S: Sample> SliceDecoder<'_, S> {
         // cu_qp_delta_enabled_flag is 0.
         if log2_cb_size >= set.log2_min_cu_qp_delta_size {
             self.begin_quantization_group(x0, y0);
+        }
+        if !S::COMMON && log2_cb_size >= set.tools.log2_min_cu_chroma_qp_offset_size {
+            self.is_cu_chroma_qp_offset_coded = false;
         }
         if !split {
             return self.coding_unit(x0, y0, log2_cb_size, cqt_depth);
@@ -607,131 +701,10 @@ const ABOVE: u8 = 1 << 1;
 #[cfg(test)]
 mod tests {
     use super::super::noise::Noise;
-    use super::super::slice_writer::{Expected, PictureWriter, Written};
+    use super::super::sample::{Full, Wide};
+    use super::super::slice_writer::{Expected, Written};
+    use super::super::stream_writer::{parameter_sets, write_picture, Kind};
     use super::*;
-    use crate::codec::h265::slice::SLICE_I;
-
-    /// Parameter sets with any mix of the tools of intra pictures.
-    fn parameter_sets(noise: &mut Noise, bit_depths: [u32; 2]) -> (Sps, Pps) {
-        let mut flag = || noise.between(0, 1) as u8;
-        let mut pps = Pps {
-            sign_data_hiding_enabled_flag: flag(),
-            constrained_intra_pred_flag: flag(),
-            transform_skip_enabled_flag: flag(),
-            cu_qp_delta_enabled_flag: flag(),
-            transquant_bypass_enabled_flag: flag(),
-            entropy_coding_sync_enabled_flag: flag(),
-            loop_filter_across_tiles_enabled_flag: flag(),
-            tiles_enabled_flag: flag(),
-            uniform_spacing_flag: 1,
-            ..Pps::default()
-        };
-        let mut sps = Sps {
-            chroma_format_idc: 1,
-            bit_depth_luma_minus8: bit_depths[0] as u8 - 8,
-            bit_depth_chroma_minus8: bit_depths[1] as u8 - 8,
-            pcm_enabled_flag: flag(),
-            pcm_loop_filter_disabled_flag: flag(),
-            strong_intra_smoothing_enabled_flag: flag(),
-            ..Sps::default()
-        };
-        let log2_ctb = noise.between(4, 6) as u8;
-        let log2_min_cb = noise.between(3, i32::from(log2_ctb)) as u8;
-        let log2_min_tb = noise.between(2, i32::from(log2_min_cb - 1)) as u8;
-        // Transform blocks are at most as large as coding tree blocks and
-        // at least a quarter of 64.
-        let log2_max_tb =
-            noise.between(i32::from(log2_min_tb.max(log2_ctb - 2)), i32::from(log2_ctb.min(5))) as u8;
-        sps.log2_min_luma_coding_block_size_minus3 = log2_min_cb - 3;
-        sps.log2_diff_max_min_luma_coding_block_size = log2_ctb - log2_min_cb;
-        sps.log2_min_luma_transform_block_size_minus2 = log2_min_tb - 2;
-        sps.log2_diff_max_min_luma_transform_block_size = log2_max_tb - log2_min_tb;
-        sps.max_transform_hierarchy_depth_intra =
-            noise.between(0, i32::from(log2_ctb - log2_min_tb)) as u8;
-        let log2_min_pcm = noise.between(i32::from(log2_min_cb.min(5)), i32::from(log2_ctb.min(5))) as u8;
-        sps.log2_min_pcm_luma_coding_block_size_minus3 = log2_min_pcm - 3;
-        sps.log2_diff_max_min_pcm_luma_coding_block_size =
-            noise.between(0, i32::from(log2_ctb.min(5) - log2_min_pcm)) as u8;
-        sps.pcm_sample_bit_depth_luma_minus1 = noise.between(0, bit_depths[0] as i32 - 1) as u8;
-        sps.pcm_sample_bit_depth_chroma_minus1 = noise.between(0, bit_depths[1] as i32 - 1) as u8;
-        let mut side = || noise.between(1, 160 >> log2_min_cb) as u16 * (1 << log2_min_cb);
-        sps.pic_width_in_luma_samples = side();
-        sps.pic_height_in_luma_samples = side();
-        if pps.cu_qp_delta_enabled_flag != 0 {
-            pps.diff_cu_qp_delta_depth = noise.between(0, i32::from(log2_ctb - log2_min_cb)) as u8;
-        }
-        if pps.tiles_enabled_flag != 0 {
-            let most = |ctbs: u32| ctbs.min(3) as i32 - 1;
-            pps.num_tile_columns_minus1 = noise.between(0, most(sps.pic_width_in_ctbs_y())) as u8;
-            pps.num_tile_rows_minus1 = noise.between(0, most(sps.pic_height_in_ctbs_y())) as u8;
-        }
-        // From `-QpBdOffsetY` on (7.4.3.3.1).
-        pps.init_qp_minus26 = noise.between(-26 - 6 * (bit_depths[0] as i32 - 8), 25) as i8;
-        (sps, pps)
-    }
-
-    /// Cuts the picture up into slices and slice segments, within the
-    /// limits of 7.4.7.1, and writes them.
-    fn write_picture(noise: &mut Noise, set: &Settings) -> (Vec<Written>, Expected) {
-        let count = set.tiles.ctb_count();
-        let new_tile = |ts: usize| {
-            let tile = |ts: usize| set.tiles.tile_id[set.tiles.ts_to_rs[ts] as usize];
-            ts == 0 || ts == count || tile(ts) != tile(ts - 1)
-        };
-        let new_row = |ts: usize| {
-            new_tile(ts) || (set.entropy_coding_sync && set.starts_row(set.tiles.ts_to_rs[ts] as usize))
-        };
-        // Either all tiles belong to one slice, or every slice to one tile.
-        let one_slice = noise.between(0, 2) == 0;
-        let cut_one_in = [1, 3, 10, 100][noise.between(0, 3) as usize];
-        let mut headers = Vec::new();
-        let mut start = 0;
-        let mut header = SliceHeader::default();
-        // Whether the slice started inside a row, which it must not leave.
-        let mut slice_starts_inside = false;
-        while start < count {
-            let next_after = |is_limit: &dyn Fn(usize) -> bool| (start + 1..=count).find(|&ts| is_limit(ts)).unwrap();
-            let mut limit = next_after(if new_row(start) { &new_tile } else { &new_row });
-            if one_slice && new_tile(start) && noise.between(0, 1) == 0 {
-                // Whole tiles.
-                limit = count;
-            }
-            let end = (start + 1..limit).find(|_| noise.between(1, cut_one_in) == 1).unwrap_or(limit);
-            let end = if one_slice && end > next_after(&new_tile) {
-                (end..=count).find(|&ts| new_tile(ts)).unwrap()
-            } else {
-                end
-            };
-            let dependent = start > 0
-                && (one_slice
-                    || !(new_tile(start) || (slice_starts_inside && new_row(start)))
-                        && noise.between(0, 1) == 0);
-            if dependent {
-                header.dependent_slice_segment_flag = 1;
-            } else {
-                let mut flag = || noise.between(0, 1) as u8;
-                header = SliceHeader {
-                    slice_type: SLICE_I,
-                    slice_addr: set.tiles.ts_to_rs[start],
-                    slice_sao_luma_flag: flag(),
-                    slice_sao_chroma_flag: flag(),
-                    slice_deblocking_filter_disabled_flag: flag(),
-                    slice_loop_filter_across_slices_enabled_flag: flag(),
-                    slice_beta_offset_div2: noise.between(-6, 6) as i8,
-                    slice_tc_offset_div2: noise.between(-6, 6) as i8,
-                    slice_qp_delta: (noise.between(-6 * (set.format.bit_depths[0] as i32 - 8), 51) - set.init_qp) as _,
-                    ..SliceHeader::default()
-                };
-                slice_starts_inside = !new_row(start);
-            }
-            headers.push((header.clone(), start, end));
-            start = end;
-        }
-        let mut writer = PictureWriter::new(noise, set);
-        let written =
-            headers.into_iter().map(|(header, start, end)| writer.slice_segment(header, start, end)).collect();
-        (written, writer.expected)
-    }
 
     /// The `bS` that 8.7.2 gives the edges of an intra picture, and the
     /// neighbours that 8.7.3.2 lets edge offset read.
@@ -789,21 +762,31 @@ mod tests {
     /// segment has to end where it was written to end.
     #[test]
     fn written_pictures_are_understood() {
-        written_pictures::<u8>([8, 8], 300);
+        written_pictures::<u8>(Kind::plain([8, 8]), 300);
         for bit_depths in [[10, 10], [9, 10], [10, 8]] {
-            written_pictures::<u16>(bit_depths, 100);
+            written_pictures::<u16>(Kind::plain(bit_depths), 100);
+        }
+        for chroma_format_idc in 0..4 {
+            for (bit_depths, comparable) in [([8, 8], true), ([9, 10], false), ([12, 10], true), ([16, 16], false)] {
+                let kind = Kind { chroma_format_idc, bit_depths, extended: true, comparable };
+                if bit_depths[0] > 10 || !comparable {
+                    written_pictures::<Full>(kind, 60);
+                } else {
+                    written_pictures::<Wide>(kind, 60);
+                }
+            }
         }
     }
 
-    fn written_pictures<S: Sample>(bit_depths: [u32; 2], rounds: usize) {
+    fn written_pictures<S: Sample>(kind: Kind, rounds: usize) {
         let mut noise = Noise::new(21);
         let mut work = Workspace::default();
         let mut pic = Picture::<S>::default();
         let inter = InterSlice::default();
         for round in 0..rounds {
-            let (sps, pps) = parameter_sets(&mut noise, bit_depths);
+            let (sps, pps) = parameter_sets(&mut noise, kind);
             let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
-            let (segments, expected) = write_picture(&mut noise, &set);
+            let (segments, expected) = write_picture(&mut noise, kind, (&sps, &pps), &set, false);
             for reconstruct in [true, false] {
                 pic.begin_whole(&sps, &pps, 0);
                 work.begin_picture(&set);
@@ -858,9 +841,9 @@ mod tests {
         let inter = InterSlice::default();
         let mut changed = [false; 2];
         for round in 0..30 {
-            let (sps, mut pps) = parameter_sets(&mut noise, [8, 8]);
+            let (sps, mut pps) = parameter_sets(&mut noise, Kind::plain([8, 8]));
             let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
-            let (segments, _) = write_picture(&mut noise, &set);
+            let (segments, _) = write_picture(&mut noise, Kind::plain([8, 8]), (&sps, &pps), &set, false);
             let mut decode = |of_picture: [i8; 2], of_slice: [i8; 2]| {
                 [pps.pps_cb_qp_offset, pps.pps_cr_qp_offset] = of_picture;
                 let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
@@ -896,9 +879,9 @@ mod tests {
         let mut pic = Picture::<u8>::default();
         let inter = InterSlice::default();
         for _ in 0..60 {
-            let (sps, pps) = parameter_sets(&mut noise, [8, 8]);
+            let (sps, pps) = parameter_sets(&mut noise, Kind::plain([8, 8]));
             let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
-            let (segments, _) = write_picture(&mut noise, &set);
+            let (segments, _) = write_picture(&mut noise, Kind::plain([8, 8]), (&sps, &pps), &set, false);
             let written = &segments[0];
             for cut in [1, 2, written.data.len() / 2] {
                 pic.begin_whole(&sps, &pps, 0);
@@ -921,9 +904,9 @@ mod tests {
         let inter = InterSlice::default();
         let mut tried = 0;
         while tried < 10 {
-            let (sps, pps) = parameter_sets(&mut noise, [8, 8]);
+            let (sps, pps) = parameter_sets(&mut noise, Kind::plain([8, 8]));
             let set = Settings::new(&sps, &pps, TileLayout::new(&sps, &pps).unwrap());
-            let (segments, _) = write_picture(&mut noise, &set);
+            let (segments, _) = write_picture(&mut noise, Kind::plain([8, 8]), (&sps, &pps), &set, false);
             let inside_row = |written: &&Written| {
                 written.header.dependent_slice_segment_flag != 0
                     && !set.starts_substream(written.start)

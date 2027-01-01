@@ -4,10 +4,11 @@
 use bytes::{Bytes, BytesMut};
 
 use crate::codec::aac::adts::AdtsHeader;
-use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::aac::{self, AudioSpecificConfig};
 use crate::codec::ac3::{FrameHeader as Ac3Header, PacketInfo};
+use crate::codec::dts;
 use crate::codec::mp3::{FrameHeader, Layer};
-use crate::media::{Carried, Codec};
+use crate::media::Codec;
 use crate::mux::mp4::opus::packet_duration;
 use crate::mux::ts::opus::Control;
 use crate::mux::ts::timing::CLOCK;
@@ -46,7 +47,7 @@ pub(in crate::demux) enum Kind {
     Mpeg,
     /// AC-3 or E-AC-3, of which several frames can be one packet.
     Ac3,
-    /// DTS, of which only the core is looked at.
+    /// DTS, of which a core and the extensions behind it are one packet.
     Dts,
 }
 
@@ -119,9 +120,7 @@ impl Header {
             (Header::Ac3(a), Header::Ac3(b)) => {
                 a.sample_rate == b.sample_rate && (!b.starts_packet() || a.enhanced == b.enhanced)
             }
-            (Header::Dts(a), Header::Dts(b)) => {
-                (a.sample_rate, a.channels) == (b.sample_rate, b.channels)
-            }
+            (Header::Dts(a), Header::Dts(b)) => a.is_like(b),
             _ => false,
         }
     }
@@ -175,7 +174,7 @@ impl Header {
                 extra_data: Vec::new(),
             }),
             Header::Dts(header) => Ok(Description {
-                codec: Codec::Carried(Carried::Dts),
+                codec: Codec::DTS,
                 sample_rate: header.sample_rate,
                 channels: header.channels,
                 extra_data: Vec::new(),
@@ -268,10 +267,10 @@ pub(in crate::demux) struct Frames {
     pub(super) kind: Kind,
     /// The first frame, which all others are like.
     pub(super) first: Option<Header>,
-    /// The packet of AC-3 that the next frame may still belong to.
+    /// The packet of AC-3 or DTS that the next frame may still belong to.
     open: Option<Frame>,
-    /// The first whole packet of AC-3.
-    packet: Option<PacketInfo>,
+    /// What the first whole packet of these says, or of AAC.
+    packet: Option<Description>,
     /// The start of a frame that goes on in the next PES packet.
     rest: BytesMut,
     /// Times, each for the first frame that starts at this place in `rest` or
@@ -314,13 +313,20 @@ impl Frames {
     pub(in crate::demux) fn describe(&self) -> Option<Result<Description, String>> {
         let description = self.first?.describe();
         Some(match &self.packet {
-            Some(packet) => description.map(|description| Description {
-                codec: Codec::ac3(packet.enhanced),
-                channels: packet.channels(),
-                ..description
-            }),
+            Some(packet) => description.map(|_| packet.clone()),
             None => description,
         })
+    }
+
+    /// Whether a packet can start with this frame.
+    fn starts_packet(&self, header: &Header) -> bool {
+        match (header, &self.first) {
+            // Extensions belong to the core in front, if the stream has one.
+            (Header::Dts(header), Some(Header::Dts(first))) => {
+                first.is_substream || !header.is_substream
+            }
+            _ => header.starts_packet(),
+        }
     }
 
     /// Something is missing here.
@@ -334,16 +340,22 @@ impl Frames {
     /// Take a PES packet, and add the frames that are complete now to `out`.
     /// `stamp` is the time of the first frame that starts in it.
     pub(in crate::demux) fn push(&mut self, pes: Pes, stamp: Option<i64>, out: &mut Vec<Frame>) {
-        if self.kind != Kind::Ac3 {
+        if !matches!(self.kind, Kind::Ac3 | Kind::Dts) {
             self.push_frames(pes, stamp, out);
             return;
         }
         let mut frames = Vec::new();
         self.push_frames(pes, stamp, &mut frames);
         for frame in frames {
+            let header = Header::parse(self.kind, &frame.data);
+            let starts_packet = header.is_some_and(|(header, _)| self.starts_packet(&header));
             match &mut self.open {
-                Some(open) if !Ac3Header::parse(&frame.data).is_some_and(|h| h.starts_packet()) => {
-                    open.data = [&open.data[..], &frame.data].concat().into();
+                Some(open) if !starts_packet => {
+                    let mut data = open.data.to_vec();
+                    if self.kind == Kind::Dts {
+                        data.resize(data.len().next_multiple_of(4), 0);
+                    }
+                    open.data = [&data[..], &frame.data].concat().into();
                 }
                 _ => {
                     self.finish(out);
@@ -357,7 +369,7 @@ impl Frames {
     pub(in crate::demux) fn finish(&mut self, out: &mut Vec<Frame>) {
         if let Some(packet) = self.open.take() {
             if self.packet.is_none() {
-                self.packet = PacketInfo::read(&packet.data);
+                self.packet = describe_packet(self.kind, &packet.data);
             }
             out.push(packet);
         }
@@ -386,10 +398,14 @@ impl Frames {
                 return false;
             };
             let is_like = self.first.is_none_or(|first| first.is_like(&header));
-            if !is_like || !header.starts_packet() {
+            if !is_like || !self.starts_packet(&header) {
                 return false;
             }
             match data.get(at + length..) {
+                // The core that these belong to may have been cut off.
+                Some([]) if matches!(header, Header::Dts(header) if header.is_substream) => {
+                    self.first.is_some()
+                }
                 Some([]) => true,
                 Some(next) => Header::parse(self.kind, next)
                     .is_some_and(|(next, _)| header.is_like(&next)),
@@ -412,7 +428,8 @@ impl Frames {
             if !self.in_step {
                 let Some(skipped) = self.synchronise(&data[at..]) else {
                     // Maybe with more behind it.
-                    at = at.max(data.len().saturating_sub(Self::LARGEST));
+                    let largest = if self.kind == Kind::Dts { DtsHeader::LARGEST } else { Self::LARGEST };
+                    at = at.max(data.len().saturating_sub(largest));
                     break;
                 };
                 if skipped > 0 {
@@ -420,6 +437,10 @@ impl Frames {
                 }
                 at += skipped;
                 self.in_step = true;
+            }
+            if self.kind == Kind::Dts {
+                // Extensions start at a multiple of four bytes.
+                at += data[at..].iter().take(3).take_while(|&&byte| byte == 0).count();
             }
             if data.len() - at < self.kind.header_size() {
                 break;
@@ -432,7 +453,9 @@ impl Frames {
                 break;
             }
             let due = self.stamps.iter().take_while(|&&(place, _)| place <= at).count();
-            if let Some((_, ticks)) = self.stamps.drain(..due).next_back() {
+            let stamp = self.stamps.drain(..due).next_back();
+            // What belongs to the packet before has the same time as that.
+            if let Some((_, ticks)) = stamp.filter(|_| self.starts_packet(&header)) {
                 let rate = self.first.map_or(1, |first| first.rate());
                 self.line.set_time(ticks, rate, out);
             }
@@ -455,11 +478,34 @@ impl Frames {
             return;
         }
         let data = match header {
-            Header::Adts(header) => data.slice(header.header_length()..),
+            Header::Adts(adts) => {
+                let data = data.slice(adts.header_length()..);
+                if let (None, Ok(mut sound)) = (&self.packet, header.describe()) {
+                    // More than the header says, if it is HE-AAC.
+                    if let Some(format) = aac::output_format(&sound.extra_data, &data) {
+                        (sound.sample_rate, sound.channels) = format;
+                    }
+                    self.packet = Some(sound);
+                }
+                data
+            }
             Header::Mpeg(_) | Header::Ac3(_) | Header::Dts(_) => data,
         };
-        self.line.push(data, header.samples(), rate, out);
+        let samples = if self.starts_packet(&header) { header.samples() } else { 0 };
+        self.line.push(data, samples, rate, out);
     }
+}
+
+/// What a whole packet of AC-3 or DTS says about its sound.
+fn describe_packet(kind: Kind, data: &[u8]) -> Option<Description> {
+    let (codec, sample_rate, channels) = if kind == Kind::Dts {
+        let info = dts::PacketInfo::read(data)?;
+        (Codec::DTS, info.sample_rate, info.channels())
+    } else {
+        let info = PacketInfo::read(data)?;
+        (Codec::ac3(info.enhanced), info.sample_rate, info.channels())
+    };
+    Some(Description { codec, sample_rate, channels, extra_data: Vec::new() })
 }
 
 /// Whether `data` from some PES packets holds frames of sound, for streams
@@ -467,7 +513,7 @@ impl Frames {
 pub(in crate::demux) fn recognise(data: &[u8]) -> Option<Kind> {
     // This many in a row are no accident.
     const COUNT: usize = 3;
-    [Kind::Adts, Kind::Mpeg, Kind::Ac3].into_iter().find(|&kind| {
+    [Kind::Adts, Kind::Mpeg, Kind::Ac3, Kind::Dts].into_iter().find(|&kind| {
         let mut at = Frames::new(kind, None).synchronise(data);
         let mut count = 0;
         while let Some((_, length)) = at.and_then(|at| Header::parse(kind, &data[at..])) {

@@ -10,7 +10,7 @@ use lite_encoder::demux::{
     Demuxer, FlacDemuxer, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, OggDemuxer, TsDemuxer,
     WavDemuxer,
 };
-use lite_encoder::media::Metadata;
+use lite_encoder::media::{Metadata, Timecode};
 
 const FLAC: &[u8] = include_bytes!("fixtures/metadata.flac");
 const MP3: &[u8] = include_bytes!("fixtures/metadata.mp3");
@@ -202,13 +202,13 @@ fn tracks(about: &Metadata) -> Vec<String> {
 fn a_film_keeps_its_names_languages_and_chapters() {
     let folder = Folder::new("film");
     for args in [
-        "-i in.mkv -c copy out.mkv",
-        "-i in.mkv -c copy out.mp4",
-        "-i in.mkv -c copy -movflags frag_keyframe out.mp4",
-        "-i in.mp4 -c copy out.mkv",
-        "-i in.mp4 -c copy out.mp4",
-        "-i in.mkv -c:v h264 -c:a aac out.mp4",
-        "-i in.mp4 -c:v h264 -c:a opus out.mkv",
+        "-i in.mkv -map 0 -c copy out.mkv",
+        "-i in.mkv -map 0 -c copy out.mp4",
+        "-i in.mkv -map 0 -c copy -movflags frag_keyframe out.mp4",
+        "-i in.mp4 -map 0 -c copy out.mkv",
+        "-i in.mp4 -map 0 -c copy out.mp4",
+        "-i in.mkv -map 0 -c:v h264 -c:a aac out.mp4",
+        "-i in.mp4 -map 0 -c:v h264 -c:a opus out.mkv",
         // Its times may start anywhere.
         "-i in.ts -i in.mkv -map 1 -map_metadata 1 -c copy out.mkv",
     ] {
@@ -226,8 +226,50 @@ fn a_film_keeps_its_names_languages_and_chapters() {
         // ffmpeg can't put a cover next to a film in MP4 as easily as in Matroska.
         assert_eq!(about.covers.len(), usize::from(args.contains("in.mkv")), "{args}");
     }
-    assert_eq!(tracks(&folder.made("-i in.mkv -c copy out.ts")), ["-", "eng", "fre"]);
-    assert_eq!(tracks(&folder.made("-i in.ts -c copy out.mkv")), ["-", "eng default", "fre"]);
+    assert_eq!(tracks(&folder.made("-i in.mkv -map 0 -c copy out.ts")), ["-", "eng", "fre"]);
+    assert_eq!(tracks(&folder.made("-i in.ts -map 0 -c copy out.mkv")), ["-", "eng default", "fre"]);
+}
+
+#[test]
+fn a_timecode_goes_from_one_file_to_the_next() {
+    let folder = Folder::new("timecode");
+    let codes = |args: &str| {
+        let about = folder.made(args);
+        // Behind the pictures and the sound come tracks with chapters and timecodes.
+        let of_tracks: Vec<_> = about.tracks.iter().take(2).map(|track| track.timecode).collect();
+        (about.tags.get("timecode").map(str::to_string), of_tracks)
+    };
+    let code = "01:02:03:04";
+    let one = Timecode::parse(code);
+    for name in ["a.mov", "a.mp4"] {
+        let made = codes(&format!("-i in.mp4 -c copy -timecode {code} {name}"));
+        assert_eq!(made, (None, vec![one, None]), "{name}");
+    }
+    for args in ["-i a.mov -c copy b.mov", "-i a.mov -c copy -movflags +faststart b.mp4"] {
+        assert_eq!(codes(args).1, [one, None], "{args}");
+    }
+    assert_eq!(codes("-i a.mov -c copy b.mkv"), (None, vec![one, None]));
+    assert_eq!(codes("-i b.mkv -an -c:v h264 c.mov").1[0], one);
+    // Matroska has a place for that of the whole file, which comes first.
+    let file = codes("-i a.mov -c copy -timecode 10:00:00;00 d.mkv");
+    assert_eq!(file, (Some("10:00:00;00".into()), vec![one, None]));
+    assert_eq!(codes("-i d.mkv -c copy d.mov").1[0], Timecode::parse("10:00:00;00"));
+    // One for a track, and none at all.
+    let made = codes("-i in.mp4 -c copy -metadata:s:v timecode=00:00:59:01 e.mov");
+    assert_eq!(made.1[0], Timecode::parse("00:00:59:01"));
+    assert_eq!(codes("-i a.mov -c copy -map_metadata -1 f.mov").1, [None, None]);
+
+    // What an editor cuts off at the start of the timecode track counts as well.
+    let mut file = std::fs::read(folder.0.join("a.mov")).unwrap();
+    let place = file.windows(4).rposition(|name| name == b"elst").unwrap();
+    let at = file.windows(4).rposition(|name| name == b"tmcd").unwrap();
+    let ticks = u32::from_be_bytes(*file[at + 24..].first_chunk().unwrap());
+    // Behind the wait until the pictures start, if there is one.
+    let edits = usize::from(file[place + 11]);
+    let start = place + 12 * edits + 4;
+    file[start..start + 4].copy_from_slice(&(ticks * 3).to_be_bytes());
+    std::fs::write(folder.0.join("cut.mov"), file).unwrap();
+    assert_eq!(codes("-i cut.mov -c copy g.mov").1[0], Timecode::parse("01:02:03:07"));
 }
 
 #[test]
@@ -236,15 +278,15 @@ fn names_go_with_the_tracks_that_are_chosen() {
     let about = folder.made("-i in.mkv -map 0:a:1 -map 0:v -c copy out.mkv");
     assert_eq!(tracks(&about), ["fre Réalisateur default forced comment", "ger Bild"]);
     let about = folder.made(
-        "-i in.mkv -c copy -metadata:s:a:0 language=pt-BR -metadata:s:1 title= -metadata:s:v \
+        "-i in.mkv -map 0 -c copy -metadata:s:a:0 language=pt-BR -metadata:s:1 title= -metadata:s:v \
          title=Film -disposition:a:0 default+forced -disposition:a:1 0 out.mkv",
     );
     let named = ["ger Film", "pt-BR default forced", "fre Réalisateur"];
     assert_eq!(tracks(&about), named);
     // MP4 has no other place to say so either.
-    assert_eq!(tracks(&folder.made("-i out.mkv -c copy out.mp4"))[1..3], named[1..]);
+    assert_eq!(tracks(&folder.made("-i out.mkv -map 0 -c copy out.mp4"))[1..3], named[1..]);
 
-    let about = folder.made("-i in.mkv -map_metadata -1 -c copy out.mkv");
+    let about = folder.made("-i in.mkv -map 0 -map_metadata -1 -c copy out.mkv");
     assert_eq!(tracks(&about), ["-", "-", "- default forced comment"]);
     assert_eq!((about.tags.len(), about.chapters.len()), (0, 2));
 
@@ -298,4 +340,72 @@ fn probe_says_what_a_file_says() {
     // A text of two lines can't look like more of the list.
     let song = probe("in.flac");
     assert!(song.contains("Line 1\n      Line 2\n"), "{song}");
+}
+
+#[test]
+fn tags_and_chapters_go_through_a_text_file() {
+    let folder = Folder::new("ffmetadata");
+    let (code, message) = folder.run("-i in.mp4 -f ffmetadata about.txt");
+    assert_eq!(code, 0, "{message}");
+    let text = std::fs::read_to_string(folder.0.join("about.txt")).unwrap();
+    assert_eq!(
+        text,
+        ";FFMETADATA1\ntitle=Der Film\nartist=One\ndate=2024-05-06\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=200\ntitle=Anfang\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=200\nEND=500\ntitle=Rest – 残り\n"
+    );
+
+    // As with an editor.
+    let text = text.replace("Der Film", "The \\=\nfilm").replace("title=Anfang", "title=Start");
+    let text = text.replace("=\nfilm", "=\\\nfilm");
+    std::fs::write(folder.0.join("about.txt"), text).unwrap();
+    let about = folder.made("-i in.ts -i about.txt -map_metadata 1 -c copy out.mkv");
+    assert_eq!(about.tags.get("title"), Some("The =\nfilm"));
+    assert_eq!(about.tags.get("artist"), Some("One"));
+    let titles: Vec<_> = about.chapters.iter().map(|chapter| &chapter.title[..]).collect();
+    assert_eq!(titles, ["Start", "Rest – 残り"]);
+
+    std::fs::write(folder.0.join("no.txt"), "title=X\n").unwrap();
+    let (code, message) = folder.run("-y -i in.ts -f ffmetadata -i no.txt -map_metadata 1 -c copy out.mkv");
+    assert!(code == 1 && message.contains(";FFMETADATA1"), "{code} {message}");
+}
+
+#[test]
+fn files_are_attached_taken_over_and_written_out() {
+    let folder = Folder::new("attached");
+    std::fs::write(folder.0.join("a.ttf"), "a font").unwrap();
+    std::fs::write(folder.0.join("b.bin"), "another").unwrap();
+    let files = |about: Metadata| -> Vec<(String, String, Vec<u8>)> {
+        about.attachments.into_iter().map(|file| (file.name, file.mime, file.data.to_vec())).collect()
+    };
+    let font = ("a.ttf".to_string(), "application/x-truetype-font".to_string(), b"a font".to_vec());
+    let other = ("c.otf".to_string(), "font/otf".to_string(), b"another".to_vec());
+    let both = [font.clone(), other.clone()];
+
+    let about = folder.made(
+        "-i in.mp4 -attach a.ttf -attach b.bin -metadata:s:t:1 mimetype=font/otf \
+         -metadata:s:t:1 filename=c.otf -c copy both.mkv",
+    );
+    assert_eq!(files(about), both);
+    // As in ffmpeg they are only kept when somebody says so.
+    assert_eq!(files(folder.made("-i both.mkv -c copy none.mkv")), []);
+    assert_eq!(files(folder.made("-i both.mkv -map 0 -c copy all.mkv")), both);
+    assert_eq!(files(folder.made("-i both.mkv -map 0:v -map 0:t:1 -c copy one.mkv")), [other]);
+    assert_eq!(files(folder.made("-i both.mkv -map 0 -map -0:t:1 -c copy one.mkv")), [font]);
+
+    let (code, message) = folder.run("-dump_attachment:t:1 out.otf -i both.mkv");
+    assert_eq!(code, 0, "{message}");
+    assert_eq!(std::fs::read(folder.0.join("out.otf")).unwrap(), b"another");
+
+    for (args, code, reason) in [
+        ("-dump_attachment:t:1 out.otf -i both.mkv", 4, "'out.otf' already exists"),
+        ("-dump_attachment:t:2 x -i both.mkv", 2, "no attached file with the number 2"),
+        ("-dump_attachment:t x -i in.mp4", 2, "no attached file"),
+        ("-i in.mp4 -attach a.ttf -c copy no.mp4", 3, "mp4 files have no place"),
+        ("-i in.mp4 -attach no.ttf -c copy no.mkv", 1, "cannot read 'no.ttf'"),
+        ("-i in.mp4 -map 0:v -map 0:t -c copy no.mkv", 2, "there is no such attached file"),
+    ] {
+        let run = folder.run(args);
+        assert!(run.0 == code && run.1.contains(reason), "{args}: {} {}", run.0, run.1);
+    }
 }

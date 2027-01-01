@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use lite_encoder::codec::ffv1::{AnyPicture, Form, Planar};
 use lite_encoder::codec::h264::{annexb, decoder::Frontend};
+use lite_encoder::codec::h265;
 use lite_encoder::codec::jpeg::YuvKind;
 
 struct Folder(PathBuf);
@@ -70,13 +71,29 @@ fn the_probe_names_profile_and_format() {
     ] {
         assert_eq!(folder.codec(&format!("@{name}.h264")), codec, "{name}");
     }
+    for (name, format) in [
+        ("420-12", "yuv420p12le"),
+        ("422-10", "yuv422p10le"),
+        ("444", "yuv444p"),
+        ("grey12", "gray12le"),
+        ("rgb", "gbrp"),
+    ] {
+        assert_eq!(folder.codec(&format!("@x265-rext-{name}.hevc")), format!("hevc (Rext, {format})"));
+    }
 }
 
 #[test]
 fn every_container_brings_the_same_pictures() {
     let folder = Folder::new("containers");
-    for name in ["h264-high422-10-lists", "h264-high444-lists", "h264-high10-pairs-cavlc"] {
-        let input = format!("@{name}.h264");
+    for name in [
+        "h264-high422-10-lists.h264",
+        "h264-high444-lists.h264",
+        "h264-high10-pairs-cavlc.h264",
+        "x265-rext-422-10.hevc",
+        "x265-rext-444.hevc",
+        "x265-rext-420-12.hevc",
+    ] {
+        let input = format!("@{name}");
         let expected = (folder.codec(&input), folder.raw(&input, "-pix_fmt yuv420p"));
         for container in ["mp4", "mov", "mkv", "ts", "avi"] {
             folder.run(&format!("-y -i {input} -c copy copy.{container}"));
@@ -85,6 +102,17 @@ fn every_container_brings_the_same_pictures() {
             assert!(found == expected, "{name} from {container}: {} instead of {}", found.0, expected.0);
         }
     }
+}
+
+/// The pictures of an H.265 fixture as they were coded.
+fn coded_265(stream: &[u8]) -> Vec<Planar> {
+    let mut decoder = h265::frontend::Frontend::new();
+    let mut pictures = Vec::new();
+    for unit in h265::annexb::access_units(stream) {
+        pictures.extend(decoder.decode_any(&unit, Duration::ZERO).unwrap());
+    }
+    pictures.extend(decoder.flush_any().unwrap());
+    pictures.into_iter().map(whole).collect()
 }
 
 /// The pictures of a fixture as they were coded.
@@ -101,23 +129,31 @@ fn coded(stream: &[u8]) -> Vec<Planar> {
             last => pictures.extend(last),
         }
     }
-    let whole = |picture| match picture {
+    pictures.into_iter().map(whole).collect()
+}
+
+fn whole(picture: AnyPicture) -> Planar {
+    match picture {
         AnyPicture::Whole(picture) => picture,
         _ => panic!("every picture was asked for as it is"),
-    };
-    pictures.into_iter().map(whole).collect()
+    }
 }
 
 #[test]
 fn rgb_keeps_its_colours() {
-    let folder = Folder::new("rgb");
-    let pictures = coded(include_bytes!("fixtures/h264-rgb.h264"));
+    rgb_keeps_them("h264-rgb.h264", &coded(include_bytes!("fixtures/h264-rgb.h264")));
+    rgb_keeps_them("x265-rext-rgb.hevc", &coded_265(include_bytes!("fixtures/x265-rext-rgb.hevc")));
+}
+
+fn rgb_keeps_them(name: &str, pictures: &[Planar]) {
+    let folder = Folder::new(name);
+    let input = format!("@{name}");
     let pixels = 66 * 50;
 
     // BT.709 in the limited range, which every player shows as it should.
-    let video = folder.raw("@h264-rgb.h264", "-pix_fmt yuv420p");
+    let video = folder.raw(&input, "-pix_fmt yuv420p");
     assert_eq!(video.len(), pictures.len() * pixels * 3 / 2);
-    for (video, picture) in video.chunks(pixels * 3 / 2).zip(&pictures) {
+    for (video, picture) in video.chunks(pixels * 3 / 2).zip(pictures) {
         for (i, &luma) in video[..pixels].iter().enumerate() {
             let [green, blue, red] = [0, 1, 2].map(|plane| f64::from(picture.planes[plane][i]));
             let expected = 16.0 + 219.0 / 255.0 * (0.2126 * red + 0.7152 * green + 0.0722 * blue);
@@ -129,7 +165,7 @@ fn rgb_keeps_its_colours() {
     let mean = |samples: &mut dyn Iterator<Item = u16>| {
         samples.map(f64::from).sum::<f64>() / (pictures.len() * pixels) as f64
     };
-    let back = folder.raw("@h264-rgb.h264", "-pix_fmt rgb24");
+    let back = folder.raw(&input, "-pix_fmt rgb24");
     for (colour, plane) in [2, 0, 1].into_iter().enumerate() {
         let found = mean(&mut back.iter().skip(colour).step_by(3).map(|&sample| sample.into()));
         let expected = mean(&mut pictures.iter().flat_map(|picture| picture.planes[plane].iter().copied()));
@@ -139,15 +175,23 @@ fn rgb_keeps_its_colours() {
 
 #[test]
 fn grey_stays_grey() {
-    let folder = Folder::new("grey");
-    let pictures = coded(include_bytes!("fixtures/h264-grey10.h264"));
-    let found = folder.raw("@h264-grey10.h264", "-pix_fmt yuv420p");
-    let (width, height) = (82, 66);
+    let h264 = coded(include_bytes!("fixtures/h264-grey10.h264"));
+    let h265 = coded_265(include_bytes!("fixtures/x265-rext-grey12.hevc"));
+    grey_stays_so("h264-grey10.h264", &h264);
+    grey_stays_so("x265-rext-grey12.hevc", &h265);
+}
+
+fn grey_stays_so(name: &str, pictures: &[Planar]) {
+    let folder = Folder::new(name);
+    let found = folder.raw(&format!("@{name}"), "-pix_fmt yuv420p");
+    let Planar { width, height, bits, .. } = pictures[0];
+    let (width, height, step) = (width as usize, height as usize, 1 << (bits - 8));
     let size = width * height * 3 / 2;
     assert_eq!(found.len(), pictures.len() * size);
-    for (found, picture) in found.chunks(size).zip(&pictures) {
+    for (found, picture) in found.chunks(size).zip(pictures) {
         let (luma, chroma) = found.split_at(width * height);
-        assert!(luma.iter().zip(&picture.planes[0]).all(|(&eight, &ten)| (4 * i32::from(eight) - i32::from(ten)).abs() < 4));
+        let close = |(&eight, &deep): (&u8, &u16)| (step * i32::from(eight) - i32::from(deep)).abs() < step;
+        assert!(luma.iter().zip(&picture.planes[0]).all(close), "{name}");
         assert!(chroma.iter().all(|&sample| sample == 128));
     }
 }

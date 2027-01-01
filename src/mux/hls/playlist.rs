@@ -10,16 +10,16 @@ const SECOND: u64 = 1_000_000;
 
 /// A segment that is complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Segment {
-    pub(super) name: String,
+pub(in crate::mux) struct Segment {
+    pub(in crate::mux) name: String,
     /// The file with the setup data that it needs, if it is one of its own.
-    pub(super) init: Option<String>,
-    pub(super) micros: u64,
-    pub(super) bytes: u64,
+    pub(in crate::mux) init: Option<String>,
+    pub(in crate::mux) micros: u64,
+    pub(in crate::mux) bytes: u64,
     /// It has other setup data than the one before.
-    pub(super) is_discontinuous: bool,
+    pub(in crate::mux) is_discontinuous: bool,
     /// All its pictures can be decoded without another segment.
-    pub(super) is_independent: bool,
+    pub(in crate::mux) is_independent: bool,
 }
 
 /// A file that a player may still ask for until the stream has come to a
@@ -29,7 +29,7 @@ struct Retired {
     until: u64,
 }
 
-pub(super) struct Playlist {
+pub(in crate::mux) struct Playlist {
     kind: PlaylistKind,
     /// Where the key is that the segments are encrypted with.
     key_uri: Option<String>,
@@ -58,7 +58,7 @@ fn length<'a>(segments: impl IntoIterator<Item = &'a Segment>) -> u64 {
 }
 
 impl Playlist {
-    pub(super) fn new(options: &HlsOptions, key_uri: Option<String>) -> Self {
+    pub(in crate::mux) fn new(options: &HlsOptions, key_uri: Option<String>) -> Self {
         Playlist {
             kind: options.kind,
             key_uri,
@@ -86,7 +86,7 @@ impl Playlist {
     }
 
     /// List a segment. Returns the files that nobody needs any more.
-    pub(super) fn add(&mut self, segment: Segment) -> Vec<String> {
+    pub(in crate::mux) fn add(&mut self, segment: Segment) -> Vec<String> {
         self.longest = self.longest.max(segment.micros);
         self.is_independent &= segment.is_independent;
         self.sizes.push((segment.micros, segment.bytes));
@@ -125,7 +125,7 @@ impl Playlist {
     }
 
     /// The playlist. No segments will follow if it `is_over`.
-    pub(super) fn text(&self, is_over: bool) -> String {
+    pub(in crate::mux) fn text(&self, is_over: bool) -> String {
         let has_init = self.listed.iter().any(|segment| segment.init.is_some());
         let mut out = String::from("#EXTM3U\n");
         // Writing to a string can't fail.
@@ -184,18 +184,18 @@ impl Playlist {
         out
     }
 
-    pub(super) fn bytes(&self) -> u64 {
+    pub(in crate::mux) fn bytes(&self) -> u64 {
         self.sizes.iter().map(|&(_, bytes)| bytes).sum()
     }
 
-    pub(super) fn average_bandwidth(&self) -> u64 {
+    pub(in crate::mux) fn average_bandwidth(&self) -> u64 {
         bandwidth(self.total, self.bytes())
     }
 
     /// The peak segment bit rate of section 4.3.4.2: the largest one of any
     /// segments in a row that last between half and one and a half times the
     /// target duration.
-    pub(super) fn peak_bandwidth(&self) -> u64 {
+    pub(in crate::mux) fn peak_bandwidth(&self) -> u64 {
         let target = self.target_seconds() * SECOND;
         let mut peak = 0;
         for from in 0..self.sizes.len() {

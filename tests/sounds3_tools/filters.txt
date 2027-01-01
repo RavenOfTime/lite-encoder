@@ -1,0 +1,95 @@
+# Noise and damage. What a method of our own does is tested in the library.
+agate
+agate=threshold=0.05:ratio=4:attack=5:release=80:detection=peak:link=maximum
+agate=mode=upward:threshold=0.1:makeup=2:level_in=0.5
+agate=range=0.3:knee=5:level_sc=0.5:enable='between(t,0.2,0.5)'
+anlmdn=s=0.001
+anlmdn=s=0.01:p=0.004:r=0.01:m=3:o=n
+anlmdn=s=0.0001:enable='gt(t,0.3)'
+afftdn=om=i
+volume=0.3+t:eval=frame
+volume=0.3:precision=fixed:enable='gt(t,0.3)'
+volume=-3dB:enable='between(t,0.1,0.4)'
+acompressor=threshold=0.1:ratio=4:attack=5:release=80:level_sc=2
+aloop=2:3000
+aloop=1:20000
+# Measuring: it changes nothing, but for these.
+[0:a]asplit[a][b];[b]lowpass=2000[c];[a][c]axcorrelate=size=300
+[0:a]asplit[a][b];[b]lowpass=2000[c];[a][c]axcorrelate=size=100:algo=slow
+ebur128=metadata=1
+aspectralstats=win_size=512
+# Tone.
+highpass=200
+highpass=f=1000:p=1
+lowpass=1000:w=2
+lowpass=3000:p=1:m=0.5
+bass=g=8
+bass=g=5:p=1
+treble=g=-6:f=5000:w=1:t=s
+lowshelf=g=7:f=300:w=0.4:t=o
+highshelf=g=-7:p=1
+tiltshelf=g=6:f=1000
+tiltshelf=g=6:f=1000:p=1
+bandpass=1000:w=200:t=h
+bandpass=1000:w=2:t=o:csg=1
+bandreject=800:t=q:w=3
+allpass=f=500
+allpass=f=500:o=1
+biquad=b0=0.2:b1=0.3:b2=0.1:a1=-0.5:a2=0.1:a0=1
+equalizer=f=1000:t=k:w=0.3:g=-9:c=FR
+lowpass=f=700:n=1:enable='between(t,0.2,0.5)'
+lowpass=9000
+aemphasis
+aemphasis=type=col:mode=production:level_in=0.1
+aemphasis=type=bsi:level_out=0.5
+aemphasis=type=50fm
+aemphasis=type=75kf:mode=production
+crystalizer
+crystalizer=i=-3:c=0
+superequalizer=3b=2:10b=0.2
+firequalizer=gain_entry='entry(0,0);entry(250,-5);entry(1000,10);entry(4000,-3)'
+firequalizer=gain='cubic_interpolate(f)':gain_entry='entry(0,0);entry(500,5);entry(1000,10);entry(2000,8)':delay=0.02:wfunc=tukey
+firequalizer=gain='if(eq(ch,1),-6,if(lt(f,1000),0,-INF))':multi=on:accuracy=50:wfunc=bharris
+firequalizer=scale=loglin:gain='1/(1+squish(f))'
+anequalizer=c0 f=1000 w=200 g=10|c1 f=500 w=100 g=-20 t=1|c1 f=3000 w=1000 g=4 t=2
+aiir=z=1 0.5:p=2 -0.3:f=tf:r=d:k=0.5|0.25
+aiir=z=0.5+0.1i 0.5-0.1i:p=0.3+0.2i 0.3-0.2i:mix=0.7:wet=0.4
+aiir=z=1.3057 0 0 0:p=1.3057 2.3892 2.1860 1:f=sf:r=d
+aiir=z=0.5+0.1i 0.5-0.1i 0.1+0.6i 0.1-0.6i:p=0.3+0.2i 0.3-0.2i 0.5+0.3i 0.5-0.3i:k=0.8:dry=0.9:wet=0.7
+asubcut=cutoff=200:order=5:level=0.5
+[0:a]acrossover=split=500 3000[a][b][c];[a][b][c]amix=3:weights=1 2 -1
+[0:a]acrossover=split=1000:order=6th:gain=0.5 -6dB:level=0.5[a][b];[a][b]amix=2:weights=3 1
+[0:a]asplit[a][b];[b]atrim=end_sample=700[c];[a][c]afir
+[0:a]asplit[a][b];[b]atrim=end_sample=700[c];[a][c]afir=irnorm=2:irlink=0:length=0.5:dry=0.5
+chorus=0.5:0.9:50|60:0.4|0.32:0.7|2.3:2|2.3
+flanger=delay=2.7:speed=9:regen=-40
+flanger=delay=1.3:depth=5:regen=30:speed=8:shape=t:interp=quadratic:phase=40
+aphaser=speed=1.7:decay=0.6:delay=2.2
+aphaser=type=s
+tremolo=7.3:0.9
+vibrato=f=6.7:d=1
+vibrato=enable='between(t,0.2,0.5)'
+apulsator=mode=triangle:hz=7.7:offset_r=0.3:width=1.4
+apulsator=mode=sawup:timing=ms:ms=333:amount=0.6
+crossfeed=0.7:0.2:0.9
+haas=middle_source=side:left_balance=0.3:right_delay=7:right_gain=0.4:middle_phase=1
+stereotools=mlev=0.5:slev=1.5:sbal=0.2:mpan=-0.3:base=0.3:delay=3.3:phase=40
+stereotools=mode=ms>rl:balance_in=0.3:bmode_in=power:softclip=1:sclevel=4:mutel=1
+stereotools=mode=lr>ms:mpan=0.4:delay=-4:balance_out=-0.4:bmode_out=1
+stereowiden=delay=33.3:feedback=0.6
+extrastereo=-3:c=0
+compand=attacks=0.01|0.02:decays=0.1|0.3:points=-80/-60|-40/-30|-20/-15|0/-3:soft-knee=6:gain=2:volume=-20:delay=0.02
+compand=.3|.3:1|1:-90/-60|-60/-40|-40/-30|-20/-20:6:0:-90:0.2
+mcompand=0.005\,0.1 6 -47/-40\,-34/-34\,-17/-33 100 | 0.003\,0.05 6 -47/-40\,-34/-34\,-17/-33 400 0 -20
+speechnorm=e=25:r=0.0001:l=1
+speechnorm=p=0.5:c=4:t=0.1:i=1:f=0.01
+acontrast=80
+acrusher=bits=6:mix=0.7:mode=log:aa=0.3:samples=3
+acrusher=lfo=1:lforange=40:lforate=3:samples=10
+acrusher=.1:1:64:0:log
+aeval=val(0)*0.5+val(1)|sin(2*PI*t*440)*0.1:c=same
+aselect='gt(n,1)',asetnsamples=1000:p=0
+[0:a]asplit[a][b];[b]volume=3[c];[a][c]sidechaincompress=threshold=0.1:ratio=4:level_sc=2:mix=0.7
+[0:a]asplit[a][b];[b]lowpass=500[c];[a][c]sidechaingate=threshold=0.05
+[0:a]asplit[a][b];[b]volume=3[c];[a][c]amultiply
+[0:a]asplit=3[a][b][c];[b]atrim=end_sample=300[d];[c]atrim=start_sample=4000:end_sample=4300[e];[a][d][e]headphone=map=FL|FR:gain=-3

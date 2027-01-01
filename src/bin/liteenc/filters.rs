@@ -7,6 +7,7 @@
 //! pictures there are in [`timing`].
 
 mod between;
+mod burn;
 mod channels;
 mod colouring;
 mod colours;
@@ -225,6 +226,7 @@ fn has_enable(filter: &str) -> bool {
     WITH_ENABLE.contains(&filter)
         || more::find(filter).is_some_and(|entry| entry.has_enable)
         || more::find_joint(filter).is_some_and(|entry| entry.has_enable)
+        || sounds::has_enable(filter)
 }
 
 /// The kernels that ffmpeg has by the same names.
@@ -463,6 +465,10 @@ impl Options {
             ("no", false),
             ("enable", true),
             ("disable", false),
+            ("on", true),
+            ("off", false),
+            ("y", true),
+            ("n", false),
         ];
         self.choice(name, usual, &list)
     }
@@ -504,7 +510,9 @@ impl Options {
 /// a `=` in it.
 fn is_name(text: &str) -> bool {
     let text = text.trim();
-    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    // One has a hyphen, the `soft-knee` of `compand`.
+    let is_letter = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    !text.is_empty() && !text.starts_with('-') && text.bytes().all(|byte| is_letter(byte) || byte == b'-')
 }
 
 impl Filter {

@@ -1,0 +1,92 @@
+//! The Huffman books of parametric stereo: 3GPP TS 26.401 V1.0.0 (document
+//! SP-040428 of 3GPP), annex 8.B.
+
+use super::super::sbr::tables::Words;
+
+/// Differences of levels on the fine grid, against the band below.
+#[rustfmt::skip]
+pub(super) const LEVEL_FINE_BANDS: Words = &[
+    (18, 0x1feb4), (18, 0x1feb5), (18, 0x1fd76), (18, 0x1fd77), (18, 0x1fd74), (18, 0x1fd75),
+    (18, 0x1fe8a), (18, 0x1fe8b), (18, 0x1fe88), (17, 0xfe80), (18, 0x1feb6), (17, 0xfe82),
+    (17, 0xfeb8), (16, 0x7f42), (16, 0x7fae), (15, 0x3faf), (14, 0x1fd1), (14, 0x1fe9),
+    (13, 0xfe9), (12, 0x7ea), (12, 0x7fb), (11, 0x3fb), (10, 0x1fb), (10, 0x1ff), (8, 0x7c),
+    (7, 0x3c), (6, 0x1c), (5, 0xc), (4, 0x0), (3, 0x1), (1, 0x1), (3, 0x2), (4, 0x1), (5, 0xd),
+    (6, 0x1d), (7, 0x3d), (8, 0x7d), (9, 0xfc), (10, 0x1fc), (11, 0x3fc), (11, 0x3f4),
+    (12, 0x7eb), (13, 0xfea), (14, 0x1fea), (14, 0x1fd6), (15, 0x3fd0), (16, 0x7faf),
+    (16, 0x7f43), (17, 0xfeb9), (17, 0xfe83), (18, 0x1feb7), (17, 0xfe81), (18, 0x1fe89),
+    (18, 0x1fe8e), (18, 0x1fe8f), (18, 0x1fe8c), (18, 0x1fe8d), (18, 0x1feb2), (18, 0x1feb3),
+    (18, 0x1feb0), (18, 0x1feb1),
+];
+
+/// Differences of levels on the fine grid, against the envelope before.
+#[rustfmt::skip]
+pub(super) const LEVEL_FINE_TIME: Words = &[
+    (16, 0x4ed4), (16, 0x4ed5), (16, 0x4ece), (16, 0x4ecf), (16, 0x4ecc), (16, 0x4ed6),
+    (16, 0x4ed8), (16, 0x4f46), (16, 0x4f60), (15, 0x2718), (15, 0x2719), (15, 0x2764),
+    (15, 0x2765), (15, 0x276d), (15, 0x27b1), (14, 0x13b7), (14, 0x13d6), (13, 0x9c7),
+    (13, 0x9e9), (13, 0x9ed), (12, 0x4ee), (12, 0x4f7), (11, 0x278), (10, 0x139), (9, 0x9a),
+    (9, 0x9f), (7, 0x20), (6, 0x11), (5, 0xa), (3, 0x3), (1, 0x1), (2, 0x0), (5, 0xb), (6, 0x12),
+    (7, 0x21), (8, 0x4c), (9, 0x9b), (10, 0x13a), (11, 0x279), (11, 0x270), (12, 0x4ef),
+    (12, 0x4e2), (13, 0x9ea), (13, 0x9d8), (14, 0x13d7), (14, 0x13d0), (15, 0x27b2), (15, 0x27a2),
+    (15, 0x271a), (15, 0x271b), (16, 0x4f66), (16, 0x4f67), (16, 0x4f61), (16, 0x4f47),
+    (16, 0x4ed9), (16, 0x4ed7), (16, 0x4ecd), (16, 0x4ed2), (16, 0x4ed3), (16, 0x4ed0),
+    (16, 0x4ed1),
+];
+
+/// Differences of levels on the usual grid, against the band below.
+#[rustfmt::skip]
+pub(super) const LEVEL_BANDS: Words = &[
+    (17, 0x1fffb), (17, 0x1fffc), (17, 0x1fffd), (17, 0x1fffa), (16, 0xfffc), (15, 0x7ffc),
+    (13, 0x1ffd), (10, 0x3fe), (9, 0x1fe), (7, 0x7e), (6, 0x3c), (5, 0x1d), (4, 0xd), (3, 0x5),
+    (1, 0x0), (3, 0x4), (4, 0xc), (5, 0x1c), (6, 0x3d), (6, 0x3e), (8, 0xfe), (11, 0x7fe),
+    (13, 0x1ffc), (14, 0x3ffc), (14, 0x3ffd), (15, 0x7ffd), (17, 0x1fffe), (18, 0x3fffe),
+    (18, 0x3ffff),
+];
+
+/// Differences of levels on the usual grid, against the envelope before.
+#[rustfmt::skip]
+pub(super) const LEVEL_TIME: Words = &[
+    (19, 0x7fff9), (19, 0x7fffa), (19, 0x7fffb), (20, 0xffff8), (20, 0xffff9), (20, 0xffffa),
+    (17, 0x1fffd), (15, 0x7ffe), (12, 0xffe), (10, 0x3fe), (8, 0xfe), (6, 0x3e), (4, 0xe),
+    (2, 0x2), (1, 0x0), (3, 0x6), (5, 0x1e), (7, 0x7e), (9, 0x1fe), (11, 0x7fe), (13, 0x1ffe),
+    (14, 0x3ffe), (17, 0x1fffc), (19, 0x7fff8), (20, 0xffffb), (20, 0xffffc), (20, 0xffffd),
+    (20, 0xffffe), (20, 0xfffff),
+];
+
+/// Differences of coherences, against the band below.
+#[rustfmt::skip]
+pub(super) const COHERENCE_BANDS: Words = &[
+    (14, 0x3fff), (14, 0x3ffe), (12, 0xffe), (10, 0x3fe), (7, 0x7e), (5, 0x1e), (3, 0x6),
+    (1, 0x0), (2, 0x2), (4, 0xe), (6, 0x3e), (8, 0xfe), (9, 0x1fe), (11, 0x7fe), (13, 0x1ffe),
+];
+
+/// Differences of coherences, against the envelope before.
+#[rustfmt::skip]
+pub(super) const COHERENCE_TIME: Words = &[
+    (14, 0x3ffe), (13, 0x1ffe), (11, 0x7fe), (9, 0x1fe), (7, 0x7e), (5, 0x1e), (3, 0x6), (1, 0x0),
+    (2, 0x2), (4, 0xe), (6, 0x3e), (8, 0xfe), (10, 0x3fe), (12, 0xffe), (14, 0x3fff),
+];
+
+/// Differences between the phases of the channels, in eighths of a turn, against the band below. From -4 to 3.
+#[rustfmt::skip]
+pub(super) const PHASE_BANDS: Words = &[
+    (4, 0x2), (4, 0x3), (4, 0x5), (4, 0x7), (1, 0x1), (3, 0x0), (4, 0x6), (4, 0x4),
+];
+
+/// Differences between the phases of the channels, in eighths of a turn, against the envelope before. From -4 to 3.
+#[rustfmt::skip]
+pub(super) const PHASE_TIME: Words = &[
+    (5, 0x2), (4, 0x0), (4, 0x3), (3, 0x3), (1, 0x1), (3, 0x2), (4, 0x2), (5, 0x3),
+];
+
+/// The same for the phase that both channels share, against the band below. From -4 to 3.
+#[rustfmt::skip]
+pub(super) const OVERALL_BANDS: Words = &[
+    (5, 0xf), (5, 0xe), (4, 0x5), (3, 0x0), (1, 0x1), (3, 0x1), (4, 0x6), (4, 0x4),
+];
+
+/// The same for the phase that both channels share, against the envelope before. From -4 to 3.
+#[rustfmt::skip]
+pub(super) const OVERALL_TIME: Words = &[
+    (5, 0x6), (4, 0x0), (4, 0x2), (3, 0x3), (1, 0x1), (3, 0x2), (4, 0x1), (5, 0x7),
+];

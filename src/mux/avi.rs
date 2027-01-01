@@ -23,9 +23,11 @@ use crate::codec::mpeg4::header::Maker;
 use crate::codec::mpeg4::stream as mpeg4;
 use crate::codec::prores;
 use crate::media::tags::info;
+use crate::filter::PixelFormat;
 use crate::media::{Codec, Metadata, Packet, PixelAspect, Track, TrackKind};
 use crate::Error;
 
+use super::frames::with_sequence_header;
 use super::ivf::temporal_unit;
 use super::ts::timing::{Interleaver, Unit, CLOCK};
 use super::ts::track::Pictures;
@@ -63,7 +65,8 @@ fn bad(message: impl Into<String>) -> Error {
 enum Shape {
     /// H.264 and H.265 need start codes and their parameter sets.
     Units(Box<Pictures>),
-    /// MPEG-4 Part 2 needs these headers in front of its key pictures.
+    /// MPEG-1, MPEG-2 and MPEG-4 Part 2 need these headers in front of their key
+    /// pictures.
     Headed(Vec<u8>),
     Pictures,
     /// Each packet is a unit.
@@ -226,7 +229,11 @@ impl<W: Write + Seek> AviMuxer<W> {
                 self.write_chunk(number, &[&data], is_key, 1)
             }
             Shape::Headed(headers) => {
-                let data = mpeg4::with_headers(headers, &packet.data, is_key).into_owned();
+                let data = match stream.track.codec {
+                    Codec::Mpeg4 => mpeg4::with_headers(headers, &packet.data, is_key),
+                    _ => with_sequence_header(headers, packet),
+                };
+                let data = data.into_owned();
                 self.repeat_until(number, unit.sorted)?;
                 self.write_chunk(number, &[&data], is_key, 1)
             }
@@ -585,7 +592,7 @@ impl Stream {
         let record = &track.extra_data;
         let shape = match track.codec {
             Codec::H264 | Codec::H265 => Shape::Units(Box::new(Pictures::new(&track)?)),
-            Codec::Mpeg4 => Shape::Headed(record.clone()),
+            Codec::Mpeg1Video | Codec::Mpeg2Video | Codec::Mpeg4 => Shape::Headed(record.clone()),
             codec if fourcc(codec).is_some() => Shape::Pictures,
             Codec::Aac if record.is_empty() => {
                 return Err(bad("aac in an AVI file needs an AudioSpecificConfig"));
@@ -716,13 +723,20 @@ impl Stream {
         self.format_at = place(out);
         match code {
             Some(code) => {
-                // A BITMAPINFOHEADER: one plane of 24 bits. The setup record of FFV1
+                // A BITMAPINFOHEADER: one plane, mostly of 24 bits. The setup record of FFV1
                 // is behind it and counts as part of it.
                 let is_ffv1 = self.track.codec == Codec::FFV1;
                 let record = if is_ffv1 { &self.track.extra_data[..] } else { &[] };
-                out.numbers(&[40 + record.len() as u32, width, height, 1 | 24 << 16]);
+                // Of raw pictures it has their true size, by which they are cut up.
+                let bits = if matches!(self.track.codec, Codec::RawVideo(_)) { 12 } else { 24 };
+                let halved = |side: u32| u64::from(side.div_ceil(2));
+                let size = match bits {
+                    12 => u64::from(width) * u64::from(height) + 2 * halved(width) * halved(height),
+                    _ => u64::from(width) * u64::from(height) * 3,
+                };
+                out.numbers(&[40 + record.len() as u32, width, height, 1 | bits << 16]);
                 out.bytes.extend(code);
-                out.numbers(&[width.saturating_mul(height).saturating_mul(3), 0, 0, 0, 0]);
+                out.numbers(&[size.min(u32::MAX.into()) as u32, 0, 0, 0, 0]);
                 out.bytes.extend(record);
             }
             None => out.bytes.extend(self.sound_format()?),
@@ -836,11 +850,14 @@ fn fourcc(codec: Codec) -> Option<&'static [u8; 4]> {
         Codec::Vp9 => b"VP90",
         Codec::Vp8 => b"VP80",
         Codec::Mpeg4 => b"FMP4",
+        Codec::Mpeg1Video => b"mpg1",
+        Codec::Mpeg2Video => b"mpg2",
         // Which of its names is in the track.
         Codec::ProRes => b"apcn",
         Codec::FFV1 => b"FFV1",
         Codec::Mjpeg => b"MJPG",
         Codec::Png => b"MPNG",
+        Codec::RawVideo(PixelFormat::Yuv420p) => b"I420",
         _ => return None,
     })
 }

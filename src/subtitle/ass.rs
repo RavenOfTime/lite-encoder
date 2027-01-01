@@ -38,7 +38,7 @@ const FIELDS: [&str; 10] =
     ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"];
 
 /// What stands behind `name:` at the start of a line.
-fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let line = line.trim_start();
     let start = line.get(..name.len())?;
     if !start.eq_ignore_ascii_case(name) {
@@ -48,12 +48,12 @@ fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// `[Name]`, in small letters.
-fn section(line: &str) -> Option<String> {
+pub(crate) fn section(line: &str) -> Option<String> {
     let name = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     Some(name.strip_prefix('[')?.strip_suffix(']')?.trim().to_ascii_lowercase())
 }
 
-fn names(format: &str) -> Vec<String> {
+pub(crate) fn names(format: &str) -> Vec<String> {
     format.split(',').map(|name| name.trim().to_ascii_lowercase()).collect()
 }
 
@@ -228,7 +228,7 @@ impl Styles {
 }
 
 /// `&HBBGGRR&`, with or without the transparency in front, or the same as a plain number.
-fn colour(text: &str) -> Option<[u8; 3]> {
+pub(crate) fn colour(text: &str) -> Option<[u8; 3]> {
     let text = text.trim().trim_matches('&');
     let number = match text.strip_prefix(['H', 'h']) {
         Some(digits) => u64::from_str_radix(digits, 16).ok()?,
@@ -239,13 +239,13 @@ fn colour(text: &str) -> Option<[u8; 3]> {
 
 /// How many bytes at the end of `text` have no `}` that a `{` before them could end with,
 /// so that nobody has to look for it again and again.
-pub(super) fn behind_blocks(text: &str) -> usize {
+pub(crate) fn behind_blocks(text: &str) -> usize {
     text.len() - text.rfind('}').unwrap_or(0)
 }
 
 /// The changes in a block, each without its backslash. Those within the brackets of another
 /// are part of that: `\t(\b1)` makes text bold only bit by bit.
-pub(super) fn changes(block: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn changes(block: &str) -> impl Iterator<Item = &str> {
     let mut depth = 0u32;
     let split = block.split(move |c| {
         match c {

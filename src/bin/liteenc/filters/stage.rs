@@ -53,6 +53,15 @@ impl Layer {
 /// What filters have found out about a picture, by the names of ffmpeg.
 pub type Tags = Option<Arc<Vec<(String, String)>>>;
 
+/// Put a finding next to the others, in the place of an older one.
+pub fn tag(tags: &mut Tags, name: &str, value: String) {
+    let tags = Arc::make_mut(tags.get_or_insert_default());
+    match tags.iter_mut().find(|(known, _)| known == name) {
+        Some((_, old)) => *old = value,
+        None => tags.push((name.to_string(), value)),
+    }
+}
+
 /// What is seen from some time on.
 #[derive(Debug, Clone)]
 pub struct Shot {
@@ -67,11 +76,7 @@ pub struct Shot {
 impl Shot {
     /// Put a finding next to the others, in the place of an older one.
     pub fn tag(&mut self, name: &str, value: String) {
-        let tags = Arc::make_mut(self.tags.get_or_insert_default());
-        match tags.iter_mut().find(|(known, _)| known == name) {
-            Some((_, old)) => *old = value,
-            None => tags.push((name.to_string(), value)),
-        }
+        tag(&mut self.tags, name, value);
     }
 
     pub fn seconds(&self) -> f64 {
@@ -147,6 +152,14 @@ pub struct Sound {
     pub samples: Vec<f32>,
     /// The number of the first one for each channel, counted from time 0.
     pub start: i64,
+    pub tags: Tags,
+}
+
+impl Sound {
+    /// Put a finding next to the others, in the place of an older one.
+    pub fn tag(&mut self, name: &str, value: String) {
+        tag(&mut self.tags, name, value);
+    }
 }
 
 /// What is known about the sound between two filters.

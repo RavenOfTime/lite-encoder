@@ -8,6 +8,7 @@ use lite_encoder::codec::h264::annexb::access_units;
 use lite_encoder::demux::hls::{HlsDemuxer, HlsReadOptions};
 use lite_encoder::demux::{AdtsDemuxer, Demuxer, Mp4Demuxer, TsDemuxer};
 use lite_encoder::media::{Codec, Display, Packet, Track, TrackId, TrackKind};
+use lite_encoder::mux::dash::{DashMuxer, DashOptions};
 use lite_encoder::mux::hls::{
     write_master_playlist, HlsKey, HlsMuxer, HlsOptions, PlaylistKind, SegmentFormat, Summary, Variant,
 };
@@ -728,4 +729,212 @@ fn what_is_refused() {
     let error = packets.iter().find_map(|packet| muxer.write_packet(packet).err());
     let error = error.expect("no such folder").to_string();
     assert!(error.contains("cannot create") && error.contains("a-00000.ts"), "{error}");
+}
+
+/// What `#EXT-X-MEDIA` says of sound or subtitles in a playlist of their own.
+fn media(kind: &str, name: &str, uri: &str, more: &str) -> String {
+    format!("#EXT-X-MEDIA:TYPE={kind},GROUP-ID=\"g\",NAME=\"{name}\",URI=\"{uri}\"{more}\n")
+}
+
+/// `a.m3u8`, which says that all of `media` goes with the pictures in `v/a.m3u8`.
+fn write_master(folder: &Folder, media: &[String]) {
+    let text = format!(
+        "#EXTM3U\n{}#EXT-X-STREAM-INF:BANDWIDTH=9,AUDIO=\"g\",SUBTITLES=\"g\"\nv/a.m3u8\n",
+        media.concat()
+    );
+    std::fs::write(folder.0.join("a.m3u8"), text).unwrap();
+}
+
+/// A folder in `folder`, which goes away with that one.
+fn inner(folder: &Folder, name: &str) -> std::mem::ManuallyDrop<Folder> {
+    let path = folder.0.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    std::mem::ManuallyDrop::new(Folder(path))
+}
+
+#[test]
+fn sound_in_playlists_of_its_own() {
+    let (tracks, packets) = h264_aac();
+    let of = |track: &Track| {
+        let own = packets.iter().filter(|packet| packet.track == track.id);
+        own.cloned().collect::<Vec<Packet>>()
+    };
+    let sound = tracks.iter().position(|track| !track.codec.is_video()).unwrap();
+    for format in FORMATS {
+        let folder = Folder::new(&format!("apart-{format:?}"));
+        let apart = [("v", &tracks[1 - sound]), ("s", &tracks[sound])];
+        if format == SegmentFormat::Ts {
+            for (name, track) in apart {
+                let options = options(1000, format, PlaylistKind::OnDemand);
+                write(&inner(&folder, name), std::slice::from_ref(track), &of(track), options);
+            }
+        } else {
+            // An MP4 on its own starts when its first packet does. These two share a clock.
+            let options = DashOptions {
+                target: Duration::from_secs(1),
+                has_playlists: true,
+                ..DashOptions::default()
+            };
+            let both = apart.map(|(_, track)| track.clone()).to_vec();
+            let mut muxer = DashMuxer::create(folder.0.join("a.mpd"), both, options).unwrap();
+            packets.iter().for_each(|packet| muxer.write_packet(packet).unwrap());
+            muxer.finalize().unwrap();
+            for (i, (name, _)) in apart.iter().enumerate() {
+                let inside = inner(&folder, name);
+                for file in folder.files() {
+                    let to = if file == format!("media_{i}.m3u8") { "a.m3u8" } else { &file };
+                    if file.contains(&format!("stream{i}")) || to != file {
+                        std::fs::rename(folder.0.join(&file), inside.0.join(to)).unwrap();
+                    }
+                }
+            }
+        }
+        let english = media("AUDIO", "First", "s/a.m3u8", ",LANGUAGE=\"en\",DEFAULT=YES");
+        write_master(&folder, std::slice::from_ref(&english));
+        let expected = [tracks[1 - sound].clone(), tracks[sound].clone()];
+        let mut hls = read(&folder);
+        assert_same(&expected, &packets, &mut hls);
+        let about = hls.metadata().unwrap().tracks;
+        assert_eq!((about.len(), about[0].title.as_deref()), (2, None));
+        let first = (about[1].language.as_deref(), about[1].title.as_deref(), about[1].is_default);
+        assert_eq!(first, (Some("eng"), Some("First"), true));
+
+        // Of the packets of both, the earlier one comes first, as far as pictures
+        // that are not in the order of their times allow it.
+        let mut latest = Duration::ZERO;
+        for packet in self::packets(&mut read(&folder)) {
+            assert!(packet.pts + Duration::from_millis(200) > latest, "{:?} after {latest:?}", packet.pts);
+            latest = latest.max(packet.pts);
+        }
+
+        // The same sound twice is there once, and the pictures are read even if
+        // some sound is not there or is none.
+        std::fs::write(folder.0.join("none.m3u8"), "#EXTM3U\n#EXTINF:1,\na.m3u8\n").unwrap();
+        let others = [
+            english.clone(),
+            media("AUDIO", "Second", "s/a.m3u8", ""),
+            media("AUDIO", "Third", "third.m3u8", ""),
+            media("AUDIO", "Fourth", "none.m3u8", ""),
+            media("AUDIO", "Fifth", "v/a.m3u8", ""),
+        ];
+        write_master(&folder, &others);
+        let mut hls = read(&folder);
+        assert_same(&expected, &packets, &mut hls);
+        let lost: Vec<&str> = hls.skipped().iter().map(|track| &track.format[..]).collect();
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        assert!(lost[0].contains("\"Third\"") && lost[0].contains("not there"), "{lost:?}");
+        assert!(lost[1].contains("\"Fourth\"") && lost[1].contains("neither"), "{lost:?}");
+    }
+}
+
+/// An ID3 tag with the time of what follows, as Apple's programs write it.
+fn time_tag(ticks: u64) -> Vec<u8> {
+    let mut frame = b"com.apple.streaming.transportStreamTimestamp\0".to_vec();
+    frame.extend(ticks.to_be_bytes());
+    let mut tag = b"ID3\x04\0\0\0\0\0".to_vec();
+    tag.push(frame.len() as u8 + 10);
+    tag.extend(b"PRIV\0\0\0");
+    tag.push(frame.len() as u8);
+    tag.extend(b"\0\0");
+    tag.extend(frame);
+    tag
+}
+
+#[test]
+fn segments_of_bare_sound() {
+    let folder = Folder::new("bare");
+    let mut source = AdtsDemuxer::new(AAC).unwrap();
+    let tracks = source.tracks().to_vec();
+    let expected = packets(&mut source);
+    // Three segments of whole frames, whose headers have 7 bytes here.
+    let mut text = String::from("#EXTM3U\n");
+    let mut rest = AAC;
+    let first = 90_000 * 20;
+    for (i, part) in expected.chunks(expected.len().div_ceil(3)).enumerate() {
+        let length = part.iter().map(|packet| packet.data.len() + 7).sum();
+        let (own, tail) = rest.split_at(length);
+        rest = tail;
+        let ticks = first + (part[0].pts.as_secs_f64() * 90_000.0).round() as u64;
+        std::fs::write(folder.0.join(format!("{i}.aac")), [&time_tag(ticks)[..], own].concat()).unwrap();
+        text += &format!("#EXTINF:{},\n{i}.aac\n", part.len() as f64 * 1024.0 / 48000.0);
+    }
+    assert!(rest.is_empty() && text.contains("2.aac"));
+    std::fs::write(folder.0.join("s.m3u8"), &text).unwrap();
+    let mut alone = HlsDemuxer::open(folder.0.join("s.m3u8")).unwrap();
+    assert_same(&tracks, &expected, &mut alone);
+
+    // With pictures the tag says when the sound starts: here 2 s after them.
+    let pictures = h264_aac();
+    let video = pictures.0.iter().find(|track| track.codec.is_video()).unwrap();
+    let mut own: Vec<Packet> =
+        pictures.1.into_iter().filter(|packet| packet.track == video.id).collect();
+    let start = own.iter().map(|packet| packet.pts).min().unwrap();
+    own.iter_mut().for_each(|packet| packet.pts -= start);
+    let inside = inner(&folder, "v");
+    let options = options(1000, SegmentFormat::Ts, PlaylistKind::OnDemand);
+    write(&inside, std::slice::from_ref(video), &own, options);
+    let clock = TsDemuxer::new(&inside.read("a-00000.ts")).unwrap().start_time();
+    let ticks = (clock.as_secs_f64() * 90_000.0).round() as u64;
+    for (delay, expected) in [(180_000, 2000), (90_000 * 3600, 0)] {
+        for i in 0..3 {
+            let path = folder.0.join(format!("{i}.aac"));
+            let mut data = std::fs::read(&path).unwrap();
+            data.splice(..time_tag(0).len(), time_tag(ticks + delay + i));
+            std::fs::write(path, data).unwrap();
+        }
+        write_master(&folder, &[media("AUDIO", "Bare", "s.m3u8", "")]);
+        let mut hls = read(&folder);
+        let sound = hls.tracks()[1].id;
+        let all = packets(&mut hls);
+        let first = |is_sound: bool| {
+            let own = all.iter().filter(|packet| (packet.track == sound) == is_sound);
+            own.map(|packet| packet.pts.as_millis()).min().unwrap()
+        };
+        assert_eq!((first(false), first(true)), (0, expected));
+    }
+}
+
+#[test]
+fn subtitles_in_playlists_of_their_own() {
+    let folder = Folder::new("words");
+    let (tracks, packets) = h264_aac();
+    let inside = inner(&folder, "v");
+    write(&inside, &tracks, &packets, options(1000, SegmentFormat::Ts, PlaylistKind::OnDemand));
+    let clock = TsDemuxer::new(&inside.read("a-00000.ts")).unwrap().start_time();
+    let ticks = (clock.as_secs_f64() * 90_000.0).round() as u64;
+    let head = format!("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{},LOCAL:00:00:10.000\n\n", ticks + 45_000);
+    let style = "STYLE\n::cue { color: red }\n\n";
+    let both = "00:11.500 --> 00:13.000 line:0\nboth\n\n";
+    let first = format!("{head}{style}00:10.000 --> 00:11.000\none\n\n{both}");
+    std::fs::write(folder.0.join("0.vtt"), first).unwrap();
+    std::fs::write(folder.0.join("1.vtt"), format!("{head}{both}00:12.500 --> 00:13.000\ntwo\n")).unwrap();
+    std::fs::write(folder.0.join("2.vtt"), &head).unwrap();
+    std::fs::write(folder.0.join("3.vtt"), "nothing").unwrap();
+    let playlist = "#EXTM3U\n#EXTINF:2,\n0.vtt\n#EXTINF:2,\n1.vtt\n#EXTINF:2,\n2.vtt\n";
+    std::fs::write(folder.0.join("w.m3u8"), playlist).unwrap();
+    std::fs::write(folder.0.join("x.m3u8"), "#EXTM3U\n#EXTINF:2,\n3.vtt\n").unwrap();
+    let german = media("SUBTITLES", "Deutsch", "w.m3u8", ",LANGUAGE=\"de\",FORCED=YES");
+    write_master(&folder, &[german, media("SUBTITLES", "Broken", "x.m3u8", "")]);
+
+    let mut hls = read(&folder);
+    assert_eq!(hls.subtitle_tracks().len(), 1);
+    let listed = hls.subtitle_tracks()[0].clone();
+    assert!(listed.cues.is_empty() && listed.header.ends_with(b"color: red }"), "{listed:?}");
+    let info = (listed.info.language.as_deref(), listed.info.title.as_deref(), listed.info.is_forced);
+    assert_eq!(info, (Some("ger"), Some("Deutsch"), true));
+    let words = hls.read_subtitles(listed.id).unwrap();
+    let cues: Vec<(u128, String)> = words
+        .cues
+        .iter()
+        .map(|cue| (cue.start.as_millis(), String::from_utf8_lossy(&cue.data).into_owned()))
+        .collect();
+    let expected = [(500, "\n\none"), (2000, "\nline:0\nboth"), (3000, "\n\ntwo")];
+    assert_eq!(cues, expected.map(|(time, text)| (time, text.to_owned())));
+    assert!(hls.tracks().iter().all(|track| track.id.0 != listed.id));
+    assert!(hls.read_subtitles(99).is_err());
+    let [lost] = hls.skipped() else {
+        panic!("{:?}", hls.skipped());
+    };
+    assert!(lost.format.contains("\"Broken\"") && lost.format.contains("no WebVTT"), "{}", lost.format);
+    assert_same(&tracks, &packets, &mut hls);
 }

@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::aac::{AudioSpecificConfig, SAMPLE_RATES};
 use crate::media::{Codec, Packet, Track};
 use crate::Error;
 
@@ -30,29 +30,25 @@ impl<W: Write> AdtsMuxer<W> {
     /// does.
     pub fn new(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
         let track = only_track(tracks, "an ADTS file", |codec| codec == Codec::Aac)?;
-        let config = &track.extra_data;
-        let samples = AudioSpecificConfig::parse(config)
-            .map_err(|error| Error::Mux(format!("invalid AAC AudioSpecificConfig: {error}")))?
-            .samples_per_packet;
+        let config = AudioSpecificConfig::parse(&track.extra_data)
+            .map_err(|error| Error::Mux(format!("invalid AAC AudioSpecificConfig: {error}")))?;
+        let samples = config.samples_per_packet;
         let refuse = |what: String| Error::Mux(format!("an ADTS header cannot describe {what}"));
-        // Five bits of object type, four of rate and four of channels. The
-        // parser has seen that they are there.
-        let bits = u16::from_be_bytes([config[0], config[1]]);
-        let object_type = bits >> 11;
-        let rate_index = (bits >> 7) & 0xf;
-        let channels = (bits >> 3) & 0xf;
+        // Of HE-AAC, the header has what the core is. That there is more shows in the
+        // frames.
+        let object_type = config.object_type;
         if !(1..=4).contains(&object_type) {
-            return Err(refuse(match object_type {
-                5 | 29 => "HE-AAC".into(),
-                _ => format!("AAC of object type {object_type}"),
-            }));
+            return Err(refuse(format!("AAC of object type {object_type}")));
         }
-        if rate_index == 15 {
-            return Err(refuse("a sample rate that is not in AAC's table".into()));
-        }
-        if channels == 0 {
-            return Err(refuse("a channel layout of its own".into()));
-        }
+        let rate_index = SAMPLE_RATES.iter().position(|&rate| rate == config.sample_rate);
+        let rate_index = rate_index
+            .ok_or_else(|| refuse("a sample rate that is not in AAC's table".into()))?
+            as u32;
+        let channels = match config.channels {
+            None => return Err(refuse("a channel layout of its own".into())),
+            Some(8) => 7,
+            Some(channels) => u32::from(channels),
+        };
         if samples != 1024 {
             return Err(refuse(format!("AAC frames of {samples} samples")));
         }
@@ -170,17 +166,26 @@ mod tests {
     }
 
     #[test]
+    fn he_aac_gets_the_header_of_its_core() {
+        let header = |config: &[u8]| AdtsMuxer::new(Vec::new(), vec![track(config)]).unwrap().header;
+        // Object type 5, and 29, over 2, all with 24 kHz and two channels.
+        let core = header(&[0x13, 0x10]);
+        assert_eq!(header(&[0x2b, 0x11, 0x88, 0]), core);
+        assert_eq!(header(&[0xeb, 0x11, 0x88, 0]), core);
+    }
+
+    #[test]
     fn what_a_header_cannot_say_is_refused() {
         let error = |config: &[u8]| {
             AdtsMuxer::new(Vec::new(), vec![track(config)]).err().unwrap().to_string()
         };
-        // Object type 5 over 2, 24 kHz.
-        assert!(error(&[0x2b, 0x11, 0x88, 0]).contains("HE-AAC"));
+        // Object type 17, which only comes without ADTS.
+        assert!(error(&[0x89, 0x90]).contains("object type 17"));
         // Channel configuration 0.
         assert!(error(&[0x11, 0x80]).contains("channel layout"));
         // 960-sample frames.
         assert!(error(&[0x11, 0x94]).contains("960"));
-        // 44,100 Hz written out in 24 bits.
-        assert!(error(&[0x17, 0x80, 0x56, 0x22, 0x10]).contains("sample rate"));
+        // 44,000 Hz written out in 24 bits.
+        assert!(error(&[0x17, 0x80, 0x55, 0xf0, 0x10]).contains("sample rate"));
     }
 }

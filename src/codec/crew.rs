@@ -1,4 +1,4 @@
-//! Who works while others wait.
+//! A few threads that decode pictures, and who of them works while others wait.
 //!
 //! About a third of the pictures being decoded are waiting for rows of the
 //! pictures they refer to. With as many of them as there are processors to use,
@@ -10,7 +10,7 @@
 //!
 //! # Why this cannot deadlock
 //!
-//! See [`crate::codec::frame_threads`] for the same without turns: whenever a
+//! See [`frame_threads`](super::frame_threads) for the same without turns: whenever a
 //! picture waits for a row, the picture that has it was started before. What is
 //! new is that this one may be waiting for a turn. But no picture keeps its turn
 //! while it waits for anything, so whoever has one gets to its end or to a wait,
@@ -21,9 +21,56 @@ use std::cell::RefCell;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
 
+use super::frame_threads::{Bands, Stop, Task, Workers};
+use crate::Error;
+
+/// Threads that keep a fixed number of processors busy with pictures.
+#[derive(Debug, Default)]
+pub struct Crew {
+    workers: Workers,
+    turns: Arc<Turns>,
+}
+
+impl Crew {
+    /// A crew for `threads` processors, or for all there are if that is 0. With
+    /// one, every job runs on the caller's thread.
+    ///
+    /// It has half as many threads again. No more than `threads` of them work at
+    /// once.
+    pub fn new(threads: usize) -> Self {
+        let threads = match threads {
+            0 => thread::available_parallelism().map_or(1, |count| count.get()),
+            threads => threads,
+        };
+        let pictures = if threads == 1 { 1 } else { threads + threads.div_ceil(2) };
+        Self { workers: Workers::new(pictures), turns: Arc::new(Turns::new(threads)) }
+    }
+
+    /// How many pictures are worth handing in at a time.
+    pub fn at_once(&self) -> usize {
+        self.workers.at_once()
+    }
+
+    /// Runs `job` after all jobs handed in before it have started, when it is
+    /// its turn. Whatever it waits for, it should do that in [`pause`].
+    pub fn run<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Stop) -> Result<R, Error> + Send + 'static,
+    ) -> Task<R> {
+        let turn = self.turns.line_up();
+        self.workers.run(move |stop| turn.run(|| job(stop)))
+    }
+}
+
+/// The band at `index`. If it is not there yet, others get to work until it is.
+#[inline(always)]
+pub fn band<T>(bands: &Bands<T>, index: usize) -> &T {
+    bands.get(index).unwrap_or_else(|| pause(|| bands.wait(index)))
+}
+
 /// A fixed number of turns, and who waits for one.
 #[derive(Debug)]
-pub struct Turns {
+struct Turns {
     state: Mutex<State>,
 }
 
@@ -44,13 +91,13 @@ impl Default for Turns {
 }
 
 impl Turns {
-    pub fn new(count: usize) -> Self {
+    fn new(count: usize) -> Self {
         let state = State { free: count.max(1), waiting: Vec::new(), next: 0 };
         Self { state: Mutex::new(state) }
     }
 
     /// The place in line of the next picture. Ask in decoding order.
-    pub fn line_up(self: &Arc<Self>) -> Turn {
+    fn line_up(self: &Arc<Self>) -> Turn {
         let mut state = self.lock();
         let number = state.next;
         state.next += 1;
@@ -98,7 +145,7 @@ impl Turns {
 
 /// A place in line for one picture.
 #[derive(Debug, Clone)]
-pub struct Turn {
+struct Turn {
     turns: Arc<Turns>,
     number: u64,
 }
@@ -110,7 +157,7 @@ thread_local! {
 
 impl Turn {
     /// Does `work` when it is its turn.
-    pub fn run<R>(self, work: impl FnOnce() -> R) -> R {
+    fn run<R>(self, work: impl FnOnce() -> R) -> R {
         /// Gives the turn back however the work ends.
         struct End;
         impl Drop for End {

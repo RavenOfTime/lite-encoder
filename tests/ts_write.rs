@@ -411,10 +411,11 @@ fn what_does_not_fit_is_refused() {
     let mut track = video(vec![]);
     track.codec = Codec::Av1;
     assert!(refusal(vec![track]).contains("cannot hold av1"));
-    // AAC whose setup data has more to say than an ADTS header can.
+    // AAC that says in its setup data which speakers its channels are for, which an ADTS
+    // header can't.
     let mut track = sound(1);
     track.codec = Codec::Aac;
-    track.extra_data = vec![0x2b, 0x92, 0x08, 0x00];
+    track.extra_data = vec![0x12, 0x00, 0x05, 0x08, 0x48, 0x00];
     refusal(vec![track]);
 
     let mut muxer = TsMuxer::new(Vec::new(), vec![sound(1)]).unwrap();

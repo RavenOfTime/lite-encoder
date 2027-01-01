@@ -12,10 +12,28 @@ pub enum Response {
     /// The same with half as steep a slope. They have no width.
     GentleLowPass,
     GentleHighPass,
+    /// Only what is around the frequency stays. The skirt has the same height for
+    /// each quality in the second one, and in the first one the peak has.
+    BandPass,
+    BandPassSkirt,
+    /// What is around the frequency goes.
+    BandReject,
+    /// Everything stays as loud, but some of it comes later.
+    AllPass,
+    GentleAllPass,
     /// So many decibels more around the frequency, below it or above it.
     Peak(f64),
     LowShelf(f64),
     HighShelf(f64),
+    /// So many decibels more below it and less above it.
+    Tilt(f64),
+    /// Shelves that are half as steep.
+    GentleLowShelf(f64),
+    GentleHighShelf(f64),
+    GentleTilt(f64),
+    /// Shelves that are not as wide for the same number.
+    Bass(f64),
+    Treble(f64),
 }
 
 /// How wide the change is.
@@ -46,7 +64,15 @@ impl Biquad {
         let turn = TAU * frequency.clamp(rate * 1e-6, rate * 0.4999) / rate;
         let (sin, cos) = turn.sin_cos();
         let gain = match response {
-            Response::Peak(gain) | Response::LowShelf(gain) | Response::HighShelf(gain) => gain,
+            Response::Peak(gain)
+            | Response::LowShelf(gain)
+            | Response::HighShelf(gain)
+            | Response::GentleLowShelf(gain)
+            | Response::GentleHighShelf(gain)
+            | Response::Bass(gain)
+            | Response::Treble(gain) => gain,
+            // It is a shelf of twice the height, and all of it is lower.
+            Response::Tilt(gain) | Response::GentleTilt(gain) => 2.0 * gain,
             _ => 0.0,
         };
         // The square root of the gain.
@@ -62,9 +88,13 @@ impl Biquad {
         };
         let shelf = |sign: f64| {
             let (more, less) = (root + 1.0, root - 1.0);
-            // The cookbook has 2 in place of the root of 2. This is how steep ffmpeg's
-            // shelves were measured to be, and people know their numbers.
-            let side = SQRT_2 * root.sqrt() * spread;
+            let side = match response {
+                // The cookbook has 2 here. This is how steep the shelves of ffmpeg's
+                // `bass` and `treble` were measured to be, and people know their
+                // numbers.
+                Response::Bass(_) | Response::Treble(_) => SQRT_2 * root.sqrt() * spread,
+                _ => 2.0 * root.sqrt() * spread,
+            };
             let ahead = [
                 root * (more - sign * less * cos + side),
                 sign * 2.0 * root * (less - sign * more * cos),
@@ -76,6 +106,15 @@ impl Biquad {
                 more + sign * less * cos - side,
             ];
             (ahead, back)
+        };
+        // One pole and one zero: the gain is `ahead[1] / back[1]` at the bottom and
+        // that of the others at the top.
+        let corner = (turn / 2.0).tan();
+        let gentle = |ahead: [f64; 2], back: [f64; 2]| {
+            let turned = |[top, bottom]: [f64; 2]| {
+                [top + bottom * corner, bottom * corner - top, 0.0]
+            };
+            (turned(ahead), turned(back))
         };
         let whole = [1.0 + spread, -2.0 * cos, 1.0 - spread];
         let (ahead, back) = match response {
@@ -100,10 +139,46 @@ impl Biquad {
                 [1.0 + spread * root, -2.0 * cos, 1.0 - spread * root],
                 [1.0 + spread / root, -2.0 * cos, 1.0 - spread / root],
             ),
-            Response::LowShelf(_) => shelf(1.0),
-            Response::HighShelf(_) => shelf(-1.0),
+            Response::BandPass => ([spread, 0.0, -spread], whole),
+            Response::BandPassSkirt => ([sin / 2.0, 0.0, -sin / 2.0], whole),
+            Response::BandReject => ([1.0, -2.0 * cos, 1.0], whole),
+            Response::AllPass => ([1.0 - spread, -2.0 * cos, 1.0 + spread], whole),
+            Response::GentleAllPass => gentle([-1.0, 1.0], [1.0, 1.0]),
+            Response::LowShelf(_) | Response::Bass(_) | Response::Tilt(_) => shelf(1.0),
+            Response::HighShelf(_) | Response::Treble(_) => shelf(-1.0),
+            Response::GentleLowShelf(_) | Response::GentleTilt(_) => {
+                gentle([1.0, root], [1.0, 1.0 / root])
+            }
+            Response::GentleHighShelf(_) => gentle([root * root, root], [1.0, root]),
         };
-        Self::of(channels, ahead, back)
+        let share = match response {
+            Response::Tilt(_) | Response::GentleTilt(_) => 1.0 / root,
+            _ => 1.0,
+        };
+        Self::of(channels, ahead.map(|part| part * share), back)
+    }
+
+    /// A filter of continuous sound with these zeros and poles, at most two each,
+    /// in Hz. They are where they were, only bent like the frequencies by the way
+    /// from there to samples.
+    pub fn analog(channels: usize, rate: u32, zeros: &[f64], poles: &[f64]) -> Self {
+        let step = 2.0 * f64::from(rate);
+        let part = |places: &[f64]| {
+            let by = |number: usize| places.get(number).map_or(0.0, |place| step / (TAU * place));
+            let (sum, both) = (by(0) + by(1), by(0) * by(1));
+            [1.0 + sum + both, 2.0 - 2.0 * both, 1.0 - sum + both]
+        };
+        Self::of(channels, part(zeros), part(poles))
+    }
+
+    /// The same filter with another volume, so that the lowest frequencies stay as
+    /// they are. If none of them are left, it is this one.
+    pub fn normal(mut self) -> Self {
+        let gain = self.ahead.iter().sum::<f64>() / (1.0 + self.back[0] + self.back[1]);
+        if gain.abs() > 1e-6 {
+            self.ahead = self.ahead.map(|part| part / gain);
+        }
+        self
     }
 
     /// `ahead` belongs to the samples that come in and `back` to those that went
@@ -194,6 +269,16 @@ mod tests {
             (make(Response::LowShelf(9.0), 500.0, Width::Slope(1.0)), 500.0, 4.5),
             (make(Response::LowShelf(9.0), 500.0, Width::Slope(1.0)), 20.0, 9.0),
             (make(Response::HighShelf(-9.0), 500.0, Width::Slope(1.0)), 10_000.0, -9.0),
+            (make(Response::BandPass, 1000.0, half), 1000.0, 0.0),
+            (make(Response::BandPassSkirt, 1000.0, Width::Quality(2.0)), 1000.0, 6.02),
+            (make(Response::BandReject, 1000.0, half), 10.0, 0.0),
+            (make(Response::AllPass, 1000.0, half), 700.0, 0.0),
+            (make(Response::GentleAllPass, 1000.0, half), 700.0, 0.0),
+            (make(Response::GentleLowShelf(6.0), 1000.0, half), 1000.0, 3.0),
+            (make(Response::GentleHighShelf(6.0), 1000.0, half), 1000.0, 3.0),
+            (make(Response::Tilt(6.0), 1000.0, half), 10.0, 6.0),
+            (make(Response::GentleTilt(6.0), 1000.0, half), 1000.0, 0.0),
+            (make(Response::LowShelf(6.0), 1000.0, half).normal(), 10.0, 0.0),
             (make(Response::GentleHighPass, 1000.0, half), 10.0, -40.0),
             (make(Response::GentleLowPass, 1000.0, half), 10.0, 0.0),
         ] {

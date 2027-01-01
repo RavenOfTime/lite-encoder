@@ -63,7 +63,6 @@
 //! - `wide`      — samples, coefficients and filters of all formats but 8-bit
 //!   4:2:0
 //! - `picture_decode` — everything one picture needs, as a job of its own
-//! - `turns`     — who works while others wait for rows
 //! - `decoder`   — the way in: [`decoder::Frontend`]
 //!
 //! # Decoding on several cores
@@ -82,7 +81,7 @@
 //! 3. A picture that predicts from another one waits until the rows it reads
 //!    are published. [`frame_threads`](crate::codec::frame_threads) has that
 //!    part, and says why it cannot deadlock. While it waits, one of a few more
-//!    pictures than there are processors to use takes its [turn](turns).
+//!    pictures than there are processors to use takes its [turn](crate::codec::crew).
 //!
 //! [`parallel`] is the other way to use several cores: whole groups of pictures
 //! at once. It needs the complete file and an IDR picture every now and then,
@@ -137,7 +136,6 @@ pub mod slice;
 pub mod state;
 pub mod syntax;
 pub mod transform;
-pub mod turns;
 pub mod two_edges;
 pub mod wide;
 pub mod window;

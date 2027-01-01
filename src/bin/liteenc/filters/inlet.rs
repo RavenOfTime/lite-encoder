@@ -3,20 +3,21 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, BTreeMap, VecDeque};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 
-use lite_encoder::codec::jpeg::MjpegDecoder;
+use lite_encoder::codec::jpeg::{MjpegDecoder, YuvKind};
 use lite_encoder::demux::images::StillImage;
 use lite_encoder::demux::Demuxer;
-use lite_encoder::filter::{unpack, Picture};
-use lite_encoder::media::{Codec, Frame, Packet, Rotation, Track, TrackId, TrackKind};
+use lite_encoder::filter::{unpack, Picture, Titles};
+use lite_encoder::media::{Codec, Colour, Frame, Packet, Rotation, Track, TrackId, TrackKind};
 
 use super::flow::{Ports, Work, Worker};
 use super::stage::{Layer, Link, Pace, Samples, Shot, Sound, SoundLink, Stage};
-use super::Resizer;
+use super::{Resizer, Shape};
 use crate::args::TranscodeArgs;
 use crate::audio::{Damage, SoundStage, SourceFormat};
 use crate::cut::Window;
@@ -50,6 +51,86 @@ impl Inlet {
             let packet = self.demuxer.read_packet_if(&mut |info| with_data && info.track == id)?;
             if packet.as_ref().is_none_or(|packet| packet.track == id) {
                 return Ok(packet);
+            }
+        }
+    }
+}
+
+/// Subtitles that are pictures, each until the next one, and transparent ones in
+/// between.
+pub struct TitleInlet {
+    titles: Rc<Titles>,
+    shift: i64,
+    is_real: bool,
+    /// The number of the next one, and one that would come before time 0.
+    next: usize,
+    early: Option<usize>,
+    last: i64,
+}
+
+impl TitleInlet {
+    pub fn new(titles: Rc<Titles>, shift: i64, is_real: bool) -> Self {
+        TitleInlet { titles, shift, is_real, next: 0, early: None, last: 0 }
+    }
+
+    /// What its pictures are.
+    pub fn link(titles: &Titles) -> Link {
+        let size = titles.size();
+        let colour = Colour { primaries: 2, transfer: 2, matrix: 2, full_range: None };
+        Link {
+            shape: Shape { size, pixels: None },
+            colour,
+            kind: YuvKind::of_video(colour, size.1),
+            samples: Samples::Rgb,
+            has_alpha: true,
+            rate: None,
+            unit: 1e-6,
+            tick: 1e-3,
+            origin: 0,
+        }
+    }
+
+    fn shot(&self, number: usize, time: i64) -> Result<Shot, Failure> {
+        let layer = match self.is_real {
+            true => {
+                let (picture, alpha) = self.titles.draw(&self.titles.times[number])?;
+                Some(Arc::new(Layer::new(picture, Some(alpha))))
+            }
+            false => None,
+        };
+        Ok(Shot { time, layer, is_key: true, tags: None })
+    }
+}
+
+impl Worker for TitleInlet {
+    fn work(&mut self, ports: &mut Ports) -> Result<Work, Failure> {
+        if ports.output(0).is_closed {
+            return Ok(Work::Done);
+        }
+        loop {
+            let title = self.titles.times.get(self.next);
+            let time = title.map(|title| {
+                i64::try_from(title.start.as_nanos()).unwrap_or(i64::MAX).saturating_add(self.shift)
+            });
+            match (time, self.early.take()) {
+                // Of those that start too early the last one is seen at 0.
+                (Some(time), _) if time <= 0 => {
+                    self.early = Some(self.next);
+                    self.next += 1;
+                }
+                (_, Some(early)) => {
+                    ports.output(0).push(self.shot(early, 0)?);
+                    return Ok(Work::Some);
+                }
+                (Some(time), None) => {
+                    ports.output(0).push(self.shot(self.next, time)?);
+                    (self.next, self.last) = (self.next + 1, time);
+                    return Ok(Work::Some);
+                }
+                (None, None) => {
+                    ports.output(0).end = Some(self.last);
+                    return Ok(Work::Done);
+                }
             }
         }
     }
@@ -296,7 +377,7 @@ impl Worker for SoundInlet {
                 let start = link.samples(inlet.time(packet.pts));
                 let start = if (start - *end).abs() <= 1 && *end != 0 { *end } else { start };
                 *end = start + length;
-                ready.push_back(Sound { samples, start });
+                ready.push_back(Sound { samples, start, tags: None });
                 Ok(())
             };
             match &packet {

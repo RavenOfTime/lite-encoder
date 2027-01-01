@@ -5,6 +5,7 @@
 //! consult to reject an unsupported combination before doing any work.
 
 use crate::audio::format::SampleFormat;
+use crate::filter::PixelFormat;
 use crate::media::{Carried, Codec};
 use crate::probe::Container;
 use crate::subtitle::Format;
@@ -38,22 +39,23 @@ pub fn support(container: Container, codec: Codec) -> Support {
         // reading; see `mux::Mp4Muxer` and `demux::Mp4Demuxer`. ProRes and FFV1
         // are for files only, not for streaming.
         Container::Mp4 => Support {
-            read: is_in_mp4(codec) || is_samples(codec) || is_studio(codec) || codec == Codec::Mjpeg,
-            write: is_in_mp4(codec) || is_samples(codec) || is_studio(codec),
+            read: is_in_mp4(codec) || is_samples(codec) || is_studio(codec) || is_still(codec),
+            write: is_in_mp4(codec) || is_samples(codec) || is_studio(codec) || is_still(codec),
         },
         // Both directions; see `demux::TsDemuxer` and `mux::ts::TsMuxer`.
         Container::MpegTs => both(is_in_mpeg_ts(codec)),
-        // Read only; see `demux::ps`.
-        Container::MpegPs => Support { read: is_in_mpeg_ps(codec), write: false },
-        Container::MpegVideo => Support {
-            read: matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video),
-            write: false,
+        // Both directions, and AAC and E-AC-3 for reading; see `demux::ps` and
+        // `mux::ps`.
+        Container::MpegPs => Support {
+            read: is_in_mpeg_ps(codec),
+            write: is_in_mpeg_ps(codec) && !matches!(codec, Codec::Aac | Codec::Eac3),
         },
-        // Both directions, and raw pictures for reading; see `demux::avi` and
-        // `mux::avi`.
+        Container::MpegVideo => both(matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video)),
+        // Both directions, and raw pictures of more kinds for reading; see
+        // `demux::avi` and `mux::avi`.
         Container::Avi => Support {
             read: is_in_avi(codec) || matches!(codec, Codec::RawVideo(_)),
-            write: is_in_avi(codec),
+            write: is_in_avi(codec) || codec == Codec::RawVideo(PixelFormat::Yuv420p),
         },
         // Both directions, and samples of up to 16 bits for reading; see
         // `demux::flv` and `mux::flv`.
@@ -65,6 +67,12 @@ pub fn support(container: Container, codec: Codec) -> Support {
         Container::Hls => Support {
             read: is_in_mpeg_ts(codec) || is_in_mp4(codec),
             write: is_in_mpeg_ts(codec) || is_in_mp4(codec),
+        },
+        // Fragments of MP4 files, and for reading WebM as well; see `mux::dash` and
+        // `demux::hls`, which reads both.
+        Container::Dash => Support {
+            read: is_in_mp4(codec) || can_read(Container::WebM, codec),
+            write: is_in_dash(codec),
         },
         // Writing them is decoding, not copying; see `writes_raw_video`.
         Container::Y4m | Container::RawVideo => Support {
@@ -78,19 +86,30 @@ pub fn support(container: Container, codec: Codec) -> Support {
         Container::Flac => both(codec == Codec::Flac),
         Container::Adts => both(codec == Codec::Aac),
         // Both directions; see `demux::ogg` and `mux::ogg`.
-        Container::Ogg => both(matches!(codec, Codec::Opus | Codec::Vorbis | Codec::Flac)),
+        Container::Ogg => Support {
+            read: matches!(codec, Codec::Opus | Codec::Vorbis | Codec::Flac | Codec::THEORA),
+            write: matches!(codec, Codec::Opus | Codec::Vorbis | Codec::Flac),
+        },
         // Bare frames.
         Container::Ac3 => both(matches!(codec, Codec::Ac3 | Codec::Eac3)),
+        Container::Dts => both(codec == Codec::DTS),
         // MP2 has frames of the same kind.
         Container::Mp3 => both(matches!(codec, Codec::Mp3 | Codec::Mp2)),
-        // Files of one picture each; see `demux::images` and `mux::images`.
-        Container::Image => both(matches!(codec, Codec::Mjpeg | Codec::Png | Codec::Bmp | Codec::Webp)),
+        // Files of one picture each; see `demux::images` and `mux::images`. The other
+        // has them behind each other, see `demux::picture_stream`.
+        Container::Image | Container::ImagePipe => match codec {
+            Codec::Mjpeg | Codec::Png | Codec::Bmp | Codec::Webp => both(true),
+            Codec::Still(kind) => Support { read: true, write: kind.is_written() },
+            _ => Support::default(),
+        },
         // See `codec::gif`.
         Container::Gif => both(codec == Codec::Gif),
         // See `codec::webp`.
         Container::Webp => both(codec == Codec::Webp),
         // See `holds_subtitles`.
         Container::Srt | Container::WebVtt | Container::Ass => Support::default(),
+        // It has no place for a stream.
+        Container::Ffmetadata => Support::default(),
         Container::Null | Container::Checksum(_) => Support { read: false, write: true },
     }
 }
@@ -121,6 +140,11 @@ fn is_samples(codec: Codec) -> bool {
     codec.sample_bytes().is_some()
 }
 
+/// Pictures in a row of which none needs another.
+fn is_still(codec: Codec) -> bool {
+    matches!(codec, Codec::Mjpeg | Codec::Png)
+}
+
 /// What pictures are cut and kept in.
 fn is_studio(codec: Codec) -> bool {
     matches!(codec, Codec::ProRes | Codec::FFV1)
@@ -130,6 +154,7 @@ fn is_in_avi(codec: Codec) -> bool {
     use Codec::{Aac, Ac3, Av1, Eac3, Flac, Mjpeg, Mp2, Mp3, Mpeg4, Png, Vp8, Vp9, H264, H265};
     is_samples(codec)
         || is_studio(codec)
+        || matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video)
         || matches!(codec, H264 | H265 | Av1 | Vp9 | Vp8 | Mpeg4 | Mjpeg | Png)
         || matches!(codec, Aac | Mp3 | Mp2 | Flac | Ac3 | Eac3)
 }
@@ -174,6 +199,7 @@ fn is_in_mpeg_ts(codec: Codec) -> bool {
             | Codec::Opus
             | Codec::Ac3
             | Codec::Eac3
+            | Codec::DTS
     )
 }
 
@@ -216,9 +242,27 @@ fn is_in_mp4(codec: Codec) -> bool {
     )
 }
 
+/// What browsers and players take from the segments of a manifest.
+fn is_in_dash(codec: Codec) -> bool {
+    matches!(
+        codec,
+        Codec::H264
+            | Codec::H265
+            | Codec::Av1
+            | Codec::Vp9
+            | Codec::Aac
+            | Codec::Opus
+            | Codec::Flac
+            | Codec::Ac3
+            | Codec::Eac3
+            | Codec::Mp3
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::still::StillKind;
     use crate::filter::PixelFormat;
 
     #[test]
@@ -235,12 +279,15 @@ mod tests {
     fn pictures_are_files_of_their_own() {
         for codec in [Codec::Mjpeg, Codec::Png, Codec::Bmp, Codec::Webp] {
             assert!(can_read(Container::Image, codec) && can_write(Container::Image, codec));
-            assert!(!can_write(Container::Mp4, codec) && !can_write(Container::WebM, codec));
+            assert!(!can_write(Container::WebM, codec) && !can_write(Container::Dash, codec));
+            // Motion JPEG, and PNG as a video.
+            let is_video = matches!(codec, Codec::Mjpeg | Codec::Png);
+            assert_eq!(support(Container::Mp4, codec), both(is_video));
         }
+        let of = |kind| support(Container::Image, Codec::Still(kind));
+        assert_eq!((of(StillKind::Tiff), of(StillKind::Psd).write), (both(true), false));
         assert!(can_read(Container::Gif, Codec::Gif) && can_write(Container::Gif, Codec::Gif));
         assert!(can_read(Container::Webp, Codec::Webp) && can_write(Container::Webp, Codec::Webp));
-        // Motion JPEG.
-        assert!(can_read(Container::Mp4, Codec::Mjpeg));
         assert!(can_read(Container::Matroska, Codec::Mjpeg));
     }
 
@@ -290,8 +337,10 @@ mod tests {
             let is_raw = matches!(container, Container::Y4m | Container::RawVideo);
             assert_eq!(writes_raw_video(*container), is_raw);
             let raw = Codec::RawVideo(PixelFormat::Yuv420p);
-            let read = is_raw || *container == Container::Avi;
-            assert_eq!(support(*container, raw), Support { read, write: false });
+            // Writing y4m and yuv is decoding; AVI holds pictures as they are.
+            let is_avi = *container == Container::Avi;
+            let read = is_raw || is_avi;
+            assert_eq!(support(*container, raw), Support { read, write: is_avi });
         }
     }
 
@@ -306,6 +355,7 @@ mod tests {
             (Container::Adts, Codec::Aac),
             (Container::Ac3, Codec::Ac3),
             (Container::Ac3, Codec::Eac3),
+            (Container::Dts, Codec::DTS),
             (Container::Pcm(SampleFormat::S24), pcm),
         ] {
             assert!(can_read(container, codec) && can_write(container, codec));
@@ -331,9 +381,9 @@ mod tests {
     #[test]
     fn ogg_holds_the_codecs_of_xiph() {
         for codec in Codec::ALL {
-            let is_carried = matches!(codec, Codec::Opus | Codec::Vorbis | Codec::Flac);
-            assert_eq!(can_read(Container::Ogg, *codec), is_carried);
-            assert_eq!(can_write(Container::Ogg, *codec), is_carried);
+            let is_sound = matches!(codec, Codec::Opus | Codec::Vorbis | Codec::Flac);
+            assert_eq!(can_read(Container::Ogg, *codec), is_sound || *codec == Codec::THEORA);
+            assert_eq!(can_write(Container::Ogg, *codec), is_sound);
         }
     }
 
@@ -354,16 +404,21 @@ mod tests {
     }
 
     #[test]
-    fn programme_streams_are_only_read() {
+    fn programme_streams_hold_what_is_on_discs() {
         for codec in Codec::ALL {
             let is_mpeg = matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video);
-            let read = Support { read: is_mpeg, write: false };
-            assert_eq!(support(Container::MpegVideo, *codec), read);
-            assert!(!can_write(Container::MpegPs, *codec));
-            assert!(!is_mpeg || can_read(Container::MpegPs, *codec));
+            assert_eq!(support(Container::MpegVideo, *codec), Support { read: is_mpeg, write: is_mpeg });
+            let has = Support { read: true, write: true };
+            assert!(!is_mpeg || support(Container::MpegPs, *codec) == has);
         }
-        for codec in [Codec::Mp2, Codec::Ac3, Codec::Pcm(SampleFormat::S24)] {
-            assert!(can_read(Container::MpegPs, codec));
+        for codec in [Codec::Mp2, Codec::Mp3, Codec::Ac3, Codec::DTS, Codec::Pcm(SampleFormat::S24)] {
+            assert!(can_read(Container::MpegPs, codec) && can_write(Container::MpegPs, codec));
+        }
+        for codec in [Codec::Aac, Codec::Eac3] {
+            assert!(can_read(Container::MpegPs, codec) && !can_write(Container::MpegPs, codec));
+        }
+        for codec in [Codec::Opus, Codec::Vp9, Codec::Av1] {
+            assert!(!can_read(Container::MpegPs, codec) && !can_write(Container::MpegPs, codec));
         }
     }
 

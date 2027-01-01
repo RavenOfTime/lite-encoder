@@ -123,69 +123,196 @@ pub struct Compression {
     pub is_power: bool,
 }
 
-/// Makes loud sound less loud by a part.
-pub struct Compressor {
-    compression: Compression,
-    channels: usize,
+/// Hears how loud sound is by now: one number for all channels, which follows
+/// them with some delay.
+struct Ear {
+    is_mean: bool,
+    is_power: bool,
     /// How much of a new level counts at once while it goes up, and down.
     speed: [f64; 2],
     level: f64,
 }
 
+impl Ear {
+    /// The times are in seconds.
+    fn new(rate: u32, [attack, release]: [f64; 2], is_mean: bool, is_power: bool) -> Self {
+        // So that most of the way is gone after the time that was asked for.
+        let speed = |time: f64| (4.0 / (time * f64::from(rate)).max(1e-9)).min(1.0);
+        Ear { is_mean, is_power, speed: [speed(attack), speed(release)], level: 0.0 }
+    }
+
+    /// The level, or the power if that is what counts, with one more sample of
+    /// all channels.
+    fn hear(&mut self, frame: &[f32]) -> f64 {
+        let levels = frame.iter().map(|sample| f64::from(sample.abs()));
+        let mut level = match self.is_mean {
+            true => levels.sum::<f64>() / frame.len() as f64,
+            false => levels.fold(0.0, f64::max),
+        };
+        if self.is_power {
+            level *= level;
+        }
+        let speed = self.speed[usize::from(level < self.level)];
+        self.level += (level - self.level) * speed;
+        if self.level < 1e-30 {
+            self.level = 0.0;
+        }
+        self.level
+    }
+}
+
+/// What a filter listens to that changes the gain of some sound: that sound
+/// itself, or another one that goes on at the same time.
+#[derive(Debug, Clone, Copy)]
+pub enum Heard<'a> {
+    Itself,
+    /// Its samples and how many channels it has.
+    Other(&'a [f32], usize),
+}
+
+/// Goes through sound frame by frame, next to what is heard with it, and
+/// multiplies each frame by what `gain` says.
+fn follow(ear: &mut Ear, channels: usize, samples: &mut [f32], heard: Heard, gain: impl Fn(f64) -> f64) {
+    let change = |frame: &mut [f32], level: f64| {
+        let gain = gain(level);
+        frame.iter_mut().for_each(|sample| *sample = (f64::from(*sample) * gain) as f32);
+    };
+    match heard {
+        Heard::Itself => samples.chunks_exact_mut(channels).for_each(|frame| {
+            let level = ear.hear(frame);
+            change(frame, level);
+        }),
+        Heard::Other(others, wide) => {
+            for (frame, other) in samples.chunks_exact_mut(channels).zip(others.chunks_exact(wide.max(1))) {
+                let level = ear.hear(other);
+                change(frame, level);
+            }
+        }
+    }
+}
+
+/// Makes loud sound less loud by a part.
+pub struct Compressor {
+    compression: Compression,
+    channels: usize,
+    ear: Ear,
+}
+
 impl Compressor {
     pub fn new(channels: usize, rate: u32, compression: Compression) -> Self {
-        // So that most of the way is gone after the time that was asked for.
-        let speed = |time: f64| 1.0 - (-4.0 / (time * f64::from(rate)).max(1.0)).exp();
+        let Compression { attack, release, is_mean, is_power, .. } = compression;
         Compressor {
             compression,
             channels: channels.max(1),
-            speed: [speed(compression.attack), speed(compression.release)],
-            level: 0.0,
+            ear: Ear::new(rate, [attack, release], is_mean, is_power),
         }
     }
 
     /// What sound of a level is multiplied by.
     pub fn gain(&self, level: f64) -> f64 {
-        let Compression { threshold, ratio, knee, is_upward, .. } = self.compression;
-        if level <= 0.0 {
-            return 1.0;
-        }
-        // All in decibels, upside down for the other direction.
-        let sign = if is_upward { -1.0 } else { 1.0 };
-        let over = sign * 20.0 * (level / threshold).log10();
-        let half = 10.0 * knee.log10();
-        let bent = if over <= -half {
-            0.0
-        } else if over >= half {
-            over
-        } else {
-            (over + half) * (over + half) / (4.0 * half)
-        };
-        10_f64.powf(sign * bent * (1.0 / ratio - 1.0) / 20.0)
+        self.compression.gain(level)
     }
 
     /// The next samples. `mix` of what comes out is compressed, and the rest is
     /// as it was. `louder` goes on top of the compressed part.
     pub fn process(&mut self, samples: &mut [f32], louder: f64, mix: f64) {
-        let Compression { is_mean, is_power, .. } = self.compression;
-        for frame in samples.chunks_exact_mut(self.channels) {
-            let levels = frame.iter().map(|sample| f64::from(sample.abs()));
-            let mut level = match is_mean {
-                true => levels.sum::<f64>() / self.channels as f64,
-                false => levels.fold(0.0, f64::max),
-            };
-            if is_power {
-                level *= level;
-            }
-            let speed = self.speed[usize::from(level < self.level)];
-            self.level += (level - self.level) * speed;
-            if self.level < 1e-30 {
-                self.level = 0.0;
-            }
-            let level = if is_power { self.level.sqrt() } else { self.level };
-            let gain = 1.0 - mix + self.gain(level) * louder * mix;
-            frame.iter_mut().for_each(|sample| *sample = (f64::from(*sample) * gain) as f32);
+        self.process_by(samples, Heard::Itself, louder, mix);
+    }
+
+    /// The same, where something else can say how loud it is.
+    pub fn process_by(&mut self, samples: &mut [f32], heard: Heard, louder: f64, mix: f64) {
+        let compression = self.compression;
+        follow(&mut self.ear, self.channels, samples, heard, |level| {
+            let level = if compression.is_power { level.sqrt() } else { level };
+            1.0 - mix + compression.gain(level) * louder * mix
+        });
+    }
+}
+
+impl Compression {
+    /// What sound of a level is multiplied by.
+    pub fn gain(&self, level: f64) -> f64 {
+        // Upside down for the other direction.
+        let sign = if self.is_upward { -1.0 } else { 1.0 };
+        let edge = self.threshold * self.knee.powf(-0.5 * sign);
+        if level <= 0.0 || sign * level <= sign * edge {
+            return 1.0;
         }
+        let over = bent(sign * (level / self.threshold).ln(), self.knee.ln());
+        (sign * over * (1.0 / self.ratio - 1.0)).exp()
+    }
+}
+
+/// So far above a threshold, where that counts from it on, and less around it. All
+/// are logarithms, and the knee is as wide as `knee`.
+fn bent(over: f64, knee: f64) -> f64 {
+    let half = knee / 2.0;
+    if over <= -half {
+        0.0
+    } else if over >= half {
+        over
+    } else {
+        (over + half) * (over + half) / (4.0 * half)
+    }
+}
+
+/// What a [`Gate`] does. Levels are parts of full scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gating {
+    /// Below this level the sound gets quieter, or louder above it if
+    /// `is_upward`.
+    pub threshold: f64,
+    pub is_upward: bool,
+    /// One decibel less becomes so many.
+    pub ratio: f64,
+    /// It gets no quieter than by this factor.
+    pub least: f64,
+    /// As in [`Compression`].
+    pub knee: f64,
+    pub attack: f64,
+    pub release: f64,
+    pub is_mean: bool,
+    pub is_power: bool,
+}
+
+impl Gating {
+    /// What sound is multiplied by. Where the power counts, `level` is the power,
+    /// and a decibel of it is as much as one of the level: twice as steep. That
+    /// is how ffmpeg was measured to do it.
+    fn gain(&self, level: f64) -> f64 {
+        if level <= 0.0 {
+            return if self.is_upward { 1.0 } else { self.least };
+        }
+        let threshold = if self.is_power { self.threshold * self.threshold } else { self.threshold };
+        let sign = if self.is_upward { 1.0 } else { -1.0 };
+        let edge = threshold * self.knee.sqrt().powf(-sign);
+        if sign * level <= sign * edge {
+            return 1.0;
+        }
+        let over = sign * bent(sign * (level / threshold.max(1e-30)).ln(), self.knee.ln());
+        let gain = (over * (self.ratio - 1.0)).exp();
+        if self.is_upward { gain } else { gain.max(self.least) }
+    }
+}
+
+/// Makes quiet sound quieter still, so that nothing is heard between what
+/// should be.
+pub struct Gate {
+    gating: Gating,
+    channels: usize,
+    ear: Ear,
+}
+
+impl Gate {
+    pub fn new(channels: usize, rate: u32, gating: Gating) -> Self {
+        let Gating { attack, release, is_mean, is_power, .. } = gating;
+        let ear = Ear::new(rate, [attack, release], is_mean, is_power);
+        Gate { gating, channels: channels.max(1), ear }
+    }
+
+    pub fn process(&mut self, samples: &mut [f32], heard: Heard, louder: f64) {
+        let gating = self.gating;
+        follow(&mut self.ear, self.channels, samples, heard, |level| gating.gain(level) * louder);
     }
 }
 
@@ -453,5 +580,48 @@ mod tests {
         assert!(highest < 0.95, "{highest}");
         assert!((soft_limit(0.1, 10.0) - 0.1).abs() < 1e-3);
         assert!((soft_limit(1e6, 10.0) - 10.0).abs() < 1e-3);
+    }
+
+    const GATE: Gating = Gating {
+        threshold: 0.1,
+        is_upward: false,
+        ratio: 2.0,
+        least: 0.01,
+        knee: 1.0,
+        attack: 0.001,
+        release: 0.001,
+        is_mean: true,
+        is_power: false,
+    };
+
+    /// The gain that a gate gives to sound of a level that stays the same.
+    fn gated(gating: Gating, level: f32) -> f32 {
+        let mut samples = vec![level; 2000];
+        Gate::new(1, 48_000, gating).process(&mut samples, Heard::Itself, 1.0);
+        samples[1999] / level
+    }
+
+    #[test]
+    fn a_gate_shuts_below_its_threshold() {
+        for (gating, level, wanted) in [
+            (GATE, 0.2, 1.0),
+            (GATE, 0.05, 0.5),
+            (Gating { ratio: 3.0, ..GATE }, 0.05, 0.25),
+            (GATE, 0.0005, 0.01),
+            // Decibels of the power count as much as those of the level.
+            (Gating { is_power: true, ..GATE }, 0.05, 0.25),
+            (Gating { is_upward: true, ..GATE }, 0.2, 2.0),
+            (Gating { is_upward: true, ..GATE }, 0.05, 1.0),
+            // In the middle of the knee an eighth of its width counts.
+            (Gating { knee: 2.0, ..GATE }, 0.1, 0.917),
+        ] {
+            let made = gated(gating, level);
+            assert!((made - wanted).abs() < 0.012 * wanted.max(0.1), "{gating:?} at {level}: {made}, not {wanted}");
+        }
+        // Something else can open it.
+        let mut samples = vec![0.05; 4000];
+        let loud = vec![0.3; 2000];
+        Gate::new(2, 48_000, GATE).process(&mut samples, Heard::Other(&loud, 1), 2.0);
+        assert_eq!(samples[3998..], [0.1, 0.1]);
     }
 }

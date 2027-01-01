@@ -117,14 +117,14 @@ fn apply(reframe: &mut Reframe, pkt: Packet) -> Packet {
 /// Adapt a source track to what `out_container` needs, reporting the packet
 /// reframing that goes with it.
 pub fn retarget(mut track: Track, out_container: Container) -> Result<(Track, Reframe), Failure> {
-    // MP4, Matroska and FLV want length-prefixed samples and a record with the
+    // MP4, DASH, Matroska and FLV want length-prefixed samples and a record with the
     // parameter sets. Input that already has them (MP4, or Matroska written by
     // anything conformant) passes through untouched; Annex B input is
     // reframed. The writers of transport streams, HLS segments and Annex B take
     // either, and other containers hold neither.
     if !matches!(
         out_container,
-        Container::Mp4 | Container::Matroska | Container::WebM | Container::Flv
+        Container::Mp4 | Container::Dash | Container::Matroska | Container::WebM | Container::Flv
     ) {
         return Ok((track, Reframe::None));
     }
@@ -408,6 +408,8 @@ fn plan(
         if matches!(
             holder,
             Container::MpegTs
+                | Container::MpegPs
+                | Container::MpegVideo
                 | Container::Flv
                 | Container::Avi
                 | Container::AnnexB

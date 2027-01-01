@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use lite_encoder::Error;
 use lite_encoder::codec::h265::annexb;
 use lite_encoder::codec::h265::decoder::{Outcome, PictureDecoder};
+use lite_encoder::codec::h265::info::check_decodable;
 use lite_encoder::codec::h265::hvcc;
 use lite_encoder::codec::h265::nal::{is_bla, is_idr, NalHeader};
 use lite_encoder::demux::{Demuxer, MkvDemuxer, Mp4Demuxer};
@@ -285,7 +286,7 @@ fn cra_fixture_skips_its_rasl_picture_and_orders_by_order_count() {
                 decoded.push((picture.pic_order_cnt, picture.nal_unit_type));
             }
             Outcome::NoPicture => {}
-            Outcome::DeepPicture(_) => panic!("a picture of 8 bits"),
+            Outcome::DeepPicture(_) | Outcome::PlanarPicture(_) => panic!("a picture of 4:2:0 with 8 bits"),
         }
         order.add(outcome);
     }
@@ -581,7 +582,7 @@ fn write_fixture_ptl(w: &mut BitWriter) {
     w.u(8, 60); // general_level_idc
 }
 
-fn synthetic_sps(chroma_format_idc: u32, range_extension: bool) -> Vec<u8> {
+fn synthetic_sps(chroma_format_idc: u32, separate_planes: bool, range_extension: bool) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.u(4, 0); // sps_video_parameter_set_id
     w.u(3, 0); // sps_max_sub_layers_minus1
@@ -590,7 +591,7 @@ fn synthetic_sps(chroma_format_idc: u32, range_extension: bool) -> Vec<u8> {
     w.ue(0); // sps_seq_parameter_set_id
     w.ue(chroma_format_idc);
     if chroma_format_idc == 3 {
-        w.bit(false); // separate_colour_plane_flag
+        w.bit(separate_planes); // separate_colour_plane_flag
     }
     w.ue(352);
     w.ue(288);
@@ -652,33 +653,31 @@ fn first_unit_with_synthetic_sps(sps: &[u8]) -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn synthetic_422_sps_is_refused_with_its_own_message() {
-    let sps = synthetic_sps(2, false);
-    let nals = first_unit_with_synthetic_sps(&sps);
-    let refs: Vec<&[u8]> = nals.iter().map(|n| n.as_slice()).collect();
-    match PictureDecoder::new().decode(&refs) {
+fn separate_colour_planes_are_refused_with_their_own_message() {
+    let nals = first_unit_with_synthetic_sps(&synthetic_sps(3, true, false));
+    let stream: Vec<u8> = nals.iter().flat_map(|nal| [&[0, 0, 0, 1], &nal[..]].concat()).collect();
+    match check_decodable(&annexb::parameter_sets(&stream)) {
         Err(Error::Decode(message)) => assert_eq!(
             message,
-            "H.265 4:2:2 pictures are not decoded yet"
+            "H.265 colour planes that are coded apart are not decoded yet"
         ),
-        Err(other) => panic!("unexpected error: {other}"),
-        Ok(_) => panic!("4:2:2 SPS was not refused"),
+        other => panic!("not refused: {other:?}"),
     }
 }
 
 #[test]
-fn synthetic_range_extension_sps_is_refused_with_its_own_message() {
-    let sps = synthetic_sps(1, true);
-    let nals = first_unit_with_synthetic_sps(&sps);
-    let refs: Vec<&[u8]> = nals.iter().map(|n| n.as_slice()).collect();
-    match PictureDecoder::new().decode(&refs) {
-        Err(Error::Decode(message)) => assert_eq!(
-            message,
-            "H.265 range extension is not decoded yet"
-        ),
-        Err(other) => panic!("unexpected error: {other}"),
-        Ok(_) => panic!("range-extension SPS was not refused"),
-    }
+fn a_range_extension_that_switches_nothing_on_changes_nothing() {
+    let picture = |range_extension: bool| {
+        let sps = synthetic_sps(1, false, range_extension);
+        let nals = first_unit_with_synthetic_sps(&sps);
+        let refs: Vec<&[u8]> = nals.iter().map(|n| n.as_slice()).collect();
+        match PictureDecoder::new().decode(&refs) {
+            Ok(Outcome::Picture(picture)) => crc(&picture.frame),
+            Ok(_) => panic!("not an 8-bit 4:2:0 picture"),
+            Err(error) => panic!("{error}"),
+        }
+    };
+    assert_eq!(picture(true), picture(false));
 }
 
 // ---------------------------------------------------------------- damage --

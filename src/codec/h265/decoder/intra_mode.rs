@@ -1,7 +1,7 @@
 //! Intra prediction modes of luma and chroma.
 //!
 //! Written from ITU-T H.265 (09/2023), clauses 8.4.2 and 8.4.3 (with
-//! table 8-2).
+//! tables 8-2 and 8-3).
 
 /// Names of table 8-1.
 pub const INTRA_PLANAR: u8 = 0;
@@ -53,8 +53,9 @@ pub fn luma_mode(coded: CodedMode, left: u8, above: u8) -> u8 {
     }
 }
 
-/// `IntraPredModeC` for 4:2:0 (table 8-2) from `intra_chroma_pred_mode`
-/// and the luma mode of the coding unit's first prediction block.
+/// `modeIdx` (table 8-2) from `intra_chroma_pred_mode` and the luma mode of
+/// the prediction block, in 4:2:0 the coding unit's first one. It is
+/// `IntraPredModeC`, but see [`in_half_columns`] for 4:2:2.
 pub fn chroma_mode(intra_chroma_pred_mode: u8, luma_mode: u8) -> u8 {
     let mode = match intra_chroma_pred_mode {
         0 => INTRA_PLANAR,
@@ -67,9 +68,55 @@ pub fn chroma_mode(intra_chroma_pred_mode: u8, luma_mode: u8) -> u8 {
     if mode == luma_mode { INTRA_ANGULAR34 } else { mode }
 }
 
+/// `IntraPredModeC` in 4:2:2 for a `modeIdx` (table 8-3). There a chroma sample
+/// is twice as wide as it is high, and the same direction in the picture is
+/// another one in the plane.
+pub fn in_half_columns(mode_idx: u8) -> u8 {
+    const MODE: [u8; 35] = [
+        0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, //
+        21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31,
+    ];
+    MODE[usize::from(mode_idx.min(INTRA_ANGULAR34))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Table 8-3 gives the mode with the nearest angle, which is worked out here
+    /// from the angles of table 8-5. Of two that are as near it is the one
+    /// further from the axis.
+    #[test]
+    fn half_columns_keep_the_direction() {
+        // From mode 2 to 18, and backwards from 34 to 18.
+        const ANGLE: [i32; 17] = [32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32];
+        let nearest = |angle: f64| {
+            let distance = |i: &usize| (f64::from(ANGLE[*i]) - angle).abs();
+            let from_the_middle = |i: &usize| std::cmp::Reverse(i.abs_diff(8));
+            (0..17)
+                .min_by(|a, b| {
+                    let by_distance = distance(a).total_cmp(&distance(b));
+                    by_distance.then(from_the_middle(a).cmp(&from_the_middle(b)))
+                })
+                .unwrap() as u8
+        };
+        for mode in 2..35 {
+            let expected = if mode < 18 {
+                // So many 32nds of a row for each column, which is two now.
+                let angle = 2. * f64::from(ANGLE[usize::from(mode) - 2]);
+                if angle < -32. {
+                    34 - nearest(32. * 32. / angle)
+                } else {
+                    2 + nearest(angle)
+                }
+            } else {
+                // So many 32nds of a column for each row.
+                34 - nearest(f64::from(ANGLE[34 - usize::from(mode)]) / 2.)
+            };
+            assert_eq!(in_half_columns(mode), expected, "{mode}");
+        }
+        assert_eq!([0, 1].map(in_half_columns), [0, 1]);
+    }
 
     #[test]
     fn candidates_are_three_different_modes() {

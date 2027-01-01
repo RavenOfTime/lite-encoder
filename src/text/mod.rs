@@ -18,4 +18,4 @@ pub use layout::{Layout, Line, Setting};
 pub use mask::Mask;
 pub use outline::{Outline, Place, Point};
 pub use paint::{Clip, Ink};
-pub use system::{installed, installed_in};
+pub use system::{installed, installed_for, installed_in, installed_or_in};

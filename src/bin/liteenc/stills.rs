@@ -4,6 +4,7 @@
 //! at the same time.
 
 use lite_encoder::codec::jpeg::{Quality, YuvKind};
+use lite_encoder::codec::still::StillKind;
 use lite_encoder::demux::images::ImageFormat;
 use lite_encoder::filter::Picture;
 use lite_encoder::media::{Codec, Colour, Encoder, Frame, Packet, PixelAspect, TrackId};
@@ -27,7 +28,24 @@ pub struct Stills {
 
 impl Stills {
     /// The codecs that [`Stills::new`] takes.
-    pub const CODECS: [Codec; 2] = [Codec::Mjpeg, Codec::Png];
+    pub const CODECS: &'static [Codec] = &[
+        Codec::Mjpeg,
+        Codec::Png,
+        Codec::Bmp,
+        Codec::Webp,
+        Codec::Still(StillKind::Ppm),
+        Codec::Still(StillKind::Pgm),
+        Codec::Still(StillKind::Pbm),
+        Codec::Still(StillKind::Pam),
+        Codec::Still(StillKind::Pfm),
+        Codec::Still(StillKind::Tga),
+        Codec::Still(StillKind::Tiff),
+        Codec::Still(StillKind::Qoi),
+        Codec::Still(StillKind::Icon),
+        Codec::Still(StillKind::Pcx),
+        Codec::Still(StillKind::Sgi),
+        Codec::Still(StillKind::Sun),
+    ];
 
     /// `colour` says what the samples of the pictures mean. 0 `threads` are as
     /// many as the machine has cores.
@@ -42,7 +60,7 @@ impl Stills {
         Stills {
             track,
             codec,
-            format: if codec == Codec::Png { ImageFormat::Png } else { ImageFormat::Jpeg },
+            format: ImageFormat::from_codec(codec).unwrap_or(ImageFormat::Jpeg),
             colour,
             options: ImageOptions {
                 quality: Quality::Scale(quality.unwrap_or(USUAL_QUALITY)),

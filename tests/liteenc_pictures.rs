@@ -124,6 +124,40 @@ fn a_gif_is_made_and_read() {
     assert_eq!((codec, size, times), (Codec::H264, (352, 288), starts));
 }
 
+/// Motion JPEG and PNG in MP4, and in QuickTime files, where they have names of their own.
+#[test]
+fn a_film_can_be_made_of_picture_files() {
+    let folder = Folder::new("film");
+    folder.make("-i in.mp4 -an -frames:v 1 first.png");
+    for (args, codec, name) in [
+        ("-c:v mjpeg out.mov", Codec::Mjpeg, b"jpeg"),
+        ("-c:v mjpeg out.mp4", Codec::Mjpeg, b"mp4v"),
+        ("-c:v png out.mov", Codec::Png, b"png "),
+        ("-c:v png out.mp4", Codec::Png, b"mp4v"),
+    ] {
+        folder.make(&format!("-y -i in.mp4 -an -frames:v 5 {args}"));
+        let output = args.rsplit(' ').next().unwrap();
+        let file = folder.read(output);
+        assert!(file.windows(4).any(|bytes| bytes == name), "{args}");
+        assert_eq!(file[8..12] == *b"qt  ", output == "out.mov", "{args}");
+        let (found, size, times, _) = pictures(&file);
+        assert_eq!((found, size, times.len()), (codec, (352, 288), 5), "{args}");
+        if codec == Codec::Png {
+            let packet = Mp4Demuxer::new(&file).unwrap().read_packet().unwrap().unwrap();
+            assert!(packet.keyframe && packet.data == folder.read("first.png"), "{args}");
+        }
+        // The next film is made from them.
+        folder.make(&format!("-y -i {output} -c:v h264 again.mp4"));
+        let (found, size, again, _) = pictures(&folder.read("again.mp4"));
+        assert_eq!((found, size, again), (Codec::H264, (352, 288), times), "{args}");
+    }
+    // Few players expect them there, so a copy is only made if one is asked for.
+    folder.make("-y -i out.mov -c copy same.mp4");
+    assert_eq!(pictures(&folder.read("same.mp4")).0, Codec::Png);
+    folder.make("-y -i out.mov usual.mp4");
+    assert_eq!(pictures(&folder.read("usual.mp4")).0, Codec::H264);
+}
+
 #[test]
 fn what_makes_no_sense_with_pictures_is_refused() {
     let folder = Folder::new("refused");
@@ -203,4 +237,60 @@ fn the_number_of_threads_changes_no_file() {
             assert!(of(name) == alone, "{ending} with {name} threads");
         }
     }
+}
+
+/// The formats that hold their pixels as they are, each written, read, and written
+/// again as PNG.
+#[test]
+fn picture_files_of_other_programs_go_both_ways() {
+    let folder = Folder::new("stills");
+    folder.make("-i in.mp4 -frames:v 1 -vf scale=64:48 first.png");
+    let first = StillImage::decode(&folder.read("first.png")).unwrap().into_picture().unwrap();
+    for ending in ["ppm", "pam", "pfm", "tga", "tiff", "qoi", "ico", "pcx", "sgi", "sun"] {
+        folder.make(&format!("-i first.png a.{ending}"));
+        folder.make(&format!("-y -i a.{ending} -pix_fmt rgb24 -f rawvideo back.raw"));
+        assert!(folder.read("back.raw") == first.planes[0], "{ending}");
+    }
+    let lengths = ["raw", "packbits", "lzw", "deflate"].map(|name| {
+        folder.make(&format!("-y -i first.png -compression_algo {name} b.tif"));
+        folder.read("b.tif").len()
+    });
+    assert!(lengths[0] > 64 * 48 * 3 && lengths[3] < lengths[0], "{lengths:?}");
+    // Grey, and dots of black and white.
+    folder.make("-i in.mp4 -frames:v 1 c.pgm");
+    folder.make("-i in.mp4 -frames:v 1 c.pbm");
+    assert_eq!((folder.read("c.pgm").len(), folder.read("c.pbm").len()), (15 + 352 * 288, 11 + 44 * 288));
+
+    for (args, part) in [
+        ("-i in.mp4 -frames:v 1 d.psd", "PSD files are only read"),
+        ("-i in.mp4 -frames:v 1 d.ico", "at most 256x256"),
+        ("-i first.png -compression_algo zip d.tiff", "packbits, raw, lzw or deflate"),
+    ] {
+        let (code, message) = folder.run(args);
+        assert!(code != 0 && message.contains(part), "{args}: {message}");
+    }
+}
+
+/// `-f image2pipe`: pictures one behind the other, as `cat *.png` makes them.
+#[test]
+fn pictures_can_come_and_go_through_a_pipe() {
+    let folder = Folder::new("picture-pipe");
+    for codec in ["mjpeg", "png", "bmp", "ppm"] {
+        let name = format!("{codec}.pictures");
+        folder.make(&format!("-i in.mp4 -an -frames:v 6 -vf scale=64:48 -c:v {codec} -f image2pipe {name}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_liteenc"))
+            .current_dir(&folder.0)
+            .args(["-y", "-r", "10", "-i", "-", "-c:v", "h264", "out.mp4"])
+            .stdin(std::fs::File::open(folder.0.join(&name)).unwrap())
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{codec}: {}", String::from_utf8_lossy(&run.stderr));
+        let (_, size, times, _) = pictures(&folder.read("out.mp4"));
+        assert_eq!((size, times.len()), ((64, 48), 6), "{codec}");
+        assert_eq!(times[5], Duration::from_millis(500), "{codec}");
+    }
+    // The ending says it too.
+    folder.make("-i in.mp4 -an -frames:v 4 a.mjpeg");
+    folder.make("-i a.mjpeg -c:v h264 a.mp4");
+    assert_eq!(pictures(&folder.read("a.mp4")).2.len(), 4);
 }

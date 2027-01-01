@@ -37,8 +37,6 @@ pub const SUBFORMAT_GUID_TAIL: [u8; 14] = [
 
 /// Most bytes one call to [`WavReader::read_block`] reads.
 const MAX_BLOCK_BYTES: usize = 1 << 20;
-/// Most sample frames one block holds.
-const MAX_BLOCK_FRAMES: usize = 4096;
 /// Most chunks that are looked at for tags.
 const MAX_CHUNKS: usize = 1000;
 
@@ -101,9 +99,11 @@ impl WavFormat {
         })
     }
 
-    /// Sample frames in a block.
+    /// Sample frames in a block: a power of two that lasts up to a tenth of a
+    /// second, as in ffmpeg, whose filters look at `enable` once for each.
     fn block_frames(&self) -> usize {
-        (MAX_BLOCK_BYTES / self.block_align()).clamp(1, MAX_BLOCK_FRAMES)
+        let most = 1 << (self.sample_rate / 10).max(1).ilog2().min(16);
+        (MAX_BLOCK_BYTES / self.block_align()).clamp(1, most)
     }
 }
 
@@ -333,8 +333,8 @@ impl<R: Read> WavReader<R> {
         self.extensible
     }
 
-    /// The next block of up to 4096 sample frames, or `None` at the end of
-    /// the data.
+    /// The next block of up to a tenth of a second, or `None` at the end of the
+    /// data.
     pub fn read_block(&mut self) -> Result<Option<WavBlock>, Error> {
         let align = self.format.block_align();
         let mut frames = self.format.block_frames();
@@ -685,8 +685,8 @@ mod tests {
     }
     #[test]
     fn packets_are_the_files_own_bytes() {
-        // 5000 stereo samples: a packet of 4096 and one of 904.
-        let samples: Vec<u8> = (0..20_000u32).map(|n| (n * 7) as u8).collect();
+        // 800 stereo samples: a packet of 512 and one of 288.
+        let samples: Vec<u8> = (0..3200u32).map(|n| (n * 7) as u8).collect();
         let file = wav(FORMAT_PCM, 2, 16, &[], &samples);
         let mut demuxer = WavDemuxer::new(&file).unwrap();
         let track = demuxer.tracks()[0].clone();
@@ -696,8 +696,8 @@ mod tests {
         let first = demuxer.read_packet().unwrap().unwrap();
         let second = demuxer.read_packet().unwrap().unwrap();
         assert!(demuxer.read_packet().unwrap().is_none());
-        assert_eq!((first.data.len(), first.pts), (16_384, Duration::ZERO));
-        assert_eq!((second.data.len(), second.pts), (3_616, Duration::from_millis(512)));
+        assert_eq!((first.data.len(), first.pts), (2048, Duration::ZERO));
+        assert_eq!((second.data.len(), second.pts), (1152, Duration::from_millis(64)));
         assert_eq!([&first.data[..], &second.data[..]].concat(), samples);
     }
 

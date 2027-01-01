@@ -14,6 +14,8 @@
 //! what goes into it is split in two, see [`Part`]. The spec's own per-sample
 //! wording is kept in the tests, and the fast paths are checked against it.
 
+mod long;
+
 use std::marker::PhantomData;
 use std::sync::atomic::{Ordering, compiler_fence};
 use crate::avx2::{self, Kernel};
@@ -31,8 +33,8 @@ const MAX_PB: usize = 64;
 /// Reference rows and columns an 8-tap filter reads around a block.
 const MAX_SRC: usize = MAX_PB + 7;
 
-/// `wpOffsetHalfRangeC` without high-precision offsets. Those are the only ones
-/// decoded, and are in units of 8-bit samples whatever the bit depth.
+/// `WpOffsetHalfRangeC` without `high_precision_offsets_enabled_flag`. Offsets
+/// are in units of 8-bit samples then, whatever the bit depth.
 const WP_OFFSET_HALF_RANGE_C: i32 = 128;
 
 /// Explicit weighted prediction tables of one slice (spec 7.4.7.3).
@@ -46,19 +48,23 @@ pub struct PredWeights {
     /// `(ChromaWeightLX, ChromaOffsetLX)` per list, reference index, and
     /// Cb then Cr.
     pub chroma: [Vec<[(i32, i32); 2]>; 2],
+    /// `high_precision_offsets_enabled_flag`: offsets are in units of samples.
+    pub high_precision: bool,
 }
 
 /// `ChromaOffsetLX` from a chroma weight and the coded
-/// `delta_chroma_offset_lX` (spec equation 7-56).
-pub fn chroma_offset(weight: i32, log2_denom: u32, delta_offset: i32) -> i32 {
-    let half = WP_OFFSET_HALF_RANGE_C;
+/// `delta_chroma_offset_lX` (spec equation 7-56). `half` is
+/// `WpOffsetHalfRangeC`.
+pub fn chroma_offset(weight: i32, log2_denom: u32, delta_offset: i32, half: i32) -> i32 {
     (half - ((half * weight) >> log2_denom) + delta_offset).clamp(-half, half - 1)
 }
 
 impl PredWeights {
     /// Derive the weights and offsets of a slice that codes
-    /// `pred_weight_table()`.
-    pub fn from_header(sh: &SliceHeader) -> Result<PredWeights, Error> {
+    /// `pred_weight_table()`. `precise_chroma` is `BitDepthC` where there is
+    /// `high_precision_offsets_enabled_flag`.
+    pub fn from_header(sh: &SliceHeader, precise_chroma: Option<u32>) -> Result<PredWeights, Error> {
+        let half = precise_chroma.map_or(WP_OFFSET_HALF_RANGE_C, |bits| 1 << (bits - 1));
         let luma_log2_denom = u32::from(sh.luma_log2_weight_denom);
         let chroma_denom =
             i32::from(sh.luma_log2_weight_denom) + i32::from(sh.delta_chroma_log2_weight_denom);
@@ -71,6 +77,7 @@ impl PredWeights {
         let mut weights = PredWeights {
             luma_log2_denom,
             chroma_log2_denom,
+            high_precision: precise_chroma.is_some(),
             ..PredWeights::default()
         };
         let lists = if sh.slice_type == SLICE_B { 2 } else { 1 };
@@ -113,7 +120,7 @@ impl PredWeights {
                     let offsets = chroma_offsets.get(i).copied().unwrap_or([0, 0]);
                     for j in 0..2 {
                         let weight = (1 << chroma_log2_denom) + i32::from(deltas[j]);
-                        chroma[j] = (weight, chroma_offset(weight, chroma_log2_denom, offsets[j]));
+                        chroma[j] = (weight, chroma_offset(weight, chroma_log2_denom, offsets[j], half));
                     }
                 }
                 weights.chroma[list].push(chroma);
@@ -135,10 +142,10 @@ impl PredWeights {
                 self.chroma[list].get(index).map(|pair| pair[c_idx - 1])
             };
             let (weight, offset) = entry.unwrap_or((1 << denom, 0));
-            (weight, offset << (bit_depth - 8))
+            (weight, if self.high_precision { offset } else { offset << (bit_depth - 8) })
         };
         Weights {
-            log2_wd: denom + 14 - bit_depth,
+            log2_wd: denom + 14u32.saturating_sub(bit_depth).max(2),
             lists: [pick(0), pick(1)],
         }
     }
@@ -185,6 +192,8 @@ pub struct Scratch {
     /// Results of the first of two filter passes: see [`first_pass`].
     first: Parts<MAX_PB>,
     pred: Box<[Prediction; 2]>,
+    /// The same for samples that need 32-bit arithmetic, once there are any.
+    long: Option<Box<long::Scratch>>,
 }
 
 /// Numbers in two parts, for a filter to go over each: see [`Part`].
@@ -205,6 +214,7 @@ impl Default for Scratch {
             src: Parts::new(),
             first: Parts::new(),
             pred: Box::new([[[0; MAX_PB]; MAX_PB]; 2]),
+            long: None,
         }
     }
 }
@@ -656,7 +666,10 @@ fn average_rows<'a, 'b, S: Sample>(
             let (a, b): ([S; W], [S; W]) = (*strip(a, x), *strip(b, x));
             let out: &mut [S; W] = strip_mut(out, x);
             for i in 0..W {
-                out[i] = S::from_u16((a[i].to_u16() + b[i].to_u16() + 1) >> 1);
+                let (a, b) = (a[i].to_u16(), b[i].to_u16());
+                // The other way needs no more bits than the samples have.
+                let mean = if S::LONG { (a | b) - ((a ^ b) >> 1) } else { (a + b + 1) >> 1 };
+                out[i] = S::from_u16(mean);
             }
         });
     }
@@ -797,7 +810,11 @@ fn predict_plane<S: Sample, const LUMA: bool>(
             _ => {}
         }
     }
-    let Scratch { src, first, pred } = scratch;
+    if S::LONG {
+        let scratch = scratch.long.get_or_insert_default();
+        return long::predict_plane::<S, LUMA>(sources, weights, (w, h), scratch, out);
+    }
+    let Scratch { src, first, pred, .. } = scratch;
     for (source, pred) in sources.iter().zip(pred.iter_mut()) {
         if let Some(source) = source {
             interpolate::<S, LUMA>(source, (w, h), out.depth, src, first, pred);
@@ -869,7 +886,9 @@ impl<S: Sample> Source<'_, S> {
 
 /// The source of plane `c_idx` of a block at luma `(x0, y0)` with vector
 /// `mv`. A luma vector is in quarter samples (spec 8.5.3.3.3.1); the same
-/// numbers are eighths of a sample in 4:2:0 chroma (8.5.3.3.3.2).
+/// numbers are eighths of a sample where chroma has half the size
+/// (8.5.3.3.3.2). Where it has all of it they are quarters, or twice as many
+/// eighths, which are what the chroma filters go by.
 fn source<'a, S: Sample>(
     reference: Near<'a, S>,
     c_idx: usize,
@@ -877,13 +896,16 @@ fn source<'a, S: Sample>(
     y0: usize,
     mv: Mv,
 ) -> Source<'a, S> {
-    let (shift, sub) = if c_idx == 0 { (2, 1) } else { (3, 2) };
-    let frac = |v: i16| (v & ((1 << shift) - 1)) as usize;
+    let (across, down) = reference.chroma().shifts::<S>(c_idx);
+    let frac = |v: i16, halved: u32| {
+        let frac = (v & ((4 << halved) - 1)) as usize;
+        if c_idx > 0 && halved == 0 { 2 * frac } else { frac }
+    };
     Source {
         plane: reference.plane(c_idx),
-        x: (x0 / sub) as i64 + i64::from(mv[0] >> shift),
-        y: (y0 / sub) as i64 + i64::from(mv[1] >> shift),
-        frac: [frac(mv[0]), frac(mv[1])],
+        x: (x0 >> across) as i64 + i64::from(mv[0] >> (2 + across)),
+        y: (y0 >> down) as i64 + i64::from(mv[1] >> (2 + down)),
+        frac: [frac(mv[0], across), frac(mv[1], down)],
     }
 }
 
@@ -919,15 +941,16 @@ pub fn predict_block<S: Sample>(
     {
         return;
     }
-    for c_idx in 0..3 {
-        let sub = if c_idx == 0 { 1 } else { 2 };
-        let size = (pb.w / sub, pb.h / sub);
+    let chroma = pic.window.chroma;
+    for c_idx in 0..chroma.count::<S>() {
+        let (across, down) = chroma.shifts::<S>(c_idx);
+        let size = (pb.w >> across, pb.h >> down);
         let sources: [Option<Source<S>>; 2] = std::array::from_fn(|list| {
             refs[list].map(|reference| source(reference, c_idx, pb.x, pb.y, motion.mv[list]))
         });
         let (stride, depth) = (pic.window.strides[c_idx], pic.window.depths[c_idx]);
         let weights = inter.weights.as_ref().map(|table| table.of_block(c_idx, motion.ref_idx, depth.bits()));
-        let at = pic.window.at(c_idx, pb.x / sub, pb.y / sub);
+        let at = pic.window.at(c_idx, pb.x >> across, pb.y >> down);
         let out = Target { samples: &mut pic.window.plane(c_idx)[at..], stride, depth };
         if c_idx == 0 {
             predict_plane::<S, true>(&sources, weights.as_ref(), size, scratch, out);
@@ -941,18 +964,22 @@ pub fn predict_block<S: Sample>(
 mod tests {
     use super::*;
     use crate::codec::h265::decoder::noise::Noise;
+    use crate::codec::h265::decoder::sample::{Full, Wide};
     use crate::codec::h265::decoder::reference::{tests::eight, tests::ready, BandLayout, Format, RefPicture};
     use crate::codec::h265::slice::SLICE_P;
 
     #[test]
     fn chroma_offset_is_derived_from_the_coded_delta() {
         // Weight 64 at denominator 6 is unit gain: the offset is the delta.
-        assert_eq!(chroma_offset(64, 6, -20), -20);
+        assert_eq!(chroma_offset(64, 6, -20, 128), -20);
         // A negative weight: 128 - ((128 * -3) >> 2) - 300 = 128 + 96 - 300.
-        assert_eq!(chroma_offset(-3, 2, -300), -76);
+        assert_eq!(chroma_offset(-3, 2, -300, 128), -76);
         // Clipped to -128..127.
-        assert_eq!(chroma_offset(-3, 2, 100), 127);
-        assert_eq!(chroma_offset(64, 2, -500), -128);
+        assert_eq!(chroma_offset(-3, 2, 100, 128), 127);
+        assert_eq!(chroma_offset(64, 2, -500, 128), -128);
+        // In samples of 10 bits, 512 - ((512 * -3) >> 2) - 1000 = -104.
+        assert_eq!(chroma_offset(-3, 2, -1000, 512), -104);
+        assert_eq!(chroma_offset(-3, 2, 1000, 512), 511);
     }
 
     #[test]
@@ -970,7 +997,7 @@ mod tests {
             chroma_offset_l0: vec![[-300, 4], [0, 0]],
             ..SliceHeader::default()
         };
-        let weights = PredWeights::from_header(&sh).unwrap();
+        let weights = PredWeights::from_header(&sh, None).unwrap();
         assert_eq!(weights.luma_log2_denom, 6);
         assert_eq!(weights.chroma_log2_denom, 4);
         assert_eq!(weights.luma[0], [(54, 5), (64, 0)]);
@@ -979,13 +1006,20 @@ mod tests {
         assert_eq!(weights.chroma[0][0], [(-4, -128), (19, -20)]);
         assert_eq!(weights.chroma[0][1], [(16, 0), (16, 0)]);
         assert!(weights.luma[1].is_empty());
+        // With high_precision_offsets_enabled_flag and 10 bits half the range is
+        // 512: 512 + 128 - 300 = 340, and 512 - 608 + 4 = -92.
+        let precise = PredWeights::from_header(&sh, Some(10)).unwrap();
+        assert_eq!(precise.chroma[0][0], [(-4, 340), (19, -92)]);
+        assert_eq!(precise.luma, weights.luma);
+        assert_eq!(precise.of_block(1, [0, 0], 10).lists[0], (-4, 340));
+        assert_eq!(weights.of_block(1, [0, 0], 10).lists[0], (-4, -128 * 4));
 
         let bad = SliceHeader {
             luma_log2_weight_denom: 1,
             delta_chroma_log2_weight_denom: -2,
             ..sh
         };
-        assert!(PredWeights::from_header(&bad).is_err());
+        assert!(PredWeights::from_header(&bad, None).is_err());
     }
 
     /// The spec's own wording, one sample at a time in 32 bits. The fast
@@ -1031,7 +1065,7 @@ mod tests {
             (w, h): (usize, usize),
             bit_depth: u32,
         ) -> Vec<i32> {
-            let (shift1, shift3) = (bit_depth - 8, 14 - bit_depth);
+            let (shift1, shift3) = ((bit_depth - 8).min(4), (14 - bit_depth as i32).max(2));
             let plane = &source.plane;
             let at = |x: i64, y: i64| {
                 let x = x.clamp(0, plane.width as i64 - 1) as usize;
@@ -1070,7 +1104,8 @@ mod tests {
             weights: Option<&Weights>,
             bit_depth: u32,
         ) -> Vec<S> {
-            let (shift1, shift2) = (14 - bit_depth, 15 - bit_depth);
+            let shift1 = (14 - bit_depth as i32).max(2);
+            let shift2 = shift1 + 1;
             let count = preds.iter().flatten().map(Vec::len).next().expect("a prediction");
             let one = |list: usize, i: usize| preds[list].as_ref().map(|pred| pred[i]);
             (0..count)
@@ -1116,7 +1151,11 @@ mod tests {
         let expected = sources.map(|s| s.map(|s| plain::interpolate(luma, &s, (w, h), depth.bits())));
         for (source, expected) in sources.iter().zip(&expected) {
             let (Some(source), Some(expected)) = (source, expected) else { continue };
-            let Scratch { src, first, pred } = &mut *scratch;
+            if S::LONG {
+                // Its predictions are not to be had, only the samples below.
+                break;
+            }
+            let Scratch { src, first, pred, .. } = &mut *scratch;
             if luma {
                 interpolate::<S, true>(source, (w, h), depth, src, first, &mut pred[0]);
             } else {
@@ -1163,7 +1202,8 @@ mod tests {
             0 => (0..rows).map(|row| if row < first { first } else { rows }).collect(),
             _ => (1..=rows).collect(),
         };
-        let format = Format { width: width * sub, height: height * sub, bit_depths: [depth.bits(); 2] };
+        let format =
+            Format { width: width * sub, height: height * sub, bit_depths: [depth.bits(); 2], ..Format::default() };
         let layout = BandLayout::new(format, log2_ctb, &row_ends);
         ready(0, layout, |_, x, y| data[(y * width + x) % data.len()], |_, _| StoredMotion::default())
     }
@@ -1175,7 +1215,7 @@ mod tests {
         let mut pick = || {
             ((1 << denom) + noise.between(-128, 127), noise.between(-128, 127) << (bit_depth - 8))
         };
-        Weights { lists: [pick(), pick()], log2_wd: denom + 14 - bit_depth }
+        Weights { lists: [pick(), pick()], log2_wd: denom + 14u32.saturating_sub(bit_depth).max(2) }
     }
 
     /// `log2WD`, and offsets in units of samples (8.5.3.3.4.3).
@@ -1186,6 +1226,7 @@ mod tests {
             chroma_log2_denom: 4,
             luma: [vec![(54, 5)], vec![(70, -3)]],
             chroma: [vec![[(12, 1), (20, -128)]], vec![[(16, 127), (18, 9)]]],
+            high_precision: false,
         };
         let seen = |c_idx, ref_idx, bit_depth| {
             let weights = table.of_block(c_idx, ref_idx, bit_depth);
@@ -1196,6 +1237,9 @@ mod tests {
         assert_eq!(seen(2, [0, 0], 9), (9, [(20, -256), (18, 18)]));
         // An index without an entry.
         assert_eq!(seen(1, [0, 1], 10), (8, [(12, 4), (16, 0)]));
+        // `shift1` is never below 2.
+        assert_eq!(seen(0, [0, 0], 12), (8, [(54, 80), (70, -48)]));
+        assert_eq!(seen(0, [0, 0], 16), (8, [(54, 5 << 8), (70, -3 << 8)]));
     }
 
     /// Every block width with every fraction, one list, two lists, and both
@@ -1205,6 +1249,10 @@ mod tests {
         every_width_and_fraction(Depth::<u8>::new(8));
         for bits in [8, 9, 10] {
             every_width_and_fraction(Depth::<u16>::new(bits));
+        }
+        every_width_and_fraction(Depth::<Wide>::new(10));
+        for bits in [8, 12, 14, 16] {
+            every_width_and_fraction(Depth::<Full>::new(bits));
         }
     }
 
@@ -1250,6 +1298,7 @@ mod tests {
     fn every_picture_edge_matches_the_plain_filter() {
         every_picture_edge(Depth::<u8>::new(8));
         every_picture_edge(Depth::<u16>::new(10));
+        every_picture_edge(Depth::<Full>::new(12));
     }
 
     fn every_picture_edge<S: Sample>(depth: Depth<S>) {
@@ -1294,6 +1343,9 @@ mod tests {
         assert_eq!(largest_and_smallest_sums(Depth::<u8>::new(8)), (-16830, 33150));
         assert_eq!(largest_and_smallest_sums(Depth::<u16>::new(9)), (-16863, 33215));
         assert_eq!(largest_and_smallest_sums(Depth::<u16>::new(10)), (-16880, 33247));
+        // More bits have 32 for them, and nothing is taken off.
+        assert_eq!(largest_and_smallest_sums(Depth::<Full>::new(12)), (-16893, 33271));
+        largest_and_smallest_sums(Depth::<Full>::new(16));
     }
 
     fn largest_and_smallest_sums<S: Sample>(depth: Depth<S>) -> (i32, i32) {
@@ -1341,7 +1393,7 @@ mod tests {
 
     /// `predSamplesL0` of a luma block at `(x0, y0)`.
     fn luma_samples<const N: usize>(pic: &RefPicture<u8>, x0: usize, y0: usize, mv: Mv) -> [[i32; N]; N] {
-        let Scratch { mut src, mut first, mut pred } = Scratch::default();
+        let Scratch { mut src, mut first, mut pred, .. } = Scratch::default();
         let source = source(pic.near(0), 0, x0, y0, mv);
         interpolate::<u8, true>(&source, (N, N), Depth::new(8), &mut src, &mut first, &mut pred[0]);
         std::array::from_fn(|y| std::array::from_fn(|x| i32::from(pred[0][y][x]) + BIAS))

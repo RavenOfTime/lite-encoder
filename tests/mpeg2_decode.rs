@@ -229,6 +229,35 @@ fn a_lost_slice_is_filled_from_the_picture_before() {
     }
 }
 
+/// A macroblock that turns out to be damaged may have left some of its
+/// coefficients behind. None of them may show up in the next slice.
+#[test]
+fn a_damaged_slice_harms_no_other() {
+    let picture = access_units(TV)[0];
+    let whole = decode(Frontend::new(), &[picture]).remove(0).frame;
+    let slices: Vec<_> = units(picture)
+        .filter(|unit| (start::FIRST_SLICE..=start::LAST_SLICE).contains(&unit.code))
+        .collect();
+    let mut damaged = 0;
+    for (row, slice) in slices.iter().enumerate().take(slices.len() - 1) {
+        assert_eq!(usize::from(slice.code), row + 1);
+        for at in (slice.start + 20..slice.end - 20).step_by(37) {
+            let mut stream = picture.to_vec();
+            stream[at..at + 4].copy_from_slice(&[0x81, 0x02, 0x04, 0x08]);
+            let frame = decode(Frontend::new(), &[&stream]).remove(0).frame;
+            damaged += u32::from(frame.concealed_macroblocks > 0);
+            for (plane, height) in [(0, 16), (1, 8), (2, 8)] {
+                let bytes = height * if plane == 0 { frame.width } else { frame.width.div_ceil(2) } as usize;
+                let rows = frame.planes[plane].chunks(bytes).zip(whole.planes[plane].chunks(bytes));
+                for (other, (ours, expected)) in rows.enumerate().filter(|(other, _)| *other != row) {
+                    assert!(ours == expected, "row {other} with damage at {at} in row {row}");
+                }
+            }
+        }
+    }
+    assert!(damaged > 20, "{damaged}");
+}
+
 #[test]
 fn a_first_picture_with_holes_is_grey_there() {
     let damaged = without(TV, |_, code| code == 2);

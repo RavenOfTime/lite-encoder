@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 
 use crate::codec::ac3::PacketInfo;
+use crate::codec::dts;
 use crate::codec::h264::avcc;
 use crate::codec::h265::hvcc;
 use crate::codec::mp3::FrameHeader;
@@ -149,6 +150,8 @@ pub(crate) enum Carriage {
     Frames,
     /// AC-3 or E-AC-3 frames, which are sent as they are too.
     Ac3,
+    /// And so is DTS.
+    Dts,
     Opus(OpusStart),
 }
 
@@ -190,6 +193,12 @@ impl Carriage {
                 descriptors.extend_from_slice(if is_plain { b"AC-3" } else { b"EAC3" });
                 (Carriage::Ac3, if is_plain { 0x81 } else { 0x87 })
             }
+            // The type is that of Blu-ray discs, which nothing else has a
+            // meaning for once the descriptor says what it is.
+            Codec::DTS => {
+                descriptors = [&[opus::REGISTRATION, 4][..], b"DTS1"].concat();
+                (Carriage::Dts, 0x82)
+            }
             Codec::Opus => {
                 let head = OpusHead::parse(&track.extra_data)
                     .map_err(|error| Error::Mux(format!("invalid Opus setup data: {error}")))?;
@@ -201,7 +210,7 @@ impl Carriage {
             }
             other => {
                 return Err(Error::Mux(format!(
-                    "a transport stream cannot hold {} here (H.264, H.265, MPEG-1, MPEG-2 or MPEG-4 Part 2 video and AAC, MP3, MP2, Opus, AC-3 or E-AC-3 audio only)",
+                    "a transport stream cannot hold {} here (H.264, H.265, MPEG-1, MPEG-2 or MPEG-4 Part 2 video and AAC, MP3, MP2, Opus, AC-3, E-AC-3 or DTS audio only)",
                     other.name()
                 )));
             }
@@ -247,6 +256,15 @@ impl Carriage {
                 if PacketInfo::read(&packet.data).is_none() {
                     return Err(Error::Mux(format!(
                         "the AC-3 packet at {:?} does not start with a frame",
+                        packet.pts
+                    )));
+                }
+                Ok(Cow::Borrowed(&packet.data))
+            }
+            Carriage::Dts => {
+                if dts::PacketInfo::read(&packet.data).is_none() {
+                    return Err(Error::Mux(format!(
+                        "the DTS packet at {:?} does not start with a frame",
                         packet.pts
                     )));
                 }

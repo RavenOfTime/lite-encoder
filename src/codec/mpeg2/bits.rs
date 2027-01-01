@@ -26,17 +26,11 @@ impl<'a> Bits<'a> {
     pub fn fill(&mut self) {
         let bytes = match self.data.get(self.next..).and_then(<[u8]>::first_chunk::<8>) {
             Some(bytes) => u64::from_be_bytes(*bytes),
-            None => self.last_bytes(),
+            None => last_bytes(self.data, self.next),
         };
         self.window |= bytes >> self.count;
         self.next += (63 - self.count as usize) / 8;
         self.count |= 56;
-    }
-
-    #[cold]
-    fn last_bytes(&self) -> u64 {
-        let rest = self.data.get(self.next..).unwrap_or(&[]);
-        rest.iter().take(8).enumerate().fold(0, |sum, (i, &byte)| sum | u64::from(byte) << (56 - 8 * i))
     }
 
     /// Makes sure that the next `count` bits are in the window, 56 at most.
@@ -96,6 +90,15 @@ impl<'a> Bits<'a> {
     pub fn is_overrun(&self) -> bool {
         self.next * 8 > self.data.len() * 8 + self.count as usize
     }
+}
+
+/// The bytes from `at` on as [`Bits::fill`] wants them, with zeros behind the
+/// end. It does not take the reader itself: that has no address then, and can
+/// stay in registers.
+#[cold]
+fn last_bytes(data: &[u8], at: usize) -> u64 {
+    let rest = data.get(at..).unwrap_or(&[]);
+    rest.iter().take(8).enumerate().fold(0, |sum, (i, &byte)| sum | u64::from(byte) << (56 - 8 * i))
 }
 
 #[cfg(test)]

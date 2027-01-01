@@ -40,6 +40,28 @@ pub fn read(text: &str) -> Option<String> {
     Some(if has_more && text.len() <= 64 { text.to_string() } else { code })
 }
 
+/// The languages that have two codes in ISO 639-2: the bibliographic one, and the one
+/// for all other uses, which MP4 files have.
+const TWICE: &str = "\
+    alb sqi arm hye baq eus bur mya chi zho cze ces dut nld fre fra geo kat ger deu gre ell \
+    ice isl mac mkd mao mri may msa per fas rum ron slo slk tib bod wel cym";
+
+/// Whether two names stand for the same language, such as `fr`, `fre` and `fra`. One with
+/// more to say, such as `pt-BR`, is only the same as itself.
+pub fn is_same(a: &str, b: &str) -> bool {
+    let bibliographic = |text: &str| {
+        let own = read(text)?;
+        let mut words = TWICE.split_ascii_whitespace();
+        while let (Some(first), Some(second)) = (words.next(), words.next()) {
+            if own == second {
+                return Some(first.to_string());
+            }
+        }
+        Some(own)
+    };
+    a == b || bibliographic(a).is_some_and(|a| bibliographic(b) == Some(a))
+}
+
 /// The three letters of a language from [`read`].
 pub(crate) fn code(language: &str) -> Option<[u8; 3]> {
     let code = three_letters(language.split('-').next()?)?;
@@ -103,6 +125,17 @@ fn three_letters(code: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_language_has_several_names() {
+        for (a, b) in [("fr", "fra"), ("fre", "fra"), ("DE", "deu"), ("eng", "en"), ("pt-BR", "pt-BR")] {
+            assert!(is_same(a, b) && is_same(b, a), "{a} {b}");
+        }
+        for (a, b) in [("fr", "de"), ("pt", "pt-BR"), ("und", "eng"), ("", "eng"), ("nld", "dan")] {
+            assert!(!is_same(a, b) && !is_same(b, a), "{a} {b}");
+        }
+        assert_eq!(TWICE.split_ascii_whitespace().count(), 40);
+    }
 
     #[test]
     fn languages_get_three_letters_and_tags_with_more_stay() {

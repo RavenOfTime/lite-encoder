@@ -16,6 +16,7 @@
 use super::ebml::{self, id};
 use super::mp4::av1::without_temporal_delimiters;
 use super::wav;
+use crate::codec::aac::AudioSpecificConfig;
 use crate::demux::{avcc_pixel_aspect, hvcc_pixel_aspect};
 use crate::media::time::{self, webm_block_offset, webm_ticks, MAX_CLUSTER_SPAN};
 use crate::audio::{decoded_rate, frames_to_time};
@@ -179,7 +180,8 @@ impl<W: Write> MatroskaMuxer<W> {
         Self::write_info(&mut head, about);
         Self::write_tracks(&mut head, tracks, subtitles, delays, accept, is_webm, about)?;
         if let Some(about) = about {
-            matroska::write(&mut head, about, is_webm);
+            let uids = tracks.iter().map(|track| track.id.0.into());
+            matroska::write(&mut head, about, uids, is_webm);
         }
         Ok(head)
     }
@@ -305,7 +307,17 @@ impl<W: Write> MatroskaMuxer<W> {
                 } => {
                     ebml::write_uint(&mut e, id::TRACK_TYPE, 2);
                     let mut a = Vec::new();
-                    ebml::write_float(&mut a, id::SAMPLING_FREQUENCY, *sample_rate as f64);
+                    // Of HE-AAC, the rate of the core and that of the output.
+                    let core = AudioSpecificConfig::parse(&t.extra_data).ok();
+                    let core = core.filter(|core| {
+                        t.codec == Codec::Aac && core.sample_rate.saturating_mul(2) == *sample_rate
+                    });
+                    let rate = core.map_or(*sample_rate, |core| core.sample_rate);
+                    ebml::write_float(&mut a, id::SAMPLING_FREQUENCY, rate as f64);
+                    if core.is_some() {
+                        let id = id::OUTPUT_SAMPLING_FREQUENCY;
+                        ebml::write_float(&mut a, id, *sample_rate as f64);
+                    }
                     ebml::write_uint(&mut a, id::CHANNELS, *channels as u64);
                     if let Codec::Pcm(format) = t.codec {
                         ebml::write_uint(&mut a, id::BIT_DEPTH, 8 * format.bytes() as u64);
