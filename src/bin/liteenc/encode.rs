@@ -11,6 +11,7 @@ use lite_encoder::codec::av1::Av1Settings;
 use lite_encoder::codec::{ffv1, prores};
 use lite_encoder::codec::h264_encode::{Effort, H264Encoder, H264Settings, Limit, Profile, RateControl};
 use lite_encoder::codec::h265_encode::{self, H265Encoder, H265Settings};
+use lite_encoder::codec::mpeg2_encode::{self as mpeg2, Mpeg2Encoder, Mpeg2Settings};
 use lite_encoder::codec::mpeg4::encoder::{self as mpeg4, Mpeg4Encoder, Mpeg4Settings};
 use lite_encoder::codec::vp8_encode::{self, Vp8Encoder, Vp8Settings};
 use lite_encoder::codec::vp9_encode::{self, Vp9Encoder, Vp9Settings};
@@ -25,6 +26,7 @@ use crate::args::{Deadline, H264Options, KeyTimes, StudioOptions, TranscodeArgs}
 use crate::colours;
 use crate::cut::Window;
 use crate::filters::{Resizer, BICUBIC};
+use crate::mpeg2::Mpeg2Pictures;
 use crate::run::{check_writable, output_container, Failure};
 use crate::say::caution;
 use crate::stills::Stills;
@@ -71,9 +73,9 @@ impl Keys {
 impl VideoStage {
     /// The codecs [`VideoStage::new`] can make.
     pub const CODECS: &'static [Codec] = if cfg!(feature = "av1") {
-        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Vp8, Codec::Mpeg4, Codec::Av1, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes]
+        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Vp8, Codec::Mpeg4, Codec::Av1, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes, Codec::Mpeg2Video, Codec::Mpeg1Video]
     } else {
-        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Vp8, Codec::Mpeg4, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes]
+        &[Codec::H264, Codec::H265, Codec::Vp9, Codec::Vp8, Codec::Mpeg4, Codec::Mjpeg, Codec::Png, Codec::FFV1, Codec::ProRes, Codec::Mpeg2Video, Codec::Mpeg1Video]
     };
 
     /// Refuse what cannot be done, before any packet is read.
@@ -124,7 +126,7 @@ impl VideoStage {
         if codec == Codec::H265 && args.h264.profile.is_some_and(|profile| profile != Profile::Main) {
             caution!("our H.265 always has the main profile, whatever `-profile:v` says");
         }
-        if codec == Codec::Mpeg4 {
+        if matches!(codec, Codec::Mpeg4 | Codec::Mpeg2Video | Codec::Mpeg1Video) {
             let options = &args.h264;
             // These four it has as well.
             let has_rate = args.video_bitrate.is_some();
@@ -137,7 +139,8 @@ impl VideoStage {
                 ..*options
             };
             if let Some(flag) = others.first() {
-                caution!("`{flag}` changes nothing in MPEG-4; its quality is `-q:v` or `-b:v`");
+                let name = codec.name();
+                caution!("`{flag}` changes nothing in {name}; its quality is `-q:v` or `-b:v`");
             }
             if has_rate && args.pictures.scale.is_some() {
                 caution!("`-q:v` changes nothing next to `-b:v`");
@@ -294,7 +297,7 @@ fn encoder(
     if matches!(codec, Codec::RawVideo(_)) {
         let track = target.track;
         return Ok(match output_container(args).map_err(|error| Error::Encode(error.message))? {
-            Container::Checksum(_) => Box::new(Samples { track }),
+            Container::Checksum(_) | Container::Avi => Box::new(Samples { track }),
             _ => Box::new(Nothing { track }),
         });
     }
@@ -333,6 +336,30 @@ fn encoder(
         encoder.set_track(target.track);
         return Ok(Box::new(encoder));
     }
+    if let Codec::Mpeg1Video | Codec::Mpeg2Video = codec {
+        let is_mpeg1 = codec == Codec::Mpeg1Video;
+        let mut rate = target.frame_rate;
+        if mpeg2::FrameRate::exactly(rate, is_mpeg1).is_none() {
+            let (pictures, seconds) = mpeg2::FrameRate::nearest(rate, true);
+            caution!(
+                "{} has no {} pictures a second, so it says that it has {pictures}/{seconds}; -r \
+                 {pictures}/{seconds} makes it true",
+                codec.name(),
+                (f64::from(rate.0) / f64::from(rate.1) * 1000.0).round() / 1000.0
+            );
+            rate = (pictures, seconds);
+        }
+        let settings = args.mpeg2.settings(Mpeg2Settings {
+            is_mpeg1,
+            colour: target.display.colour,
+            pixel_aspect: target.shape.unwrap_or(PixelAspect::SQUARE),
+            ..mpeg2_settings(args)
+        });
+        args.mpeg2.warn(args, &settings);
+        let mut encoder = Mpeg2Encoder::new(width, height, rate, settings.clone())?;
+        encoder.set_track(target.track);
+        return Ok(Box::new(Mpeg2Pictures::new(encoder, &settings)));
+    }
     if codec == Codec::Vp9 {
         let settings = Vp9Settings { colour: target.display.colour, ..vp9_settings(args) };
         let mut encoder = Vp9Encoder::new(width, height, target.frame_rate, settings)?;
@@ -365,7 +392,7 @@ fn say_level(args: &TranscodeArgs, written: Option<u8>) {
     }
 }
 
-/// For checksums: every picture becomes a packet with its samples.
+/// For checksums and AVI: every picture becomes a packet with its samples.
 struct Samples {
     track: TrackId,
 }
@@ -541,6 +568,32 @@ fn mpeg4_settings(args: &TranscodeArgs) -> Mpeg4Settings {
         threads: args.threads,
         has_quarter_samples: options.has_quarter_samples,
         is_like_xvid: options.is_like_xvid,
+        ..usual
+    }
+}
+
+/// The same for MPEG-2 and MPEG-1.
+fn mpeg2_settings(args: &TranscodeArgs) -> Mpeg2Settings {
+    let options = &args.h264;
+    let usual = Mpeg2Settings::default();
+    let limit = match (options.max_rate, options.buffer) {
+        (Some(max_rate), Some(buffer)) => Some(mpeg2::Limit { max_rate, buffer }),
+        _ => None,
+    };
+    Mpeg2Settings {
+        rate: match (args.video_bitrate, args.pictures.scale) {
+            (Some(rate), _) => mpeg2::Rate::Average { bits: rate.unsigned_abs().into(), limit },
+            (None, Some(scale)) => mpeg2::Rate::Scale(scale),
+            // As much as there is room for.
+            (None, None) => limit.map_or(usual.rate, |limit| mpeg2::Rate::Average {
+                bits: limit.max_rate,
+                limit: Some(limit),
+            }),
+        },
+        keyframe_interval: options.keyframe_interval.unwrap_or(usual.keyframe_interval),
+        // Every player can show them.
+        b_pictures: options.b_pictures.map_or(2, |count| count.min(4)),
+        threads: args.threads,
         ..usual
     }
 }

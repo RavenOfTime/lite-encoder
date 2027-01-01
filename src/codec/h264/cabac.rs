@@ -361,6 +361,14 @@ impl<'a> ArithDecoder<'a> {
         one as u8
     }
 
+    /// The alignment of H.265 9.3.4.3.6: the range becomes 256, which makes the
+    /// bins of [`Self::decode_bypass`] the bits of the stream as they are.
+    pub fn align_bypass(&mut self) {
+        self.range = 256;
+        // Only a damaged stream has an offset that is not in the range now.
+        self.value = self.value.min((256 << self.ahead) - 1);
+    }
+
     /// `DecodeTerminate`, spec 9.3.3.2.4: decode the `end_of_slice_flag` and
     /// `mb_type`-terminating bins.
     ///

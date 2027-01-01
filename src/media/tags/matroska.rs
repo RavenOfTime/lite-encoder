@@ -113,19 +113,34 @@ pub(crate) fn write_track(out: &mut Vec<u8>, info: Option<&TrackInfo>) {
     }
 }
 
-/// The elements that stand on their own.
-pub(crate) fn write(out: &mut Vec<u8>, about: &Metadata, is_webm: bool) {
+/// The elements that stand on their own. `uids` are those of the tracks.
+pub(crate) fn write(
+    out: &mut Vec<u8>,
+    about: &Metadata,
+    uids: impl Iterator<Item = u64>,
+    is_webm: bool,
+) {
     if !about.chapters.is_empty() {
         write_chapters(out, &about.chapters);
     }
-    if !about.covers.is_empty() && !is_webm {
-        write_attachments(out, &about.covers);
+    if !(about.covers.is_empty() && about.attachments.is_empty() || is_webm) {
+        write_attachments(out, about);
     }
     let mut tags = Vec::new();
     // Those about the file first.
     let levels = std::iter::once((50, "")).chain(LEVELS);
     for (value, prefix) in levels {
         write_tag(&mut tags, value, prefix, &about.tags);
+    }
+    for (uid, info) in uids.zip(&about.tracks) {
+        if let Some(timecode) = info.timecode {
+            let mut targets = Vec::new();
+            write_uint(&mut targets, id::TAG_TRACK_UID, uid);
+            let mut tag = Vec::new();
+            write_master(&mut tag, id::TARGETS, &targets);
+            write_simple(&mut tag, "TIMECODE", &timecode.to_string());
+            write_master(&mut tags, id::TAG, &tag);
+        }
     }
     if !tags.is_empty() {
         write_master(out, id::TAGS, &tags);
@@ -153,10 +168,7 @@ fn write_tag(out: &mut Vec<u8>, value: u64, prefix: &str, tags: &Tags) {
             // Small letters are only for tags that nobody else knows.
             None => name.to_uppercase().replace(' ', "_"),
         };
-        let mut simple = Vec::new();
-        write_string(&mut simple, id::TAG_NAME, &name);
-        write_string(&mut simple, id::TAG_STRING, text);
-        write_master(&mut body, id::SIMPLE_TAG, &simple);
+        write_simple(&mut body, &name, text);
     }
     if body.is_empty() {
         return;
@@ -170,6 +182,13 @@ fn write_tag(out: &mut Vec<u8>, value: u64, prefix: &str, tags: &Tags) {
     write_master(&mut tag, id::TARGETS, &targets);
     tag.extend_from_slice(&body);
     write_master(out, id::TAG, &tag);
+}
+
+fn write_simple(out: &mut Vec<u8>, name: &str, text: &str) {
+    let mut simple = Vec::new();
+    write_string(&mut simple, id::TAG_NAME, name);
+    write_string(&mut simple, id::TAG_STRING, text);
+    write_master(out, id::SIMPLE_TAG, &simple);
 }
 
 fn write_chapters(out: &mut Vec<u8>, chapters: &[Chapter]) {
@@ -197,27 +216,35 @@ fn write_chapters(out: &mut Vec<u8>, chapters: &[Chapter]) {
     write_master(out, id::CHAPTERS, &all);
 }
 
-fn write_attachments(out: &mut Vec<u8>, covers: &[Cover]) {
+fn write_attachments(out: &mut Vec<u8>, about: &Metadata) {
     let mut all = Vec::new();
-    for (cover, number) in covers.iter().zip(1..) {
-        let name = PICTURES.iter().find(|(kind, _)| *kind == cover.kind);
-        let name = name.map_or("picture", |(_, name)| name);
+    let mut number = 0;
+    let mut attach = |description: &str, name: &str, mime: &str, content: &[u8]| {
+        number += 1;
         let mut file = Vec::new();
-        if !cover.description.is_empty() {
-            write_string(&mut file, id::FILE_DESCRIPTION, &cover.description);
+        if !description.is_empty() {
+            write_string(&mut file, id::FILE_DESCRIPTION, description);
         }
-        write_string(&mut file, id::FILE_NAME, &format!("{name}.{}", cover.extension()));
-        write_string(&mut file, id::FILE_MEDIA_TYPE, &cover.mime);
+        write_string(&mut file, id::FILE_NAME, name);
+        write_string(&mut file, id::FILE_MEDIA_TYPE, mime);
         write_uint(&mut file, id::FILE_UID, number);
-        // The picture itself is copied once, not once for each element around it.
+        // The file itself is copied once, not once for each element around it.
         let mut data = Vec::new();
         ebml::write_id(&mut data, id::FILE_DATA);
-        ebml::write_size(&mut data, cover.data.len() as u64);
+        ebml::write_size(&mut data, content.len() as u64);
         ebml::write_id(&mut all, id::ATTACHED_FILE);
-        ebml::write_size(&mut all, (file.len() + data.len() + cover.data.len()) as u64);
-        for part in [&file[..], &data, &cover.data] {
+        ebml::write_size(&mut all, (file.len() + data.len() + content.len()) as u64);
+        for part in [&file[..], &data, content] {
             all.extend_from_slice(part);
         }
+    };
+    for cover in &about.covers {
+        let name = PICTURES.iter().find(|(kind, _)| *kind == cover.kind);
+        let name = name.map_or("picture", |(_, name)| name);
+        attach(&cover.description, &format!("{name}.{}", cover.extension()), &cover.mime, &cover.data);
+    }
+    for file in &about.attachments {
+        attach(&file.description, &file.name, &file.mime, &file.data);
     }
     write_master(out, id::ATTACHMENTS, &all);
 }

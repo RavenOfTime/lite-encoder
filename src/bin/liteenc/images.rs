@@ -120,13 +120,7 @@ impl PictureDemuxer {
         let first = reader.next_file()?;
         let data = first.as_ref().map_or(&[][..], |file| &file.data);
         let image = StillImage::decode(data)?;
-        let codec = match ImageFormat::from_bytes(data) {
-            Some(ImageFormat::Png) => Codec::Png,
-            Some(ImageFormat::Bmp) => Codec::Bmp,
-            Some(ImageFormat::Gif) => Codec::Gif,
-            Some(ImageFormat::Webp) => Codec::Webp,
-            _ => Codec::Mjpeg,
-        };
+        let codec = ImageFormat::from_bytes(data).map_or(Codec::Mjpeg, ImageFormat::codec);
         let display = Display {
             rotation: image.rotation,
             pixel_aspect: image.pixel_aspect.unwrap_or(PixelAspect::SQUARE),
@@ -675,15 +669,18 @@ fn write_files(
         quality: Quality::Scale(args.pictures.scale.unwrap_or(2)),
         webp_quality: args.pictures.webp_quality(),
         pixel_aspect: shape.filter(|shape| !shape.is_square()),
+        tiff: args.pictures.tiff,
         effort: args.pictures.effort(if format == Some(ImageFormat::Webp) { 6 } else { 9 }),
     };
     let format = format.ok_or_else(|| Failure::usage(format!("`{path}` is not a picture file")))?;
     let start = args.pictures.output_start.unwrap_or(1);
     let mut writer = ImageWriter::new(path, start, options)?;
+    writer.overwrites(args.pictures.overwrites);
     let mut bytes = 0;
     let mut write = |file: Result<Vec<u8>, Error>| {
         let next = writer.next_path();
-        if !args.overwrite && next.exists() {
+        let is_own = args.pictures.overwrites && bytes > 0;
+        if !args.overwrite && !is_own && next.exists() {
             return Err(Failure::output_exists(&next));
         }
         bytes += writer.write_file(&file?)?;

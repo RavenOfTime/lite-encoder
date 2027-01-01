@@ -16,6 +16,7 @@ use super::{
 };
 use crate::audio::format::SampleFormat;
 use crate::audio::frames_to_time;
+use crate::audio::hear_aac;
 use crate::codec::aac::AudioSpecificConfig;
 use crate::codec::ac3;
 use crate::codec::flac::metadata::{self, StreamInfo, STREAMINFO_LEN};
@@ -168,8 +169,15 @@ impl FlvDemuxer {
             let (track, first) = match self.content(&tag)? {
                 Content::Nothing => continue,
                 Content::Unknown(format) => (Err(format), None),
-                Content::Packet { delay, .. } if self.lane(is_video).is_some() => {
+                Content::Packet { at, delay, .. } if self.lane(is_video).is_some() => {
+                    let data = match is_video {
+                        true => Bytes::new(),
+                        false => self.source.read(tag.start + at as u64..tag.end)?,
+                    };
                     if let Some(lane) = self.lane(is_video) {
+                        if lane.packets == 0 {
+                            hear_aac(&mut lane.track, &data);
+                        }
                         lane.first = Some(lane.first.map_or(time + delay, |t| t.min(time + delay)));
                         lane.packets += 1;
                     }

@@ -1,95 +1,220 @@
 //! Making a prediction out of a block of another picture: ITU-T H.262, 7.6.4
 //! and 7.6.7.
 
-use super::picture::{Room, Source};
-
 /// Half samples to the right and down.
 pub type Vector = [i32; 2];
 
-/// A block of the picture that is being decoded.
-pub struct Target<'a> {
-    /// From its first sample on.
-    pub samples: &'a mut [u8],
-    /// How far it is from one of its lines to the next.
-    pub stride: usize,
-    /// 16 or 8 across, and 16, 8 or 4 down.
-    pub size: (usize, usize),
+/// One block of one plane: from where it is read and where it goes.
+pub struct Move<'a> {
+    /// From its first sample on, and how far it is from one line to the next.
+    pub to: &'a mut [u8],
+    pub to_step: usize,
+    /// The block it is predicted from: one more sample each way than the block
+    /// has, where a half sample needs that.
+    pub from: &'a [u8],
+    pub step: usize,
+    pub height: usize,
+    /// Whether half a sample is added to the right and down.
+    pub halves: [bool; 2],
 }
 
-/// Predicts one block of one plane. `at` is where it lies in `source`, `stride`
-/// how many samples a line of the plane has. With `is_second` the result is the
-/// mean of this prediction and what is in `target` already.
+/// Predicts a block of `WIDTH` samples across, 16 or 8. With `SECOND` the
+/// result is the mean of this prediction and what is there already.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub fn predict(
-    target: Target,
-    source: &impl Source,
-    plane: usize,
-    stride: usize,
-    at: (usize, usize),
-    vector: Vector,
-    is_second: bool,
-    room: &mut Room,
-) {
-    let (width, height) = target.size;
-    let (half_x, half_y) = (vector[0] & 1 != 0, vector[1] & 1 != 0);
-    let from = (at.0 as i32 + (vector[0] >> 1), at.1 as i32 + (vector[1] >> 1));
-    let size = (width + usize::from(half_x), height + usize::from(half_y));
-    let (block, step) = source.block(plane, stride, from, size, room);
-    let (to, to_step) = (target.samples, target.stride);
-    match (width, is_second) {
-        (16, false) => by_half::<16, false>(to, to_step, block, step, height, half_x, half_y),
-        (16, true) => by_half::<16, true>(to, to_step, block, step, height, half_x, half_y),
-        (_, false) => by_half::<8, false>(to, to_step, block, step, height, half_x, half_y),
-        (_, true) => by_half::<8, true>(to, to_step, block, step, height, half_x, half_y),
+pub fn predict<const WIDTH: usize, const SECOND: bool>(block: Move) {
+    // A block 8 wide is computed 16 wide too, unless its last line has nothing
+    // behind it to read.
+    let last = block.height - 1 + usize::from(block.halves[1]);
+    let is_followed = block.from.len() >= last * block.step + 1 + 16
+        && block.to.len() >= (block.height - 1) * block.to_step + 16;
+    if WIDTH == 16 {
+        by_half::<[u8; 16], SECOND>(block);
+    } else if is_followed {
+        by_half::<FirstEight, SECOND>(block);
+    } else {
+        by_half::<u64, SECOND>(block);
     }
 }
 
-fn by_half<const WIDTH: usize, const SECOND: bool>(
-    to: &mut [u8],
-    to_step: usize,
-    from: &[u8],
-    step: usize,
-    height: usize,
-    half_x: bool,
-    half_y: bool,
-) {
-    // The last line can end before its step does.
-    let lines = to.chunks_mut(to_step).take(height);
-    let row = |line: usize, dx: usize| -> &[u8; WIDTH] {
-        from[line * step + dx..].first_chunk().expect("the block is as large as was asked for")
-    };
-    match (half_x, half_y) {
-        (false, false) => put::<WIDTH, SECOND>(lines, |y| *row(y, 0)),
-        (true, false) => put::<WIDTH, SECOND>(lines, |y| mean(row(y, 0), row(y, 1))),
-        (false, true) => put::<WIDTH, SECOND>(lines, |y| mean(row(y, 0), row(y + 1, 0))),
-        (true, true) => put::<WIDTH, SECOND>(lines, |y| {
-            let (a, b, c, d) = (row(y, 0), row(y, 1), row(y + 1, 0), row(y + 1, 1));
-            std::array::from_fn(|x| {
-                let sum = u16::from(a[x]) + u16::from(b[x]) + u16::from(c[x]) + u16::from(d[x]);
-                ((sum + 2) >> 2) as u8
-            })
-        }),
+#[inline(always)]
+fn by_half<L: Lanes, const SECOND: bool>(block: Move) {
+    match block.halves {
+        [false, false] => means::<L, SECOND, false, false>(block),
+        [true, false] => means::<L, SECOND, true, false>(block),
+        [false, true] => means::<L, SECOND, false, true>(block),
+        [true, true] => means_of_four::<L, SECOND>(block),
     }
 }
 
-/// Fills each line with what `samples` gives for its number.
-#[inline(always)]
-fn put<'a, const WIDTH: usize, const SECOND: bool>(
-    lines: impl Iterator<Item = &'a mut [u8]>,
-    samples: impl Fn(usize) -> [u8; WIDTH],
-) {
-    for (y, line) in lines.enumerate() {
-        let Some(line) = line.first_chunk_mut::<WIDTH>() else { return };
-        let new = samples(y);
-        *line = if SECOND { mean(line, &new) } else { new };
+/// Copies a block, or makes the mean of each sample and the next one to the
+/// right (`ACROSS`) or down (`DOWN`).
+fn means<L: Lanes, const SECOND: bool, const ACROSS: bool, const DOWN: bool>(block: Move) {
+    let Move { to, to_step, from, step, height, .. } = block;
+    // The compiler must not know that this is 1. It would load both rows at
+    // once then and take them apart again, which takes twice as long.
+    let right = std::hint::black_box(1usize) & 1;
+    // Small numbers can't overflow when they are added as large ones, which
+    // saves half of the checks.
+    let (mut line, mut out_line) = (0u32, 0u32);
+    for _ in 0..height {
+        let (at, out) = (line as usize, out_line as usize);
+        let new = L::load(from, at);
+        let new = match (ACROSS, DOWN) {
+            (true, _) => new.mean(L::load(from, at + right)),
+            (_, true) => new.mean(L::load(from, at + step)),
+            _ => new,
+        };
+        let new = if SECOND { new.mean(L::load(to, out)) } else { new };
+        new.store(to, out);
+        line += step as u32;
+        out_line += to_step as u32;
     }
 }
 
-/// The mean of each pair, a half rounded up.
+/// The means of four samples that form a square, 7.6.4: `(a + b + c + d + 2) >> 2`.
+///
+/// The mean of the means of two would sometimes be one too large, as it rounds
+/// up twice. That is so where the two means differ in their last bit, and one of
+/// them was rounded.
+fn means_of_four<L: Lanes, const SECOND: bool>(block: Move) {
+    let Move { to, to_step, from, step, height, .. } = block;
+    let right = std::hint::black_box(1usize) & 1;
+    let (mut above, mut above_rounded) = pair::<L>(from, 0, right);
+    let (mut line, mut out_line) = (step as u32, 0u32);
+    for _ in 0..height {
+        let (at, out) = (line as usize, out_line as usize);
+        let (below, below_rounded) = pair::<L>(from, at, right);
+        let new = above.mean_of_means(below, above_rounded, below_rounded);
+        let new = if SECOND { new.mean(L::load(to, out)) } else { new };
+        new.store(to, out);
+        (above, above_rounded) = (below, below_rounded);
+        line += step as u32;
+        out_line += to_step as u32;
+    }
+}
+
+/// The means of the samples at `at` with those `right` of them, and in the last
+/// bit whether each was rounded up.
 #[inline(always)]
-fn mean<const WIDTH: usize>(a: &[u8; WIDTH], b: &[u8; WIDTH]) -> [u8; WIDTH] {
-    std::array::from_fn(|x| ((u16::from(a[x]) + u16::from(b[x]) + 1) >> 1) as u8)
+fn pair<L: Lanes>(from: &[u8], at: usize, right: usize) -> (L, L) {
+    let (a, b) = (L::load(from, at), L::load(from, at + right));
+    (a.mean(b), a.xor(b))
+}
+
+/// The samples of a line that are computed at once.
+trait Lanes: Copy {
+    fn load(from: &[u8], at: usize) -> Self;
+    fn store(self, to: &mut [u8], at: usize);
+    fn xor(self, other: Self) -> Self;
+    /// The mean of each pair, a half rounded up.
+    fn mean(self, other: Self) -> Self;
+    /// The mean of `self` and `other`, less one where the last bits of the two
+    /// differ and the last bit of one of the others is set.
+    fn mean_of_means(self, other: Self, rounded: Self, other_rounded: Self) -> Self;
+}
+
+impl Lanes for [u8; 16] {
+    #[inline(always)]
+    fn load(from: &[u8], at: usize) -> Self {
+        *from[at..at + 16].as_array().expect("it was cut to this length")
+    }
+
+    #[inline(always)]
+    fn store(self, to: &mut [u8], at: usize) {
+        *to[at..at + 16].as_mut_array().expect("it was cut to this length") = self;
+    }
+
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        let mut out = [0; 16];
+        for i in 0..16 {
+            out[i] = self[i] ^ other[i];
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn mean(self, other: Self) -> Self {
+        let mut out = [0; 16];
+        for i in 0..16 {
+            out[i] = ((u16::from(self[i]) + u16::from(other[i]) + 1) >> 1) as u8;
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn mean_of_means(self, other: Self, rounded: Self, other_rounded: Self) -> Self {
+        let mean = self.mean(other);
+        let mut out = [0; 16];
+        for i in 0..16 {
+            let less = (rounded[i] | other_rounded[i]) & (self[i] ^ other[i]) & 1;
+            out[i] = mean[i].wrapping_sub(less);
+        }
+        out
+    }
+}
+
+/// Sixteen samples of which only the first eight are wanted. The compiler makes
+/// no vectors of eight bytes, and this takes half as long as [`u64`].
+#[derive(Clone, Copy)]
+struct FirstEight([u8; 16]);
+
+impl Lanes for FirstEight {
+    #[inline(always)]
+    fn load(from: &[u8], at: usize) -> Self {
+        Self(Lanes::load(from, at))
+    }
+
+    #[inline(always)]
+    fn store(self, to: &mut [u8], at: usize) {
+        to[at..at + 8].copy_from_slice(&self.0[..8]);
+    }
+
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        Self(self.0.xor(other.0))
+    }
+
+    #[inline(always)]
+    fn mean(self, other: Self) -> Self {
+        Self(self.0.mean(other.0))
+    }
+
+    #[inline(always)]
+    fn mean_of_means(self, other: Self, rounded: Self, other_rounded: Self) -> Self {
+        Self(self.0.mean_of_means(other.0, rounded.0, other_rounded.0))
+    }
+}
+
+/// Eight samples in one number, of which no sum here goes over from one into the
+/// next.
+impl Lanes for u64 {
+    #[inline(always)]
+    fn load(from: &[u8], at: usize) -> Self {
+        u64::from_le_bytes(*from[at..at + 8].as_array().expect("it was cut to this length"))
+    }
+
+    #[inline(always)]
+    fn store(self, to: &mut [u8], at: usize) {
+        to[at..at + 8].copy_from_slice(&self.to_le_bytes());
+    }
+
+    #[inline(always)]
+    fn xor(self, other: Self) -> Self {
+        self ^ other
+    }
+
+    /// `a + b` is `2 * (a | b) - (a ^ b)`.
+    #[inline(always)]
+    fn mean(self, other: Self) -> Self {
+        (self | other) - ((self ^ other) >> 1 & 0x7f7f_7f7f_7f7f_7f7f)
+    }
+
+    #[inline(always)]
+    fn mean_of_means(self, other: Self, rounded: Self, other_rounded: Self) -> Self {
+        let less = (rounded | other_rounded) & (self ^ other) & 0x0101_0101_0101_0101;
+        self.mean(other) - less
+    }
 }
 
 #[cfg(test)]
@@ -120,9 +245,11 @@ mod tests {
             };
             let before = noise(2, height * 20);
             let mut first = before.clone();
-            by_half::<WIDTH, false>(&mut first, 20, &from, STEP, height, half_x, half_y);
             let mut second = before.clone();
-            by_half::<WIDTH, true>(&mut second, 20, &from, STEP, height, half_x, half_y);
+            let halves = [half_x, half_y];
+            let (from, step, to_step) = (&from[..], STEP, 20);
+            predict::<WIDTH, false>(Move { to: &mut first, to_step, from, step, height, halves });
+            predict::<WIDTH, true>(Move { to: &mut second, to_step, from, step, height, halves });
             for (i, &old) in before.iter().enumerate() {
                 let (x, y) = (i % 20, i / 20);
                 if x < WIDTH {

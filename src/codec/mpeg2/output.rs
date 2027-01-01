@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use super::header::PictureKind;
-use super::picture::{FrameLines, Layout, Reference, Source};
+use super::header::{PictureHeader, PictureKind, Structure};
+use super::picture::{Band, FrameLines, Layout, Reference, Source};
 use crate::codec::h264::scan::Scan;
 use crate::media::Frame;
 
@@ -21,36 +21,116 @@ pub struct Shown {
     pub repeats_field: bool,
 }
 
-/// Copies the part of `frame` that is shown. With `keeps_chroma` chroma stays
-/// as it is stored.
-pub fn copy_out(
-    frame: &Reference,
-    layout: &Layout,
-    scan: Scan,
-    pts: Duration,
-    missing: u32,
-    keeps_chroma: bool,
-) -> Frame {
-    let lines = frame.frame();
-    let (width, height) = (layout.width, layout.height);
-    let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
-    let luma = plane(&lines, 0, width, height);
-    let halves = layout.has_all_chroma_lines && !keeps_chroma;
-    let chroma = |index| {
-        if halves {
-            halved(&lines, index, chroma_width, height, scan)
-        } else {
-            let rows = if layout.has_all_chroma_lines { height } else { chroma_height };
-            plane(&lines, index, chroma_width, rows)
+/// The part of a frame that is shown, while it is copied out row by row. Each
+/// row is still at hand then, and what nothing else is predicted from needs no
+/// other place.
+pub struct Rows {
+    planes: [Vec<u8>; 3],
+    layout: Layout,
+}
+
+impl Rows {
+    pub fn new(layout: &Layout) -> Self {
+        let size = |plane| {
+            let (width, height) = shown_size(layout, plane);
+            Vec::with_capacity(width * height)
+        };
+        Self { planes: [0, 1, 2].map(size), layout: *layout }
+    }
+
+    /// Takes the next row of macroblocks, which is number `row` in `band`.
+    pub fn take(&mut self, band: &Band, row: usize) {
+        for (plane, out) in self.planes.iter_mut().enumerate() {
+            let (width, height) = shown_size(&self.layout, plane);
+            let stride = self.layout.stride(plane);
+            let lines = self.layout.lines_per_row(plane);
+            let missing = height * width - out.len();
+            let from = &band.planes[plane][row * lines * stride..][..lines * stride];
+            if width == stride {
+                out.extend_from_slice(&from[..missing.min(from.len())]);
+                continue;
+            }
+            for line in from.chunks_exact(stride).take(missing / width) {
+                out.extend_from_slice(&line[..width]);
+            }
         }
-    };
-    Frame {
-        pts,
-        width: width as u32,
-        height: height as u32,
-        planes: [luma, chroma(1), chroma(2)],
-        strides: [width, chroma_width, chroma_width],
-        concealed_macroblocks: missing,
+    }
+}
+
+/// The samples of a plane that are shown, with chroma as it is stored.
+fn shown_size(layout: &Layout, plane: usize) -> (usize, usize) {
+    match plane {
+        0 => (layout.width, layout.height),
+        _ if layout.has_all_chroma_lines => (layout.width.div_ceil(2), layout.height),
+        _ => (layout.width.div_ceil(2), layout.height.div_ceil(2)),
+    }
+}
+
+/// How a decoded frame is shown.
+pub struct Showing {
+    layout: Layout,
+    pts: Duration,
+    keeps_chroma: bool,
+    scan: Scan,
+    kind: PictureKind,
+    repeats_field: bool,
+}
+
+impl Showing {
+    /// `header` is that of the frame, or of its first field. With
+    /// `keeps_chroma` chroma stays as it is stored.
+    pub fn new(header: &PictureHeader, layout: Layout, pts: Duration, keeps_chroma: bool) -> Self {
+        let (is_progressive, top_field_first) = match header.structure {
+            Structure::Frame => (header.is_progressive, header.top_field_first),
+            Structure::Field(parity) => (false, parity == 0),
+        };
+        let scan = match (is_progressive, top_field_first) {
+            (true, _) => Scan::Progressive,
+            (false, true) => Scan::TopFieldFirst,
+            (false, false) => Scan::BottomFieldFirst,
+        };
+        let (kind, repeats_field) = (header.kind, header.repeat_first_field);
+        Self { layout, pts, keeps_chroma, scan, kind, repeats_field }
+    }
+
+    /// Whether chroma loses half of its lines, so that a frame is not shown as
+    /// it is stored.
+    pub fn halves_chroma(&self) -> bool {
+        self.layout.has_all_chroma_lines && !self.keeps_chroma
+    }
+
+    /// The frame that was copied out while it was decoded. Of its macroblocks
+    /// `missing` were not there.
+    pub fn rows(self, rows: Rows, missing: u32) -> Shown {
+        self.planes(rows.planes, missing)
+    }
+
+    /// Copies the part of `frame` that is shown.
+    pub fn frame(self, frame: &Reference, missing: u32) -> Shown {
+        let lines = frame.frame();
+        let planes = [0, 1, 2].map(|index| {
+            let (width, height) = shown_size(&self.layout, index);
+            if self.halves_chroma() && index > 0 {
+                halved(&lines, index, width, height, self.scan)
+            } else {
+                plane(&lines, index, width, height)
+            }
+        });
+        self.planes(planes, missing)
+    }
+
+    fn planes(self, planes: [Vec<u8>; 3], missing: u32) -> Shown {
+        let Layout { width, height, .. } = self.layout;
+        let chroma_width = width.div_ceil(2);
+        let frame = Frame {
+            pts: self.pts,
+            width: width as u32,
+            height: height as u32,
+            planes,
+            strides: [width, chroma_width, chroma_width],
+            concealed_macroblocks: missing,
+        };
+        Shown { frame, scan: self.scan, kind: self.kind, repeats_field: self.repeats_field }
     }
 }
 

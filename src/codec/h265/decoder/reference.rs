@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use super::motion_data::StoredMotion;
 use super::sample::{Depth, Sample};
-use super::window::{ABOVE, SHIFT};
+use super::window::ABOVE;
 use crate::codec::frame_threads::{BandWriter, Bands, Stash};
 
 /// The samples and the motion of a row of coding tree blocks, or of several.
@@ -35,6 +35,76 @@ pub struct Band<S> {
     pub motion: Vec<StoredMotion>,
 }
 
+/// The chroma planes of a picture (table 6-1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Chroma {
+    /// How often they halve the width and the height of the luma plane.
+    pub across: u32,
+    pub down: u32,
+    /// How many planes there are with luma: 3, or 1 for 4:0:0.
+    pub planes: usize,
+}
+
+impl Default for Chroma {
+    fn default() -> Self {
+        Self::QUARTER
+    }
+}
+
+impl Chroma {
+    /// 4:2:0.
+    pub const QUARTER: Chroma = Chroma { across: 1, down: 1, planes: 3 };
+
+    /// By `ChromaArrayType`.
+    pub fn of_type(chroma_array_type: u8) -> Chroma {
+        match chroma_array_type {
+            0 => Chroma { planes: 1, ..Self::QUARTER },
+            1 => Self::QUARTER,
+            2 => Chroma { across: 1, down: 0, planes: 3 },
+            _ => Chroma { across: 0, down: 0, planes: 3 },
+        }
+    }
+
+    /// Whether every luma sample has its own chroma, 4:4:4.
+    #[inline(always)]
+    pub fn is_full(self) -> bool {
+        (self.across, self.down) == (0, 0)
+    }
+
+    /// Whether a square of luma has two squares of chroma, one above the other,
+    /// as in 4:2:2.
+    #[inline(always)]
+    pub fn is_half(self) -> bool {
+        self.across != self.down
+    }
+
+    /// How many planes a picture of `S` has.
+    #[inline(always)]
+    pub fn count<S: Sample>(self) -> usize {
+        if S::COMMON { 3 } else { self.planes }
+    }
+
+    /// How often plane `plane` of a picture of `S` halves the width and the
+    /// height of the luma plane.
+    #[inline(always)]
+    pub fn shifts<S: Sample>(self, plane: usize) -> (u32, u32) {
+        if S::COMMON {
+            const SHIFT: [u32; 3] = [0, 1, 1];
+            (SHIFT[plane], SHIFT[plane])
+        } else if plane == 0 {
+            (0, 0)
+        } else {
+            (self.across, self.down)
+        }
+    }
+
+    /// How many lines of plane `plane` [`ABOVE`] luma lines are.
+    #[inline(always)]
+    pub fn above<S: Sample>(self, plane: usize) -> usize {
+        ABOVE >> self.shifts::<S>(plane).1
+    }
+}
+
 /// What the samples of a picture are like. A picture can only predict from
 /// others of the same format.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -44,6 +114,7 @@ pub struct Format {
     pub height: usize,
     /// `BitDepthY` and `BitDepthC`.
     pub bit_depths: [u32; 2],
+    pub chroma: Chroma,
 }
 
 impl Format {
@@ -53,10 +124,17 @@ impl Format {
     }
 }
 
-/// The size, and the bits a sample has if they are not 8.
+/// The size, the chroma if it is not 4:2:0, and the bits a sample has if they
+/// are not 8.
 impl std::fmt::Display for Format {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}x{}", self.width, self.height)?;
+        match self.chroma {
+            Chroma::QUARTER => {}
+            chroma if chroma.planes == 1 => write!(f, " grey")?,
+            chroma if chroma.is_half() => write!(f, " 4:2:2")?,
+            _ => write!(f, " 4:4:4")?,
+        }
         match self.bit_depths {
             [8, 8] => Ok(()),
             [luma, chroma] if luma == chroma => write!(f, " {luma}-bit"),
@@ -96,7 +174,7 @@ impl BandLayout {
         let mut row = 0;
         while let Some(&end) = row_ends.get(row) {
             let own = line(row)..line(end);
-            let final_lines = if own.end == height { own.len() + ABOVE[0] } else { own.len() };
+            let final_lines = if own.end == height { own.len() + ABOVE } else { own.len() };
             let place = Place { band: bands.len() as u32, start: own.start as u32, lines: final_lines as u32 };
             places.resize(end, place);
             bands.push(own);
@@ -106,16 +184,20 @@ impl BandLayout {
         BandLayout { format, log2_ctb, bands, places }
     }
 
-    /// The row lengths of the planes.
-    pub fn strides(&self) -> [usize; 3] {
-        SHIFT.map(|shift| self.format.width >> shift)
+    /// The row lengths of the planes, 0 for one that is not there.
+    pub fn strides<S: Sample>(&self) -> [usize; 3] {
+        let Format { width, chroma, .. } = self.format;
+        std::array::from_fn(|plane| {
+            if plane < chroma.count::<S>() { width >> chroma.shifts::<S>(plane).0 } else { 0 }
+        })
     }
 
     /// Gives `band` the size of the band at `index`. Its samples stay what they
     /// were, and new ones are 0.
     pub fn size<S: Sample>(&self, band: &mut Band<S>, index: usize) {
-        for (plane, stride) in self.strides().into_iter().enumerate() {
-            let lines = ABOVE[plane] + (self.bands[index].len() >> SHIFT[plane]);
+        let chroma = self.format.chroma;
+        for (plane, stride) in self.strides::<S>().into_iter().enumerate() {
+            let lines = chroma.above::<S>(plane) + (self.bands[index].len() >> chroma.shifts::<S>(plane).1);
             band.planes[plane].resize(lines * stride, S::default());
         }
     }
@@ -170,9 +252,9 @@ impl<S: Sample> RefPicture<S> {
     /// The part of the picture around luma line `y`. Waits until it is there.
     #[inline]
     pub fn near(&self, y: usize) -> Near<'_, S> {
-        let place = self.layout.places[(y + ABOVE[0]) >> self.layout.log2_ctb];
-        let Format { width, height, .. } = self.layout.format;
-        Near { picture: self, band: self.bands.wait(place.band as usize), place, width, height }
+        let place = self.layout.places[(y + ABOVE) >> self.layout.log2_ctb];
+        let Format { width, height, chroma, .. } = self.layout.format;
+        Near { picture: self, band: self.bands.wait(place.band as usize), place, width, height, chroma }
     }
 
     /// The motion stored for the 16x16 block that covers luma `(x, y)`: that of
@@ -199,21 +281,27 @@ pub struct Near<'a, S> {
     place: Place,
     width: usize,
     height: usize,
+    chroma: Chroma,
 }
 
 impl<'a, S: Sample> Near<'a, S> {
+    #[inline(always)]
+    pub fn chroma(&self) -> Chroma {
+        self.chroma
+    }
+
     /// Plane 0, 1 or 2: Y, Cb or Cr samples before cropping.
     #[inline(always)]
     pub fn plane(&self, component: usize) -> RefPlane<'a, S> {
-        let shift = SHIFT[component];
+        let (across, down) = self.chroma.shifts::<S>(component);
         RefPlane {
             picture: self.picture,
             component,
             samples: &self.band.planes[component],
-            skipped: ABOVE[component].wrapping_sub(self.place.start as usize >> shift),
-            lines: self.place.lines as usize >> shift,
-            width: self.width >> shift,
-            height: self.height >> shift,
+            skipped: self.chroma.above::<S>(component).wrapping_sub(self.place.start as usize >> down),
+            lines: self.place.lines as usize >> down,
+            width: self.width >> across,
+            height: self.height >> down,
         }
     }
 }
@@ -251,7 +339,8 @@ impl<'a, S: Sample> RefPlane<'a, S> {
     /// The same for a line in another band.
     #[inline(never)]
     fn lines_elsewhere(&self, y: usize) -> (&'a [S], usize) {
-        let plane = self.picture.near(y << SHIFT[self.component]).plane(self.component);
+        let down = self.picture.layout.format.chroma.shifts::<S>(self.component).1;
+        let plane = self.picture.near(y << down).plane(self.component);
         let line = y.wrapping_add(plane.skipped);
         (&plane.samples[line * plane.width..], plane.lines - line)
     }
@@ -307,6 +396,7 @@ impl<'a, S: Sample> Iterator for Rows<'a, S> {
 pub mod tests {
     use super::*;
     use crate::codec::h265::decoder::motion_data::{Motion, PRED_L0};
+    use crate::codec::h265::decoder::sample::Wide;
 
     /// A picture that is all there, with these samples `(plane, x, y)` and this
     /// motion for each 16x16 block.
@@ -317,17 +407,18 @@ pub mod tests {
         motion: impl Fn(usize, usize) -> StoredMotion,
     ) -> RefPicture<S> {
         let layout = Arc::new(layout);
-        let Format { width, height, .. } = layout.format;
+        let Format { width, height, chroma, .. } = layout.format;
         let (picture, mut writer) = RefPicture::new(poc, Arc::clone(&layout), &Arc::default());
         for (index, own) in layout.bands.iter().enumerate() {
             let mut band = Band::default();
-            for (plane, shift) in SHIFT.into_iter().enumerate() {
-                let end = own.end >> shift;
-                for y in 0..ABOVE[plane] + (own.len() >> shift) {
+            for plane in 0..chroma.count::<S>() {
+                let ((across, down), above) = (chroma.shifts::<S>(plane), chroma.above::<S>(plane));
+                let end = own.end >> down;
+                for y in 0..above + (own.len() >> down) {
                     // What is not final or outside the picture is wrong.
-                    let y = (y + (own.start >> shift)).checked_sub(ABOVE[plane]);
-                    let is_final = own.end == height || y.is_some_and(|y| y < end - ABOVE[plane]);
-                    band.planes[plane].extend((0..width >> shift).map(|x| match y {
+                    let y = (y + (own.start >> down)).checked_sub(above);
+                    let is_final = own.end == height || y.is_some_and(|y| y < end - above);
+                    band.planes[plane].extend((0..width >> across).map(|x| match y {
                         Some(y) if is_final => sample(plane, x, y),
                         Some(y) => S::from_u16(1).minus(sample(plane, x, y)),
                         None => S::from_u16(1),
@@ -350,7 +441,7 @@ pub mod tests {
 
     /// A picture of 8 bits.
     pub fn eight(width: usize, height: usize) -> Format {
-        Format { width, height, bit_depths: [8; 2] }
+        Format { width, height, bit_depths: [8; 2], ..Format::default() }
     }
 
     fn sample(plane: usize, x: usize, y: usize) -> u8 {
@@ -360,6 +451,26 @@ pub mod tests {
     fn motion(x: usize, y: usize) -> StoredMotion {
         let motion = Motion { pred: PRED_L0, ref_idx: [0, -1], mv: [[x as i16, y as i16], [0; 2]] };
         StoredMotion { motion, ..StoredMotion::default() }
+    }
+
+    /// Whether every line of every plane is found, whichever band is first.
+    fn check_lines<S: Sample>(picture: &RefPicture<S>, height: usize, sample: impl Fn(usize, usize, usize) -> S) {
+        let chroma = picture.format().chroma;
+        for component in 0..chroma.count::<S>() {
+            for near in [0, height / 2, height - 1] {
+                let plane = picture.near(near).plane(component);
+                let (across, down) = chroma.shifts::<S>(component);
+                assert_eq!((plane.width, plane.height), (24 >> across, height >> down));
+                for y in 0..plane.height {
+                    let line: Vec<S> = (0..plane.width).map(|x| sample(component, x, y)).collect();
+                    assert_eq!(plane.line(y), line, "{}, {component}: {y}", picture.format());
+                }
+                let rows = plane.rows(5, 1).take(plane.height - 1);
+                for (y, row) in (1..).zip(rows) {
+                    assert_eq!(row[0], sample(component, 5, y));
+                }
+            }
+        }
     }
 
     /// Every line and every block of motion is found, whatever the bands are,
@@ -377,17 +488,12 @@ pub mod tests {
                     let layout = BandLayout::new(eight(24, height), log2_ctb, &row_ends);
                     let picture = ready(0, layout, sample, motion);
                     assert_eq!(picture.format(), eight(24, height));
-                    // Whichever band is found first.
-                    for (component, near) in (0..3).flat_map(|i| [0, height / 2, height - 1].map(|y| (i, y))) {
-                        let plane = picture.near(near).plane(component);
-                        for y in 0..plane.height {
-                            let line: Vec<u8> = (0..plane.width).map(|x| sample(component, x, y)).collect();
-                            assert_eq!(plane.line(y), line, "{log2_ctb}, {height}, {component}: {y}");
-                        }
-                        let rows = plane.rows(5, 1).take(plane.height - 1);
-                        for (y, row) in (1..).zip(rows) {
-                            assert_eq!(row[0], sample(component, 5, y));
-                        }
+                    check_lines(&picture, height, sample);
+                    // The same with every other kind of chroma.
+                    let wide = |component, x, y| Wide(sample(component, x, y).into());
+                    for chroma in [0, 2, 3].map(Chroma::of_type) {
+                        let layout = BandLayout::new(Format { chroma, ..eight(24, height) }, log2_ctb, &row_ends);
+                        check_lines(&ready(0, layout, wide, motion), height, wide);
                     }
                     for y in (0..height).step_by(8) {
                         assert_eq!(picture.col_motion_at(23, y), motion(1, y / 16), "{log2_ctb}, {height}: {y}");
@@ -404,7 +510,7 @@ pub mod tests {
         let mut used = Band { motion: vec![motion(3, 3)], ..Band::default() };
         used.planes[0] = vec![S::from_u16(7); 100];
         Stash::put(&stash, used);
-        let format = Format { width: 40, height: 24, bit_depths };
+        let format = Format { width: 40, height: 24, bit_depths, ..Format::default() };
         let layout = Arc::new(BandLayout::new(format, 4, &[1, 2]));
         let picture = RefPicture::generated(5, layout, &stash);
         assert_eq!(picture.poc, 5);

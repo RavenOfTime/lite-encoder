@@ -680,6 +680,7 @@ fn fragments_are_as_long_as_the_options_say() {
     let options = |min: u64, max: u64| FragmentOptions {
         min_duration: Duration::from_millis(min),
         max_duration: Duration::from_millis(max),
+        ..FragmentOptions::default()
     };
     let video_starts = |file: &[u8]| -> Vec<u64> {
         starts(file, 1).iter().map(|ticks| ticks / TICKS_PER_MS).collect()

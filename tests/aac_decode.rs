@@ -17,9 +17,6 @@ const SURROUND_EXPECTED: &[u8] = include_bytes!("fixtures/aac-51-48k.f32-every16
 const MONO: &[u8] = include_bytes!("fixtures/aac-mono-8k.aac");
 const MONO_EXPECTED: &[u8] = include_bytes!("fixtures/aac-mono-8k.f32-every16");
 
-/// LC, 48 kHz, stereo.
-const LC_48K_STEREO: [u8; 2] = [0x11, 0x90];
-
 /// Pack `(value, bit count)` fields into bytes, most significant bit first.
 fn pack(fields: &[(u32, u32)]) -> Vec<u8> {
     let mut bits = Vec::new();
@@ -227,14 +224,13 @@ fn refuses_other_object_types_by_name() {
     let config = |object_type: u32| pack(&[(object_type, 5), (3, 4), (2, 4), (0, 3)]);
     assert!(refusal(&config(1)).contains("AAC Main is not decoded"));
     assert!(refusal(&config(4)).contains("AAC LTP is not decoded"));
-    // SBR: object type 5, core rate 24 kHz, stereo, extension rate 48 kHz,
-    // then object type 2.
-    let sbr = pack(&[(5, 5), (6, 4), (2, 4), (3, 4), (2, 5), (0, 3)]);
-    assert!(refusal(&sbr).contains("HE-AAC (SBR) is not decoded"));
-    // LC followed by the backward-compatible SBR signal: sync 0x2b7, object
-    // type 5, present.
-    let signalled = pack(&[(2, 5), (6, 4), (2, 4), (0, 3), (0x2b7, 11), (5, 5), (1, 1), (3, 4)]);
-    assert!(refusal(&signalled).contains("HE-AAC (SBR) is not decoded"));
+    assert!(refusal(&config(3)).contains("AAC SSR is not decoded"));
+    // Type 42 takes 5 + 6 bits. The core of a stream with SBR counts too: type 5, 24 kHz,
+    // stereo, output rate 48 kHz, then the core's type.
+    let long = pack(&[(31, 5), (42 - 32, 6), (3, 4), (2, 4), (0, 3)]);
+    assert!(refusal(&long).contains("USAC is not decoded"));
+    let core = pack(&[(5, 5), (6, 4), (2, 4), (3, 4), (3, 5), (0, 3)]);
+    assert!(refusal(&core).contains("AAC SSR is not decoded"));
 }
 
 #[test]
@@ -242,16 +238,6 @@ fn refuses_960_sample_frames() {
     let config = pack(&[(2, 5), (3, 4), (2, 4), (1, 1), (0, 2)]);
     let error = refusal(&config);
     assert!(error.contains("960-sample AAC frames are not decoded"), "{error}");
-}
-
-#[test]
-fn refuses_sbr_data_in_a_fill_element() {
-    let mut decoder = AacDecoder::new(&LC_48K_STEREO).unwrap();
-    // fill_element with one byte of payload: extension type 13 (SBR data)
-    // and four more bits, then the end element.
-    let block = pack(&[(6, 3), (1, 4), (13, 4), (0, 4), (7, 3), (0, 6)]);
-    let error = decoder.decode(&block).unwrap_err().to_string();
-    assert!(error.contains("HE-AAC (SBR) is not decoded"), "{error}");
 }
 
 #[test]

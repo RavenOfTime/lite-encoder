@@ -8,10 +8,10 @@
 //! playlist for each and list them with [`write_master_playlist`].
 
 pub(crate) mod aes;
-mod codecs;
+pub(in crate::mux) mod codecs;
 mod master;
-mod package;
-mod playlist;
+pub(in crate::mux) mod package;
+pub(in crate::mux) mod playlist;
 
 pub use master::{master_playlist, write_master_playlist, Variant};
 
@@ -526,13 +526,13 @@ fn micros(ticks: i64) -> i64 {
     (ticks * 100 + 4).div_euclid(9)
 }
 
-fn failed(what: &str, path: &Path, error: &std::io::Error) -> Error {
+pub(in crate::mux) fn failed(what: &str, path: &Path, error: &std::io::Error) -> Error {
     Error::Mux(format!("cannot {what} {}: {error}", path.display()))
 }
 
 /// Write a file so that nobody ever sees half of it: next to its place, then
 /// into it in one step.
-fn replace_file(path: &Path, data: &[u8]) -> Result<(), Error> {
+pub(in crate::mux) fn replace_file(path: &Path, data: &[u8]) -> Result<(), Error> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let draft = path.with_file_name(format!(".{name}.tmp"));
     std::fs::write(&draft, data).map_err(|error| failed("write", &draft, &error))?;
@@ -542,7 +542,7 @@ fn replace_file(path: &Path, data: &[u8]) -> Result<(), Error> {
 /// The name of a playlist without its extension, as the start of a name that
 /// means the same in a URI and in a file system. Players don't agree on what
 /// `%20` means in a playlist on a disk, so there is none.
-fn safe_stem(name: &str) -> String {
+pub(in crate::mux) fn safe_stem(name: &str) -> String {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     let is_safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     let mut safe: String = stem.chars().map(|c| if is_safe(c) { c } else { '_' }).collect();

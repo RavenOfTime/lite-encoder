@@ -124,14 +124,14 @@ impl Worker for Split {
             outputs.for_each(|number| ports.output(number).end = Some(end));
             return Ok(Work::Done);
         };
-        let Sound { mut samples, start } = sound;
+        let Sound { mut samples, start, tags } = sound;
         if let Some(mixer) = &self.mixer {
             let given = std::mem::take(&mut samples);
             mixer.process(&given, &mut samples)?;
         }
         for (number, place) in self.places.iter().enumerate() {
             let own = samples.iter().skip(*place).step_by(self.channels).copied().collect();
-            ports.output(number).push(Sound { samples: own, start });
+            ports.output(number).push(Sound { samples: own, start, tags: tags.clone() });
         }
         Ok(Work::Some)
     }

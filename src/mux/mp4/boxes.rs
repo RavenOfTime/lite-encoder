@@ -62,14 +62,18 @@ pub(super) fn ftyp_box<'a>(
     tracks: impl Iterator<Item = &'a TrackWriter> + Clone,
     is_fragmented: bool,
     is_quicktime: bool,
+    brand: Option<[u8; 4]>,
 ) -> Vec<u8> {
-    if is_quicktime {
+    if is_quicktime && brand.is_none() {
         return bx(b"ftyp", b"qt  \0\0\x02\0qt  ");
     }
     let has = |codec: Codec| tracks.clone().any(|t| t.track.codec == codec);
     let mut b = Vec::new();
-    b.extend_from_slice(if is_fragmented { b"iso6" } else { b"isom" }); // major_brand
+    let usual = if is_fragmented { b"iso6" } else { b"isom" };
+    b.extend_from_slice(brand.as_ref().unwrap_or(usual)); // major_brand
     b.extend_from_slice(&0u32.to_be_bytes()); // minor_version
+    // It is on the list of all brands too.
+    b.extend_from_slice(brand.as_ref().map_or(&[], |brand| &brand[..]));
     b.extend_from_slice(b"isom");
     b.extend_from_slice(b"avc1");
     b.extend_from_slice(b"mp41");
@@ -353,6 +357,10 @@ pub(super) fn sample_entry(
                 // Before version 3 there is no setup record.
                 Setup::Ffv1 if t.track.extra_data.is_empty() => (b"FFV1", Vec::new()),
                 Setup::Ffv1 => (b"FFV1", bx(b"glbl", &t.track.extra_data)),
+                Setup::Stills(name, _) if is_quicktime => (name, Vec::new()),
+                Setup::Stills(_, object_type) => {
+                    (b"mp4v", esds_box(*object_type, VISUAL, None, summary.bitrate)?)
+                }
                 Setup::Vp9 => {
                     let key = t
                         .vp9_key

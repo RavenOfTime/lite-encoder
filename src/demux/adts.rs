@@ -1,6 +1,6 @@
 //! Reading a bare AAC file (`.aac`): ADTS frames one after the other.
 
-use crate::audio::frames_to_time;
+use crate::audio::{frames_to_time, hear_aac};
 use crate::codec::aac::adts::AdtsHeader;
 use crate::codec::aac::AudioSpecificConfig;
 use crate::media::tags::id3;
@@ -59,17 +59,19 @@ impl AdtsDemuxer {
         }
         let extra_data = first.audio_specific_config()?;
         let config = AudioSpecificConfig::parse(&extra_data)?;
+        let mut track = Track {
+            id: TrackId(1),
+            codec: Codec::Aac,
+            kind: TrackKind::Audio {
+                sample_rate: config.sample_rate,
+                // Only configuration 0 has no channel count.
+                channels: config.channels.unwrap_or(0),
+            },
+            extra_data,
+        };
+        hear_aac(&mut track, &data[start + first.header_length()..start + first.frame_length]);
         Ok(AdtsDemuxer {
-            tracks: vec![Track {
-                id: TrackId(1),
-                codec: Codec::Aac,
-                kind: TrackKind::Audio {
-                    sample_rate: config.sample_rate,
-                    // Only configuration 0 has no channel count.
-                    channels: config.channels.unwrap_or(0),
-                },
-                extra_data,
-            }],
+            tracks: vec![track],
             data,
             file,
             first,

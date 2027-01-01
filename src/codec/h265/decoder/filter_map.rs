@@ -6,6 +6,8 @@
 //! blocks and neighbours are off limits. The rules that need slices, tiles,
 //! coding units and motion are applied when it is filled.
 
+use super::reference::Chroma;
+
 /// Everything the loop filters read besides the samples.
 #[derive(Clone, Default)]
 pub struct FilterMap {
@@ -34,6 +36,10 @@ pub struct FilterMap {
     pub ctbs: Vec<CtbFilter>,
     /// `pps_cb_qp_offset` and `pps_cr_qp_offset`.
     pub chroma_qp_offset: [i8; 2],
+    pub chroma: Chroma,
+    /// `log2_sao_offset_scale_luma` and `log2_sao_offset_scale_chroma`, which
+    /// are 0 for up to 10 bits.
+    pub log2_sao_scale: [u32; 2],
 }
 
 /// The filter settings of one coding tree block.
@@ -58,7 +64,8 @@ pub const NEIGHBOURS: [(i8, i8); 8] =
     [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
 
 /// Sample adaptive offset of one coding tree block and colour component,
-/// with `SaoOffsetVal` already signed and scaled (7.4.9.3).
+/// with `SaoOffsetVal` already signed, but not scaled (7.4.9.3): see
+/// [`FilterMap::log2_sao_scale`].
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum Sao {
     #[default]

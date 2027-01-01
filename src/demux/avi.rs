@@ -14,10 +14,12 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 
 use super::ts::pes::Pes;
+use super::ts::{describe_mpeg_video, mpeg};
 use super::ts::sound::{Frame, Frames, Kind};
 use super::wav::{format_name, parse_format};
 use super::{av1, hvcc_colour, Demuxer, PacketInfo, SkippedKind, SkippedTrack, Source};
 use crate::audio::frames_to_time;
+use crate::audio::hear_aac;
 use crate::codec::aac::AudioSpecificConfig;
 use crate::codec::ffv1;
 use crate::codec::flac::metadata::{self, StreamInfo};
@@ -113,6 +115,9 @@ enum Reader {
     /// MPEG-4 Part 2, of which several pictures may share a chunk. `count` has
     /// every chunk.
     Slots { count: u64, slots: Box<Slots> },
+    /// MPEG-1 or MPEG-2. `group` is the last picture that others are made from and
+    /// the B pictures behind it, which are shown before it.
+    Mpeg { count: u64, group: Vec<Packet> },
     /// Samples of this many bytes.
     Samples { size: usize, count: u64 },
     /// Frames that have to be found, as chunks may end within one.
@@ -226,7 +231,7 @@ impl AviDemuxer {
         self.streams.resize_with(waiting.len(), || None);
         // Frames of sound may take several chunks before one can be read.
         let mut frames: Vec<Option<Frames>> = waiting.iter().map(|_| None).collect();
-        // MPEG-4 Part 2 without the headers that say how to read it.
+        // MPEG video without the headers that say how to read it.
         let mut nameless = BTreeMap::new();
         for _ in 0..SEARCH_CHUNKS {
             if waiting.iter().all(Option::is_none) {
@@ -247,7 +252,8 @@ impl AviDemuxer {
             let (track, reader) = match found {
                 Ok(None) => {
                     let name = about.name();
-                    if about.is_video && is_mpeg4(&name.to_ascii_uppercase()) {
+                    let upper = name.to_ascii_uppercase();
+                    if about.is_video && (is_mpeg4(&upper) || is_mpeg2(&upper)) {
                         nameless.insert(number, name_of_video(&name));
                     }
                     continue;
@@ -445,6 +451,21 @@ impl AviDemuxer {
                 self.ready.extend(out.into_iter().map(|picture| timed(picture, id)));
                 return Ok(());
             }
+            Reader::Mpeg { count, group } => {
+                let mut pts = about.time(*count);
+                *count += 1;
+                if size == 0 {
+                    return Ok(());
+                }
+                let data = self.source.read(chunk.data)?;
+                let kind = picture_type(&data);
+                match group.first_mut() {
+                    Some(ahead) if kind == 3 => std::mem::swap(&mut ahead.pts, &mut pts),
+                    _ => self.ready.extend(group.drain(..)),
+                }
+                group.push(Packet { track: id, pts, keyframe: kind == 1, data });
+                return Ok(());
+            }
             Reader::Samples { size: each, count } => {
                 let pts = about.start_time() + frames_to_time(*count, rate_of(&stream.track));
                 *count += size / *each as u64;
@@ -487,6 +508,9 @@ impl AviDemuxer {
                 slots.finish(stream.about.time(1) - stream.about.time(0), &mut out);
                 let id = stream.track.id;
                 self.ready.extend(out.into_iter().map(|picture| timed(picture, id)));
+            }
+            if let Reader::Mpeg { group, .. } = &mut stream.reader {
+                self.ready.extend(group.drain(..));
             }
             if let Reader::Frames { frames, .. } = &mut stream.reader {
                 let mut out = Vec::new();
@@ -551,6 +575,13 @@ fn is_key(codec: Codec, data: &[u8]) -> bool {
         Codec::FFV1 => ffv1::is_key(data),
         _ => true,
     }
+}
+
+/// Of the first picture in `data`: 1 for I, 2 for P and 3 for B. ISO/IEC 13818-2,
+/// 6.2.3: it stands behind ten bits with the picture's place.
+fn picture_type(data: &[u8]) -> u8 {
+    let start = data.windows(6).find(|bytes| bytes.starts_with(&[0, 0, 1, 0]));
+    start.map_or(0, |bytes| bytes[5] >> 3 & 7)
 }
 
 fn starts_with_code(data: &[u8]) -> bool {
@@ -710,6 +741,14 @@ impl About {
             b"VP90" => Codec::Vp9,
             b"VP80" => Codec::Vp8,
             b"MPNG" | b"PNG " => Codec::Png,
+            upper if is_mpeg2(upper) => {
+                let mut pictures = mpeg::Pictures::from_zero();
+                let pes = Pes { data: data.into(), ..Pes::default() };
+                pictures.push(pes, None, &mut Vec::new());
+                pictures.finish(&mut Vec::new());
+                let track = describe_mpeg_video(&pictures).ok();
+                return Ok(track.map(|track| (track, Reader::Mpeg { count: 0, group: Vec::new() })));
+            }
             b"FFV1" => {
                 // The header counts what is behind it, and the chunk what fills it up
                 // to an even size as well.
@@ -811,7 +850,8 @@ impl About {
             0xff | 0x1600 | 0x706d => {
                 let config = AudioSpecificConfig::parse(extra).map_err(|_| "aac".to_owned())?;
                 let channels = config.channels.ok_or("aac with a layout of its own")?;
-                let track = track(Codec::Aac, config.sample_rate, channels, extra.to_vec());
+                let mut track = track(Codec::Aac, config.sample_rate, channels, extra.to_vec());
+                hear_aac(&mut track, data);
                 return Ok(Some((track, Reader::Chunks { count: 0 })));
             }
             0xf1ac => {
@@ -855,6 +895,11 @@ pub(super) fn is_mpeg4(name: &[u8]) -> bool {
         DCODMVXMPM4VSMP4DXGMVIDMM4T3GEOXHDX4DM4VDMK2DYM4DIGIEPHVEM4AM4CCSN40VSPXULDXGEOV\
         SIPPSM4VXVIXDREXQMP4PLV1GLV4GMP4MNM4GTM4ZMP4";
     NAMES.chunks(4).any(|known| known == name)
+}
+
+/// The same for MPEG-1 and MPEG-2.
+fn is_mpeg2(name: &[u8]) -> bool {
+    matches!(name, b"MPG1" | b"MPG2" | b"MPEG" | b"M1V " | b"M2V1" | b"PIM1" | b"\x01\0\0\x10" | b"\x02\0\0\x10")
 }
 
 pub(super) fn name_of_video(name: &[u8; 4]) -> String {

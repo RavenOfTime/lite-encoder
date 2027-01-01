@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use lite_encoder::demux::{Demuxer, PacketInfo};
+use lite_encoder::media::tags::ffmetadata;
 use lite_encoder::media::{Metadata, TrackInfo};
 use lite_encoder::mux::{MkvMuxer, Mp4Muxer, Muxer, WebmMuxer};
 use lite_encoder::probe::{self, Container};
@@ -157,6 +158,15 @@ impl TextFiles {
         (0..count).filter_map(streams).collect()
     }
 
+    /// What an input says about its stream `n`, by the numbers of the command line.
+    pub fn stream_info<'a>(&'a self, inputs: &'a Inputs, input: usize, n: usize) -> Option<&'a TrackInfo> {
+        if let Some(file) = self.files.iter().find(|file| file.number == input) {
+            return Some(&file.track.info);
+        }
+        let inner = self.others.iter().position(|&other| other == input);
+        inputs.stream_info(inner.unwrap_or(input), n)
+    }
+
     /// The number on the command line of an input that isn't text.
     fn outer(&self, input: usize) -> usize {
         self.others.get(input).copied().unwrap_or(input)
@@ -193,6 +203,7 @@ impl TextFiles {
             all.push(((file.number, 0), From::Text(n), &file.track));
         }
         let is_mapped = choices.is_some();
+        let usual = usual_for(container, args);
         let mut chosen = Vec::new();
         match choices {
             Some(choices) => {
@@ -211,27 +222,29 @@ impl TextFiles {
                 }
                 *choices = rest;
             }
-            // Of several films only the first subtitles, as only one has its pictures here
-            // too. Whoever names a file with subtitles wants them.
+            // Of all films only the first that the output has a place for, as in ffmpeg.
+            // Whoever names a file with subtitles wants them.
             None => {
-                let of_films = all.iter().filter(|(_, from, _)| matches!(from, From::Input(..)));
-                let has_choice = args.inputs.len() > 1 && of_films.count() > 1;
-                if has_choice && !args.no_subtitles {
-                    let (input, n) = all[0].0;
+                let fits = |((input, n), _, track): &((usize, usize), From, &SubtitleTrack)| {
+                    let name = format!("{input}:{n}");
+                    let made = target(&name, &track.format, container, usual.as_ref(), args);
+                    matches!(made, Ok(Ok(_)))
+                };
+                let films = all.iter().take_while(|(_, from, _)| matches!(from, From::Input(..)));
+                let of_films = films.count();
+                let taken = all[..of_films].iter().position(fits).unwrap_or(0);
+                if of_films > 1 && !args.no_subtitles && fits(&all[taken]) {
+                    let (input, n) = all[taken].0;
                     note!("taking the subtitles of stream {input}:{n}; -map chooses others");
                 }
-                let is_first = |n: usize| args.inputs.len() < 2 || n == 0;
-                let is_wanted = |(n, (_, from, _)): &(usize, (_, From, _))| match from {
-                    From::Input(..) => is_first(*n),
-                    From::Text(_) => true,
-                };
-                chosen = all.into_iter().enumerate().filter(is_wanted).map(|(_, one)| one).collect();
+                let all = all.into_iter().enumerate();
+                let wanted = all.filter(|(n, _)| *n == taken || *n >= of_films);
+                chosen = wanted.map(|(_, one)| one).collect();
             }
         }
         if args.no_subtitles {
             return Ok(Vec::new());
         }
-        let usual = usual_for(container, args);
         if container.subtitles().is_some() && !is_mapped && chosen.len() > 1 {
             let at = chosen.iter().position(|(.., track)| track.format.is_text()).unwrap_or(0);
             chosen.swap(0, at);
@@ -505,7 +518,7 @@ pub fn transcode(
     container: Container,
 ) -> Result<(), Failure> {
     let inputs = films.inputs;
-    if streams.is_empty() && container != Container::Null {
+    if streams.is_empty() && !matches!(container, Container::Null | Container::Ffmetadata) {
         return Err(Failure::unsupported(match usual_for(container, args) {
             Some(_) => "there are no subtitles to write".to_string(),
             None => format!("there is nothing to write into a file in {container} format"),
@@ -555,6 +568,9 @@ fn file(
             file = track.write()?;
         }
         return Ok(file.into_bytes());
+    }
+    if container == Container::Ffmetadata {
+        return Ok(ffmetadata::write(&about).into_bytes());
     }
     let mut out = Cursor::new(Vec::new());
     let fill = |muxer: &mut dyn Muxer| -> Result<(), Error> {

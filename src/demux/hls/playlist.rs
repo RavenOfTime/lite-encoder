@@ -37,13 +37,24 @@ pub(super) struct Segment {
     pub(super) is_discontinuous: bool,
 }
 
+/// Sound or subtitles in a playlist of their own: 4.3.4.1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Rendition {
+    pub(super) uri: String,
+    pub(super) name: String,
+    pub(super) language: Option<String>,
+    pub(super) is_default: bool,
+    pub(super) is_forced: bool,
+}
+
 /// A media playlist of a master playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Variant {
     pub(super) uri: String,
     pub(super) bandwidth: u64,
-    /// Names of sound that is in a playlist of its own.
-    pub(super) sound: Vec<String>,
+    /// What is played with it, and isn't in it.
+    pub(super) sound: Vec<Rendition>,
+    pub(super) subtitles: Vec<Rendition>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,9 +145,10 @@ impl Playlist {
             return Err(Error::Demux("not an HLS playlist: it doesn't start with #EXTM3U".into()));
         }
         let mut variants: Vec<Variant> = Vec::new();
-        let mut groups: Vec<Option<String>> = Vec::new();
-        // Sound with a playlist of its own: its group and its name.
-        let mut sound: Vec<(String, String)> = Vec::new();
+        // The groups of sound and of subtitles that go with each.
+        let mut groups: Vec<[Option<String>; 2]> = Vec::new();
+        // The members of all groups, each with the name of its group.
+        let mut renditions: [Vec<(String, Rendition)>; 2] = Default::default();
         let mut stream: Option<Attributes> = None;
 
         let mut segments: Vec<Segment> = Vec::new();
@@ -161,8 +173,9 @@ impl Playlist {
                             .parse()
                             .map_err(|_| invalid(line, "BANDWIDTH is not a number"))?,
                         sound: Vec::new(),
+                        subtitles: Vec::new(),
                     });
-                    groups.push(stream.get("AUDIO").map(str::to_owned));
+                    groups.push(["AUDIO", "SUBTITLES"].map(|kind| stream.get(kind).map(str::to_owned)));
                     continue;
                 }
                 let length =
@@ -246,19 +259,33 @@ impl Playlist {
                 "#EXT-X-STREAM-INF" => stream = Some(Attributes::parse(line, value)?),
                 "#EXT-X-MEDIA" => {
                     let attributes = Attributes::parse(line, value)?;
-                    // Without a URI it is in the renditions themselves.
-                    if attributes.get("TYPE") == Some("AUDIO") && attributes.get("URI").is_some() {
-                        let name = attributes.get("NAME").unwrap_or_default().to_owned();
-                        sound.push((attributes.need(line, "GROUP-ID")?.to_owned(), name));
+                    let kind = attributes.get("TYPE");
+                    let kind = ["AUDIO", "SUBTITLES"].iter().position(|&own| kind == Some(own));
+                    // Without a URI it is in the variants themselves.
+                    if let Some((kind, uri)) = kind.zip(attributes.get("URI")) {
+                        let is = |name: &str| attributes.get(name) == Some("YES");
+                        let rendition = Rendition {
+                            uri: uri.to_owned(),
+                            name: attributes.get("NAME").unwrap_or_default().to_owned(),
+                            language: attributes.get("LANGUAGE").map(str::to_owned),
+                            is_default: is("DEFAULT"),
+                            is_forced: is("FORCED"),
+                        };
+                        let group = attributes.need(line, "GROUP-ID")?.to_owned();
+                        renditions[kind].push((group, rendition));
                     }
                 }
                 _ => {}
             }
         }
         if !variants.is_empty() {
-            for (variant, group) in variants.iter_mut().zip(groups) {
-                let own = sound.iter().filter(|(name, _)| Some(name) == group.as_ref());
-                variant.sound = own.map(|(_, name)| name.clone()).collect();
+            let members = |group: Option<String>, all: &[(String, Rendition)]| {
+                let own = all.iter().filter(|(name, _)| Some(name) == group.as_ref());
+                own.map(|(_, rendition)| rendition.clone()).collect()
+            };
+            for (variant, [sound, subtitles]) in variants.iter_mut().zip(groups) {
+                variant.sound = members(sound, &renditions[0]);
+                variant.subtitles = members(subtitles, &renditions[1]);
             }
             return Ok(Playlist::Master(variants));
         }
@@ -317,19 +344,35 @@ mod tests {
     }
 
     #[test]
-    fn variants_and_their_sound() {
+    fn variants_and_what_goes_with_them() {
         let text = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",URI=\"e.m3u8\"\n\
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"In it\"\n\
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"a\",LANGUAGE=\"de\",NAME=\"D, 1\",FORCED=YES,\
+            DEFAULT=YES,URI=\"d.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"a\",NAME=\"C\",INSTREAM-ID=\"CC1\"\n\
             #EXT-X-STREAM-INF:BANDWIDTH=100,CODECS=\"avc1.64001f,mp4a.40.2\",AUDIO=\"a\"\nlow.m3u8\n\
-            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9,BANDWIDTH=300\nhigh/a.m3u8\n";
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=9,BANDWIDTH=300,SUBTITLES=\"a\"\nhigh/a.m3u8\n";
         let Playlist::Master(variants) = Playlist::parse(text).unwrap() else {
             panic!("a master playlist");
         };
-        let found: Vec<_> =
-            variants.iter().map(|v| (&v.uri[..], v.bandwidth, v.sound.join(" "))).collect();
-        let expected =
-            [("low.m3u8", 100, "English".to_owned()), ("high/a.m3u8", 300, String::new())];
-        assert_eq!(found, expected);
+        let found: Vec<_> = variants.iter().map(|v| (&v.uri[..], v.bandwidth)).collect();
+        assert_eq!(found, [("low.m3u8", 100), ("high/a.m3u8", 300)]);
+        let sound = Rendition {
+            uri: "e.m3u8".into(),
+            name: "English".into(),
+            language: None,
+            is_default: false,
+            is_forced: false,
+        };
+        let subtitles = Rendition {
+            uri: "d.m3u8".into(),
+            name: "D, 1".into(),
+            language: Some("de".into()),
+            is_default: true,
+            is_forced: true,
+        };
+        assert_eq!((&variants[0].sound, &variants[0].subtitles), (&vec![sound], &vec![]));
+        assert_eq!((&variants[1].sound, &variants[1].subtitles), (&vec![], &vec![subtitles]));
     }
 
     #[test]

@@ -9,10 +9,11 @@ use std::time::Duration;
 
 use crate::codec::gif::GifReader;
 use crate::codec::jpeg::{self, ChromaPlace, JpegPicture, YuvKind};
+use crate::codec::still::{self, StillKind};
 use crate::codec::webp::{self, WebpPicture};
 use crate::codec::{bmp, png};
 use crate::filter::{Kernel, Matrix, Picture, PixelFormat, Range, ScaleJob, Scaler};
-use crate::media::{Colour, Frame, PixelAspect, Rotation};
+use crate::media::{Codec, Colour, Frame, PixelAspect, Rotation};
 use crate::{Error, Result};
 
 /// How many numbers from the start on are tried for the first file.
@@ -30,6 +31,7 @@ pub enum ImageFormat {
     /// As a still picture. [`WebpReader`](webp::WebpReader) reads all pictures of
     /// an animation.
     Webp,
+    Still(StillKind),
 }
 
 impl ImageFormat {
@@ -42,8 +44,33 @@ impl ImageFormat {
             "gif" => Some(ImageFormat::Gif),
             "bmp" | "dib" => Some(ImageFormat::Bmp),
             "webp" => Some(ImageFormat::Webp),
-            _ => None,
+            other => StillKind::from_ending(other).map(ImageFormat::Still),
         }
+    }
+
+    /// The codec whose packets are such files.
+    pub fn codec(self) -> Codec {
+        match self {
+            ImageFormat::Jpeg => Codec::Mjpeg,
+            ImageFormat::Png => Codec::Png,
+            ImageFormat::Gif => Codec::Gif,
+            ImageFormat::Bmp => Codec::Bmp,
+            ImageFormat::Webp => Codec::Webp,
+            ImageFormat::Still(kind) => Codec::Still(kind),
+        }
+    }
+
+    /// The other way round, for codecs whose packets are files.
+    pub fn from_codec(codec: Codec) -> Option<ImageFormat> {
+        Some(match codec {
+            Codec::Mjpeg => ImageFormat::Jpeg,
+            Codec::Png => ImageFormat::Png,
+            Codec::Gif => ImageFormat::Gif,
+            Codec::Bmp => ImageFormat::Bmp,
+            Codec::Webp => ImageFormat::Webp,
+            Codec::Still(kind) => ImageFormat::Still(kind),
+            _ => return None,
+        })
     }
 
     /// By the first bytes of a file.
@@ -59,7 +86,7 @@ impl ImageFormat {
         } else if webp::is_webp(data) {
             Some(ImageFormat::Webp)
         } else {
-            None
+            StillKind::from_bytes(data).map(ImageFormat::Still)
         }
     }
 }
@@ -356,7 +383,12 @@ impl StillImage {
                 };
                 Ok(StillImage { content, rotation: image.rotation, pixel_aspect: None })
             }
-            None => Err(Error::Decode("not a JPEG, PNG, GIF, BMP or WebP file".into())),
+            Some(ImageFormat::Still(kind)) => {
+                let still = still::decode(kind, data)?;
+                let content = Content::Other(still.picture);
+                Ok(StillImage { content, rotation: still.rotation, pixel_aspect: still.pixel_aspect })
+            }
+            None => Err(Error::Decode("not a picture file that we know".into())),
         }
     }
 

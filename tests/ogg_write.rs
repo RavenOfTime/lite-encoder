@@ -402,7 +402,9 @@ fn the_muxer_starts_a_part_with_setup_data() {
 /// told.
 #[test]
 fn one_track_of_several_is_used() {
-    let run = run(MULTIPLEXED, &["-vn"], "a.ogg");
+    let one = run(MULTIPLEXED, &["-vn"], "a.ogg");
+    assert!(one.stderr.contains("taking stream 0:1; -map 0 takes all"), "{}", one.stderr);
+    let run = run(MULTIPLEXED, &["-map", "0:a"], "a.ogg");
     assert_eq!(run.code, 0, "{}", run.stderr);
     for left in ["track 3 (opus)", "track 4 (flac)"] {
         assert!(run.stderr.contains(left), "{}", run.stderr);

@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use super::picture::{MAX_LUMA_SAMPLES, MAX_SIDE};
-use super::sample::MAX_BIT_DEPTH;
 use super::slice_data::Settings;
 use super::tiles::TileLayout;
 use crate::codec::h265::nal::NalHeader;
@@ -174,44 +173,42 @@ impl CodedPicture {
     }
 }
 
-/// Check an SPS for a picture format this decoder does not decode.
-pub fn check_format(sps: &Sps) -> Result<(), Error> {
-    if sps.separate_colour_plane_flag != 0 || sps.chroma_format_idc != 1 {
-        let format = match sps.chroma_format_idc {
-            0 => "monochrome",
-            2 => "4:2:2",
-            _ => "4:4:4",
-        };
-        return Err(Error::Decode(format!("H.265 {format} pictures are not decoded yet")));
+/// Check an SPS for tools this decoder does not have.
+pub fn check_sps(sps: &Sps) -> Result<(), Error> {
+    if sps.separate_colour_plane_flag != 0 {
+        return Err(Error::Decode("H.265 colour planes that are coded apart are not decoded yet".into()));
     }
-    let bits = sps.bit_depths().into_iter().max().unwrap_or(8);
-    if bits > MAX_BIT_DEPTH {
-        return Err(Error::Decode(format!("H.265 {bits}-bit pictures are not decoded yet")));
-    }
-    if sps.sps_range_extension_flag != 0 {
-        return Err(Error::Decode("H.265 range extension is not decoded yet".into()));
-    }
-    Ok(())
+    let tools = [
+        ("prediction from the current picture", sps.sps_curr_pic_ref_enabled_flag),
+        ("palette mode", sps.palette_mode_enabled_flag),
+        ("whole-sample motion vectors", sps.motion_vector_resolution_control_idc),
+        ("intra prediction without boundary filters", sps.intra_boundary_filtering_disabled_flag),
+    ];
+    check_tools(&tools)
 }
 
-/// Check a PPS for range extension tools this decoder does not decode.
-pub fn check_range_extension(pps: &Pps) -> Result<(), Error> {
-    let used = pps.cross_component_prediction_enabled_flag != 0
-        || pps.chroma_qp_offset_list_enabled_flag != 0
-        || pps.log2_max_transform_skip_block_size_minus2 != 0
-        || pps.log2_sao_offset_scale_luma != 0
-        || pps.log2_sao_offset_scale_chroma != 0;
-    if pps.pps_extension_present_flag != 0 && pps.pps_range_extension_flag != 0 && used {
-        return Err(Error::Decode("H.265 PPS range extension fields are not decoded yet".into()));
+/// Check a PPS for tools this decoder does not have.
+pub fn check_pps(pps: &Pps) -> Result<(), Error> {
+    let tools = [
+        ("prediction from the current picture", pps.pps_curr_pic_ref_enabled_flag),
+        ("adaptive colour transform", pps.residual_adaptive_colour_transform_enabled_flag),
+    ];
+    check_tools(&tools)
+}
+
+/// An error for the first of the screen content tools (A.3.7) that is on.
+fn check_tools(tools: &[(&str, u8)]) -> Result<(), Error> {
+    match tools.iter().find(|(_, value)| *value != 0) {
+        Some((name, _)) => Err(Error::Decode(format!("H.265 {name} is not decoded yet"))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Check the active SPS and PPS for features this decoder does not decode, and
 /// for a PPS that no longer fits the SPS.
 fn check_active(sps: &Sps, pps: &Pps) -> Result<TileLayout, Error> {
-    check_format(sps)?;
-    check_range_extension(pps)?;
+    check_sps(sps)?;
+    check_pps(pps)?;
     let log2_ctb = sps.ctb_log2_size_y();
     let ctb_depth = log2_ctb.saturating_sub(sps.min_cb_log2_size_y());
     let misfit = if u32::from(pps.diff_cu_qp_delta_depth) > ctb_depth {

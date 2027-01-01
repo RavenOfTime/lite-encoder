@@ -12,15 +12,18 @@ pub mod adts;
 pub mod decoder;
 pub mod encoder;
 
-pub use decoder::{AacDecoder, AudioBlock};
+pub use decoder::{output_format, AacDecoder, AudioBlock};
 
 /// Sample rates indexed by the 4-bit samplingFrequencyIndex.
-const SAMPLE_RATES: [u32; 13] = [
+pub(crate) const SAMPLE_RATES: [u32; 13] = [
     96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioSpecificConfig {
+    /// The audio object type of the core, 2 for AAC-LC. High-efficiency AAC has that
+    /// core too, whatever type it has itself.
+    pub object_type: u32,
     /// The core rate in Hz. High-efficiency AAC plays at twice this.
     pub sample_rate: u32,
     /// `None` when the stream describes its own channel layout.
@@ -106,6 +109,7 @@ impl AudioSpecificConfig {
         };
 
         Ok(AudioSpecificConfig {
+            object_type: effective_type,
             sample_rate,
             channels,
             samples_per_packet,
@@ -122,6 +126,7 @@ mod tests {
         assert_eq!(
             AudioSpecificConfig::parse(&[0x12, 0x10, 0x56, 0xe5, 0x00]).unwrap(),
             AudioSpecificConfig {
+                object_type: 2,
                 sample_rate: 44100,
                 channels: Some(2),
                 samples_per_packet: 1024,
@@ -130,6 +135,7 @@ mod tests {
         assert_eq!(
             AudioSpecificConfig::parse(&[0x11, 0x88, 0x56, 0xe5, 0x00]).unwrap(),
             AudioSpecificConfig {
+                object_type: 2,
                 sample_rate: 48000,
                 channels: Some(1),
                 samples_per_packet: 1024,
@@ -212,6 +218,7 @@ mod tests {
         assert_eq!(
             AudioSpecificConfig::parse(&[0x12, 0x14, 0x56, 0xe5, 0x00]).unwrap(),
             AudioSpecificConfig {
+                object_type: 2,
                 sample_rate: 44100,
                 channels: Some(2),
                 samples_per_packet: 960,

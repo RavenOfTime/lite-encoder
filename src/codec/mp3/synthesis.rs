@@ -44,7 +44,7 @@ struct Tables {
 }
 
 /// Coefficient `i` of the window, 0 to 511.
-pub(super) fn window(i: usize) -> f64 {
+pub(crate) fn window(i: usize) -> f64 {
     let value = if i <= 256 {
         WINDOW_HALF[i]
     } else if i.is_multiple_of(64) {

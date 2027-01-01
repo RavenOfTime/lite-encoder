@@ -1,0 +1,66 @@
+0 | - | HO gi
+0 | - | HO gi\Ni H
+0 | Outline=0;Shadow=0 | Hg
+0 | Outline=3;Shadow=0 | Hg
+0 | Outline=0;Shadow=3 | Hg
+0 | BorderStyle=3;Outline=2;OutlineColour=&H00FF0000;Shadow=0 | Hg\NH
+0 | BorderStyle=3;Outline=2;Shadow=3;OutlineColour=&H80FF0000;BackColour=&H00000080 | Hg
+0 | Italic=1 | HOH
+0 | Bold=1 | H H
+0 | Underline=1 | HH
+0 | StrikeOut=1 | HH
+0 | ScaleX=150;ScaleY=80 | HO
+0 | Spacing=4 | HH
+0 | Angle=30 | HH
+0 | Alignment=1 | H\NHH
+0 | Alignment=3 | H\NHH
+0 | Alignment=4 | H\NHH
+0 | Alignment=5 | H\NHH
+0 | Alignment=6 | H\NHH
+0 | Alignment=7 | H\NHH
+0 | Alignment=8 | H\NHH
+0 | Alignment=9 | H\NHH
+0 | PrimaryColour=&H000000FF;OutlineColour=&H0000FF00;BackColour=&H00FF0000;Shadow=3 | HH
+0 | - | {\c&H0000FF&}H{\c&H00FF00&}H{\r}H{\3c&HFF0000&\bord4}H
+0 | - | {\alpha&H80&}H{\1a&H40&}H
+0 | Outline=0;Shadow=0 | {\fs10}H{\fs40}H{\fscx200\fscy50}H
+0 | - | {\an7\pos(30,20)}H {\b1}H{\b0}{\i1}H{\i0}{\u1}H{\u0}{\s1}H
+0 | - | {\pos(80,45)\frz90}HHg
+0 | - | {\pos(80,45)\org(80,80)\frz-40}HH
+1 | - | {\move(20,20,140,80)}H
+1.48 | - | {\move(20,20,140,80,1000,2000)}H
+0.2 | - | {\fad(500,500)}HHH
+3.8 | - | {\fad(500,500)}HHH
+1 | - | {\fade(255,0,128,500,1500,2000,3000)}HHH
+0.6 | - | {\k50}H{\k50}H{\k50}H
+0.76 | - | {\kf50}H{\kf50}H{\kf50}H
+0.6 | Outline=3 | {\ko50}H{\ko50}H{\ko50}H
+0 | - | {\an5\pos(80,45)\clip(60,30,85,50)}HOHO
+0 | - | {\an5\pos(80,45)\iclip(60,30,85,50)}HOHO
+0 | - | {\an5\pos(80,45)\clip(m 60 30 l 100 30 80 60)}HOHO
+0 | - | {\blur2\bord3}HO
+0 | - | {\be3}HO
+0 | - | {\fax0.4}HH
+0 | - | {\an7\pos(20,20)\p1}m 0 0 l 40 0 40 20 0 20
+0 | - | {\an5\pos(80,45)\p1}m 0 0 b 30 0 30 30 0 30 l -30 15{\p0}H
+0 | - | {\an7\pos(20,20)\pbo5\p2}m 0 0 s 80 0 80 60 0 60 c
+1 | - | {\t(\fs60)}H
+1 | - | {\t(500,1500,2,\c&H0000FF&\frz90)}HH
+0 | - | {\xbord6\ybord1\xshad-8\yshad4}H
+0 | - | HO HO HO HO HO HO HO HO HO HO HO HO
+0 | - | {\q1}HO HO HO HO HO HO HO HO HO HO HO HO
+0 | - | {\q2}HO HO HO HO HO HO HO HO HO HO HO HO\nH
+0 | - | {\q3}HO HO HO HO HO HO HO HO HO HO HO HO
+0 | - | HH ~ gg ~ {\an8}H ~ {\an8}O
+2 | - | 0,0.5,4,OO ~ 0,1.5,4,g
+0 | - | 1,0,4,{\c&H0000FF&\pos(70,50)}HH ~ 0,0,4,{\pos(80,55)}HHH
+0 | - | H {a remark}H{\nothing3}H
+0 | FontSize=24 | {\fscx50}HHHH{\r}Hi
+0 | :force_style='FontSize=30,PrimaryColour=&H00FFFF&,Outline=0' | HO
+0 | :original_size=80x90 | {\frz30}HO
+0 | srt | <i>H</i> <b>H</b> <u>H</u>\n<font color="#ffff00">HO</font> H
+0 | srt:force_style='Alignment=6,MarginV=60,Outline=3' | <font color="red" size="40">H</font> H
+0 | srt | {\an8}H {\c&H0000FF&}H
+0 | vtt | <i>H</i> <c.red>H</c>
+0 | :shaping=complex | O O O O O O O
+0 | :shaping=simple | O O O O O O O

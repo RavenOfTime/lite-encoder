@@ -15,12 +15,13 @@ use lite_encoder::codec::alac;
 use lite_encoder::codec::flac::metadata;
 use lite_encoder::codec::h264::annexb;
 use lite_encoder::codec::h265::{annexb as hevc_annexb, info as hevc_info};
+use lite_encoder::codec::mpeg2_encode::FrameRate;
 use lite_encoder::codec::mpeg4::stream as mpeg4;
 use lite_encoder::demux::images::ImageFormat;
 use lite_encoder::demux::{
-    is_plain_file, Ac3Demuxer, AdtsDemuxer, AiffDemuxer, AnnexBDemuxer, AviDemuxer, Demuxer,
-    FlacDemuxer, FlvDemuxer, HlsDemuxer, IvfReader, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer, MpegVideoDemuxer,
-    OggDemuxer, PacketInfo, Pipe, PsDemuxer, RawVideoDemuxer, SkippedKind, SkippedTrack, Source,
+    is_plain_file, Ac3Demuxer, AdtsDemuxer, AiffDemuxer, AnnexBDemuxer, AviDemuxer, Demuxer, DtsDemuxer,
+    FfmetadataDemuxer, FlacDemuxer, FlvDemuxer, HlsDemuxer, IvfReader, MkvDemuxer, Mp4Demuxer, MpegAudioDemuxer,
+    MpegVideoDemuxer, OggDemuxer, PacketInfo, PictureStreamDemuxer, Pipe, PsDemuxer, RawVideoDemuxer, SkippedKind, SkippedTrack, Source,
     SubtitleDemuxer, TsDemuxer, WavDemuxer,
 };
 use lite_encoder::filter::PixelFormat;
@@ -33,6 +34,7 @@ use crate::about::{self, Contents};
 use crate::args::{
     CodecSpec, Command, InputArgs, ProbeArgs, TranscodeArgs, DEFAULT_FRAME_RATE, STDIN,
 };
+use crate::attached;
 use crate::audio::{codec_names, target_codec, SoundDecoder, SoundEncoder};
 use crate::convert::{convert, Target};
 use crate::covers;
@@ -48,7 +50,9 @@ use crate::raw::transcode_to_raw;
 use crate::frame_rate::{stated_rate, Times};
 use crate::say::{answer, answer_line, caution, note};
 use crate::several;
+use crate::stills::Stills;
 use crate::subtitles::{self, Films, TextFiles};
+use crate::tee;
 use crate::video::{h264_frame_rate, Stated, VideoDecoder};
 
 pub const EXIT_OK: i32 = 0;
@@ -284,7 +288,7 @@ fn probe_file(args: ProbeArgs) -> Result<(), Failure> {
             info(tracks.len() + offset)
         );
     }
-    answer!("{}", about::describe_covers(&about.covers));
+    answer!("{}", about::describe_files(&about));
     Ok(())
 }
 
@@ -479,11 +483,21 @@ pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
     }
     let args = args;
     let (mut inputs, mut demuxer) = Inputs::open(&args)?;
+    attached::dump(&inputs, &args)?;
+    if args.only_dumps {
+        return Ok(());
+    }
+    if out_container == Container::Ffmetadata {
+        // The streams have no place in it.
+        let mut films = Films::new(&inputs, &mut *demuxer);
+        return subtitles::transcode(&args, &texts, &mut films, &[], out_container);
+    }
     let complex = args.complex.as_ref();
     let complex = complex.map(|c| Graph::of_complex(&inputs, demuxer.tracks(), c, &args));
     let complex = complex.transpose()?;
     let outlets = complex.as_ref().map_or(&[][..], |graph| &graph.outlets);
-    let mut choices = maps::choose(&args.maps, &texts.kinds(&inputs.kinds()))?;
+    let described = |input: usize, n: usize| texts.stream_info(&inputs, input, n);
+    let mut choices = maps::choose(&args.maps, &texts.kinds(&inputs.kinds()), &described)?;
     let subtitles = texts.choose(&mut choices, &inputs, out_container, &args)?;
     let has_others = match &choices {
         Some(choices) => !choices.is_empty(),
@@ -536,10 +550,10 @@ pub fn transcode(args: TranscodeArgs) -> Result<(), Failure> {
             let tracks = tracks.filter(|(_, track)| wants[usize::from(!track.codec.is_video())]);
             chosen = Some(tracks.map(|(number, _)| number).collect());
         }
-        let chosen = chosen.as_ref().filter(|chosen| !chosen.is_empty());
-        if let (Some(chosen), true) = (chosen, inputs.joined().is_some() && args.inputs.len() > 1) {
+        if let Some(chosen) = chosen.as_ref().filter(|chosen| !chosen.is_empty()) {
             let names: Vec<String> = chosen.iter().map(|&stream| inputs.name(stream)).collect();
-            note!("taking stream {}; -map chooses others", names.join(" and "));
+            let all = if args.inputs.len() > 1 { "chooses others" } else { "0 takes all" };
+            note!("taking stream {}; -map {all}", names.join(" and "));
         }
     }
     let mut covers = Vec::new();
@@ -821,7 +835,7 @@ fn transcode_chosen(
         ),
         // AV1 is refused later, with a word on how to get it.
         CodecSpec::To(codec)
-            if !VideoStage::CODECS.contains(&codec)
+            if !(VideoStage::CODECS.contains(&codec) || Stills::CODECS.contains(&codec))
                 && !matches!(codec, Codec::Av1 | Codec::RawVideo(_)) =>
         {
             Err(Failure::unsupported(format!(
@@ -849,9 +863,19 @@ fn rate_to_fill(
     files: &[usize],
     container: Container,
 ) -> Result<Option<(u32, u32)>, Failure> {
-    let has_no_times = matches!(
+    let mpeg = match args.video {
+        CodecSpec::To(Codec::Mpeg1Video) => Some(true),
+        CodecSpec::To(Codec::Mpeg2Video) => Some(false),
+        _ => None,
+    };
+    // Players of MPEG-1 and MPEG-2 go by the rate that the pictures say they have.
+    let has_no_times = mpeg.is_some() || matches!(
         container,
-        Container::Image | Container::AnnexB | Container::Y4m | Container::RawVideo
+        Container::Image
+            | Container::ImagePipe
+            | Container::AnnexB
+            | Container::Y4m
+            | Container::RawVideo
     );
     let is_one = args.pictures.count == Some(1);
     let is_wanted = args.has_even_pictures.unwrap_or(has_no_times && !is_one);
@@ -866,7 +890,7 @@ fn rate_to_fill(
     // Animations have pictures of any length, and each of them counts.
     let is_film = !matches!(
         video.codec,
-        Codec::Gif | Codec::Png | Codec::Webp | Codec::Bmp | Codec::RawVideo(_)
+        Codec::Gif | Codec::Png | Codec::Webp | Codec::Bmp | Codec::Still(_) | Codec::RawVideo(_)
     );
     if !is_film || graph::maker(video.id).is_some() || inputs.is_going_on() {
         return Ok(None);
@@ -890,7 +914,15 @@ fn rate_to_fill(
             times.add(packet.pts);
         }
     }
-    Ok(times.rate_to_fill(Stated::of(video).frame_rate))
+    let stated = Stated::of(video).frame_rate;
+    let rate = times.rate_to_fill(stated);
+    let Some(is_mpeg1) = mpeg else { return Ok(rate) };
+    // Theirs is one of a table.
+    let own = rate.unwrap_or_else(|| times.frame_rate(stated));
+    if FrameRate::exactly(own, is_mpeg1).is_some() {
+        return Ok(rate);
+    }
+    Ok(Some(FrameRate::nearest(own, true)))
 }
 
 /// What pictures become when nobody named a codec, and the output can't hold
@@ -906,19 +938,27 @@ fn usual_video(
     let Some(video) = video.filter(|_| !args.is_video_named && !container.is_for_tests()) else {
         return Ok(None);
     };
-    let change = args.picture_change();
+    let is_mpeg = matches!(holder, Container::MpegPs | Container::MpegVideo);
+    let scale = args.pictures.scale.filter(|_| is_mpeg).map(|_| "-q:v");
+    let change = args.picture_change().or(scale);
     // What cameras and archives keep in MOV files, and the pictures of DVDs, few
     // players know in an MP4.
     let is_rare = matches!(
         video.codec,
-        Codec::ProRes | Codec::FFV1 | Codec::Mpeg1Video | Codec::Mpeg2Video
+        Codec::ProRes | Codec::FFV1 | Codec::Mpeg1Video | Codec::Mpeg2Video | Codec::Mjpeg | Codec::Png
     );
     let is_for_players = args.output.extension().is_some_and(|name| {
-        ["mp4", "m4v"].iter().any(|known| name.eq_ignore_ascii_case(known))
+        ["mp4", "m4v", "3gp", "3g2", "f4v"].iter().any(|known| name.eq_ignore_ascii_case(known))
     });
-    let is_kept = registry::can_write(holder, video.codec) && !(is_rare && is_for_players);
-    if change.is_none() && is_kept {
+    // And few that read MPEG programme streams expect anything but MPEG video.
+    let is_new = is_mpeg && matches!(video.codec, Codec::H264 | Codec::H265);
+    let is_odd = is_rare && is_for_players || is_new;
+    if change.is_none() && registry::can_write(holder, video.codec) && !is_odd {
         return Ok(None);
+    }
+    if is_mpeg {
+        let is_first = args.programme.is_mpeg1(&args.output);
+        return Ok(Some(if is_first { Codec::Mpeg1Video } else { Codec::Mpeg2Video }));
     }
     let mut encoders = VideoStage::CODECS.iter().copied();
     match (encoders.find(|&codec| registry::can_write(holder, codec)), change) {
@@ -1000,10 +1040,12 @@ fn check_picture_options(args: &TranscodeArgs, output: Container) -> Result<(), 
     if pictures.lossless == Some(true) {
         note!("`-lossless` is for .webp files and changes nothing here");
     }
-    let has_scale = [Codec::Mjpeg, Codec::Mpeg4].map(CodecSpec::To).contains(&args.video);
+    let with_scale = [Codec::Mjpeg, Codec::Mpeg4, Codec::Mpeg2Video, Codec::Mpeg1Video];
+    let has_scale = with_scale.map(CodecSpec::To).contains(&args.video)
+        || !args.is_video_named && matches!(output, Container::MpegPs | Container::MpegVideo);
     if !has_scale && output != Container::Image && pictures.scale.is_some() {
         note!(
-            "`-q:v` is for JPEG pictures and MPEG-4 and changes nothing here; the quality of \
+            "`-q:v` is for JPEG pictures and MPEG-1, -2 and -4 and changes nothing here; the quality of \
              video is -crf"
         );
     }
@@ -1042,7 +1084,9 @@ fn choose_tracks(
             return Err(Failure::unsupported("the input has no pictures"));
         }
         return Err(Failure::unsupported(match (args.maps.is_empty(), tracks.is_empty()) {
-            (true, _) => "the input only has sound, and -an leaves it out",
+            (true, true) => "the input has neither pictures nor sound that can be read",
+            (true, false) if args.no_video => "the input only has pictures, and -vn leaves them out",
+            (true, false) => "the input only has sound, and -an leaves it out",
             (false, true) => "nothing of what `-map` chooses can be read",
             (false, false) => "`-map` chooses only what is left out",
         }));
@@ -1131,22 +1175,25 @@ pub fn open_demuxer(
             all().and_then(|data| AnnexBDemuxer::with_rate(&data, frame_rate)).map(boxed)
         }
         // The segments are found from where the playlist is.
-        Container::Hls => HlsDemuxer::open(&args.path).map(boxed),
+        Container::Hls | Container::Dash => HlsDemuxer::open(&args.path).map(boxed),
         Container::Flac => all().and_then(FlacDemuxer::from_bytes).map(boxed),
         Container::Mp3 => all().and_then(MpegAudioDemuxer::from_bytes).map(boxed),
         Container::Adts => all().and_then(AdtsDemuxer::from_bytes).map(boxed),
         Container::Ac3 => all().and_then(Ac3Demuxer::from_bytes).map(boxed),
+        Container::Dts => all().and_then(DtsDemuxer::from_bytes).map(boxed),
         Container::Gif => all().and_then(|data| GifDemuxer::new(&data)).map(boxed),
         Container::Webp => all().and_then(|data| WebpDemuxer::new(&data)).map(boxed),
         Container::Srt | Container::WebVtt | Container::Ass => {
             let format = container.subtitles().expect("it is a file of them");
             all().and_then(|data| SubtitleDemuxer::new(format, &data)).map(boxed)
         }
+        Container::Ffmetadata => all().and_then(|data| FfmetadataDemuxer::new(&data)).map(boxed),
         Container::Null | Container::Checksum(_) => {
             Err(Error::Demux(format!("nothing can be read from `{container}`")))
         }
         // Opened by name, since there can be more than one.
         Container::Image => Err(Error::Demux("picture files are opened by name".into())),
+        Container::ImagePipe => PictureStreamDemuxer::new(input.clone(), frame_rate).map(boxed),
         Container::Y4m => RawVideoDemuxer::y4m(input.clone()).map(boxed),
         Container::RawVideo => {
             let size = args.size.ok_or_else(|| {
@@ -1182,7 +1229,13 @@ pub fn input_container(
         // any size.
         start = input.read_all()?;
     }
-    probe::probe(&start, Some(path)).map_err(|_| {
+    let is_pipe = path == Path::new(STDIN) || std::fs::metadata(path).is_ok_and(|about| !about.is_file());
+    let as_stream = |container| match container {
+        // By name there is one file, and through a pipe there may be more.
+        Container::Image if is_pipe => Container::ImagePipe,
+        container => container,
+    };
+    probe::probe(&start, Some(path)).map(as_stream).map_err(|_| {
         Failure::new(
             EXIT_ERROR,
             format!(
@@ -1364,6 +1417,10 @@ pub fn cannot_read(path: &Path, error: &std::io::Error) -> Failure {
     Failure::new(EXIT_ERROR, format!("cannot read '{}': {error}", path.display()))
 }
 
+pub fn cannot_write(path: &Path, error: &std::io::Error) -> Failure {
+    Failure::new(EXIT_ERROR, format!("cannot write '{}': {error}", path.display()))
+}
+
 /// The input, all of it if it comes through a pipe.
 pub fn read_input(input: &InputArgs) -> Result<Source, Failure> {
     match open_input(input)? {
@@ -1388,7 +1445,21 @@ fn check_output_free(args: &TranscodeArgs) -> Result<(), Failure> {
     if args.inputs.iter().any(|input| is_same_file(&input.path, &args.output)) {
         return Err(Failure::usage("input and output are the same file"));
     }
+    for (number, part) in args.tee.iter().enumerate() {
+        let is_named_before = |one: &tee::Part| is_same_place(&one.args.output, &part.args.output);
+        if args.tee[..number].iter().any(is_named_before) {
+            return Err(Failure::usage(format!("two outputs of `tee` are '{}'", part.args.output_name())));
+        }
+        let (inputs, overwrite) = (args.inputs.clone(), args.overwrite);
+        check_output_free(&TranscodeArgs { inputs, overwrite, ..(*part.args).clone() })?;
+    }
     Ok(())
+}
+
+/// Whether two outputs would write one file, which need not be there yet.
+pub fn is_same_place(one: &Path, other: &Path) -> bool {
+    let place = |path: &Path| std::path::absolute(path).ok();
+    one == other || place(one).is_some_and(|path| Some(path) == place(other)) || is_same_file(one, other)
 }
 
 /// What the shell connected, as it is. Opening `/dev/stdin` or `/dev/stdout`
@@ -1469,23 +1540,19 @@ pub fn create_output(args: &TranscodeArgs) -> Result<File, Failure> {
             .truncate(true)
             .open(&args.output)
     };
-    file.map_err(|e| {
-        Failure::new(
-            EXIT_ERROR,
-            format!("cannot write '{}': {e}", args.output.display()),
-        )
-    })
+    file.map_err(|error| cannot_write(&args.output, &error))
 }
 
 /// ffmpeg-style one-line summary, on stderr so it never pollutes a pipeline
 /// that is reading `probe` output.
 pub fn report(container: Container, args: &TranscodeArgs, packets: u64, bytes: u64) {
-    note!(
-        "Output #{}, {container}, to '{}': {packets} packets, {}",
-        args.number,
-        args.output_name(),
-        format_size(bytes)
-    );
+    let size = format_size(bytes);
+    if !args.tee.is_empty() {
+        let names: Vec<_> = args.tee.iter().map(|part| part.args.output_name().to_string()).collect();
+        note!("Output #{}, tee, to '{}': {packets} packets, {size}", args.number, names.join("|"));
+        return;
+    }
+    note!("Output #{}, {container}, to '{}': {packets} packets, {size}", args.number, args.output_name());
 }
 
 #[cfg(test)]

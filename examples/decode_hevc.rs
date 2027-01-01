@@ -97,9 +97,9 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// The bytes of a picture, Y, Cb and Cr in turn. The decoder leaves no space
+/// The bytes of a picture, one plane after the other. The decoder leaves no space
 /// between the rows.
-fn picture_bytes<S, const N: usize>(planes: &[Vec<S>; 3], bytes: impl Fn(&S) -> [u8; N]) -> Vec<u8> {
+fn picture_bytes<S, const N: usize>(planes: &[Vec<S>], bytes: impl Fn(&S) -> [u8; N]) -> Vec<u8> {
     planes.iter().flatten().flat_map(bytes).collect()
 }
 
@@ -214,13 +214,19 @@ fn main() {
                 println!("picture {pictures} not output");
                 pictures += 1;
             }
-            Ok(outcome @ (Outcome::Picture(_) | Outcome::DeepPicture(_))) => {
+            Ok(outcome) => {
                 let (pic_output_flag, bytes) = match outcome {
                     Outcome::DeepPicture(picture) => {
                         (picture.pic_output_flag, picture_bytes(&picture.frame.planes, |s| s.to_le_bytes()))
                     }
                     Outcome::Picture(picture) => {
                         (picture.pic_output_flag, picture_bytes(&picture.frame.planes, |&s| [s]))
+                    }
+                    Outcome::PlanarPicture(picture) if picture.frame.bits == 8 => {
+                        (picture.pic_output_flag, picture_bytes(&picture.frame.planes, |&s| [s as u8]))
+                    }
+                    Outcome::PlanarPicture(picture) => {
+                        (picture.pic_output_flag, picture_bytes(&picture.frame.planes, |s| s.to_le_bytes()))
                     }
                     Outcome::NoPicture | Outcome::SkippedRasl => unreachable!("matched above"),
                 };

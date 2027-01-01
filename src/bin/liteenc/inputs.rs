@@ -16,6 +16,7 @@ use lite_encoder::Error;
 
 use crate::args::{scaled, InputArgs, Part, TranscodeArgs, STDIN};
 use crate::chain::{Chain, Link};
+use crate::changed::{ChangedDemuxer, Turn};
 use crate::cut::{extent, reach, Joined};
 use crate::filters;
 use crate::graph::{self, Graph};
@@ -359,25 +360,38 @@ impl<'a> Inputs<'a> {
         Some(joined)
     }
 
-    /// The streams of several files that go into the output when nobody said
-    /// which, as in ffmpeg: the largest pictures, and the sound with the most
-    /// channels. `None` with one file, where that is all of them.
+    /// The streams that go into the output when nobody said which, as in ffmpeg:
+    /// of pictures and of sound one each. Of a file that is the one it marks to be
+    /// played, or the largest pictures and the sound with the most channels, and of
+    /// those of several files the largest. `None` where one file has no more.
     pub fn best(&self, demuxer: &dyn Demuxer, wants: [bool; 2]) -> Option<Vec<usize>> {
-        self.joined.as_ref().filter(|_| self.files.len() > 1)?;
         let size = |track: &Track| match track.kind {
             TrackKind::Video { width, height, .. } => (0, u64::from(width) * u64::from(height)),
             TrackKind::Audio { channels, .. } => (1, u64::from(channels)),
         };
         let tracks = demuxer.tracks();
+        let numbers = |kind| (0..tracks.len()).filter(move |&n| size(&tracks[n]).0 == kind);
+        let unread = |kind: usize| {
+            let kind = [SkippedKind::Video, SkippedKind::Audio][kind];
+            let skipped = demuxer.skipped().iter().enumerate();
+            skipped.filter(move |(_, track)| track.kind == kind).map(|(n, _)| tracks.len() + n)
+        };
+        let is_single = |kind| numbers(kind).count() + unread(kind).count() < 2;
+        if self.files.len() < 2 && (0..2).all(is_single) {
+            return None;
+        }
+        let is_default = |n| self.track_info(n).is_some_and(|info| info.is_default);
         let mut chosen = Vec::new();
         for kind in (0..2).filter(|&kind| wants[kind]) {
-            let of_kind = (0..tracks.len()).filter(|&n| size(&tracks[n]).0 == kind);
-            // The first of those that are the same.
-            let best = of_kind.rev().max_by_key(|&n| size(&tracks[n]).1);
+            // The first of those that are the same, here and there.
+            let of_file = |file| {
+                let own = numbers(kind).rev().filter(|&n| self.file_of(n) == file);
+                own.max_by_key(|&n| (is_default(n), size(&tracks[n]).1))
+            };
+            let of_files = (0..=self.files.len()).rev().filter_map(of_file);
+            let best = of_files.max_by_key(|&n| size(&tracks[n]).1);
             // One that can't be read is better than silence without a word.
-            let skipped = [SkippedKind::Video, SkippedKind::Audio][kind];
-            let unread = demuxer.skipped().iter().position(|track| track.kind == skipped);
-            chosen.extend(best.or(unread.map(|n| tracks.len() + n)));
+            chosen.extend(best.or_else(|| unread(kind).next()));
         }
         Some(chosen)
     }
@@ -594,6 +608,11 @@ impl<'a> File<'a> {
 
     fn bare_demuxer(&self) -> Result<Box<dyn Demuxer>, Failure> {
         let demuxer = self.unscaled_demuxer()?;
+        let InputArgs { turn, has_only_keys, .. } = *self.args;
+        let demuxer = match (turn, has_only_keys) {
+            (turn, false) if turn == Turn::default() => demuxer,
+            _ => Box::new(ChangedDemuxer::new(demuxer, turn, has_only_keys)),
+        };
         Ok(match self.args.second {
             Some(second) => Box::new(ScaledDemuxer { demuxer, second }),
             None => demuxer,
@@ -674,7 +693,7 @@ impl Start {
     ) -> Result<Self, Failure> {
         let is_bare = matches!(
             container,
-            Container::Y4m | Container::RawVideo | Container::Wav | Container::Aiff | Container::Pcm(_) | Container::G711(_)
+            Container::ImagePipe | Container::Y4m | Container::RawVideo | Container::Wav | Container::Aiff | Container::Pcm(_) | Container::G711(_)
         );
         let can_go_on = is_bare
             || matches!(

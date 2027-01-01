@@ -1,6 +1,6 @@
 //! What an MP4 file says about itself: the boxes `udta` and `meta` in `moov`,
-//! what each `trak` says about its track, and the track with the names of the
-//! chapters (ISO 14496-12 and Apple's QuickTime File Format).
+//! what each `trak` says about its track, and the tracks with the names of the
+//! chapters and with timecodes (ISO 14496-12 and Apple's QuickTime File Format).
 
 use std::time::Duration;
 
@@ -8,11 +8,11 @@ use bytes::Bytes;
 
 use super::{
     all_boxes, duration_from_ticks, find_box, find_stbl, read_box, read_edit_list,
-    read_sample_offsets, read_stsz, read_stts, ticks_to_ns, u16_at, u32_after_times, u32_at, u64_at,
+    read_chunks, read_sample_offsets, read_stsz, read_stts, ticks_to_ns, u16_at, u32_after_times, u32_at, u64_at,
 };
 use crate::demux::Source;
 use crate::media::tags::{chapter_text, date, guess_text, ilst, language, MOST_CHAPTERS};
-use crate::media::{Chapter, Metadata, TrackInfo};
+use crate::media::{Chapter, Metadata, Timecode, TrackInfo};
 use crate::Error;
 
 /// Where a box starts and ends.
@@ -49,19 +49,26 @@ pub(super) fn read(
         about.tags.set("creation_time", &time);
     }
 
-    let traks: Vec<(u32, Place)> = traks(moov, (start, end)).collect();
-    let info = |id: u32| {
-        let trak = traks.iter().find(|(other, _)| *other == id);
-        trak.map(|(_, trak)| read_track(moov, *trak)).unwrap_or_default()
-    };
-    about.tracks = ids.map(info).collect();
-    // The track has whole names, and says where the last chapter ends.
     let timescale = mvhd.and_then(|body| u32_after_times(moov, body).ok()).map(u64::from);
+    let traks: Vec<(u32, Place)> = traks(moov, (start, end)).collect();
+    let trak = |id: u32| traks.iter().find(|(other, _)| *other == id).map(|(_, trak)| *trak);
+    for place in ids.map(trak) {
+        let mut info = place.map(|place| read_track(moov, place)).unwrap_or_default();
+        let named = place.map(|place| named_tracks(moov, place, b"tmcd")).unwrap_or_default();
+        if let Some(place) = named.first().and_then(|&id| trak(id)) {
+            info.timecode = match read_timecode(source, moov, place, timescale) {
+                Err(Error::Io(error)) => return Err(error.into()),
+                timecode => timecode.ok().flatten(),
+            };
+        }
+        about.tracks.push(info);
+    }
+    // The track has whole names, and says where the last chapter ends.
     for id in chapter_tracks(moov, (start, end)) {
-        let Some((_, trak)) = traks.iter().find(|(other, _)| *other == id) else {
+        let Some(trak) = trak(id) else {
             continue;
         };
-        match read_chapters(source, moov, *trak, timescale) {
+        match read_chapters(source, moov, trak, timescale) {
             Ok(chapters) if !chapters.is_empty() => {
                 about.chapters = chapters;
                 break;
@@ -84,15 +91,8 @@ fn traks(data: &[u8], moov: Place) -> impl Iterator<Item = (u32, Place)> + use<'
 
 /// The numbers of the tracks whose texts are the names of chapters.
 pub(super) fn chapter_tracks(data: &[u8], moov: Place) -> Vec<u32> {
-    let mut named = Vec::new();
-    for (_, (body, end)) in traks(data, moov) {
-        let Some((_, body, end)) = find_box(data, body, end, b"tref") else {
-            continue;
-        };
-        for (_, body, end) in all_boxes(data, body, end, b"chap") {
-            named.extend(data[body..end].as_chunks().0.iter().map(|&id| u32::from_be_bytes(id)));
-        }
-    }
+    let named = traks(data, moov).flat_map(|(_, trak)| named_tracks(data, trak, b"chap"));
+    let named: Vec<u32> = named.collect();
     let is_text = |place: Place| {
         let handler = find_box(data, place.0, place.1, b"mdia")
             .and_then(|(_, body, end)| find_box(data, body, end, b"hdlr"))
@@ -101,6 +101,16 @@ pub(super) fn chapter_tracks(data: &[u8], moov: Place) -> Vec<u32> {
     };
     let texts = traks(data, moov).filter(|(id, place)| named.contains(id) && is_text(*place));
     texts.map(|(id, _)| id).collect()
+}
+
+/// The numbers of the tracks that a `trak` box needs for this.
+fn named_tracks(data: &[u8], (start, end): Place, use_: &[u8; 4]) -> Vec<u32> {
+    let Some((_, start, end)) = find_box(data, start, end, b"tref") else {
+        return Vec::new();
+    };
+    let named = all_boxes(data, start, end, use_).into_iter();
+    let ids = named.flat_map(|(_, body, end)| data[body..end].as_chunks().0);
+    ids.map(|&id| u32::from_be_bytes(id)).collect()
 }
 
 /// What a `trak` box says about its track besides the samples.
@@ -187,6 +197,44 @@ fn read_chapters(
         chapters.push(Chapter { start, end: time(ticks)?, title: chapter_text(&sample) });
     }
     Ok(chapters)
+}
+
+/// What the first sample of a timecode track counts, where the track starts. `None`
+/// if that is not a time.
+fn read_timecode(
+    source: &Source,
+    data: &[u8],
+    (start, end): Place,
+    movie_timescale: Option<u64>,
+) -> Result<Option<Timecode>, Error> {
+    let missing = || Error::Demux("the timecode track is not complete".into());
+    let (_, mdia, mdia_end) = find_box(data, start, end, b"mdia").ok_or_else(missing)?;
+    let (_, mdhd, _) = find_box(data, mdia, mdia_end, b"mdhd").ok_or_else(missing)?;
+    let timescale = u64::from(u32_after_times(data, mdhd)?);
+    let (stbl, stbl_end) = find_stbl(data, mdia, mdia_end)?;
+    let (_, stsd, stsd_end) = find_box(data, stbl, stbl_end, b"stsd").ok_or_else(missing)?;
+    // Behind how many entries there are, and the start that all entries have.
+    let Some((_, entry, entry_end)) = find_box(data, stsd + 8, stsd_end, b"tmcd") else {
+        return Ok(None);
+    };
+    let entry = data[entry..entry_end].get(12..25).ok_or_else(missing)?;
+    let numbers = entry.as_chunks().0;
+    let [flags, scale, ticks] = [0, 1, 2].map(|n| u32::from_be_bytes(numbers[n]));
+    // Reels that only count from 0 on have no time.
+    let (is_counter, drops) = (flags & 8 != 0, flags & 1 != 0);
+    let first_chunk = read_chunks(data, stbl, stbl_end)?.into_iter().next();
+    let place = first_chunk.ok_or_else(missing)?.0 as u64;
+    if is_counter || scale == 0 || ticks == 0 || place.saturating_add(4) > source.len() {
+        return Ok(None);
+    }
+    let sample = source.read(place..place + 4)?;
+    let first = sample.first_chunk().map(|&count| u32::from_be_bytes(count)).ok_or_else(missing)?;
+    // What an editor cut off at the start still counts.
+    let edits = read_edit_list(data, start, end, movie_timescale, timescale);
+    let cut = edits.map_or(0, |edits| edits.media_time);
+    let cut = u64::try_from(cut).unwrap_or(0) / u64::from(ticks);
+    let count = first.saturating_add(u32::try_from(cut).unwrap_or(u32::MAX));
+    Ok(Timecode::from_count(count, entry[12], drops))
 }
 
 /// When the file was made, if `mvhd` says so.

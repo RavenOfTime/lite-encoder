@@ -42,6 +42,11 @@ pub(super) struct Plane<'a, S> {
     pub height: usize,
     /// 0 for luma, 1 and 2 for Cb and Cr.
     pub component: usize,
+    /// How often it halves the width and the height of the luma plane.
+    pub across: u32,
+    pub down: u32,
+    /// `log2OffsetScale`.
+    pub log2_scale: u32,
 }
 
 /// A part of a coding tree block: some of its rows, and all of its samples
@@ -99,11 +104,11 @@ impl<S: Sample> Offsetter<S> {
         self.next_above.clear();
         self.next_above.extend_from_slice(&plane.samples[last..last + plane.width]);
 
-        let log2_ctb = map.log2_ctb - u32::from(plane.component != 0);
-        let ctb_columns = plane.width.div_ceil(1 << log2_ctb);
-        let ctb_row = rows.start >> log2_ctb;
+        let (log2_width, log2_height) = (map.log2_ctb - plane.across, map.log2_ctb - plane.down);
+        let ctb_columns = plane.width.div_ceil(1 << log2_width);
+        let ctb_row = rows.start >> log2_height;
         let ctbs = &map.ctbs[ctb_row * ctb_columns..][..ctb_columns];
-        let (ctb_top, ctb_end) = (ctb_row << log2_ctb, ((ctb_row + 1) << log2_ctb).min(plane.height));
+        let (ctb_top, ctb_end) = (ctb_row << log2_height, ((ctb_row + 1) << log2_height).min(plane.height));
         for (column, ctb) in ctbs.iter().enumerate() {
             let sao = ctb.sao[plane.component];
             // The next block reads the last column of this one, which is
@@ -113,13 +118,13 @@ impl<S: Sample> Offsetter<S> {
             if sao == Sao::Off && !is_read {
                 continue;
             }
-            let x = column << log2_ctb;
+            let x = column << log2_width;
             let part = Part {
                 x,
                 y: rows.start,
-                width: (plane.width - x).min(1 << log2_ctb),
+                width: (plane.width - x).min(1 << log2_width),
                 height: rows.len(),
-                readable: ctb.readable & inside(plane, x, ctb_top, 1 << log2_ctb),
+                readable: ctb.readable & inside(plane, (x, ctb_top), (1 << log2_width, 1 << log2_height)),
                 is_top: rows.start == ctb_top,
                 is_bottom: rows.end == ctb_end,
             };
@@ -193,7 +198,7 @@ impl<S: Sample> Offsetter<S> {
     #[inline(always)]
     fn edge<const WIDTH: usize>(&self, plane: &mut Plane<S>, part: &Part, class: usize, offsets: [i8; 4]) {
         let (h, v) = FIRST_NEIGHBOUR[class];
-        let offsets = EdgeOffsets::<S>::new(offsets);
+        let offsets = EdgeOffsets::<S>::new(offsets, plane.log2_scale);
         let depth = plane.depth;
         let inner_row = part.may_change(1.min(part.height - 1), h, v);
         for (y, row) in part.rows(plane).enumerate() {
@@ -233,11 +238,11 @@ impl<S: Sample> Offsetter<S> {
     /// Puts back the samples of blocks that must stay as they are.
     fn put_back(&self, plane: &mut Plane<S>, part: &Part, map: &FilterMap) {
         // Samples of this plane for each 8 of luma.
-        let log2_block = if plane.component == 0 { 3 } else { 2 };
+        let (log2_width, log2_height) = (3 - plane.across, 3 - plane.down);
         for (y, row) in part.rows(plane).enumerate() {
-            let blocks = &map.keep[((part.y + y) >> log2_block) * map.block_stride..];
+            let blocks = &map.keep[((part.y + y) >> log2_height) * map.block_stride..];
             for x in 0..part.width {
-                if blocks[(part.x + x) >> log2_block] {
+                if blocks[(part.x + x) >> log2_width] {
                     row[part.x + x] = self.copied[y + 1][x + 1];
                 }
             }
@@ -247,14 +252,14 @@ impl<S: Sample> Offsetter<S> {
 
 /// The neighbours of a coding tree block that are inside the picture, as bits
 /// like those of [`readable`](super::super::filter_map::CtbFilter::readable).
-fn inside<S>(plane: &Plane<S>, x: usize, y: usize, side: usize) -> u8 {
-    let there = |at: usize, step: i8, end: usize| match step {
+fn inside<S>(plane: &Plane<S>, (x, y): (usize, usize), (width, height): (usize, usize)) -> u8 {
+    let there = |at: usize, step: i8, side: usize, end: usize| match step {
         -1 => at > 0,
         0 => true,
         _ => at + side < end,
     };
     let bits = NEIGHBOURS.iter().enumerate().map(|(bit, &(h, v))| {
-        u8::from(there(x, h, plane.width) && there(y, v, plane.height)) << bit
+        u8::from(there(x, h, width, plane.width) && there(y, v, height, plane.height)) << bit
     });
     bits.sum()
 }
@@ -297,8 +302,8 @@ impl Part {
 
 /// `SaoOffsetVal` for the two directions it can go in.
 #[inline(always)]
-fn up_and_down<S: Sample, const N: usize>(offsets: [i8; N]) -> [[S; N]; 2] {
-    let sized = |size: u8| S::from_u16(u16::from(size));
+fn up_and_down<S: Sample, const N: usize>(offsets: [i8; N], log2_scale: u32) -> [[S; N]; 2] {
+    let sized = |size: u8| S::from_u16(u16::from(size) << log2_scale);
     [offsets.map(|offset| sized(offset.max(0).unsigned_abs())), offsets.map(|offset| sized(offset.min(0).unsigned_abs()))]
 }
 
@@ -310,8 +315,8 @@ struct EdgeOffsets<S> {
 }
 
 impl<S: Sample> EdgeOffsets<S> {
-    fn new([a, b, c, d]: [i8; 4]) -> EdgeOffsets<S> {
-        let ([up, _], [_, down]) = (up_and_down([a, b]), up_and_down([c, d]));
+    fn new([a, b, c, d]: [i8; 4], log2_scale: u32) -> EdgeOffsets<S> {
+        let ([up, _], [_, down]) = (up_and_down([a, b], log2_scale), up_and_down([c, d], log2_scale));
         EdgeOffsets { up, down }
     }
 
@@ -379,18 +384,18 @@ impl<S: Sample> Kernel for Band<'_, '_, S> {
     fn run(self) {
         let Self { plane, part, first, offsets } = self;
         let depth = plane.depth;
+        let offsets = up_and_down(offsets, plane.log2_scale);
         for row in part.rows(plane) {
-            band(&mut row[part.x..][..part.width], first, offsets, depth);
+            band(&mut row[part.x..][..part.width], first, &offsets, depth);
         }
     }
 }
 
 /// Band offset of a row of samples.
 #[inline(always)]
-fn band<S: Sample>(row: &mut [S], first: u8, offsets: [i8; 4], depth: Depth<S>) {
+fn band<S: Sample>(row: &mut [S], first: u8, offsets: &[[S; 4]; 2], depth: Depth<S>) {
     let band_shift = depth.bits() - 5;
     let first = S::from_u16(u16::from(first));
-    let offsets: [[S; 4]; 2] = up_and_down(offsets);
     let [last_band, nth @ ..] = [31, 0, 1, 2, 3].map(S::from_u16);
     let apply = |samples: &[S; LANES]| -> [S; LANES] {
         let mut out = [S::default(); LANES];
@@ -434,24 +439,31 @@ pub(super) mod plain {
         map: &FilterMap,
         bit_depths: [u32; 2],
     ) {
-        for component in 0..3 {
+        for component in 0..map.chroma.planes {
             let bit_depth = bit_depths[component.min(1)];
-            let sub = if component == 0 { 1 } else { 2 };
-            let size = (map.width / sub, map.height / sub);
+            let (sub_x, sub_y) = sub(map, component);
+            let size = (map.width / sub_x, map.height / sub_y);
             let rec_picture = planes[component].clone();
             for y in 0..size.1 {
                 for x in 0..size.0 {
                     let i = y * strides[component] + x;
                     let offset = 
                         offset_of(&rec_picture, strides[component], size, map, component, (x, y), bit_depth);
-                    let value = i32::from(rec_picture[i].to_u16()) + offset;
+                    let scale = 1 << map.log2_sao_scale[component.min(1)];
+                    let value = i32::from(rec_picture[i].to_u16()) + offset * scale;
                     planes[component][i] = S::from_i16(value.clamp(0, (1 << bit_depth) - 1) as i16);
                 }
             }
         }
     }
 
-    /// `SaoOffsetVal[edgeIdx]` or `SaoOffsetVal[bandIdx]` of one sample.
+    /// `SubWidthC` and `SubHeightC`, or 1 for luma.
+    fn sub(map: &FilterMap, component: usize) -> (usize, usize) {
+        if component == 0 { (1, 1) } else { (1 << map.chroma.across, 1 << map.chroma.down) }
+    }
+
+    /// `SaoOffsetVal[edgeIdx]` or `SaoOffsetVal[bandIdx]` of one sample, not
+    /// scaled yet.
     fn offset_of<S: Sample>(
         rec_picture: &[S],
         stride: usize,
@@ -461,11 +473,11 @@ pub(super) mod plain {
         (x, y): (usize, usize),
         bit_depth: u32,
     ) -> i32 {
-        let sub = if component == 0 { 1 } else { 2 };
-        let n_ctb_s = (1 << map.log2_ctb) / sub;
-        let (rx, ry) = (x / n_ctb_s, y / n_ctb_s);
-        let ctb = &map.ctbs[ry * width.div_ceil(n_ctb_s) + rx];
-        if map.keep[y * sub / 8 * map.block_stride + x * sub / 8] {
+        let (sub_x, sub_y) = sub(map, component);
+        let (ctb_width, ctb_height) = ((1 << map.log2_ctb) / sub_x, (1 << map.log2_ctb) / sub_y);
+        let (rx, ry) = (x / ctb_width, y / ctb_height);
+        let ctb = &map.ctbs[ry * width.div_ceil(ctb_width) + rx];
+        if map.keep[y * sub_y / 8 * map.block_stride + x * sub_x / 8] {
             return 0;
         }
         let sample = |x: usize, y: usize| i32::from(rec_picture[y * stride + x].to_u16());
@@ -480,7 +492,7 @@ pub(super) mod plain {
                         return 0;
                     }
                     let (x_nb, y_nb) = (x_nb as usize, y_nb as usize);
-                    let step = ((x_nb / n_ctb_s) as i32 - rx as i32, (y_nb / n_ctb_s) as i32 - ry as i32);
+                    let step = ((x_nb / ctb_width) as i32 - rx as i32, (y_nb / ctb_height) as i32 - ry as i32);
                     let bit = NEIGHBOURS.iter().position(|&(h, v)| (i32::from(h), i32::from(v)) == step);
                     if bit.is_some_and(|bit| ctb.readable >> bit & 1 == 0) {
                         return 0;
@@ -508,6 +520,7 @@ pub(super) mod plain {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::sample::{Full, Wide};
     use super::super::{super::noise::Noise, random};
     use super::plain::plain_sao;
     use super::*;
@@ -515,7 +528,7 @@ mod tests {
     /// Worked out by hand from the clauses.
     #[test]
     fn small_rows_by_hand() {
-        let offsets = EdgeOffsets::new([4, 2, -1, -3]);
+        let offsets = EdgeOffsets::new([4, 2, -1, -3], 0);
         let mut row = [0u8; LANES];
         row[..8].copy_from_slice(&[10, 5, 10, 10, 20, 20, 15, 18]);
         let mut before = [0; LANES];
@@ -533,12 +546,16 @@ mod tests {
 
         // Bands of 8 samples: 30, 31, 0 and 1 are 240 to 255 and 0 to 15.
         let mut row = [239, 240, 247, 248, 255, 0, 7, 8, 15, 16];
-        band(&mut row, 30, [1, 2, -3, -20], Depth::<u8>::new(8));
+        band(&mut row, 30, &up_and_down([1, 2, -3, -20], 0), Depth::<u8>::new(8));
         assert_eq!(row, [239, 241, 248, 250, 255, 0, 4, 0, 0, 16]);
         // Of 32 samples with 10 bits: 960 to 1023 and 0 to 63.
         let mut row = [959, 960, 991, 992, 1023, 0, 31, 32, 63, 64];
-        band(&mut row, 30, [1, 2, -3, -20], Depth::<u16>::new(10));
+        band(&mut row, 30, &up_and_down([1, 2, -3, -20], 0), Depth::<u16>::new(10));
         assert_eq!(row, [959, 961, 992, 994, 1023, 0, 28, 12, 43, 64]);
+        // Of 128 samples with 12 bits, with offsets four times as large.
+        let mut row = [3839, 3840, 3967, 3968, 4095, 0, 127, 128, 255, 256].map(Full);
+        band(&mut row, 30, &up_and_down([1, 2, -3, -20], 2), Depth::<Full>::new(12));
+        assert_eq!(row, [3839, 3844, 3971, 3976, 4095, 0, 115, 48, 175, 256].map(Full));
     }
 
     /// Whole pictures, the rows of each coding tree block in one, two or
@@ -549,20 +566,26 @@ mod tests {
         for bit_depths in [[9, 9], [10, 10], [8, 10]] {
             offsets_match::<u16>(bit_depths, 200);
         }
+        for bit_depths in [[8, 8], [10, 10], [8, 9]] {
+            offsets_match::<Wide>(bit_depths, 200);
+        }
+        for bit_depths in [[8, 12], [12, 12], [16, 16]] {
+            offsets_match::<Full>(bit_depths, 200);
+        }
     }
 
     fn offsets_match<S: Sample>(bit_depths: [u32; 2], rounds: usize) {
         let mut noise = Noise::new(1);
         let mut offsetter = Offsetter::default();
         for round in 0..rounds {
-            let map = random::map(&mut noise);
+            let map = random::map::<S>(&mut noise, bit_depths);
             let (mut planes, strides) = random::planes::<S>(&mut noise, &map, bit_depths, round);
             let mut expected = planes.clone();
             plain_sao(&mut expected, strides, &map, bit_depths);
-            for component in 0..3 {
-                let shift = usize::from(component > 0);
-                let height = map.height >> shift;
-                let side = 1 << map.log2_ctb >> shift;
+            for component in 0..map.chroma.count::<S>() {
+                let (across, down) = map.chroma.shifts::<S>(component);
+                let height = map.height >> down;
+                let side = 1 << map.log2_ctb >> down;
                 for top in (0..height).step_by(side) {
                     let end = (top + side).min(height);
                     let mut cuts = [0; 2].map(|_| noise.between(top as i32, end as i32) as usize);
@@ -572,9 +595,12 @@ mod tests {
                             samples: &mut planes[component][rows.start * strides[component]..],
                             depth: Depth::new(bit_depths[component.min(1)]),
                             stride: strides[component],
-                            width: map.width >> shift,
+                            width: map.width >> across,
                             height,
                             component,
+                            across,
+                            down,
+                            log2_scale: map.log2_sao_scale[component.min(1)],
                         };
                         if map.keep.contains(&true) {
                             offsetter.offset_rows::<true>(&mut plane, &map, rows);

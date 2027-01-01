@@ -18,6 +18,8 @@ pub(super) struct Naming {
     pub(super) is_enabled: bool,
     /// The number of the track with the chapters.
     pub(super) chapters: Option<u32>,
+    /// The number of the track with the timecode.
+    pub(super) timecode: Option<u32>,
 }
 
 impl Naming {
@@ -36,14 +38,14 @@ impl Naming {
             // Something has to play. If nobody says what, it is the first.
             let is_first = same.clone().next().is_some_and(|(first, _)| first == n);
             let is_enabled = is_default(n) || is_first && !same.any(|(n, _)| is_default(n));
-            all.push(Naming { info: info(n), is_enabled, chapters });
+            all.push(Naming { info: info(n), is_enabled, chapters, timecode: None });
         }
         all
     }
 
     /// Of a track with subtitles. Nobody has to see them if nobody says so.
     pub(super) fn of_text(info: TrackInfo) -> Naming {
-        Naming { is_enabled: info.is_default, info, chapters: None }
+        Naming { is_enabled: info.is_default, info, chapters: None, timecode: None }
     }
 
     pub(super) fn language(&self) -> u16 {
@@ -52,10 +54,11 @@ impl Naming {
 
     /// The box `tref`, or nothing.
     pub(super) fn references(&self) -> Vec<u8> {
-        let Some(track) = self.chapters else {
-            return Vec::new();
-        };
-        bx(b"tref", &bx(b"chap", &track.to_be_bytes()))
+        let mut body = Vec::new();
+        for (kind, track) in [(b"chap", self.chapters), (b"tmcd", self.timecode)] {
+            body.extend(track.map(|track| bx(kind, &track.to_be_bytes())).unwrap_or_default());
+        }
+        if body.is_empty() { body } else { bx(b"tref", &body) }
     }
 
     /// The box `elng`, for a language that `mdhd` has no room for, or nothing.
@@ -131,7 +134,7 @@ pub(super) fn chapter_trak(id: u32, samples: &[Sample], end: u64, duration: u64)
     let gmhd = [bx(b"gmin", &gmin), bx(b"text", &boxes::unity_matrix())].concat();
 
     // It is there for its names, and not to be shown.
-    let naming = Naming { info: TrackInfo::default(), is_enabled: false, chapters: None };
+    let naming = Naming::of_text(TrackInfo::default());
     let kind = TrackKind::Video { width: 0, height: 0, display: Display::default() };
     let media = boxes::Media {
         kind: &kind,

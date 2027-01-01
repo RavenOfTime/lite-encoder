@@ -108,7 +108,8 @@ impl SoundWindow {
         }
     }
 
-    fn samples(self, length: usize) -> Vec<f64> {
+    /// As many heights, with the ends at both ends.
+    pub fn samples(self, length: usize) -> Vec<f64> {
         let last = (length.max(2) - 1) as f64;
         (0..length).map(|n| self.at(2.0 * n as f64 / last - 1.0)).collect()
     }

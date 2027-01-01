@@ -1,18 +1,30 @@
 //! Writing files that are one track's frames and nothing else: H.264 and
-//! H.265 as Annex B (`.h264`, `.hevc`), MPEG-4 Part 2 as it is, sound whose frames say themselves what
-//! they are (`.mp2`, `.ac3`, `.eac3`), and samples of sound.
+//! H.265 as Annex B (`.h264`, `.hevc`), MPEG-1, MPEG-2 (`.m2v`) and MPEG-4 Part 2 as
+//! they are, sound whose frames say themselves what they are (`.mp2`, `.ac3`, `.eac3`,
+//! `.dts`), samples of sound, and picture files one behind the other (`.mjpeg`).
 
 use std::borrow::Cow;
 use std::io::Write;
 
 use crate::codec::ac3::PacketInfo;
+use crate::codec::dts;
 use crate::codec::mp3::FrameHeader;
+use crate::codec::mpeg2::header::start as mpeg2;
 use crate::codec::mpeg4::stream as mpeg4;
 use crate::media::{Codec, Packet, Track};
 use crate::Error;
 
 use super::only_track;
 use super::ts::track::Pictures;
+
+/// A packet of MPEG-1 or MPEG-2 video, for which a key picture gets the sequence
+/// header in front if it has none. Nothing can be decoded without it.
+pub(super) fn with_sequence_header<'a>(header: &[u8], packet: &'a Packet) -> Cow<'a, [u8]> {
+    if !packet.keyframe || packet.data.starts_with(&[0, 0, 1, mpeg2::SEQUENCE]) {
+        return Cow::Borrowed(&packet.data);
+    }
+    [header, &packet.data].concat().into()
+}
 
 /// Writes the frames of one track, one behind the other.
 ///
@@ -34,13 +46,16 @@ impl<W: Write> FramesMuxer<W> {
                 Codec::H264
                     | Codec::H265
                     | Codec::Mpeg4
+                    | Codec::Mpeg1Video
+                    | Codec::Mpeg2Video
                     | Codec::Mp2
                     | Codec::Ac3
                     | Codec::Eac3
+                    | Codec::DTS
                     | Codec::Pcm(_)
                     | Codec::Pcmu
                     | Codec::Pcma
-            )
+            ) || codec.is_picture()
         })?;
         let pictures = match track.codec {
             Codec::H264 | Codec::H265 => Some(Pictures::new(&track)?),
@@ -58,10 +73,15 @@ impl<W: Write> FramesMuxer<W> {
             None if self.track.codec == Codec::Mpeg4 => {
                 mpeg4::with_headers(&self.track.extra_data, &packet.data, packet.keyframe)
             }
+            None if self.track.codec.is_video() => {
+                with_sequence_header(&self.track.extra_data, packet)
+            }
             None => {
                 let is_frame = match self.track.codec {
                     Codec::Pcm(_) | Codec::Pcmu | Codec::Pcma => true,
+                    codec if codec.is_picture() => !packet.data.is_empty(),
                     Codec::Mp2 => FrameHeader::parse(&packet.data).is_some(),
+                    Codec::DTS => dts::PacketInfo::read(&packet.data).is_some(),
                     _ => PacketInfo::read(&packet.data).is_some(),
                 };
                 if !is_frame {
@@ -86,6 +106,11 @@ impl<W: Write> FramesMuxer<W> {
 
     /// Close the file and report its size.
     pub fn finalize(mut self) -> Result<u64, Error> {
+        if matches!(self.track.codec, Codec::Mpeg1Video | Codec::Mpeg2Video) {
+            let end = [0, 0, 1, mpeg2::SEQUENCE_END];
+            self.out.write_all(&end)?;
+            self.bytes_written += end.len() as u64;
+        }
         self.out.flush()?;
         Ok(self.bytes_written)
     }

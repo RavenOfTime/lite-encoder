@@ -30,6 +30,7 @@ mod fragment;
 pub(crate) mod opus;
 mod pcm;
 mod texts;
+mod timecodes;
 mod track;
 pub(crate) mod vp9;
 
@@ -37,7 +38,7 @@ pub use fragment::{FragmentOptions, FragmentedMp4Muxer};
 
 use super::Trim;
 use crate::media::tags::ilst;
-use crate::media::{Metadata, Packet, Track, TrackId, TrackKind};
+use crate::media::{Codec, Metadata, Packet, Timecode, Track, TrackId, TrackKind};
 use crate::subtitle::{Format, SubtitleTrack};
 use crate::Error;
 use about::{chapter_sample, chapter_trak, creation_time, Naming, CHAPTER_TIMESCALE};
@@ -45,6 +46,7 @@ use boxes::{bx, Edit, SampleSummary, TrakHeader, MOVIE_TIMESCALE};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 use texts::TextTrack;
+use timecodes::Counted;
 use track::{Setup, TrackWriter};
 
 /// Most sample bytes one `mdat` can hold: its 32-bit size counts its header.
@@ -196,6 +198,8 @@ pub struct Mp4Muxer<W: Write> {
     texts: Vec<TextTrack>,
     /// The names of the chapters, once they are written.
     chapters: Vec<Sample>,
+    /// The timecodes, once they are written.
+    timecodes: Vec<Counted>,
     /// Packet bytes of each `mdat` in arrival order, kept as `Bytes` so
     /// cloning is cheap. Empty lists when they have been written already.
     mdats: Vec<Vec<bytes::Bytes>>,
@@ -203,8 +207,10 @@ pub struct Mp4Muxer<W: Write> {
     mdat_start: u64,
     position: u64,
     finalized: bool,
-    /// Whether it is a QuickTime file, which has other names for some sound.
+    /// Whether it is a QuickTime file, which has other names for some sound and pictures.
     is_quicktime: bool,
+    /// See [`Self::set_brand`].
+    brand: Option<[u8; 4]>,
 }
 
 impl<W: Write + Seek> Mp4Muxer<W> {
@@ -219,7 +225,7 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     }
 
     /// The same for a QuickTime file, `.mov`. That is an MP4 file but for how it
-    /// describes sound that isn't compressed.
+    /// describes sound that isn't compressed, and pictures that are JPEG or PNG files.
     pub fn quicktime_seekable(out: W, tracks: Vec<Track>) -> Result<Self, Error> {
         Self::quicktime(out, tracks)?.seekable()
     }
@@ -255,9 +261,12 @@ impl<W: Write> Mp4Muxer<W> {
         if tracks.is_empty() {
             return Err(Error::Mux("a QuickTime file needs at least one track".into()));
         }
-        // Without such sound the two are the same, and more programs know the other
-        // name.
-        let is_other = tracks.iter().any(|track| track.codec.sample_bytes().is_some());
+        // Without such sound or pictures the two are the same, and more programs know the
+        // other name.
+        let is_other = tracks.iter().any(|track| {
+            let is_still = matches!(track.codec, Codec::Mjpeg | Codec::Png);
+            track.codec.sample_bytes().is_some() || is_still
+        });
         Self::with_any(out, tracks, is_other)
     }
 
@@ -280,11 +289,13 @@ impl<W: Write> Mp4Muxer<W> {
             about: Metadata::default(),
             texts: Vec::new(),
             chapters: Vec::new(),
+            timecodes: Vec::new(),
             mdats: vec![Vec::new()],
             mdat_start: 0,
             position: 0,
             finalized: false,
             is_quicktime,
+            brand: None,
         };
         muxer.mdat_start = muxer.ftyp().len() as u64;
         muxer.position = muxer.mdat_start + 8;
@@ -292,7 +303,25 @@ impl<W: Write> Mp4Muxer<W> {
     }
 
     fn ftyp(&self) -> Vec<u8> {
-        boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), false, self.is_quicktime)
+        boxes::ftyp_box(self.tracks.iter().map(|t| &t.writer), false, self.is_quicktime, self.brand)
+    }
+
+    /// Say that the file is of a certain kind, such as `M4A ` for the sound that Apple's
+    /// programs play, or `3gp6`. This comes before the first packet.
+    pub fn set_brand(&mut self, brand: [u8; 4]) -> Result<(), Error> {
+        if self.position != self.mdat_start + 8 {
+            return Err(Error::Mux("the brand of an MP4 file comes before its packets".into()));
+        }
+        self.brand = Some(brand);
+        let ftyp = self.ftyp();
+        self.mdat_start = ftyp.len() as u64;
+        self.position = self.mdat_start + 8;
+        if let Some(seek) = self.seek {
+            seek(&mut self.out, SeekFrom::Start(self.origin))?;
+            self.out.write_all(&ftyp)?;
+            self.write_mdat_header(0)?;
+        }
+        Ok(())
     }
 
     /// What the file is to say about itself.
@@ -431,6 +460,27 @@ impl<W: Write> Mp4Muxer<W> {
         Ok(())
     }
 
+    /// Write the timecodes that video tracks have behind the last packet.
+    fn write_timecodes(&mut self) -> Result<(), Error> {
+        let of_file = self.about.tags.get("timecode").and_then(Timecode::parse);
+        for index in 0..self.tracks.len() {
+            let track = &self.tracks[index];
+            let of_track = self.about.tracks.get(index).and_then(|info| info.timecode);
+            let Some(timecode) = of_file.or(of_track).filter(|_| !track.writer.is_audio()) else {
+                continue;
+            };
+            let counted = Counted::new(index, timecode, &track.timing()?, track.writer.timescale);
+            if let Some(mut counted) = counted {
+                counted.sample = self.store(counted.data().to_vec().into(), counted.sample)?;
+                self.timecodes.push(counted);
+            }
+        }
+        if !self.timecodes.is_empty() {
+            self.about.tags.remove("timecode");
+        }
+        Ok(())
+    }
+
     /// When the first track starts to be heard or seen.
     fn start(&self) -> Duration {
         self.tracks.iter().filter_map(TrackBuf::audible_start).min().unwrap_or(Duration::ZERO)
@@ -502,6 +552,7 @@ impl<W: Write> Mp4Muxer<W> {
         self.write_open_samples()?;
         self.write_texts(None)?;
         self.write_chapters()?;
+        self.write_timecodes()?;
         let moov = self.moov()?;
         if self.seek.is_some() {
             self.finish_mdat()?;
@@ -528,6 +579,7 @@ impl<W: Write> Mp4Muxer<W> {
         self.write_open_samples()?;
         self.write_texts(None)?;
         self.write_chapters()?;
+        self.write_timecodes()?;
         let ftyp = self.ftyp();
         let front = ftyp.len() as u64;
         // `moov` holds the samples' places, which depend on its own size: a
@@ -542,7 +594,8 @@ impl<W: Write> Mp4Muxer<W> {
             }
             let samples = self.tracks.iter_mut().flat_map(|track| &mut track.samples);
             let texts = self.texts.iter_mut().flat_map(TextTrack::samples);
-            for sample in samples.chain(texts).chain(&mut self.chapters) {
+            let counted = self.timecodes.iter_mut().map(|counted| &mut counted.sample);
+            for sample in samples.chain(texts).chain(&mut self.chapters).chain(counted) {
                 sample.offset = sample.offset - moved + size;
             }
             moved = size;
@@ -600,7 +653,13 @@ impl<W: Write> Mp4Muxer<W> {
         let next_id = first_text + text_count;
         let are_sound = self.tracks.iter().map(|t| t.writer.is_audio());
         let chapters = (!self.chapters.is_empty()).then_some(next_id);
-        let namings = Naming::of_all(&self.about, are_sound, chapters);
+        let mut namings = Naming::of_all(&self.about, are_sound, chapters);
+        let first_timecode = next_id + u32::from(chapters.is_some());
+        for (id, counted) in (first_timecode..).zip(&self.timecodes) {
+            namings[counted.of].timecode = Some(id);
+        }
+        let mut timecodes = (first_timecode..).zip(&self.timecodes).peekable();
+        let mut timecode_traks = Vec::new();
         let mut traks = Vec::new();
         let mut duration = 0;
         for (i, t) in self.tracks.iter().enumerate() {
@@ -646,6 +705,10 @@ impl<W: Write> Mp4Muxer<W> {
                 media_duration: timing.stts_duration,
                 edits,
             };
+            if let Some((id, counted)) = timecodes.next_if(|(_, counted)| counted.of == i) {
+                let (times, lasts) = ((empty, played), timing.stts_duration);
+                timecode_traks.extend(counted.trak(id, times, lasts, self.is_quicktime));
+            }
             let entry = boxes::sample_entry(&t.writer, &summary(t, &timing), self.is_quicktime)?;
             traks.extend_from_slice(&boxes::trak_box(
                 &t.writer,
@@ -667,7 +730,8 @@ impl<W: Write> Mp4Muxer<W> {
             let end = if last.end == Duration::MAX { duration } else { end };
             traks.extend(chapter_trak(next_id, &self.chapters, end, duration));
         }
-        let next_id = next_id + u32::from(chapters.is_some());
+        traks.extend(timecode_traks);
+        let next_id = first_timecode + self.timecodes.len() as u32;
         let mut b = boxes::mvhd_box(duration, creation_time(&self.about), next_id);
         b.extend_from_slice(&traks);
         b.extend_from_slice(&ilst::write(&self.about));
@@ -867,7 +931,7 @@ fn stss_body(samples: &[Sample]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{Codec, Colour, Display, PixelAspect, Rotation, TrackId, TrackKind};
+    use crate::media::{Colour, Display, PixelAspect, Rotation, TrackId, TrackKind};
     use std::time::Duration;
 
     fn h264_track() -> Track {

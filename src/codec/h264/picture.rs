@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::format::{Chroma, SampleFormat};
 use super::inter::{Tiles, TILE};
 use super::state::NO_REF;
-use super::turns;
+use crate::codec::crew::band;
 use crate::codec::frame_threads::{BandWriter, Bands, Stash};
 
 /// What a coded picture is: a whole frame, or one of the two fields an
@@ -338,7 +338,7 @@ impl Picture {
     /// The motion of the macroblock at column `x` of row `y`, for direct
     /// prediction. Waits until that row is there.
     pub fn motion(&self, x: usize, y: usize) -> &ColocatedMb {
-        &row(&self.bands, y).motion[x]
+        &band(&self.bands, y).motion[x]
     }
 
     /// Whether this frame was decoded as two fields.
@@ -348,13 +348,13 @@ impl Picture {
 
     /// As [`Self::motion`], from one field of a frame that was decoded as two.
     pub fn field_motion(&self, parity: usize, x: usize, y: usize) -> &ColocatedMb {
-        &row(self.field_bands(parity), y).motion[x]
+        &band(self.field_bands(parity), y).motion[x]
     }
 
     /// Whether the macroblocks in rows `2 * pair_row` and the one after it at
     /// column `x` are field macroblocks of a frame.
     pub fn is_field_pair(&self, x: usize, pair_row: usize) -> bool {
-        !self.is_in_fields() && row(&self.bands, 2 * pair_row).field_pairs.get(x) == Some(&true)
+        !self.is_in_fields() && band(&self.bands, 2 * pair_row).field_pairs.get(x) == Some(&true)
     }
 
     fn field_bands(&self, parity: usize) -> &Bands<Band> {
@@ -396,12 +396,6 @@ fn new_bands(
     });
     let writer = PictureWriter { writer, open: None, width_mbs, format, others: None };
     (bands, writer)
-}
-
-/// The band at `index`. If it is not there yet, others get to work until it is.
-#[inline(always)]
-fn row(bands: &Bands<Band>, index: usize) -> &Band {
-    bands.get(index).unwrap_or_else(|| turns::pause(|| bands.wait(index)))
 }
 
 /// What an entry of a reference list stands for: a picture, or one field of
@@ -555,12 +549,12 @@ impl<const LINES: usize> Tiles for PartPlane<'_, LINES> {
     #[inline(always)]
     fn tile(&self, piece: usize, tile: usize) -> &[[u8; TILE]] {
         let Some(bottom) = self.woven_with else {
-            let lines = &row(self.bands, piece).samples::<LINES>()[tile * LINES..][..LINES];
+            let lines = &band(self.bands, piece).samples::<LINES>()[tile * LINES..][..LINES];
             return &lines[self.first..];
         };
         let field = if piece.is_multiple_of(2) { self.bands } else { bottom };
         let line = piece / 2;
-        let lines = &row(field, line / LINES).samples::<LINES>()[tile * LINES..][..LINES];
+        let lines = &band(field, line / LINES).samples::<LINES>()[tile * LINES..][..LINES];
         &lines[line % LINES..]
     }
 }
@@ -600,7 +594,7 @@ impl<const LINES: usize> Tiles for BandedPlane<'_, LINES> {
 
     #[inline(always)]
     fn tile(&self, piece: usize, tile: usize) -> &[[u8; TILE]] {
-        &row(self.bands, piece).samples::<LINES>()[tile * LINES..][..LINES]
+        &band(self.bands, piece).samples::<LINES>()[tile * LINES..][..LINES]
     }
 }
 
@@ -628,7 +622,7 @@ impl<'a> WidePlane<'a> {
             Some(bottom) => (if y.is_multiple_of(2) { self.bands } else { bottom }, y / 2),
             None => (self.bands, y * self.step + self.first),
         };
-        let samples = &row(bands, y >> self.band_shift).wide[self.plane];
+        let samples = &band(bands, y >> self.band_shift).wide[self.plane];
         &samples[(y & ((1 << self.band_shift) - 1)) * self.width..][..self.width]
     }
 
@@ -646,7 +640,7 @@ impl<'a> WidePlane<'a> {
         let mut rest = rows;
         // Band by band, because finding one takes longer than finding a line.
         while !rest.is_empty() {
-            let samples = &row(self.bands, y >> self.band_shift).wide[self.plane];
+            let samples = &band(self.bands, y >> self.band_shift).wide[self.plane];
             let from = y & ((1 << self.band_shift) - 1);
             let here = ((1usize << self.band_shift) - from).div_ceil(self.step).min(rest.len());
             let (now, later) = rest.split_at_mut(here);

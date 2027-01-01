@@ -84,6 +84,24 @@ pub fn installed(name: &str) -> Result<(Font, String)> {
     installed_in(&folders(), name)
 }
 
+/// The first installed font that has a shape for a character.
+pub fn installed_for(character: char) -> Option<Font> {
+    let mut files = Vec::new();
+    folders().iter().for_each(|folder| list(folder, 0, &mut files));
+    let mut faces: Vec<Face> = files.iter().flat_map(|path| faces(path)).collect();
+    // Light letters and those of a fixed width only if there are no others.
+    let is_odd = |face: &Face| face.families.iter().any(|name| name.contains("Mono"));
+    faces.sort_by_cached_key(|face| (is_odd(face), face.is_bold, face.is_slanted, face.oddness, face.path.clone()));
+    let read = |face: &Face| Font::nth(std::fs::read(&face.path).ok()?, face.number).ok();
+    faces.iter().filter_map(read).find(|font| font.glyph(character).0 != 0)
+}
+
+/// The same as [`installed`] with the fonts of one more folder.
+pub fn installed_or_in(folder: Option<&Path>, name: &str) -> Result<(Font, String)> {
+    let more = folder.map(Path::to_path_buf);
+    installed_in(&more.into_iter().chain(folders()).collect::<Vec<_>>(), name)
+}
+
 /// The same for the fonts in these folders and all that are in them.
 pub fn installed_in(folders: &[PathBuf], name: &str) -> Result<(Font, String)> {
     let wish = Wish::new(name);

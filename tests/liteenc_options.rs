@@ -204,6 +204,14 @@ fn checksums_stand_for_a_file() {
     let lines: Vec<&str> = frames.lines().filter(|line| !line.starts_with('#')).collect();
     assert_eq!(lines.len(), 25);
     assert!(lines[24].starts_with("0,         24,         24,        1,   152064, "), "{}", lines[24]);
+    // One of each kind, and one for each stream.
+    let hash = |args: &str| folder.make(&format!("-i in.mp4 -c copy {args} -")).0;
+    assert!(hash("-f hash").starts_with("SHA256=") && hash("-f crc").starts_with("CRC=0x"));
+    let of_each = hash("-f streamhash -hash sha160");
+    let lines: Vec<&str> = of_each.lines().map(|line| line.split('=').next().unwrap()).collect();
+    assert_eq!(lines, ["0,v,SHA160", "1,a,SHA160"]);
+    assert!(hash("-f framehash -hash crc32").contains("#hash: CRC32\n"));
+    assert_eq!(folder.run("-i in.mp4 -f hash -hash sha3 -").status.code(), Some(2));
 }
 
 #[test]
@@ -282,4 +290,75 @@ fn sound_alone_needs_no_picture_codec() {
     let (lines, _) = folder.make("-v quiet -i a.wav -f md5 -");
     assert!(lines.starts_with("MD5="), "{lines}");
     folder.make("-i a.wav -f null -");
+}
+
+#[test]
+fn an_input_can_be_turned_and_read_by_its_key_pictures_alone() {
+    let folder = Folder::new("changed");
+    let turn = |video: Video| match video.kind {
+        TrackKind::Video { width, height, display } => (width, height, display.rotation),
+        kind => panic!("{kind:?}"),
+    };
+    // Against the clock, as in ffmpeg.
+    folder.make("-y -display_rotation 90 -i in.mp4 -an -c copy turned.mp4");
+    assert_eq!(turn(folder.video("turned.mp4")), (352, 288, Rotation::Clockwise270));
+    folder.make("-y -display_rotation 0 -i turned.mp4 -c copy back.mp4");
+    assert_eq!(turn(folder.video("back.mp4")), (352, 288, Rotation::None));
+    folder.make("-y -display_hflip -display_vflip -i in.mp4 -an -c copy half.mp4");
+    assert_eq!(turn(folder.video("half.mp4")), (352, 288, Rotation::Half));
+    folder.make("-y -display_rotation 270 -i in.mp4 -an -c:v h264 -frames:v 2 drawn.mp4");
+    assert_eq!(turn(folder.video("drawn.mp4")), (288, 352, Rotation::None));
+
+    folder.make("-y -i in.mp4 -an -c:v h264 -preset veryfast -g 10 -keyint_min 10 keys.mp4");
+    folder.make("-y -skip_frame nokey -i keys.mp4 -vsync passthrough k%d.png");
+    assert!(folder.0.join("k3.png").exists() && !folder.0.join("k4.png").exists());
+    // Copies are not decoded.
+    folder.make("-y -skip_frame nokey -i keys.mp4 -c copy all.mp4");
+    assert_eq!(folder.video("all.mp4").count, 25);
+
+    for (args, reason) in [
+        ("-display_rotation 45 -i in.mp4 o.mp4", "only quarter turns"),
+        ("-display_hflip -i in.mp4 o.mp4", "hflip"),
+        ("-i in.mp4 -display_rotation 90 o.mp4", "before the -i"),
+        ("-skip_frame noref -i in.mp4 o.mp4", "nokey"),
+    ] {
+        let run = folder.run(args);
+        let says = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(run.status.code() == Some(2) && says.contains(reason), "{args}: {says}");
+    }
+}
+
+#[test]
+fn an_mp4_says_what_kind_it_is() {
+    let folder = Folder::new("brands");
+    let brand = |args: &str, name: &str| {
+        let args = format!("-y -i in.mp4 -c copy {args} {name}").replace("  ", " ");
+        folder.make(&args);
+        let file = folder.read(name);
+        assert!(Mp4Demuxer::new(&file).is_ok(), "{name}");
+        assert_eq!(&file[4..8], b"ftyp");
+        let length = u32::from_be_bytes(file[..4].try_into().unwrap()) as usize;
+        let major = file[8..12].to_vec();
+        assert!(file[16..length].chunks(4).any(|other| other == major), "{name}");
+        String::from_utf8(major).unwrap()
+    };
+    assert_eq!(brand("", "a.mp4"), "isom");
+    assert_eq!(brand("-vn", "a.m4a"), "M4A ");
+    assert_eq!(brand("-vn -movflags faststart", "a.m4b"), "M4B ");
+    assert_eq!(brand("", "a.m4v"), "M4V ");
+    assert_eq!(brand("-f ipod", "b.mp4"), "M4V ");
+    assert_eq!(brand("", "a.3gp"), "3gp6");
+    assert_eq!(brand("-brand mp42", "c.mp4"), "mp42");
+    assert_eq!(brand("-brand ab -movflags frag_keyframe", "d.mp4"), "ab  ");
+    assert_eq!(folder.run("-i in.mp4 -brand abcde o.mp4").status.code(), Some(2));
+}
+
+#[test]
+fn a_picture_can_be_written_again_and_again() {
+    let folder = Folder::new("update");
+    folder.make("-y -i in.mp4 -frames:v 3 -update 1 last.png");
+    folder.make("-y -i in.mp4 -frames:v 3 a%d.png");
+    assert!(folder.read("last.png") == folder.read("a3.png"));
+    assert!(folder.read("last.png") != folder.read("a1.png"));
+    assert_eq!(folder.run("-y -i in.mp4 -frames:v 3 b.png").status.code(), Some(1));
 }

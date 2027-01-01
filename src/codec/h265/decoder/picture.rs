@@ -9,7 +9,7 @@ use super::filter_map::{CtbFilter, FilterMap};
 use super::loop_filter::LoopFilter;
 use super::motion_data::StoredMotion;
 #[cfg(test)]
-use super::reference::{Format, RefPicture};
+use super::reference::{Chroma, Format, RefPicture};
 use super::reference::{Band, BandLayout};
 use super::sample::Sample;
 #[cfg(test)]
@@ -135,6 +135,7 @@ impl<S: Sample> Picture<S> {
         self.poc = poc;
         (self.width, self.height) = (width, height);
         self.filtered = filtered;
+        let output_chroma = output.layout.format.chroma;
         self.window.begin_picture(&output.layout, output.writer.spare());
         self.output = Some(output);
         self.stop = stop;
@@ -146,6 +147,8 @@ impl<S: Sample> Picture<S> {
         let filter = &mut self.filter;
         (filter.width, filter.height) = (width, height);
         filter.log2_ctb = sps.ctb_log2_size_y();
+        filter.chroma = output_chroma;
+        filter.log2_sao_scale = [pps.log2_sao_offset_scale_luma, pps.log2_sao_offset_scale_chroma].map(u32::from);
         filter.vertical_stride = width.div_ceil(8);
         clear(&mut filter.vertical, filter.vertical_stride * height.div_ceil(4));
         filter.horizontal_stride = width.div_ceil(4);
@@ -164,10 +167,11 @@ impl<S: Sample> Picture<S> {
     pub fn begin_whole(&mut self, sps: &Sps, pps: &Pps, poc: i32) {
         let rows = sps.pic_height_in_ctbs_y() as usize;
         let (width, height) = (sps.pic_width_in_luma_samples, sps.pic_height_in_luma_samples);
-        let format = Format { width: width.into(), height: height.into(), bit_depths: sps.bit_depths() };
+        let chroma = Chroma::of_type(sps.chroma_array_type());
+        let format = Format { width: width.into(), height: height.into(), bit_depths: sps.bit_depths(), chroma };
         let layout = Arc::new(BandLayout::new(format, sps.ctb_log2_size_y(), &vec![rows; rows]));
         let (_, writer) = RefPicture::new(poc, Arc::clone(&layout), &Arc::default());
-        let frame = FrameWriter::new(Crop { left: 0, top: 0, width: 0, height: 0 });
+        let frame = FrameWriter::new(Crop { left: 0, top: 0, width: 0, height: 0 }, chroma);
         self.begin(sps, pps, poc, false, Output { layout, writer, frame, index: 0 }, Stop::default());
     }
 
@@ -214,8 +218,8 @@ impl<S: Sample> Picture<S> {
             }
         }
         // Nothing comes below the last row to change it any more.
-        let end = if is_last { own.end } else { own.end - ABOVE[0] };
-        output.frame.copy(&self.window, own.start.saturating_sub(ABOVE[0])..end);
+        let end = if is_last { own.end } else { own.end - ABOVE };
+        output.frame.copy(&self.window, own.start.saturating_sub(ABOVE)..end);
         output.index += 1;
         let mut band = if is_last {
             self.window.take()

@@ -4,6 +4,7 @@
 //! Written from ITU-T H.265 (09/2023), clauses 7.4.5 (`ScalingFactor`),
 //! 8.6.1 (chroma, with table 8-10) and 8.6.3.
 
+use super::sample::Coefficient;
 use super::scan::{DIAGONAL, SCAN_4X4, SCAN_8X8};
 use crate::codec::h265::params::{Pps, Sps};
 use crate::codec::h265::scaling_list::ScalingList;
@@ -82,12 +83,18 @@ pub struct Scaling<'a> {
     /// `1 << (bdShift - 1)`.
     round: i64,
     bd_shift: u32,
+    /// `CoeffMaxY` or `CoeffMaxC`.
+    most: i32,
 }
 
+/// `log2TransformRange` without `extended_precision_processing_flag`.
+const USUAL_RANGE: u32 = 15;
+
 impl<'a> Scaling<'a> {
-    /// Levels pass through unchanged: `cu_transquant_bypass_flag`.
+    /// Levels pass through unchanged: `cu_transquant_bypass_flag`. Only damaged
+    /// ones are more than 22 bits and a sign.
     pub const BYPASS: Scaling<'static> =
-        Scaling { factor: 1, matrix: None, round: 0, bd_shift: 0 };
+        Scaling { factor: 1, matrix: None, round: 0, bd_shift: 0, most: (1 << 22) - 1 };
 
     /// For a block with quantization parameter `qp` (`qP`, not negative) in
     /// samples of `bit_depth`. `matrix_id` is `cIdx`, plus 3 in an inter coding
@@ -99,28 +106,49 @@ impl<'a> Scaling<'a> {
         qp: u32,
         bit_depth: u32,
     ) -> Scaling<'a> {
+        Self::with_range(factors, matrix_id, log2_size, qp, bit_depth, USUAL_RANGE)
+    }
+
+    /// The same for coefficients of `range` bits and a sign:
+    /// `log2TransformRange`.
+    #[inline(always)]
+    pub fn with_range(
+        factors: Option<&'a ScalingFactors>,
+        matrix_id: usize,
+        log2_size: u32,
+        qp: u32,
+        bit_depth: u32,
+        range: u32,
+    ) -> Scaling<'a> {
         let factor = i64::from(LEVEL_SCALE[qp as usize % 6]) << (qp / 6);
-        // BitDepth + Log2(nTbS) + 10 - log2TransformRange, which is 15.
-        let bd_shift = bit_depth + log2_size + 10 - 15;
+        // At least 5: a range above 15 is only 6 more than the depth.
+        let bd_shift = bit_depth + log2_size + 10 - range;
         Scaling {
             factor: if factors.is_some() { factor } else { factor * FLAT },
             matrix: factors.map(|factors| factors.matrix(log2_size, matrix_id)),
             round: 1 << (bd_shift - 1),
             bd_shift,
+            most: (1 << range) - 1,
         }
     }
 
     /// The scaled coefficient `d` for a level at `at`, `y * nTbS + x`
     /// (equation 8-309).
     #[inline(always)]
-    pub fn apply(&self, level: i32, at: usize) -> i16 {
+    pub fn apply<C: Coefficient>(&self, level: i32, at: usize) -> C {
         let m = match self.matrix {
             Some(matrix) => i64::from(matrix[at]),
             None => 1,
         };
         let scaled = (i64::from(level) * m * self.factor + self.round) >> self.bd_shift;
-        scaled.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+        C::clipped(scaled, self.most)
     }
+}
+
+/// `log2TransformRange` for samples of `bit_depth` with
+/// `extended_precision_processing_flag` (8-300, 8-304).
+pub fn extended_range(bit_depth: u32) -> u32 {
+    USUAL_RANGE.max(bit_depth + 6)
 }
 
 /// `Qp′Cb` or `Qp′Cr` from `QpY` and the offset of the picture and slice
@@ -136,6 +164,14 @@ pub fn chroma_qp(qp_y: i32, offset: i32, qp_bd_offset: i32) -> u32 {
         _ => qp_i - 6,
     };
     (qp_c + qp_bd_offset) as u32
+}
+
+/// The same when `ChromaArrayType` is not 1, where chroma has more samples and
+/// the steps are the same as for luma.
+pub fn full_chroma_qp(qp_y: i32, offset: i32, qp_bd_offset: i32) -> u32 {
+    // `offset` is at most 12 for the picture and the slice together, 12 more
+    // for the coding unit, and as much the other way.
+    ((qp_y + offset).clamp(-qp_bd_offset, 57).min(51) + qp_bd_offset) as u32
 }
 
 #[cfg(test)]
@@ -157,29 +193,49 @@ mod tests {
     }
 
     #[test]
+    fn full_chroma_has_the_steps_of_luma_up_to_51() {
+        assert!((0..=51).all(|qp| full_chroma_qp(qp, 0, 0) == qp as u32));
+        assert_eq!([(50, 1), (50, 2), (51, 12)].map(|(qp, offset)| full_chroma_qp(qp, offset, 0)), [51; 3]);
+        assert_eq!((full_chroma_qp(3, -12, 0), full_chroma_qp(-20, -12, 24)), (0, 0));
+        assert_eq!((full_chroma_qp(51, 3, 24), full_chroma_qp(-24, 4, 24)), (75, 4));
+    }
+
+    #[test]
+    fn more_precise_coefficients_are_scaled_by_a_smaller_shift() {
+        // 16 bits, 22 bits of range: 4x4, QP 26 + 48: 51 * 16 << 12, bdShift 6.
+        let scaling = Scaling::with_range(None, 0, 2, 74, 16, extended_range(16));
+        assert_eq!((scaling.apply::<i32>(3, 0), scaling.apply::<i32>(-1, 0)), (156672, -52224));
+        assert_eq!((scaling.apply::<i32>(1 << 26, 0), scaling.apply::<i32>(-(1 << 26), 0)), (4194303, -4194304));
+        // Up to 9 bits a sample there is nothing more precise about them.
+        assert_eq!([8, 9, 10, 12].map(extended_range), [15, 15, 16, 18]);
+        let usual = Scaling::new(None, 0, 3, 30, 12);
+        assert_eq!((usual.apply::<i32>(1 << 26, 0), usual.apply::<i32>(-(1 << 26), 0)), (32767, -32768));
+        assert_eq!(Scaling::BYPASS.apply::<i32>(1 << 20, 3), 1 << 20);
+    }
+
+    #[test]
     fn levels_are_scaled_as_in_the_equation() {
         // 4x4, QP 26: 51 * 16 << 4 = 13056, bdShift 5.
         let flat = Scaling::new(None, 0, 2, 26, 8);
-        assert_eq!(flat.apply(1, 0), 408);
-        assert_eq!(flat.apply(-1, 5), -408);
+        assert_eq!(flat.apply::<i16>(1, 0), 408);
+        assert_eq!(flat.apply::<i16>(-1, 5), -408);
         // 32x32, QP 4: 64 * 16 = 1024, bdShift 8.
         let flat = Scaling::new(None, 0, 5, 4, 8);
-        assert_eq!((flat.apply(3, 0), flat.apply(-3, 0)), (12, -12));
+        assert_eq!((flat.apply::<i16>(3, 0), flat.apply::<i16>(-3, 0)), (12, -12));
         // 32x32, QP 0: 640 * level + 128 >> 8.
         let flat = Scaling::new(None, 0, 5, 0, 8);
-        assert_eq!((flat.apply(1, 0), flat.apply(-1, 0), flat.apply(5, 0)), (3, -2, 13));
+        assert_eq!([1, -1, 5].map(|level| flat.apply::<i16>(level, 0)), [3, -2, 13]);
         // With 10 bits `qp` is 12 higher for the same QpY, which is a factor of
         // 4, and so is the shift: samples are finer and coefficients are not.
         let deep = Scaling::new(None, 0, 2, 38, 10);
-        assert_eq!((deep.apply(1, 0), deep.apply(-7, 0)), (408, -7 * 408));
+        assert_eq!([1, -7].map(|level| deep.apply::<i16>(level, 0)), [408, -7 * 408]);
         // 57 * 16 << 10, bdShift 10.
         let deep = Scaling::new(None, 0, 5, 63, 10);
-        assert_eq!((deep.apply(1, 0), deep.apply(-29, 0)), (912, -29 * 912));
+        assert_eq!([1, -29].map(|level| deep.apply::<i16>(level, 0)), [912, -29 * 912]);
         // Results are clipped to 16 bits, whatever the level.
         let flat = Scaling::new(None, 0, 2, 51, 8);
-        assert_eq!((flat.apply(1 << 26, 0), flat.apply(-(1 << 26), 0)), (32767, -32768));
-        assert_eq!(Scaling::BYPASS.apply(-77, 3), -77);
-        assert_eq!(Scaling::BYPASS.apply(1 << 20, 3), 32767);
+        assert_eq!([1 << 26, -(1 << 26)].map(|level| flat.apply::<i16>(level, 0)), [32767, -32768]);
+        assert_eq!([-77, 1 << 20].map(|level| Scaling::BYPASS.apply::<i16>(level, 3)), [-77, 32767]);
     }
 
     #[test]
@@ -216,7 +272,6 @@ mod tests {
         assert_eq!(factors.matrix(3, 1)[0], 16, "8x8 lists have no DC value of their own");
         let scaling = Scaling::new(Some(&factors), 1, 4, 4, 8);
         // 64 * 99 * 8 + 64 >> 7.
-        assert_eq!(scaling.apply(8, 0), 396);
-        assert_eq!(scaling.apply(8, 1), 64);
+        assert_eq!([0, 1].map(|at| scaling.apply::<i16>(8, at)), [396, 64]);
     }
 }

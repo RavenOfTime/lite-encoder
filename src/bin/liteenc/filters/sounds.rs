@@ -1,22 +1,51 @@
-//! Filters for sound that are more than a sum of its samples.
+//! Filters for sound that are more than a sum of its samples. Those that are
+//! listed here are the ones that everybody uses; the others are in the modules
+//! of this one, and [`entry`] says how they are written down.
+
+mod changing;
+mod cleaning;
+mod curves;
+mod ears;
+mod effects;
+mod measuring;
+pub mod parts;
+mod small;
+mod space;
+mod steep;
+pub mod together;
+mod tones;
+mod volumes;
+pub mod entry;
 
 use std::collections::VecDeque;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
-use lite_encoder::audio::{
-    Biquad, ChannelLayout, Mixer, Resampler, Response, Tempo, Width, MAX_RATE, MIN_RATE,
-};
+use lite_encoder::audio::{ChannelLayout, Mixer, Resampler, Tempo, MAX_RATE, MIN_RATE};
 
 use super::loud::{self, Loud};
-use super::stage::{Sound, SoundLink, Stage};
+use super::stage::{Sound, SoundLink, Spot, Stage, Tags};
 use super::{Names, Options};
 use crate::expression::Expression;
 use crate::run::Failure;
 use super::channels::Map;
-use crate::sound_filters::{SoundFilters, SPEAKERS};
+use entry::{Custom, Length, Switch, Switched, ENABLE_NAMES};
+use crate::sound_filters::SoundFilters;
 
-const WIDTH: Names = &["width_type", "t"];
-const CHANNELS: Names = &["channels", "c"];
+/// The options of `agate` and `sidechaingate`.
+pub const GATE_OPTIONS: &[Names] = &[
+    &["level_in"],
+    &["mode"],
+    &["range"],
+    &["threshold"],
+    &["ratio"],
+    &["attack"],
+    &["release"],
+    &["makeup"],
+    &["knee"],
+    &["detection"],
+    &["link"],
+    &["level_sc"],
+];
 
 /// Each filter with its options, in the order in which they can be given
 /// without a name.
@@ -59,12 +88,28 @@ const FILTERS: &[(&str, &[Names])] = &[
     ),
     ("channelmap", Map::OPTIONS),
     ("aecho", &[&["in_gain"], &["out_gain"], &["delays"], &["decays"]]),
-    ("highpass", &[&["frequency", "f"], WIDTH, &["width", "w"], &["poles", "p"], &["mix", "m"], CHANNELS]),
-    ("lowpass", &[&["frequency", "f"], WIDTH, &["width", "w"], &["poles", "p"], &["mix", "m"], CHANNELS]),
-    ("equalizer", &[&["frequency", "f"], WIDTH, &["width", "w"], &["gain", "g"], &["mix", "m"], CHANNELS]),
-    ("bass", &[&["frequency", "f"], WIDTH, &["width", "w"], &["gain", "g"], &["mix", "m"], CHANNELS]),
-    ("treble", &[&["frequency", "f"], WIDTH, &["width", "w"], &["gain", "g"], &["mix", "m"], CHANNELS]),
 ];
+
+/// Those of [`FILTERS`] and of [`loud`] that `enable` can switch off, and what it
+/// does with them.
+const WITH_SWITCH: [(&str, Switch); 5] = [
+    ("adelay", Switch::None),
+    ("afade", Switch::Skips),
+    ("dynaudnorm", Switch::Hears),
+    ("alimiter", Switch::Hears),
+    ("loudnorm", Switch::None),
+];
+
+/// What `enable` does with a filter for sound.
+fn switch(name: &str) -> Switch {
+    let own = WITH_SWITCH.iter().find(|(known, _)| *known == name).map(|(_, switch)| *switch);
+    own.or(entry::find(name).map(|entry| entry.switch)).unwrap_or(Switch::None)
+}
+
+/// Whether a filter for sound can be switched off with `enable`.
+pub fn has_enable(name: &str) -> bool {
+    switch(name) != Switch::None
+}
 
 /// The most that `areverse` keeps in memory, in bytes.
 const MOST_KEPT: usize = 2 << 30;
@@ -127,6 +172,10 @@ pub fn fade_curve(options: &Options, option: &str) -> Result<Curve, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SoundFilter {
     Same,
+    /// Those of [`entry`].
+    Custom(Box<Custom>),
+    /// One that is on only while this is true.
+    While(Box<Expression>, Box<SoundFilter>, Switch),
     Loud(Box<Loud>),
     /// Silence goes behind the end, for ever or by one of these.
     Pad(Option<Pad>),
@@ -150,14 +199,6 @@ pub enum SoundFilter {
     /// are not named if the flag is set.
     Delay(Vec<Time>, bool),
     Reverse,
-    Tone {
-        response: Response,
-        frequency: f64,
-        width: Width,
-        mix: f64,
-        /// By number, or 100 and more for places in [`SPEAKERS`].
-        channels: Option<Vec<usize>>,
-    },
 }
 
 /// How much silence goes behind the end.
@@ -211,22 +252,43 @@ impl SoundFilter {
             Some((name, options)) => (name.trim(), Some(options)),
             None => (text.trim(), None),
         };
+        if let Some(entry) = entry::find(name) {
+            let options = Options::new(name, entry.options, options)?;
+            let filter = SoundFilter::Custom(Box::new((entry.new)(&options)?.named(text)));
+            return filter.switched(name, &options);
+        }
         let mut all = FILTERS.iter().chain(loud::FILTERS);
         let Some((name, known)) = all.find(|(known, _)| *known == name) else {
             let all = FILTERS.iter().chain(loud::FILTERS);
-            let names: Vec<&str> = all.map(|(name, _)| *name).collect();
+            let entries = entry::all().map(|entry| entry.name).filter(|name| *name != "volume");
+            let names = all.map(|(name, _)| *name).chain(entries);
+            let names: Vec<&str> = names.collect();
             return Err(format!(
                 "there is no sound filter `{name}`; there are volume, aresample, pan, {}",
                 names.join(", ")
             ));
         };
         let options = &Options::new(name, known, options)?;
+        Self::known(name, options)?.switched(name, options)
+    }
+
+    /// The same, but only while the option `enable` says so.
+    fn switched(self, name: &str, options: &Options) -> Result<Self, String> {
+        if options.get("enable").is_none() {
+            return Ok(self);
+        }
+        let enable = Box::new(options.expression("enable", "1", &ENABLE_NAMES)?);
+        Ok(SoundFilter::While(enable, Box::new(self), switch(name)))
+    }
+
+    /// One of [`FILTERS`] or of [`loud`].
+    fn known(name: &str, options: &Options) -> Result<Self, String> {
         let whole = |name: &str| {
             let is_given = options.get(name).is_some();
             let number = options.number(name, 0.0, 0.0, 9e15)?;
             Ok::<_, String>(is_given.then_some(number as i64))
         };
-        Ok(match *name {
+        Ok(match name {
             "anull" => SoundFilter::Same,
             "atempo" => SoundFilter::Tempo(options.number("tempo", 1.0, 0.5, 100.0)?),
             "afade" => {
@@ -348,57 +410,7 @@ impl SoundFilter {
             name if loud::FILTERS.iter().any(|(known, _)| *known == name) => {
                 SoundFilter::Loud(Box::new(Loud::new(name, options)?))
             }
-            _ => Self::tone(name, options)?,
-        })
-    }
-
-    fn tone(name: &str, options: &Options) -> Result<Self, String> {
-        let gain = options.number("gain", 0.0, -900.0, 900.0)?;
-        let is_gentle = options.number("poles", 2.0, 1.0, 2.0)? < 2.0;
-        let (response, frequency, width) = match (name, is_gentle) {
-            ("highpass", false) => (Response::HighPass, 3000.0, FRAC_1_SQRT_2),
-            ("highpass", true) => (Response::GentleHighPass, 3000.0, FRAC_1_SQRT_2),
-            ("lowpass", false) => (Response::LowPass, 500.0, FRAC_1_SQRT_2),
-            ("lowpass", true) => (Response::GentleLowPass, 500.0, FRAC_1_SQRT_2),
-            ("equalizer", _) => (Response::Peak(gain), 0.0, 1.0),
-            ("bass", _) => (Response::LowShelf(gain), 100.0, 0.5),
-            _ => (Response::HighShelf(gain), 3000.0, 0.5),
-        };
-        let width = options.number("width", width, 0.0, 99_999.0)?;
-        let width = match options.get("width_type").unwrap_or("q") {
-            "q" | "3" => Width::Quality(width),
-            "o" | "2" => Width::Octaves(width),
-            "h" | "1" => Width::Hertz(width),
-            "k" | "5" => Width::Hertz(width * 1000.0),
-            "s" | "4" if !matches!(response, Response::LowPass | Response::HighPass) => {
-                Width::Slope(width)
-            }
-            other => {
-                let reason = format!("`{other}` is not known here; there are q, o, h and k, and s for shelves");
-                return Err(options.wrong("width_type", &reason));
-            }
-        };
-        let channels = match options.get("channels") {
-            None | Some("all") => None,
-            Some(names) => {
-                let place = |name: &str| {
-                    let number = name.strip_prefix('c').and_then(|number| number.parse().ok());
-                    number.or(SPEAKERS.iter().position(|(known, _)| *known == name).map(|n| 100 + n))
-                };
-                let places = names.split(['|', '+']).map(|name| {
-                    place(name.trim()).ok_or_else(|| {
-                        options.wrong("channels", &format!("`{name}` is not a channel like FL"))
-                    })
-                });
-                Some(places.collect::<Result<_, String>>()?)
-            }
-        };
-        Ok(SoundFilter::Tone {
-            response,
-            frequency: options.number("frequency", frequency, 0.0, 999_999.0)?,
-            width,
-            mix: options.number("mix", 1.0, 0.0, 1.0)?,
-            channels,
+            _ => return Err(format!("there is no sound filter `{name}`")),
         })
     }
 
@@ -413,33 +425,79 @@ impl SoundFilter {
                 return Err("`areverse` starts with the last sample, and there is none".into());
             }
             SoundFilter::Pad(pad) => before || pad.is_none(),
+            SoundFilter::While(_, filter, _) => filter.is_endless(before)?,
+            SoundFilter::Custom(custom) => match custom.length {
+                Length::Same => before,
+                Length::Endless => true,
+            },
             _ => before,
         })
     }
 
-    /// Whether as many samples come out as go in, at the same times.
+    /// Whether the same pieces come out as go in, at the same times.
     fn keeps_count(&self) -> bool {
         match self {
             SoundFilter::Loud(loud) => loud.keeps_count(),
-            SoundFilter::Same | SoundFilter::Fade(_) | SoundFilter::Tone { .. } => true,
+            SoundFilter::Custom(custom) => custom.keeps_count,
+            SoundFilter::While(_, filter, _) => filter.keeps_count(),
+            SoundFilter::Same | SoundFilter::Fade(_) => true,
             _ => false,
         }
     }
 
+    /// How many samples pass before the first one comes out.
+    fn late(&self, link: SoundLink) -> usize {
+        match self {
+            SoundFilter::Custom(custom) => custom.late(link),
+            _ => 0,
+        }
+    }
+
+    /// The only speakers that it knows, if there are such.
+    fn layout(&self) -> Option<ChannelLayout> {
+        match self {
+            SoundFilter::Custom(custom) => custom.layout,
+            SoundFilter::While(_, filter, _) => filter.layout(),
+            _ => None,
+        }
+    }
+
     /// What it works like for sound like that of `link`, and what comes out.
-    /// Without `is_real` only the number of samples and their times count.
+    /// If the spot is not real, only the number of samples and their times count.
     pub fn stage(
         &self,
         link: SoundLink,
-        is_real: bool,
+        spot: &Spot,
     ) -> Result<(Box<dyn Stage<Sound>>, SoundLink), String> {
+        if let Some(layout) = self.layout().filter(|layout| *layout != link.layout) {
+            return parts::in_layout(link, layout, |link| self.stage(link, spot));
+        }
         let channels = link.channels();
         // It is made all the same, to find out whether it can be.
-        if !is_real && self.keeps_count() && self.stage(link, true).is_ok() {
-            return SoundFilter::Same.stage(link, true);
+        if !spot.is_real && self.keeps_count() {
+            let real = Spot { is_real: true, speaks: false, ..*spot };
+            self.stage(link, &real)?;
+            return SoundFilter::Same.stage(link, &real);
         }
         Ok(match self {
-            SoundFilter::Loud(loud) => (loud.stage(link), link),
+            SoundFilter::Custom(custom) => return custom.stage(link, spot),
+            SoundFilter::While(enable, filter, switch) => {
+                let (stage, to) = filter.stage(link, spot)?;
+                if to != link {
+                    return Err("`enable` is only for filters that leave the speakers as they are".into());
+                }
+                let stage = Switched {
+                    enable: (**enable).clone(),
+                    stage,
+                    switch: *switch,
+                    rate: link.rate,
+                    count: 0,
+                    waiting: VecDeque::new(),
+                    past: VecDeque::from(vec![0.0; filter.late(link) * channels]),
+                };
+                (Box::new(stage), to)
+            }
+            SoundFilter::Loud(loud) => (loud.stage(link, spot), link),
             SoundFilter::Pad(pad) => {
                 let stage = Padded { channels, pad: *pad, link, count: 0, end: 0, left: 0 };
                 (Box::new(stage), link)
@@ -552,30 +610,6 @@ impl SoundFilter {
             SoundFilter::Reverse => {
                 (Streamed::stage(Reverse { channels, kept: Vec::new() }, link, 1.0), link)
             }
-            SoundFilter::Tone { response, frequency, width, mix, channels: names } => {
-                if *frequency <= 0.0 || *frequency >= f64::from(link.rate) / 2.0 {
-                    return Err(format!(
-                        "{frequency} Hz is not between 0 and half of the sample rate, which is {}",
-                        link.rate
-                    ));
-                }
-                let mut is_meant = vec![names.is_none(); channels];
-                for &name in names.iter().flatten() {
-                    let speakers = link.layout.speakers();
-                    let place = match name {
-                        0..100 => Some(name),
-                        _ => speakers.iter().position(|speaker| *speaker == SPEAKERS[name - 100].1),
-                    };
-                    let is = place.and_then(|place| is_meant.get_mut(place));
-                    *is.ok_or_else(|| format!("{} has no such channel", link.layout.name()))? = true;
-                }
-                let mut filter = Biquad::new(channels, link.rate, *response, *frequency, *width);
-                let mix = *mix;
-                let change = move |samples: &mut [f32], _| {
-                    filter.process(samples, mix, |channel| is_meant[channel]);
-                };
-                (Box::new(Changed(change)), link)
-            }
         })
     }
 }
@@ -634,7 +668,7 @@ impl<S> Streamed<S> {
         let start = self.next.unwrap_or(0);
         if !samples.is_empty() {
             self.next = Some(start + (samples.len() / self.channels) as i64);
-            out.push_back(Sound { samples, start });
+            out.push_back(Sound { samples, start, tags: None });
         }
     }
 }
@@ -675,9 +709,9 @@ impl<S: Stream> Stage<Sound> for Streamed<S> {
 /// the same pieces and at the same times.
 pub struct Later<S> {
     stream: S,
-    /// Where each piece starts that has not come out, and how many samples of all
-    /// channels it has.
-    pieces: VecDeque<(i64, usize)>,
+    /// Where each piece starts that has not come out, how many samples of all
+    /// channels it has, and what is known about it.
+    pieces: VecDeque<(i64, usize, Tags)>,
     made: Vec<f32>,
 }
 
@@ -689,17 +723,17 @@ impl<S: Stream + 'static> Later<S> {
 
 impl<S> Later<S> {
     fn give(&mut self, out: &mut VecDeque<Sound>) {
-        while let Some((start, _)) = self.pieces.front().filter(|(_, size)| *size <= self.made.len()) {
-            let start = *start;
-            let size = self.pieces.pop_front().map_or(0, |(_, size)| size);
-            out.push_back(Sound { samples: self.made.drain(..size).collect(), start });
+        while self.pieces.front().is_some_and(|(_, size, _)| *size <= self.made.len()) {
+            if let Some((start, size, tags)) = self.pieces.pop_front() {
+                out.push_back(Sound { samples: self.made.drain(..size).collect(), start, tags });
+            }
         }
     }
 }
 
 impl<S: Stream> Stage<Sound> for Later<S> {
     fn push(&mut self, sound: Sound, out: &mut VecDeque<Sound>) -> Result<(), Failure> {
-        self.pieces.push_back((sound.start, sound.samples.len()));
+        self.pieces.push_back((sound.start, sound.samples.len(), sound.tags));
         self.stream.take(&sound.samples, &mut self.made)?;
         self.give(out);
         Ok(())
@@ -837,6 +871,7 @@ impl Stage<Sound> for Padded {
             out.push_back(Sound {
                 samples: vec![0.0; size as usize * self.channels],
                 start: self.end,
+                tags: None,
             });
             self.end += size;
             self.left -= size;
@@ -918,7 +953,7 @@ impl Stage<Sound> for Trimmed {
             sound.samples.truncate(place(to));
             sound.samples.drain(..place(from));
             self.end = Some(to);
-            out.push_back(Sound { samples: sound.samples, start: from });
+            out.push_back(Sound { start: from, ..sound });
         }
         Ok(())
     }
@@ -975,7 +1010,10 @@ impl Stage<Sound> for SetPts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::FRAC_1_SQRT_2;
+
     const LINK: SoundLink = SoundLink { layout: ChannelLayout::Stereo, rate: 1000 };
+    const REAL: Spot = Spot { number: 0, speaks: false, is_real: true, gives_rgb: false };
 
     /// How loud ffmpeg makes 1 after a tenth, a quarter and seven tenths.
     #[test]
@@ -1019,11 +1057,11 @@ mod tests {
     /// starts and ends.
     fn run(text: &str, count: i64, start: i64) -> (i64, Vec<[f32; 2]>, i64) {
         let filter = SoundFilter::new(text).unwrap_or_else(|e| panic!("{text}: {e}"));
-        let (mut stage, _) = filter.stage(LINK, true).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let (mut stage, _) = filter.stage(LINK, &REAL).unwrap_or_else(|e| panic!("{text}: {e}"));
         let mut out = VecDeque::new();
         for from in (0..count).step_by(100) {
             let samples = (from..count.min(from + 100)).flat_map(|n| [n as f32, -(n as f32)]);
-            let sound = Sound { samples: samples.collect(), start: start + from };
+            let sound = Sound { samples: samples.collect(), start: start + from, tags: None };
             if !stage.is_full() {
                 stage.push(sound, &mut out).unwrap();
             }
@@ -1067,6 +1105,19 @@ mod tests {
         }
     }
 
+    /// The bands of `mcompand` are all as late as the latest one.
+    #[test]
+    fn bands_come_together() {
+        let of = |delays: [&str; 2]| {
+            let band = |top: u32, delay| format!("0.01\\,0.1 6 -47/-40\\,-17/-33 {top} {delay}");
+            run(&format!("mcompand={} | {}", band(50, delays[0]), band(300, delays[1])), 1000, 0).1
+        };
+        let late = of(["0.05", "0.05"]);
+        assert!(late[..50].iter().all(|frame| *frame == [0.0; 2]) && late[60][0] != 0.0);
+        assert!(of(["0", "0.05"]) == late && of(["0.05", "0.02"]) == late);
+        assert!(of(["0", "0"])[10][0] != 0.0);
+    }
+
     #[test]
     fn fades_have_their_curves() {
         for (text, at, part) in [
@@ -1096,22 +1147,16 @@ mod tests {
             ("atempo=0.4", "not a number from 0.5 to 100"),
             ("afade=curve=round", "`round` is not known"),
             ("adelay=x", "`x` is not a time in ms"),
-            ("lowpass=f=100:normalize=1", "no option `normalize`"),
-            ("lowpass=t=s", "`s` is not known here"),
+            ("lowpass=f=100:loud=1", "no option `loud`"),
+            ("lowpass=t=x", "`x` is not known"),
             ("equalizer=c=XX", "`XX` is not a channel"),
             ("asetpts=foo", "`foo` is not known"),
         ] {
             let error = SoundFilter::new(text).expect_err(text);
             assert!(error.contains(reason), "{text}: {error}");
         }
-        for (text, reason) in [
-            ("lowpass=f=500", "500 Hz is not between 0 and half"),
-            ("equalizer=g=3", "0 Hz is not between"),
-            ("lowpass=f=100:c=LFE", "no such channel"),
-        ] {
-            let error = SoundFilter::new(text).unwrap().stage(LINK, true).err().expect(text);
-            assert!(error.contains(reason), "{text}: {error}");
-        }
+        let error = SoundFilter::new("channelmap=5").unwrap().stage(LINK, &REAL).err().unwrap();
+        assert!(error.contains("has no channel 5"), "{error}");
         let endless = |text: &str| SoundFilter::new(text).unwrap().is_endless(true);
         assert_eq!((endless("atrim=end=3"), endless("atrim=start=3")), (Ok(false), Ok(true)));
         assert!(endless("areverse").is_err());

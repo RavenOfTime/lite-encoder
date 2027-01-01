@@ -37,12 +37,12 @@ impl WindowSequence {
 const FULL_SCALE: f64 = 32768.0;
 
 /// How many values the steps of the transform work on together.
-const LANES: usize = 8;
+pub(crate) const LANES: usize = 8;
 
-type Row = [f32; LANES];
+pub(crate) type Row = [f32; LANES];
 
 /// A complex FFT of `8 * N` values, N being a power of two of at least 8.
-struct Fft<const N: usize> {
+pub(crate) struct Fft<const N: usize> {
     /// `e^(-pi i k / half)` for k below `half` at `half + k`, with half the
     /// length of the transforms that are put together: 1, 2, 4 and so on.
     /// Real parts, then imaginary ones.
@@ -72,7 +72,7 @@ fn part_pairs<const N: usize>(from: &[Row; N], to: &mut [Row; N]) {
 }
 
 impl<const N: usize> Fft<N> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let length = N * LANES;
         let mut twiddles = [[[0.0; LANES]; N]; 2];
         let mut half = 1;
@@ -95,8 +95,11 @@ impl<const N: usize> Fft<N> {
     /// This puts together transforms of 1 value to transforms of 2, those to
     /// transforms of 4 and so on. A transform of `half` values takes every
     /// `L / half`th one of the input, from number g on.
+    ///
+    /// Without `LAST` the last step is left out. Then the result is two transforms
+    /// of half the length, first the one of the even places, then of the odd ones.
     #[inline(always)]
-    fn forward<'a>(&self, values: &'a mut [[Row; N]; 2], other: &'a mut [[Row; N]; 2]) -> &'a [[Row; N]; 2] {
+    pub(crate) fn forward<'a, const LAST: bool>(&self, values: &'a mut [[Row; N]; 2], other: &'a mut [[Row; N]; 2]) -> &'a [[Row; N]; 2] {
         let twiddles = &self.twiddles;
         let (mut from, mut to) = (values, other);
         // Up to N values: g runs along the rows, and all of a row takes the
@@ -128,6 +131,9 @@ impl<const N: usize> Fft<N> {
             (from, to) = (to, from);
         }
         for groups in [4, 2, 1] {
+            if groups == 1 && !LAST {
+                break;
+            }
             let rows = N / (2 * groups);
             for g in 0..groups {
                 for i in 0..rows {
@@ -197,7 +203,7 @@ impl<const N: usize> Kernel for Transform<'_, N> {
             *re = a * c - b * s;
             *im = a * s + b * c;
         }
-        let [re, im] = dct.fft.forward(&mut values, &mut other);
+        let [re, im] = dct.fft.forward::<true>(&mut values, &mut other);
         // Even outputs, and odd ones from the end.
         let mut even = [[0.0; LANES]; N];
         let mut odd = [[0.0; LANES]; N];

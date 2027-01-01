@@ -20,6 +20,7 @@
 //! them in, and at equal times the track whose `trak` comes first goes first.
 
 mod about;
+mod edits;
 mod fragments;
 mod in_band;
 mod pcm;
@@ -98,6 +99,8 @@ struct TrackReader {
     /// The point in the track that plays first, from the edit list, in track
     /// ticks.
     media_time: i64,
+    /// What is played one after the other, if that isn't all in one go.
+    parts: Vec<edits::Part>,
     /// The point in the track where the edit list stops, in track ticks, and
     /// how far off its rounding may be. `None` when it plays to the end.
     edit_end: Option<(i64, i64)>,
@@ -152,6 +155,19 @@ impl TrackReader {
         packets: &mut Vec<RawPacket>,
     ) -> Result<(), Error> {
         let overflow = || Error::Demux("timestamp overflow".into());
+        if !self.parts.is_empty() {
+            for placed in self.placed()? {
+                let sample = &self.samples[placed.sample];
+                let packet = Listed {
+                    track: self.track.id,
+                    pts: std::time::Duration::ZERO,
+                    keyframe: sample.keyframe,
+                    bytes: sample.range(length, placed.sample)?,
+                };
+                packets.push(RawPacket { sort_key: placed.key, pts_ns: placed.time, packet });
+            }
+            return Ok(());
+        }
         // Fragments may overlap in time. Holding the key at the largest so
         // far keeps this track's packets in the order the file lists them.
         let mut last_key = i128::MIN;
@@ -183,6 +199,27 @@ impl TrackReader {
             });
         }
         Ok(())
+    }
+
+    /// Where the samples are if the edit list has several parts.
+    fn placed(&self) -> Result<Vec<edits::Placed>, Error> {
+        if self.track.codec.is_video() && self.subtitles.is_none() {
+            edits::pictures(&self.samples, self.timescale, &self.parts)
+        } else {
+            edits::sound(&self.samples, self.next_decode, self.timescale, &self.parts)
+        }
+    }
+
+    /// From when on and up to when something is seen or heard then, on the timeline
+    /// that `add_packets` puts the packets on.
+    fn heard_in_parts(&self) -> Result<(Option<i128>, Option<i128>), Error> {
+        let (Some(first), Some(last)) = (self.parts.first(), self.parts.last()) else {
+            return Ok((None, None));
+        };
+        let length = i128::from(last.to) - i128::from(last.from);
+        let is_open = last.to == i64::MAX || self.track.codec.is_video();
+        let end = if is_open { None } else { Some(last.start + ticks_to_ns(length, self.timescale)?) };
+        Ok((Some(first.start), end))
     }
 
     /// When the first picture is shown, in track ticks, if there are others
@@ -250,6 +287,10 @@ impl TrackReader {
     /// A point in the track on the timeline that `add_packets` puts its
     /// packets on.
     fn ticks_to_timeline(&self, ticks: i64) -> Result<i128, Error> {
+        if let Some(part) = self.parts.iter().rev().find(|part| part.from <= ticks) {
+            let apart = i128::from(ticks.min(part.to)) - i128::from(part.from);
+            return Ok(part.start + ticks_to_ns(apart, self.timescale)?);
+        }
         ticks_to_ns(i128::from(ticks) - i128::from(self.media_time), self.timescale)?
             .checked_add(self.delay_ns)
             .ok_or_else(|| Error::Demux("timestamp overflow".into()))
@@ -362,12 +403,18 @@ impl Mp4Demuxer {
             }
             in_band::complete_extra_data(data, &source, &mut reader)?;
             in_band::read_mpeg_audio_header(&source, &mut reader)?;
+            in_band::read_aac_packet(&source, &mut reader)?;
             in_band::read_ac3_header(&source, &mut reader)?;
+            in_band::read_dts_header(&source, &mut reader)?;
             let track = reader.track.clone();
-            if let Some(from) = reader.first_shown_ticks().filter(|_| track.codec.is_video()) {
-                heard.push((track.id, Some(reader.ticks_to_timeline(from)?), None));
-            }
-            if !track.codec.is_video() {
+            if !reader.parts.is_empty() {
+                let (from, to) = reader.heard_in_parts()?;
+                heard.push((track.id, from, to));
+            } else if track.codec.is_video() {
+                if let Some(from) = reader.first_shown_ticks() {
+                    heard.push((track.id, Some(reader.ticks_to_timeline(from)?), None));
+                }
+            } else {
                 let (from, to) = reader.heard_ticks(&source)?;
                 let from = from.map(|from| reader.ticks_to_timeline(from)).transpose()?;
                 let to = to.map(|to| reader.ticks_to_timeline(to)).transpose()?;
@@ -594,7 +641,8 @@ fn read_trak(
         }))
     };
     let skipped_kind = match &handler {
-        b"vide" => SkippedKind::Video,
+        // The second is what sequences of pictures in HEIF and AVIF files have.
+        b"vide" | b"pict" => SkippedKind::Video,
         b"soun" => SkippedKind::Audio,
         _ => return skipped(SkippedKind::Other, skipped_format(data, mdia_body, mdia_end)),
     };
@@ -630,6 +678,7 @@ fn read_trak(
                     | b"vp09"
                     | b"jpeg"
                     | b"mjpa"
+                    | b"png "
                     | b"mp4v"
                     | b"FFV1"
             ) || prores::is_name(&fourcc)
@@ -679,7 +728,7 @@ fn read_trak(
             let (kind, _) = parse_studio(data, entry_body, entry_end)?;
             (Codec::ProRes, kind, name.to_vec())
         }
-        b"jpeg" | b"mjpa" | b"mp4v" => match parse_mjpeg(data, &fourcc, entry_body, entry_end)? {
+        b"jpeg" | b"mjpa" | b"png " | b"mp4v" => match parse_mjpeg(data, &fourcc, entry_body, entry_end)? {
             Ok((codec, kind, extra_data)) => (codec, kind, extra_data),
             Err(object_type) => {
                 return skipped(skipped_kind, format!("mp4v.{object_type:02x}"));
@@ -815,6 +864,7 @@ fn read_samples(
         timescale,
         delay_ns,
         media_time: edits.media_time,
+        parts: edits.parts,
         edit_end: edits.end,
         samples_in_moov: samples.len(),
         samples,
@@ -1055,8 +1105,8 @@ fn parse_avc1(
 /// A codec, and what its track is like, with its setup data.
 type Described = (Codec, TrackKind, Vec<u8>);
 
-/// Parse a sample entry of Motion JPEG: `jpeg` and `mjpa` of QuickTime, or
-/// `mp4v`, which holds that or MPEG-1, 2 or 4 video. Of any other `mp4v` this
+/// Parse a sample entry of Motion JPEG or PNG: `jpeg`, `mjpa` and `png ` of
+/// QuickTime, or `mp4v`, which holds either or MPEG-1, 2 or 4 video. Of any other `mp4v` this
 /// is the object type.
 fn parse_mjpeg(
     data: &[u8],
@@ -1064,7 +1114,8 @@ fn parse_mjpeg(
     entry_body: usize,
     entry_end: usize,
 ) -> Result<std::result::Result<Described, u8>, Error> {
-    let (mut codec, mut extra_data) = (Codec::Mjpeg, Vec::new());
+    let mut codec = if fourcc == b"png " { Codec::Png } else { Codec::Mjpeg };
+    let mut extra_data = Vec::new();
     let (width, height, children) = video_entry(data, entry_body, "mjpeg")?;
     if fourcc == b"mp4v" {
         let (_, body, end) = find_box(data, children, entry_end, b"esds")
@@ -1076,6 +1127,7 @@ fn parse_mjpeg(
                     0x60..=0x65 => Codec::Mpeg2Video,
                     0x6a => Codec::Mpeg1Video,
                     0x6c => Codec::Mjpeg,
+                    0x6d => Codec::Png,
                     _ => return Ok(Err(object_type)),
                 };
                 extra_data = setup;
@@ -1581,6 +1633,8 @@ struct Edits {
     media_time: i64,
     /// The point where it stops, and how far off that may be.
     end: Option<(i64, i64)>,
+    /// All parts, if there are several that don't play like one.
+    parts: Vec<edits::Part>,
 }
 
 /// Read a track's edit list.
@@ -1589,10 +1643,9 @@ struct Edits {
 /// movie timescale, not the track timescale. The next entry's `media_time`
 /// is the point in the track that plays first, in track ticks.
 ///
-/// Later segments are accepted when each starts in the media where the one
-/// before it ends: together they play like one. The last segment's duration
-/// says where the track stops, and 0, which a fragmented file writes, means
-/// "at the end".
+/// Later segments that start in the media where the one before them ends play
+/// like one with it. The last segment's duration says where the track stops,
+/// and 0, which a fragmented file writes, means "at the end".
 fn read_edit_list(
     data: &[u8],
     trak_body: usize,
@@ -1604,9 +1657,7 @@ fn read_edit_list(
         delay: std::time::Duration::ZERO,
         media_time: 0,
         end: None,
-    };
-    let several_segments = || {
-        Error::Demux("edit lists with more than one segment are not supported".into())
+        parts: Vec::new(),
     };
     let Some((_, edts_body, edts_end)) = find_box(data, trak_body, trak_end, b"edts") else {
         return Ok(NONE);
@@ -1648,20 +1699,25 @@ fn read_edit_list(
         let rate_fraction = i16_at(data, off + entry_size - 2)?;
         entries.push((duration, media_time, rate_integer, rate_fraction));
     }
-    if entries
-        .iter()
-        .any(|&(_, _, rate_integer, rate_fraction)| rate_integer != 1 || rate_fraction != 0)
-    {
-        return Err(several_segments());
-    }
+    // One that stands still shows a single picture. Other speeds are not played, by
+    // hardly any program, and neither is a film that stands still as a whole.
+    let has_several = entries.iter().filter(|entry| entry.1 >= 0).count() > 1;
+    let is_still = |entry: &(u64, i64, i16, i16)| has_several && entry.1 >= 0 && (entry.2, entry.3) == (0, 0);
     let has_delay = entries.first().is_some_and(|entry| entry.1 == -1);
     let segments = &entries[usize::from(has_delay)..];
     let one_segment = segments.windows(2).all(|pair| {
         let (duration, media_time, ..) = pair[0];
         segment_continues(duration, media_time, pair[1].1, movie_timescale, timescale)
     });
-    if !one_segment {
-        return Err(several_segments());
+    if !one_segment || entries.iter().any(is_still) {
+        let film = movie_timescale
+            .filter(|&scale| scale != 0)
+            .ok_or_else(|| Error::Demux("an edit list with several parts needs an mvhd timescale".into()))?;
+        let entries: Vec<_> = entries.iter().map(|entry| (entry.0, entry.1, !is_still(entry))).collect();
+        let parts = edits::parts(&entries, film, timescale)?;
+        let Some(first) = parts.first() else { return Ok(NONE) };
+        let delay = std::time::Duration::from_nanos(u64::try_from(first.start).unwrap_or(u64::MAX));
+        return Ok(Edits { delay, media_time: first.from, end: None, parts });
     }
     let (delay_ticks, media_time) = if has_delay {
         let delay = entries[0].0;
@@ -1689,6 +1745,7 @@ fn read_edit_list(
         delay,
         media_time,
         end,
+        parts: Vec::new(),
     })
 }
 
@@ -2486,19 +2543,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_edit_list_with_two_segments() {
-        let bytes = synthetic_mp4(
-            &[1000, 1000],
-            None,
-            Some((0, &[(1000, 0, 1, 0), (1000, 0, 1, 0)])),
-        );
-        let error = Mp4Demuxer::new(&bytes).err().expect("must be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("edit lists with more than one segment are not supported"),
-            "unexpected error: {error}"
-        );
+    fn plays_an_edit_list_with_several_segments() {
+        let second = |count: u64| std::time::Duration::from_secs(count);
+        let times = |entries| all_pts(&synthetic_mp4(&[1000, 1000], None, Some((0, entries)))).unwrap();
+        // The first picture twice, nothing for two seconds, and the second one.
+        let entries = [(1000, 0, 1, 0), (1000, 0, 1, 0), (2000, -1, 1, 0), (1000, 1000, 1, 0)];
+        assert_eq!(times(&entries), [second(0), second(1), second(4)]);
+        // One picture for three seconds.
+        assert_eq!(times(&[(3000, 0, 0, 0), (1000, 1000, 1, 0)]), [second(0), second(3)]);
+        // Hardly any program plays at half the speed.
+        assert_eq!(times(&[(2000, 0, 0, 0x4000)]), [second(0), second(1)]);
     }
 
     #[test]

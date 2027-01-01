@@ -15,7 +15,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::audio::format::SampleFormat;
-use crate::audio::{frames_to_time, PacketCounter};
+use crate::audio::{frames_to_time, hear_aac, PacketCounter};
 use crate::codec::mpeg4::stream::{self as mpeg4, Slots, Timed};
 use crate::media::time::WEBM_TIMESTAMP_SCALE_NS;
 use crate::media::{
@@ -273,6 +273,13 @@ impl MkvDemuxer {
 
         for track in tracks.iter_mut().filter(|track| track.codec == Codec::Mpeg4) {
             find_mpeg4_headers(&source, track, &packets, packings.get(&track.id))?;
+        }
+        for track in tracks.iter_mut().filter(|track| track.codec == Codec::Aac) {
+            if let Some(first) = packets.iter().find(|packet| packet.track == track.id) {
+                let data = first.clone().read(&source)?.data;
+                let packing = packings.get(&track.id);
+                hear_aac(track, &packing.map_or(Ok(data.clone()), |packing| packing.unpack(&data))?);
+            }
         }
         let slots_of = |track: &Track| (track.id, Slots::new(&track.extra_data));
         let slots = tracks.iter().filter(|track| with_slots.contains(&track.id)).map(slots_of);

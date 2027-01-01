@@ -170,10 +170,10 @@ fn pictures() -> Vec<u8> {
 fn a_copy_keeps_them_with_their_names_and_flags() {
     let folder = Folder::new("copy");
     for (args, formats) in [
-        ("-i in.mkv -c copy out.mkv", ["subrip", "ass", "webvtt"]),
-        ("-i in.mkv -c copy out.mp4", ["mov_text"; 3]),
-        ("-i in.mkv -c:s webvtt out.mkv", ["webvtt"; 3]),
-        ("-i in.mkv -c copy -c:s srt out.mkv", ["subrip"; 3]),
+        ("-i in.mkv -map 0 -c copy out.mkv", ["subrip", "ass", "webvtt"]),
+        ("-i in.mkv -map 0 -c copy out.mp4", ["mov_text"; 3]),
+        ("-i in.mkv -map 0 -c:s webvtt out.mkv", ["webvtt"; 3]),
+        ("-i in.mkv -map 0 -c copy -c:s srt out.mkv", ["subrip"; 3]),
     ] {
         let all = folder.made(args);
         let names: Vec<_> = all.iter().map(|made| made.format.name()).collect();
@@ -188,8 +188,11 @@ fn a_copy_keeps_them_with_their_names_and_flags() {
         assert_eq!(told(&folder.read(name)), told(&folder.read(&without)), "{args}");
         assert!(open(&folder.read(&without)).subtitle_tracks().is_empty());
     }
+    // Without a map it is the first, as in ffmpeg.
+    let one = folder.made("-i in.mkv -c copy out.mkv");
+    assert_eq!((one.len(), one[0].language.as_deref()), (1, Some("ger")));
     // Back out of the MP4.
-    let back = folder.made("-i in.mp4 -c copy out.mkv");
+    let back = folder.made("-i in.mp4 -map 0 -c copy out.mkv");
     assert_eq!((back[0].format.name(), back.len()), ("subrip", 2));
     assert_eq!(back[1].times, ENGLISH);
 }
@@ -252,7 +255,7 @@ fn subtitles_are_files_of_their_own() {
     for args in ["-i a.srt -i b.vtt out.mkv", "-i a.srt -i b.vtt out.mp4", "-i a.srt -i b.vtt out.webm"] {
         assert_eq!(folder.times(args), [&TIMES[..], &[(100, 300)]], "{args}");
     }
-    let only = folder.made("-i in.mkv -vn -an -metadata:s:s:1 title=Signs only.mks");
+    let only = folder.made("-i in.mkv -map 0:s -metadata:s:s:1 title=Signs only.mks");
     assert_eq!((only.len(), &only[0].times[..]), (3, &GERMAN[..]));
     assert_eq!((only[0].language.as_deref(), only[1].flags), (Some("ger"), (true, false)));
     assert_eq!(folder.times("-i only.mks -map 0:s:1 out.mp4"), [ENGLISH]);
@@ -368,7 +371,7 @@ fn what_an_output_cannot_hold_is_said() {
         ("-i in.mkv -map 0 no.srt", 3, "only holds subtitles"),
         ("-i in.mkv -map 0:s:3 no.mkv", 2, "1 video, 0 audio, 3 subtitle and 0 other"),
         ("-i in.mkv -i a.srt -map_metadata 1 no.mkv", 2, "input 1 has nothing but subtitles"),
-        ("-i in.mkv -filter_complex [0:v][0:s]overlay no.mkv", 3, "doesn't draw"),
+        ("-i in.mkv -filter_complex [0:v][0:s]overlay no.mkv", 3, "the filter `subtitles=in.mkv` draws text"),
         ("-i a.srt a.srt", 2, "same file"),
         ("-i in.mkv in.mp4", 4, "already exists"),
     ] {

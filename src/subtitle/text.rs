@@ -34,7 +34,7 @@ impl Place {
 
     /// From SubStation Alpha's older numbers: 1 to 3 from left to right, with 4 more at
     /// the top and 8 more in the middle.
-    pub(super) fn from_old(number: u8) -> Option<Self> {
+    pub(crate) fn from_old(number: u8) -> Option<Self> {
         let row = match number & !3 {
             0 => 0,
             4 => 6,

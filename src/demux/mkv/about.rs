@@ -11,7 +11,7 @@ use super::super::Source;
 use super::{file_child, read_child, read_float, read_int, read_uint};
 use crate::media::tags::matroska::{id, EPOCH, LEVELS, NAMES, PICTURES};
 use crate::media::tags::{close_chapters, date, language, MOST_CHAPTERS};
-use crate::media::{Chapter, Cover, Metadata, Tags, TrackInfo};
+use crate::media::{Attachment, Chapter, Cover, Metadata, Tags, Timecode, TrackInfo};
 use crate::media::time::WEBM_TIMESTAMP_SCALE_NS;
 use crate::mux::ebml::id::{
     DURATION, INFO, TIMESTAMP_SCALE, TRACKS, TRACK_ENTRY, TRACK_NUMBER, TRACK_UID,
@@ -68,7 +68,7 @@ impl Places {
                 id::CHAPTERS if about.chapters.is_empty() => {
                     about.chapters = read_chapters(&source.read(body.clone())?);
                 }
-                id::ATTACHMENTS => about.covers.extend(read_attachments(source, body)?),
+                id::ATTACHMENTS => read_attachments(source, body, &mut about)?,
                 // These belong to tracks, which may come later.
                 id::TAGS => tags.push(source.read(body.clone())?),
                 _ => {}
@@ -87,6 +87,8 @@ impl Places {
             for name in COUNTS {
                 entry.tags.remove(name);
             }
+            // That one counts as the track's.
+            entry.tags.remove("timecode");
             entry.tags.retain(|name| !name.starts_with('_'));
             about.tags.fill_from(&entry.tags);
         }
@@ -205,6 +207,8 @@ fn read_tag(tag: &[u8], of_file: &mut Tags, entries: &mut [Entry]) {
         if let (None, Some(title)) = (&entry.info.title, tags.get("title")) {
             entry.info.title = Some(title.to_string());
         }
+        let timecode = tags.get("timecode").and_then(Timecode::parse);
+        entry.info.timecode = entry.info.timecode.or(timecode);
         for (name, value) in tags.iter() {
             entry.tags.add(name, value);
         }
@@ -273,11 +277,9 @@ fn read_atom(atom: &[u8]) -> Option<Chapter> {
     Some(Chapter { start, end: end.max(start), title: title.unwrap_or_default() })
 }
 
-/// The pictures among the attached files. Of the others, which may be large, only
-/// the names are read.
-fn read_attachments(source: &Source, body: &Range<u64>) -> Result<Vec<Cover>, Error> {
+/// The attached files. The pictures among them are covers.
+fn read_attachments(source: &Source, body: &Range<u64>, about: &mut Metadata) -> Result<(), Error> {
     let mut headers = Headers::new(source);
-    let mut covers = Vec::new();
     let mut position = body.start;
     while let Some((eid, file)) = next(&mut headers, &mut position, body.end)? {
         if eid != id::ATTACHED_FILE {
@@ -302,14 +304,17 @@ fn read_attachments(source: &Source, body: &Range<u64>) -> Result<Vec<Cover>, Er
         let is_front = stem.contains("cover") || stem == "folder";
         let kind = PICTURES.iter().find(|(_, name)| stem == *name).map(|(kind, _)| *kind);
         let kind = if is_front { Cover::FRONT } else { kind.unwrap_or(0) };
-        let Some(data) = data.filter(|_| mime.starts_with("image/") || is_front) else {
+        let Some(data) = data else {
             continue;
         };
-        if let Some(cover) = Cover::new(source.read(data)?, &mime) {
-            covers.push(Cover { kind, description, ..cover });
+        let data = source.read(data)?;
+        let is_picture = mime.starts_with("image/") || is_front;
+        match Cover::new(data.clone(), &mime).filter(|_| is_picture) {
+            Some(cover) => about.covers.push(Cover { kind, description, ..cover }),
+            None => about.attachments.push(Attachment { name, mime, description, data }),
         }
     }
-    Ok(covers)
+    Ok(())
 }
 
 /// The element at `position`, which moves behind it. `None` at the end, and where
@@ -506,6 +511,8 @@ mod tests {
         let covers: Vec<_> = about.covers.iter().map(|cover| (cover.kind, cover.mime.as_str())).collect();
         let png = "image/png";
         assert_eq!(covers, [(Cover::FRONT, png), (4, png), (0, png), (Cover::FRONT, "image/jpeg")]);
+        let others: Vec<_> = about.attachments.iter().map(|file| (&file.name[..], &file.data[..])).collect();
+        assert_eq!(others, [("font.ttf", &b"font"[..]), ("cover.txt", b"cover")]);
     }
 
     /// Elements that are cut off, or longer than what they are in, end the list.

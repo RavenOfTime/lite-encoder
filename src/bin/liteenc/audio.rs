@@ -17,12 +17,14 @@ use lite_encoder::codec::aac::encoder::{AacEncoder, AacRate, AacSettings};
 use lite_encoder::codec::aac::AacDecoder;
 use lite_encoder::codec::ac3::encoder::{self as ac3, Ac3Encoder, Ac3Settings};
 use lite_encoder::codec::ac3::Ac3Decoder;
+use lite_encoder::codec::dts::DtsDecoder;
 use lite_encoder::codec::alac::{self, AlacDecoder, AlacEncoder};
 use lite_encoder::codec::flac::decoder::update_md5;
 use lite_encoder::codec::flac::encoder::BLOCK_SIZE;
 use lite_encoder::codec::flac::md5::Md5;
 use lite_encoder::codec::flac::{metadata, FlacReader, FrameEncoder, StreamInfo};
 use lite_encoder::codec::g711::Law;
+use lite_encoder::codec::mp2_encode::{self as mp2, Mp2Encoder, Mp2Settings};
 use lite_encoder::codec::mp3::encoder::{self as mp3, Mp3Encoder, Mp3Rate, Mp3Settings};
 use lite_encoder::codec::mp3::{FrameHeader, Mp3Decoder};
 use lite_encoder::codec::opus::encoder::{
@@ -67,13 +69,16 @@ pub fn target_codec(
     track: &Track,
 ) -> Result<Option<Codec>, Failure> {
     let container = args.packet_container(container);
+    let is_mp2_file = args.output.extension().is_some_and(|name| name.eq_ignore_ascii_case("mp2"));
     // What sound becomes when nothing is named but it can't stay as it is.
     let usual = match container {
         Container::Wav | Container::Aiff | Container::Null | Container::Checksum(_) => {
             Some(Codec::Pcm(SampleFormat::S16))
         }
         Container::Flac => Some(Codec::Flac),
+        Container::Mp3 if is_mp2_file => Some(Codec::Mp2),
         Container::Mp3 | Container::Avi => Some(Codec::Mp3),
+        Container::MpegPs => Some(Codec::Mp2),
         Container::Ac3 => Some(Codec::Ac3),
         Container::Pcm(format) => Some(Codec::Pcm(format)),
         Container::G711(law) => Some(law.codec()),
@@ -94,6 +99,7 @@ pub fn target_codec(
         }
         Container::Avi => matches!(track.codec, Codec::Aac | Codec::Flac | Codec::Eac3),
         Container::Wav | Container::Aiff => matches!(track.codec, Codec::Pcma | Codec::Pcmu),
+        Container::Mp3 => is_mp2_file && track.codec == Codec::Mp3,
         _ => false,
     };
     let stays =
@@ -155,9 +161,9 @@ pub fn target_codec(
             None => (
                 matches!(
                     codec,
-                    Codec::Aac | Codec::Mp3 | Codec::Opus | Codec::Vorbis | Codec::Ac3
+                    Codec::Aac | Codec::Mp3 | Codec::Mp2 | Codec::Opus | Codec::Vorbis | Codec::Ac3
                 ),
-                "AAC, MP3, Opus, Vorbis and AC-3",
+                "AAC, MP3, MP2, Opus, Vorbis and AC-3",
             ),
         };
         if !takes_it {
@@ -178,6 +184,7 @@ pub fn target_codec(
     match codec {
         Codec::Aac => AacPackets::check(args)?,
         Codec::Mp3 => Mp3Packets::check(args)?,
+        Codec::Mp2 => Mp2Packets::check(args)?,
         Codec::Opus => OpusPackets::check(args)?,
         Codec::Ac3 => Ac3Packets::check(args)?,
         Codec::Vorbis => VorbisPackets::check(args)?,
@@ -224,6 +231,7 @@ pub enum SoundDecoder {
     },
     Vorbis(Box<VorbisDecoder>),
     Ac3(Box<Ac3Decoder>),
+    Dts(Box<DtsDecoder>),
     Flac {
         /// What a FLAC file with a single frame has in front of it.
         head: Vec<u8>,
@@ -251,6 +259,7 @@ impl SoundDecoder {
         Codec::Mp2,
         Codec::Ac3,
         Codec::Eac3,
+        Codec::DTS,
         Codec::Opus,
         Codec::Vorbis,
         Codec::Flac,
@@ -280,6 +289,7 @@ impl SoundDecoder {
             }
             Codec::Mp3 | Codec::Mp2 => SoundDecoder::Mpeg(Box::default()),
             Codec::Ac3 | Codec::Eac3 => SoundDecoder::Ac3(Box::default()),
+            Codec::DTS => SoundDecoder::Dts(Box::default()),
             Codec::Opus => SoundDecoder::Opus {
                 decoder: Box::new(OpusDecoder::new(setup).map_err(Failure::from_input)?),
                 skip: 0,
@@ -349,6 +359,7 @@ impl SoundDecoder {
                 from_planes(&planes, rate)
             }
             SoundDecoder::Ac3(decoder) => (&decoder.decode(packet)?).try_into(),
+            SoundDecoder::Dts(decoder) => (&decoder.decode(packet)?).try_into(),
             SoundDecoder::Opus { decoder, skip } => {
                 if is_setup(Codec::Opus, packet) {
                     **decoder = OpusDecoder::new(packet)?;
@@ -415,6 +426,7 @@ impl SoundDecoder {
         match self {
             SoundDecoder::Mpeg(decoder) => decoder.note_gap(),
             SoundDecoder::Vorbis(decoder) => decoder.note_gap(),
+            SoundDecoder::Dts(decoder) => decoder.reset(),
             _ => {}
         }
     }
@@ -542,6 +554,7 @@ struct Encoded {
 pub enum SoundEncoder {
     Aac(Box<AacPackets>),
     Mp3(Box<Mp3Packets>),
+    Mp2(Box<Mp2Packets>),
     Flac(Box<FlacPackets>),
     Alac(Box<AlacPackets>),
     Opus(Box<OpusPackets>),
@@ -559,6 +572,7 @@ impl SoundEncoder {
     pub const CODECS: &'static [Codec] = &[
         Codec::Aac,
         Codec::Mp3,
+        Codec::Mp2,
         Codec::Opus,
         Codec::Vorbis,
         Codec::Ac3,
@@ -586,6 +600,7 @@ impl SoundEncoder {
         Ok(match codec {
             Codec::Aac => SoundEncoder::Aac(Box::new(AacPackets::new(layout, rate, args)?)),
             Codec::Mp3 => SoundEncoder::Mp3(Box::new(Mp3Packets::new(layout, rate, args)?)),
+            Codec::Mp2 => SoundEncoder::Mp2(Box::new(Mp2Packets::new(layout, rate, args)?)),
             Codec::Opus => SoundEncoder::Opus(Box::new(OpusPackets::new(layout, args)?)),
             Codec::Ac3 => SoundEncoder::Ac3(Box::new(Ac3Packets::new(layout, rate, args)?)),
             Codec::Vorbis => {
@@ -618,7 +633,7 @@ impl SoundEncoder {
         match self {
             SoundEncoder::Aac(encoder) => encoder.encoder.audio_specific_config(),
             // Every frame says all that a decoder needs.
-            SoundEncoder::Mp3(_) | SoundEncoder::Ac3(_) => Vec::new(),
+            SoundEncoder::Mp3(_) | SoundEncoder::Mp2(_) | SoundEncoder::Ac3(_) => Vec::new(),
             SoundEncoder::Flac(encoder) => encoder.setup_data(),
             SoundEncoder::Alac(encoder) => encoder.encoder.setup().to_bytes().to_vec(),
             SoundEncoder::Opus(encoder) => encoder.encoder.head().to_bytes(),
@@ -634,6 +649,7 @@ impl SoundEncoder {
         match self {
             SoundEncoder::Aac(encoder) => encoder.trim(),
             SoundEncoder::Mp3(encoder) => encoder.trim(),
+            SoundEncoder::Mp2(encoder) => encoder.trim(),
             SoundEncoder::Opus(encoder) => encoder.trim(),
             SoundEncoder::Ac3(encoder) => encoder.trim(),
             SoundEncoder::Vorbis(encoder) => encoder.trim(),
@@ -648,6 +664,7 @@ impl SoundEncoder {
         match self {
             SoundEncoder::Aac(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Mp3(encoder) => encoder.encode(samples, packets),
+            SoundEncoder::Mp2(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Flac(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Alac(encoder) => encoder.encode(samples, packets),
             SoundEncoder::Opus(encoder) => encoder.encode(samples, packets),
@@ -676,6 +693,7 @@ impl SoundEncoder {
         match self {
             SoundEncoder::Aac(encoder) => encoder.finish(packets),
             SoundEncoder::Mp3(encoder) => encoder.finish(packets),
+            SoundEncoder::Mp2(encoder) => encoder.finish(packets),
             SoundEncoder::Flac(encoder) => encoder.finish(packets),
             SoundEncoder::Alac(encoder) => encoder.finish(packets),
             SoundEncoder::Opus(encoder) => encoder.finish(packets),
@@ -689,6 +707,7 @@ impl SoundEncoder {
         match self {
             SoundEncoder::Aac(_) => Codec::Aac,
             SoundEncoder::Mp3(_) => Codec::Mp3,
+            SoundEncoder::Mp2(_) => Codec::Mp2,
             SoundEncoder::Flac(_) => Codec::Flac,
             SoundEncoder::Alac(_) => Codec::Alac,
             SoundEncoder::Opus(_) => Codec::Opus,
@@ -702,6 +721,7 @@ impl SoundEncoder {
         match self {
             SoundEncoder::Aac(encoder) => encoder.layout,
             SoundEncoder::Mp3(encoder) => encoder.layout,
+            SoundEncoder::Mp2(encoder) => encoder.layout,
             SoundEncoder::Flac(encoder) => encoder.layout,
             SoundEncoder::Alac(encoder) => encoder.layout,
             SoundEncoder::Opus(encoder) => encoder.layout,
@@ -927,6 +947,79 @@ impl Mp3Packets {
 
     fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
         let frames = self.encoder.finish()?;
+        self.add(frames, packets);
+        Ok(())
+    }
+
+    fn add(&mut self, frames: Vec<Vec<u8>>, packets: &mut Vec<Encoded>) {
+        let samples = u64::from(self.encoder.frame_samples());
+        self.made += frames.len() as u64 * samples;
+        packets.extend(frames.into_iter().map(|data| Encoded { data, samples }));
+    }
+}
+
+/// Makes MP2 packets, and counts what a player has to leave out.
+pub struct Mp2Packets {
+    layout: ChannelLayout,
+    encoder: Mp2Encoder,
+    /// Samples per channel taken in, and in the packets.
+    given: u64,
+    made: u64,
+}
+
+impl Mp2Packets {
+    /// Refuse a sample rate or channel count that was asked for and that MP2
+    /// doesn't have.
+    fn check(args: &TranscodeArgs) -> Result<(), Failure> {
+        if let Some(rate) = args.sample_rate.filter(|rate| !mp2::SAMPLE_RATES.contains(rate)) {
+            return Err(Failure::unsupported(format!(
+                "MP2 has no sample rate of {rate} Hz; the nearest is {} Hz",
+                Self::rate_for(rate)
+            )));
+        }
+        if let Some(channels) = args.channels.filter(|&channels| channels > 2) {
+            return Err(Failure::unsupported(format!(
+                "MP2 has 1 or 2 channels, not {channels}; use -ac 2"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The sample rate for sound of `rate` Hz: the nearest that MP2 has.
+    fn rate_for(rate: u32) -> u32 {
+        let nearest = mp2::SAMPLE_RATES.into_iter().min_by_key(|has| has.abs_diff(rate));
+        nearest.expect("a list with rates in it")
+    }
+
+    fn new(layout: ChannelLayout, rate: u32, args: &TranscodeArgs) -> Result<Self, Failure> {
+        // The same as from ffmpeg, but no more for one channel than for each of
+        // two.
+        let channels = layout.channels() as u16;
+        let usual = if rate < 32_000 { 160_000 } else { 192_000 * u32::from(channels) };
+        let bit_rate = args.audio_bitrate.unwrap_or(usual);
+        let settings = Mp2Settings { sample_rate: rate, channels, bit_rate };
+        let encoder = Mp2Encoder::new(settings).map_err(|error| match error {
+            Error::Spec(reason) | Error::Encode(reason) => Failure::unsupported(reason),
+            other => other.into(),
+        })?;
+        Ok(Mp2Packets { layout, encoder, given: 0, made: 0 })
+    }
+
+    fn trim(&self) -> Trim {
+        let start = self.encoder.delay();
+        let end = self.made.saturating_sub(u64::from(start) + self.given);
+        Trim { start, end: end as u32 }
+    }
+
+    fn encode(&mut self, samples: &[f32], packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        self.given += (samples.len() / self.layout.channels()) as u64;
+        let frames = self.encoder.encode(samples)?;
+        self.add(frames, packets);
+        Ok(())
+    }
+
+    fn finish(&mut self, packets: &mut Vec<Encoded>) -> Result<(), Error> {
+        let frames = self.encoder.finish();
         self.add(frames, packets);
         Ok(())
     }
@@ -1497,6 +1590,13 @@ impl SoundStage {
                 target = SourceFormat {
                     layout: Mp3Packets::layout_for(target.layout),
                     rate: Mp3Packets::rate_for(target.rate),
+                };
+            }
+            // It has the same ones.
+            Codec::Mp2 => {
+                target = SourceFormat {
+                    layout: Mp3Packets::layout_for(target.layout),
+                    rate: Mp2Packets::rate_for(target.rate),
                 };
             }
             Codec::Opus => {

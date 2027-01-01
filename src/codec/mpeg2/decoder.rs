@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use super::bits::Bits;
 use super::header::{extension, start, Matrices, PictureHeader, PictureKind, Sequence, Structure};
-use super::output::{self, Shown};
-use super::picture::{Band, Layout, Reference, Stored};
+use super::output::{Rows, Showing, Shown};
+use super::picture::{Band, Layout, Reference, Sizes, Stored};
 use super::slice::{PictureJob, Side, SliceData};
 use super::units::{units, Unit};
-use crate::codec::frame_threads::{thread_count, Stash, Task, Workers};
-use crate::codec::h264::scan::Scan;
+use crate::codec::crew::{pause, Crew};
+use crate::codec::frame_threads::{BandWriter, Stash, Task};
 use crate::media::{Decoder, Frame, Packet};
 use crate::Error;
 
@@ -51,7 +51,7 @@ pub struct Frontend {
     ready: VecDeque<Result<Shown, Error>>,
     keeps_chroma: bool,
     stash: Arc<Stash<Band>>,
-    workers: Workers,
+    crew: Crew,
 }
 
 /// A picture while its slices are collected.
@@ -78,14 +78,14 @@ impl Frontend {
         Self::default()
     }
 
-    /// A decoder that works on up to `threads` pictures at once, each on a
-    /// thread of its own. 1 is the same as [`Self::new`], and 0 means as many
-    /// as keep every available processor busy.
+    /// A decoder that keeps up to `threads` processors busy, each with a
+    /// picture of its own. 1 is the same as [`Self::new`], and 0 means as many
+    /// as there are. See [`Crew`].
     ///
     /// The frames are the same as with one thread and in the same order, but
     /// they may come out of a later call.
     pub fn with_threads(threads: usize) -> Self {
-        Self { workers: Workers::new(thread_count(threads)), ..Self::default() }
+        Self { crew: Crew::new(threads), ..Self::default() }
     }
 
     /// Leaves the chroma of 4:2:2 video as it is. The chroma planes then have
@@ -138,7 +138,7 @@ impl Frontend {
         }
         self.start_picture(&data, pts)?;
         while self.in_flight.front_mut().is_some_and(Task::is_done)
-            || self.in_flight.len() > self.workers.at_once()
+            || self.in_flight.len() > self.crew.at_once()
         {
             self.finish_oldest();
         }
@@ -284,81 +284,84 @@ impl Frontend {
 
         let is_frame = header.structure == Structure::Frame;
         let rows = if is_frame { layout.rows } else { layout.rows / 2 };
-        let rows_per_band = if self.workers.at_once() > 1 { ROWS_PER_BAND } else { rows };
-        let (target, writer) = Stored::new(layout, rows, rows_per_band, &self.stash);
-        let job = PictureJob {
+        let rows_per_band = (self.crew.at_once() > 1).then_some(ROWS_PER_BAND);
+        let store = || Stored::new(layout, rows, rows_per_band, &self.stash);
+        let new_job = |sizes: Sizes, writer: Option<BandWriter<Band>>| PictureJob {
             header: header.clone(),
             layout,
             matrices: Arc::clone(&self.matrices),
             data: Arc::clone(data),
             slices,
             sides,
-            target: target.clone(),
+            sizes,
             writer,
         };
+        // The first field of two says how the frame is shown, and when.
+        let (shown_header, shown_pts) = match &first {
+            Some(half) => (&half.header, half.pts),
+            None => (&header, pts),
+        };
+        let show = Showing::new(shown_header, layout, shown_pts, self.keeps_chroma);
         match (header.structure, first) {
+            // A frame that is shown as it is stored is copied out while it is
+            // decoded.
+            (Structure::Frame, _) if !show.halves_chroma() => {
+                let (frame, job) = if header.is_reference() {
+                    let (target, writer) = store();
+                    let job = new_job(target.sizes(), Some(writer));
+                    (Some(Reference::Frame(target)), job)
+                } else {
+                    // Nothing else reads it.
+                    (None, new_job(Sizes::single_rows(rows), None))
+                };
+                let mut rows = Rows::new(&layout);
+                let task = self.crew.run(move |stop| {
+                    let missing = job.run(Some(&mut rows), stop)?;
+                    Ok(show.rows(rows, missing))
+                });
+                self.take_frame(frame, task);
+            }
             (Structure::Frame, _) => {
+                let (target, writer) = store();
+                let job = new_job(target.sizes(), Some(writer));
                 let frame = Reference::Frame(target);
-                let copy = self.copy_job(&frame, layout, &header, pts);
-                let task = self.workers.run(move |stop| Ok(copy(job.run(stop)?)));
-                self.take_frame(frame, task, &header);
+                let decoded = frame.clone();
+                let task =
+                    self.crew.run(move |stop| Ok(show.frame(&decoded, job.run(None, stop)?)));
+                self.take_frame(header.is_reference().then_some(frame), task);
             }
             (Structure::Field(parity), None) => {
-                let missing = self.workers.run(move |stop| job.run(stop));
+                let (target, writer) = store();
+                let job = new_job(target.sizes(), Some(writer));
+                let missing = self.crew.run(move |stop| job.run(None, stop));
                 self.half = Some(Half { header, parity, layout, picture: target, missing, pts });
             }
             (Structure::Field(parity), Some(half)) => {
+                let (target, writer) = store();
+                let job = new_job(target.sizes(), Some(writer));
                 let mut fields = [half.picture, target];
                 fields.swap(0, parity ^ 1);
                 let frame = Reference::Fields(fields);
-                let copy = self.copy_job(&frame, layout, &half.header, half.pts);
+                let decoded = frame.clone();
                 let missing = half.missing;
-                let task = self
-                    .workers
-                    .run(move |stop| Ok(copy(job.run(stop)? + missing.wait()?)));
-                self.take_frame(frame, task, &half.header);
+                let task = self.crew.run(move |stop| {
+                    let missing = job.run(None, stop)? + pause(|| missing.wait())?;
+                    Ok(show.frame(&decoded, missing))
+                });
+                self.take_frame(half.header.is_reference().then_some(frame), task);
             }
         }
         Ok(())
     }
 
-    /// What copies a decoded frame out, given how many macroblocks it has not
-    /// got.
-    fn copy_job(
-        &self,
-        frame: &Reference,
-        layout: Layout,
-        header: &PictureHeader,
-        pts: Duration,
-    ) -> impl FnOnce(u32) -> Shown + Send + 'static {
-        let frame = frame.clone();
-        let keeps_chroma = self.keeps_chroma;
-        // The first field of two says which one comes first.
-        let top_field_first = match header.structure {
-            Structure::Frame => header.top_field_first,
-            Structure::Field(parity) => parity == 0,
-        };
-        let scan = match (header.is_progressive && header.structure == Structure::Frame, top_field_first) {
-            (true, _) => Scan::Progressive,
-            (false, true) => Scan::TopFieldFirst,
-            (false, false) => Scan::BottomFieldFirst,
-        };
-        let (kind, repeats_field) = (header.kind, header.repeat_first_field);
-        move |missing| Shown {
-            frame: output::copy_out(&frame, &layout, scan, pts, missing, keeps_chroma),
-            scan,
-            kind,
-            repeats_field,
-        }
-    }
-
     /// Puts a frame in the order of showing, 6.1.1.11: a B picture is shown
-    /// before the frame that was sent before it, any other after that.
-    fn take_frame(&mut self, frame: Reference, task: Task<Shown>, header: &PictureHeader) {
-        if !header.is_reference() {
+    /// before the frame that was sent before it, any other after that. `frame`
+    /// is `None` for a B picture, which nothing refers to.
+    fn take_frame(&mut self, frame: Option<Reference>, task: Task<Shown>) {
+        let Some(frame) = frame else {
             self.in_flight.push_back(task);
             return;
-        }
+        };
         self.in_flight.extend(self.held.take());
         self.references.rotate_left(1);
         self.references[1] = Some(frame);
@@ -373,10 +376,10 @@ impl Frontend {
     /// twice.
     fn finish_single_field(&mut self, half: Half) {
         let frame = Reference::Fields([half.picture.clone(), half.picture]);
-        let copy = self.copy_job(&frame, half.layout, &half.header, half.pts);
-        let missing = half.missing;
-        let task = self.workers.run(move |_| Ok(copy(missing.wait()?)));
-        self.take_frame(frame, task, &half.header);
+        let show = Showing::new(&half.header, half.layout, half.pts, self.keeps_chroma);
+        let (missing, decoded) = (half.missing, frame.clone());
+        let task = self.crew.run(move |_| Ok(show.frame(&decoded, pause(|| missing.wait())?)));
+        self.take_frame(half.header.is_reference().then_some(frame), task);
     }
 
     /// What a picture is predicted from, 7.6.2. `first` is the first field of
@@ -422,7 +425,7 @@ impl Frontend {
                     if !is_entry {
                         return None;
                     }
-                    let (grey, _) = Stored::new(layout, layout.rows, layout.rows, &self.stash);
+                    let (grey, _) = Stored::new(layout, layout.rows, None, &self.stash);
                     forward = Some(side(&Reference::Frame(grey)));
                 }
                 Some([forward, None])

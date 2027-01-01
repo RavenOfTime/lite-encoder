@@ -7,6 +7,7 @@
 
 mod blend;
 mod blur;
+mod burn;
 mod channels;
 mod colour;
 mod compare;
@@ -37,6 +38,7 @@ mod waves;
 
 pub use blend::{blend, masked_merge, mix, BlendMode, Blender};
 pub use blur::{BoxBlur, GaussBlur, Unsharp, MAX_UNSHARP};
+pub use burn::{Burner, Script, Title, Titles};
 pub use channels::ChannelMixer;
 pub use compare::{similarity, squared_error, weaving, Sameness, Weaving};
 pub use colour::{Matrix, Range};

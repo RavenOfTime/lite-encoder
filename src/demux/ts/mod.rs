@@ -493,11 +493,7 @@ impl Programme {
             readers.push(stream.reader.renewed());
             match described {
                 Ok((track, start)) => {
-                    let rate = match track.kind {
-                        _ if track.codec == Codec::Opus => Opus::RATE,
-                        TrackKind::Audio { sample_rate, .. } => sample_rate,
-                        TrackKind::Video { .. } => 1,
-                    };
+                    let rate = stream.reader.rate();
                     places.push(Some((tracks.len(), rate)));
                     audible.push((start, stream.reader));
                     pids.push(listed.pid);

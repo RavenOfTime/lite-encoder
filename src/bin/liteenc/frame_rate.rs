@@ -103,8 +103,27 @@ impl Times {
             }
         }
         usual_rate(average, slack)
+            .or_else(|| self.rate_between_pauses(stated))
             .or_else(|| thousandths(average))
             .unwrap_or_else(|| stated_rate(stated))
+    }
+
+    /// The rate of a film whose pictures come evenly but for a few pauses, and maybe
+    /// some that share their time with another one because they aren't shown.
+    fn rate_between_pauses(&self, stated: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let mut times = self.sorted();
+        times.dedup();
+        let mut gaps: Vec<f64> = times.windows(2).map(|t| (t[1] - t[0]).as_secs_f64()).collect();
+        gaps.sort_unstable_by(f64::total_cmp);
+        let middle = *gaps.get(gaps.len() / 2)?;
+        // Matroska's times are whole milliseconds.
+        let is_usual = |gap: &&f64| (**gap - middle).abs() <= 0.001 + middle * 0.01;
+        let even = gaps.iter().filter(is_usual).count();
+        let has_pause = gaps.last().is_some_and(|&gap| gap > middle * 1.5) || times.len() < self.all.len();
+        if !has_pause || gaps.len() < 10 || even * 10 < gaps.len() * 9 {
+            return None;
+        }
+        rate_of_gaps(&times, stated, |_| middle * 0.5..middle * 1.5)
     }
 }
 
@@ -209,6 +228,20 @@ mod tests {
             times.add(Duration::from_secs_f64((time * 1000.0).round() / 1000.0));
         }
         times
+    }
+
+    #[test]
+    fn a_pause_does_not_change_the_rate() {
+        let paused = |n: &i32| !(90..120).contains(n);
+        let film = at_seconds((0..300).filter(paused).map(|n| f64::from(n) * 1.001 / 30.0));
+        assert_eq!(film.frame_rate(None), (30000, 1001));
+        // Some that aren't shown have the time of another one.
+        let hidden = at_seconds((0..100).map(|n| f64::from(n.max(9)) / 25.0));
+        assert_eq!(hidden.frame_rate(None), (25, 1));
+        // These really come at no even rate.
+        let uneven = at_seconds((0..100).map(|n| f64::from(n * n) / 1000.0));
+        assert_eq!(uneven.frame_rate(None), uneven.frame_rate(Some((25, 1))));
+        assert_ne!(uneven.frame_rate(None), (25, 1));
     }
 
     #[test]

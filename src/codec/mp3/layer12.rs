@@ -30,7 +30,7 @@ const STEPS_F: [u32; 16] =
 
 /// `(first subband past the row, steps)`. A row's length gives the bits of
 /// its allocation codes.
-type AllocationTable = &'static [(usize, &'static [u32])];
+pub(crate) type AllocationTable = &'static [(usize, &'static [u32])];
 
 /// Tables B.2a and B.2b, which differ in how many subbands they use.
 const HIGH_RATE: AllocationTable =
@@ -45,7 +45,7 @@ const LSF: AllocationTable = &[
 ];
 
 /// The allocation table of a Layer II frame and how many subbands it uses.
-fn allocation_table(header: &FrameHeader) -> (AllocationTable, usize) {
+pub(crate) fn allocation_table(header: &FrameHeader) -> (AllocationTable, usize) {
     if header.is_lsf() {
         return (LSF, 30);
     }

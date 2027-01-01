@@ -1,4 +1,5 @@
-//! H.265 picture decoder for 4:2:0 I, P and B pictures of 8 to 10 bits.
+//! H.265 picture decoder: I, P and B pictures of 8 to 16 bits with any chroma
+//! format, and all tools of version 1 and the format range extensions.
 //!
 //! [`PictureDecoder`] takes whole access units (their NAL units in order,
 //! without start codes or length prefixes) and returns the decoded picture of
@@ -11,12 +12,12 @@
 //! while the next access unit is looked at. See
 //! [`crate::codec::frame_threads`].
 //!
-//! Samples are kept in the smallest type that holds them, see [`sample`]: which
-//! one is settled once for each picture, in [`PictureDecoder::plan`], and
-//! everything from there on is compiled for both.
+//! Samples are kept in the fastest type that will do, see [`sample`]: which one
+//! is settled once for each picture, in [`PictureDecoder::plan`], and everything
+//! from there on is compiled for each of them.
 //!
-//! More than 10 bits, other chroma formats and the range extension are refused
-//! with `Error::Decode`.
+//! The tools for screen content (A.3.7) and colour planes that are coded apart
+//! are refused with `Error::Decode`.
 
 mod availability;
 mod coding_unit;
@@ -31,12 +32,13 @@ mod intra_mode;
 mod job;
 mod kept;
 pub mod loop_filter;
+mod modification;
 mod motion;
 pub mod motion_data;
 #[cfg(test)]
 mod noise;
 mod picture;
-mod reference;
+pub(super) mod reference;
 mod residual;
 pub mod sample;
 mod scaling;
@@ -44,6 +46,8 @@ mod scan;
 mod slice_data;
 #[cfg(test)]
 mod slice_writer;
+#[cfg(test)]
+mod stream_writer;
 mod strips;
 mod tiles;
 pub mod transform;
@@ -53,29 +57,33 @@ mod window;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::codec::ffv1::{Form, Planar};
 use crate::codec::frame_threads::{thread_count, Task, Workers};
+use crate::codec::h264::wide::output::Wanted;
+use crate::codec::h265::info::is_rgb;
 use crate::codec::h265::nal::{is_bla, is_cra, is_idr, is_irap, is_radl, is_rasl, is_slnr};
 use crate::codec::h265::params::{ParameterSets, Pps, Sps};
 use crate::codec::h265::poc::{pic_order_cnt_msb, OutputInfo};
 use crate::codec::h265::slice::{SliceHeader, SLICE_B, SLICE_I, SLICE_P};
+use crate::codec::jpeg::YuvKind;
 use crate::media::{DeepFrame, Frame};
 use crate::Error;
 
 use super::annexb;
 use job::PictureJob;
-use kept::{Buffers, Dpb, Stored};
+use kept::{Buffers, Dpb, Kind, Shown, Stored};
 use picture::Output;
 use reference::{BandLayout, RefPicture};
-use sample::Sample;
+use sample::{Full, Sample, Wide};
+use slice_data::Settings;
 use unit::{CodedPicture, Unit};
 use window::{Crop, FrameWriter};
 
-/// A decoded and cropped picture. `F` is [`Frame`] for 8 bits and
-/// [`DeepFrame`] for more.
+/// A decoded and cropped picture. `F` is [`Frame`] for 4:2:0 with 8 bits,
+/// [`DeepFrame`] for 4:2:0 with more, and [`Planar`] for anything else.
 #[derive(Debug)]
 pub struct DecodedPicture<F = Frame> {
-    /// Cropped to the conformance window; 4:2:0; strides equal to the plane
-    /// widths; `pts` zero; `concealed_macroblocks` zero.
+    /// Cropped to the conformance window; strides equal to the plane widths; `pts` zero; `concealed_macroblocks` zero.
     pub frame: F,
     pub nal_unit_type: u8,
     /// The slice header's `pic_output_flag` (true when absent).
@@ -115,10 +123,14 @@ pub enum Outcome {
     /// A RASL picture of an IRAP picture with NoRaslOutputFlag 1: not
     /// decoded, never output.
     SkippedRasl,
-    /// A picture with 8 bits a sample.
+    /// A 4:2:0 picture with 8 bits a sample.
     Picture(Box<DecodedPicture>),
-    /// A picture with more than 8 bits a sample, in luma or in chroma.
+    /// A 4:2:0 picture with more than 8 bits a sample, in luma or in chroma.
     DeepPicture(Box<DecodedPicture<DeepFrame>>),
+    /// A picture without chroma or with more of it than 4:2:0 has, in 4:2:2,
+    /// 4:4:4 or RGB. [`PictureDecoder::set_form`] asks for one of the others
+    /// instead.
+    PlanarPicture(Box<DecodedPicture<Planar>>),
 }
 
 /// Decodes one H.265 elementary stream.
@@ -136,6 +148,8 @@ pub struct PictureDecoder {
     /// Parse the syntax only: no sample is predicted, reconstructed or
     /// filtered.
     parse_only: bool,
+    /// What becomes of pictures that are not 4:2:0.
+    wanted: Wanted,
     buffers: Buffers,
     /// Access units being decoded, oldest first.
     ///
@@ -230,6 +244,7 @@ impl PictureDecoder {
             },
             loop_filters: true,
             parse_only: false,
+            wanted: Wanted { form: Form::Whole, ..Wanted::default() },
             buffers: Buffers::default(),
             in_flight: VecDeque::new(),
             workers: Workers::new(thread_count(threads)),
@@ -250,6 +265,14 @@ impl PictureDecoder {
     /// before them.
     pub fn set_loop_filters(&mut self, on: bool) {
         self.loop_filters = on;
+    }
+
+    /// What to make of pictures that are not 4:2:0, and of RGB which YUV. As
+    /// long as this is not called they come out whole.
+    ///
+    /// It is done on the thread that decodes the picture.
+    pub fn set_form(&mut self, form: Form, rgb: YuvKind) {
+        self.wanted = Wanted { form, rgb };
     }
 
     /// Decode one access unit: its NAL units in order, each without start
@@ -306,10 +329,25 @@ impl PictureDecoder {
             self.sequence.eos_pending |= unit.ends_sequence;
             return Ok(Plan::Done(Outcome::NoPicture));
         };
-        match coded.settings.format.bit_depths {
-            [8, 8] => self.plan_picture::<u8>(coded, unit.ends_sequence),
-            _ => self.plan_picture::<u16>(coded, unit.ends_sequence),
+        let mut kind = Kind::of(&coded.sps, &coded.settings);
+        if !self.starts_sequence(coded.nal_unit_type) {
+            // One picture may do without the tools that the sequence is for.
+            kind = kind.max(self.sequence.dpb.kind().filter(|&before| before >= Kind::Wide).unwrap_or(kind));
         }
+        match kind {
+            Kind::Eight => self.plan_picture::<u8>(coded, unit.ends_sequence),
+            Kind::Deep => self.plan_picture::<u16>(coded, unit.ends_sequence),
+            Kind::Wide => self.plan_picture::<Wide>(coded, unit.ends_sequence),
+            Kind::Full => self.plan_picture::<Full>(coded, unit.ends_sequence),
+        }
+    }
+
+    /// Whether a picture of this NAL unit type is an IRAP picture with
+    /// NoRaslOutputFlag 1, which nothing before it matters to.
+    fn starts_sequence(&self, kind: u8) -> bool {
+        is_idr(kind)
+            || is_bla(kind)
+            || (is_cra(kind) && (self.sequence.first_picture || self.sequence.eos_pending))
     }
 
     /// The same for a picture whose samples are kept as `S`.
@@ -317,9 +355,7 @@ impl PictureDecoder {
         let CodedPicture { sps, pps, settings, .. } = &**coded;
         let kind = coded.nal_unit_type;
         let irap = is_irap(kind);
-        let no_rasl_output = is_idr(kind)
-            || is_bla(kind)
-            || (is_cra(kind) && (self.sequence.first_picture || self.sequence.eos_pending));
+        let no_rasl_output = self.starts_sequence(kind);
 
         if is_rasl(kind) && self.sequence.rasl_not_output {
             self.sequence.first_picture = false;
@@ -351,13 +387,13 @@ impl PictureDecoder {
             &[]
         } else {
             S::entries(&self.sequence.dpb).ok_or_else(|| {
-                Error::Decode(format!("H.265 picture is {format}, unlike the pictures before it"))
+                Error::Decode(format!("H.265 picture is {format}, or uses other tools, unlike those before it"))
             })?
         };
         let layout = Arc::new(BandLayout::new(format, settings.log2_ctb, &settings.tiles.row_ends));
         if self.buffers.format != format {
             // Those still in use go when their pictures do.
-            self.buffers = Buffers { format, ..Buffers::default() };
+            self.buffers = Buffers::for_format(format);
         }
         let pool = S::pool(&self.buffers);
         let generate = |poc| RefPicture::generated(poc, Arc::clone(&layout), &pool.bands);
@@ -366,7 +402,7 @@ impl PictureDecoder {
         let mut inter = Vec::with_capacity(coded.segments.len());
         let mut broken = None;
         for segment in &coded.segments {
-            match inter_slice(&segment.header, pps, &applied.refs, poc, irap) {
+            match inter_slice(&segment.header, pps, settings, &applied.refs, poc, irap) {
                 Ok(slice) => inter.push(slice),
                 Err(error) => {
                     broken = Some(error);
@@ -396,7 +432,7 @@ impl PictureDecoder {
             poc,
             inter,
             broken,
-            output: Output { layout, writer, frame: FrameWriter::new(crop_of(sps)), index: 0 },
+            output: Output { layout, writer, frame: FrameWriter::new(crop_of(sps), format.chroma), index: 0 },
             filtered: self.loop_filters && !self.parse_only,
             reconstruct: !self.parse_only,
             #[cfg(test)]
@@ -405,6 +441,7 @@ impl PictureDecoder {
         let pic_output_flag = first.pic_output_flag != 0;
         let output_info = annexb::output_info(first, sps);
         let memories = Arc::clone(&pool.memories);
+        let shown = Shown { format, rgb: is_rgb(sps), wanted: self.wanted };
         let task = self.workers.run(move |stop| {
             let mut memory = memories.take().unwrap_or_default();
             let frame = job.run(&mut memory, stop);
@@ -418,7 +455,7 @@ impl PictureDecoder {
                 no_rasl_output_flag: irap && no_rasl_output,
                 output_info,
             };
-            Ok(S::outcome(picture, &format))
+            Ok(S::outcome(picture, &shown))
         });
         Ok(Plan::Decode(Box::new(Planned { task, after_failure, poc, generated: applied.generated })))
     }
@@ -494,9 +531,9 @@ impl PictureDecoder {
 fn crop_of(sps: &Sps) -> Crop {
     let (width, height) = sps.cropped_size();
     Crop {
-        // The offsets are in units of chroma samples, which are 2x2 luma ones.
-        left: 2 * usize::from(sps.conf_win_left_offset),
-        top: 2 * usize::from(sps.conf_win_top_offset),
+        // The offsets are in units of chroma samples.
+        left: sps.sub_width_c() as usize * usize::from(sps.conf_win_left_offset),
+        top: sps.sub_height_c() as usize * usize::from(sps.conf_win_top_offset),
         width: width as usize,
         height: height as usize,
     }
@@ -508,6 +545,7 @@ fn crop_of(sps: &Sps) -> Crop {
 fn inter_slice<S: Sample>(
     sh: &SliceHeader,
     pps: &Pps,
+    settings: &Settings,
     refs: &dpb::CurrentRefs<S>,
     poc: i32,
     irap: bool,
@@ -543,7 +581,8 @@ fn inter_slice<S: Sample>(
     let weighted = (sh.slice_type == SLICE_P && pps.weighted_pred_flag != 0)
         || (sh.slice_type == SLICE_B && pps.weighted_bipred_flag != 0);
     let weights = if weighted {
-        Some(inter::PredWeights::from_header(sh)?)
+        let precise_chroma = settings.tools.precise_offsets.then_some(settings.format.bit_depths[1]);
+        Some(inter::PredWeights::from_header(sh, precise_chroma)?)
     } else {
         None
     };
@@ -568,6 +607,7 @@ pub use annexb::access_units;
 mod tests {
     use super::job::JobMemory;
     use super::reference::tests::eight;
+    use super::reference::Chroma;
     use super::*;
 
     fn refs() -> dpb::CurrentRefs<u8> {
@@ -594,6 +634,8 @@ mod tests {
             weighted_bipred_flag: 1,
             ..Pps::default()
         };
+        let sps = Sps { pic_width_in_luma_samples: 16, pic_height_in_luma_samples: 16, ..Sps::default() };
+        let settings = Settings::new(&sps, &pps, tiles::TileLayout::new(&sps, &pps).unwrap());
         let sh = SliceHeader {
             slice_type: SLICE_B,
             five_minus_max_num_merge_cand: 2,
@@ -601,7 +643,7 @@ mod tests {
             collocated_from_l0_flag: 0,
             ..SliceHeader::default()
         };
-        let inter = inter_slice(&sh, &pps, &refs(), 8, false).unwrap();
+        let inter = inter_slice(&sh, &pps, &settings, &refs(), 8, false).unwrap();
         assert_eq!(inter.log2_par_mrg_level, 4);
         assert_eq!(inter.max_num_merge_cand, 3);
         assert!(inter.weights.is_some(), "weighted_bipred_flag applies to B slices");
@@ -613,7 +655,7 @@ mod tests {
             slice_type: SLICE_P,
             ..sh
         };
-        let inter = inter_slice(&sh, &pps, &refs(), 8, false).unwrap();
+        let inter = inter_slice(&sh, &pps, &settings, &refs(), 8, false).unwrap();
         assert!(inter.weights.is_none());
         assert!(inter.collocated_from_l0);
     }
@@ -630,6 +672,10 @@ mod tests {
                 Ok(samples.fold(0u64, |sum, &sample| sum.wrapping_mul(31).wrapping_add(sample.into())))
             }
             Ok(Outcome::DeepPicture(picture)) => {
+                let samples = picture.frame.planes.iter().flatten();
+                Ok(samples.fold(0u64, |sum, &sample| sum.wrapping_mul(31).wrapping_add(sample.into())))
+            }
+            Ok(Outcome::PlanarPicture(picture)) => {
                 let samples = picture.frame.planes.iter().flatten();
                 Ok(samples.fold(0u64, |sum, &sample| sum.wrapping_mul(31).wrapping_add(sample.into())))
             }
@@ -711,8 +757,8 @@ mod tests {
                 outcome.unwrap();
             }
             let most_refs = <u8 as Stored>::entries(&decoder.sequence.dpb).unwrap().len().max(6);
-            let (bands, memories) =
-                (Arc::clone(&decoder.buffers.eight.bands), Arc::clone(&decoder.buffers.eight.memories));
+            let pool = <u8 as Stored>::pool(&decoder.buffers);
+            let (bands, memories) = (Arc::clone(&pool.bands), Arc::clone(&pool.memories));
             drop(decoder);
             // Now everything that was ever allocated is back. The clip has
             // three rows of 64x64 coding tree blocks.
@@ -746,7 +792,7 @@ mod tests {
             output: Output {
                 layout: Arc::clone(&layout),
                 writer,
-                frame: FrameWriter::new(crop_of(&coded.sps)),
+                frame: FrameWriter::new(crop_of(&coded.sps), Chroma::QUARTER),
                 index: 0,
             },
             filtered: true,

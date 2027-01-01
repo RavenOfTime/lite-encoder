@@ -1,9 +1,11 @@
 //! The context variables of slice data and their start values.
 //!
 //! Written from ITU-T H.265 (09/2023), clause 9.3.2.2 and tables 9-4 to
-//! 9-31. Elements that only the range extension or screen content coding
-//! use (tables 9-32 to 9-42, and entries 126 to 131 of table 9-29) are left
-//! out, because pictures with those tools are refused.
+//! 9-37. Elements that only screen content coding uses (tables 9-38 to 9-42)
+//! are left out, because pictures with those tools are refused.
+//!
+//! The elements of the range extension have a structure of their own,
+//! [`ExtendedContexts`], which is part of [`Extended`].
 
 use crate::codec::h264::cabac::Context;
 use crate::codec::h265::slice::{SLICE_B, SLICE_P};
@@ -30,22 +32,24 @@ fn start_state(init_value: u8, slice_qp_y: i32) -> Context {
     }
 }
 
-/// Declares [`Contexts`]: for each syntax element its number of context
+/// Declares [`Contexts`] or [`ExtendedContexts`]: for each syntax element its number of context
 /// variables per `initType`, and their `initValue`s for `initType` 0, 1
 /// and 2, split up as table 9-4 says.
 macro_rules! contexts {
-    ($($(#[$doc:meta])* $name:ident: $count:literal = [$($values:expr),* $(,)?];)*) => {
-        /// All context variables of a slice, one array per syntax element.
-        /// `ctxInc` indexes the array.
+    (
+        $(#[$struct_doc:meta])* $struct:ident:
+        $($(#[$doc:meta])* $name:ident: $count:literal = [$($values:expr),* $(,)?];)*
+    ) => {
+        $(#[$struct_doc])*
         #[derive(Clone)]
-        pub struct Contexts {
+        pub struct $struct {
             $($(#[$doc])* pub $name: [Context; $count],)*
         }
 
-        impl Contexts {
+        impl $struct {
             /// The start values for one `initType` and `SliceQpY`.
-            pub fn new(init_type: usize, slice_qp_y: i32) -> Contexts {
-                Contexts {
+            pub fn new(init_type: usize, slice_qp_y: i32) -> $struct {
+                $struct {
                     $($name: {
                         const VALUES: [[u8; $count]; 3] = [$($values),*];
                         VALUES[init_type].map(|value| start_state(value, slice_qp_y))
@@ -67,6 +71,9 @@ macro_rules! contexts {
 const NONE: u8 = 154;
 
 contexts! {
+    /// All context variables of a slice, one array per syntax element. `ctxInc`
+    /// indexes the array.
+    Contexts:
     /// `sao_merge_left_flag` and `sao_merge_up_flag`, table 9-5.
     sao_merge_flag: 1 = [[153], [153], [153]];
     /// `sao_type_idx_luma` and `sao_type_idx_chroma`, table 9-6.
@@ -128,6 +135,42 @@ contexts! {
         [107, 167, 91, 122, 107, 167],
         [107, 167, 91, 107, 107, 167],
     ];
+}
+
+contexts! {
+    /// The context variables that only pictures with tools of the range
+    /// extension have besides.
+    ExtendedContexts:
+    /// Table 9-29, entries 126 to 131: `sigCtx` of blocks without a transform,
+    /// for luma and for chroma (equation 9-44).
+    sig_coeff_flag: 2 = [[141, 111], [140, 140], [140, 140]];
+    /// Table 9-32: luma, then both chroma components.
+    explicit_rdpcm_flag: 2 = [[NONE; 2], [139, 139], [139, 139]];
+    /// Table 9-33, the same way.
+    explicit_rdpcm_dir_flag: 2 = [[NONE; 2], [139, 139], [139, 139]];
+    /// Table 9-34.
+    cu_chroma_qp_offset_flag: 1 = [[154], [154], [154]];
+    /// Table 9-35.
+    cu_chroma_qp_offset_idx: 1 = [[154], [154], [154]];
+    /// Table 9-36: 4 for Cb, then 4 for Cr.
+    log2_res_scale_abs_plus1: 8 = [[154; 8], [154; 8], [154; 8]];
+    /// Table 9-37: Cb, then Cr.
+    res_scale_sign_flag: 2 = [[154; 2], [154; 2], [154; 2]];
+}
+
+/// What the arithmetic decoder remembers besides [`Contexts`] in pictures with
+/// tools of the range extension.
+#[derive(Clone)]
+pub struct Extended {
+    pub contexts: ExtendedContexts,
+    /// `StatCoeff` (9.3.4.2.6).
+    pub stat_coeff: [u8; 4],
+}
+
+impl Extended {
+    pub fn new(init_type: usize, slice_qp_y: i32) -> Extended {
+        Extended { contexts: ExtendedContexts::new(init_type, slice_qp_y), stat_coeff: [0; 4] }
+    }
 }
 
 /// Tables 9-26 and 9-27.
@@ -197,8 +240,9 @@ mod tests {
         let [greater0, greater1] = ["abs_mvd_greater0_flag", "abs_mvd_greater1_flag"].map(of);
         let abs_mvd = [&greater0[1], &greater1[1], &greater0[2], &greater1[2]].map(|v| v[0]);
         let transform_skip = [0, 1].map(|c| of("transform_skip_flag").map(|v| v[c])).concat();
-        // Entries 126 to 131 of table 9-29 are not in the element.
-        let sig_coeff = [whole("sig_coeff_flag", 0), vec![141, 111, 140, 140, 140, 140]].concat();
+        let more = ExtendedContexts::tables();
+        let of_more = |name: &str| more.iter().find(|(n, _)| *n == name).unwrap().1.concat();
+        let sig_coeff = [whole("sig_coeff_flag", 0), of_more("sig_coeff_flag")].concat();
         let expected = [
             ("9-5", whole("sao_merge_flag", 0), 3, 459, 918),
             ("9-6", whole("sao_type_idx", 0), 3, 545, 1050),
@@ -230,6 +274,18 @@ mod tests {
         ];
         // Table 9-23 is two elements.
         assert_eq!(expected.len() + 1, elements.len());
+        // All values of these tables are the same.
+        for (name, count, value) in [
+            ("explicit_rdpcm_flag", 2, 139),
+            ("explicit_rdpcm_dir_flag", 2, 139),
+            ("cu_chroma_qp_offset_flag", 1, 154),
+            ("cu_chroma_qp_offset_idx", 1, 154),
+            ("log2_res_scale_abs_plus1", 8, 154),
+            ("res_scale_sign_flag", 2, 154),
+        ] {
+            assert!(of_more(name)[2 * count..].iter().all(|&v| v == value), "{name}");
+            assert_eq!(of_more(name).len(), 3 * count, "{name}");
+        }
         for (table, values, count, sum, weighted) in expected {
             let values: Vec<usize> = values.into_iter().map(usize::from).collect();
             assert_eq!(values.len(), count, "table {table}");

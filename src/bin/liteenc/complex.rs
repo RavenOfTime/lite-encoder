@@ -152,7 +152,7 @@ impl Piece {
         } else if Filter::is_known(name) {
             Piece::Pictures(Box::new(Filter::new(text)?))
         } else {
-            match SoundFilters::new(text) {
+            match SoundFilters::one(text) {
                 Ok(filters) if !filters.ordered.is_empty() => Piece::Sound(filters.ordered),
                 Ok(filters) => Piece::Sound(vec![SoundFilter::Simple(Box::new(filters))]),
                 // It names all the others.

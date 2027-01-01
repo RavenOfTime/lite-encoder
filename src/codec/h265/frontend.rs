@@ -7,6 +7,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::codec::ffv1::{AnyPicture, Form, Layout, Planar};
+use crate::codec::jpeg::YuvKind;
 use crate::media::{DeepFrame, Frame};
 use crate::Error;
 
@@ -14,14 +16,18 @@ use super::annexb;
 use super::decoder::{DecodedPicture, Outcome, PictureDecoder};
 use super::poc::{OutputPicture, OutputProcess};
 
-/// A picture as it comes out of the decoder, with as many bits as it was coded
-/// with.
+/// A 4:2:0 picture as it comes out of the decoder, with as many bits as it was
+/// coded with.
 #[derive(Debug, Clone)]
 pub enum AnyFrame {
     Eight(Frame),
-    /// 9 or 10 bits, in luma or in chroma.
+    /// 9 to 16 bits, in luma or in chroma.
     Deep(DeepFrame),
 }
+
+/// What all pictures of a stream have in common: width, height, the bit depths
+/// of luma and chroma, and the planes.
+type Common = (u32, u32, [u8; 2], Layout);
 
 impl AnyFrame {
     pub fn pts(&self) -> Duration {
@@ -31,11 +37,13 @@ impl AnyFrame {
         }
     }
 
-    /// Width, height and the bit depths of luma and chroma.
-    fn format(&self) -> (u32, u32, [u8; 2]) {
-        match self {
-            AnyFrame::Eight(frame) => (frame.width, frame.height, [8, 8]),
-            AnyFrame::Deep(frame) => (frame.width, frame.height, frame.bit_depths),
+    fn new(picture: AnyPicture) -> Result<AnyFrame, Error> {
+        match picture {
+            AnyPicture::Eight(frame) => Ok(AnyFrame::Eight(frame)),
+            AnyPicture::Deep(frame) => Ok(AnyFrame::Deep(frame)),
+            AnyPicture::Whole(_) => {
+                Err(Error::Decode("the H.265 pictures are not 4:2:0, and only those can be taken here".into()))
+            }
         }
     }
 
@@ -50,11 +58,20 @@ impl AnyFrame {
     }
 }
 
+fn format_of(picture: &AnyPicture) -> Common {
+    match picture {
+        AnyPicture::Eight(frame) => (frame.width, frame.height, [8, 8], Layout::YUV420),
+        AnyPicture::Deep(frame) => (frame.width, frame.height, frame.bit_depths, Layout::YUV420),
+        AnyPicture::Whole(picture) => (picture.width, picture.height, [picture.bits as u8; 2], picture.layout),
+    }
+}
+
 /// Decodes a stream one access unit at a time.
 ///
-/// [`Self::decode_access_unit`] and [`Self::flush`] are for streams with 8 bits
-/// a sample and give an error for others. [`Self::decode_any_depth`] and
-/// [`Self::flush_any_depth`] are the same for all streams.
+/// [`Self::decode_access_unit`] and [`Self::flush`] are for 4:2:0 streams with 8
+/// bits a sample and give an error for others. [`Self::decode_any_depth`] and
+/// [`Self::flush_any_depth`] are for all 4:2:0 streams, [`Self::decode_any`] and
+/// [`Self::flush_any`] for all streams.
 ///
 /// [`Self::new`] decodes on the caller's thread and returns pictures as soon
 /// as they are ready to be shown. [`Self::with_threads`] decodes several
@@ -65,12 +82,11 @@ pub struct Frontend {
     /// The times of the access units the decoder has not given back yet,
     /// oldest first.
     times: VecDeque<Duration>,
-    output: OutputProcess<AnyFrame>,
-    /// Size and bit depths of the stream's first picture, which every later one
-    /// must have.
-    format: Option<(u32, u32, [u8; 2])>,
+    output: OutputProcess<AnyPicture>,
+    /// That of the stream's first picture, which every later one must have.
+    format: Option<Common>,
     /// What came out of finished pictures and was not returned yet.
-    ready: VecDeque<Result<AnyFrame, Error>>,
+    ready: VecDeque<Result<AnyPicture, Error>>,
 }
 
 impl Frontend {
@@ -95,12 +111,20 @@ impl Frontend {
         }
     }
 
+    /// What to make of pictures that are not 4:2:0, and of RGB which YUV. As
+    /// long as this is not called they come out as [`AnyPicture::Whole`], which
+    /// only [`Self::decode_any`] can return. Those that are 4:2:0 always keep
+    /// their bits.
+    pub fn set_form(&mut self, form: Form, rgb: YuvKind) {
+        self.decoder.set_form(form, rgb);
+    }
+
     /// One access unit, Annex B, with its presentation time. Returns the
     /// pictures that can be shown now, in display order, each with the time
     /// of the packet it came from.
     ///
     /// Parameter sets can arrive in this access unit or an earlier one. A
-    /// picture of another size or bit depth than the first is an error: nothing
+    /// picture of another size or format than the first is an error: nothing
     /// that takes these pictures can change size in the middle of a stream.
     ///
     /// An error comes out after the pictures that were ready before it, and
@@ -113,8 +137,13 @@ impl Frontend {
         eight(self.decode_any_depth(unit, pts)?)
     }
 
-    /// [`Self::decode_access_unit`] for a stream of any bit depth.
+    /// [`Self::decode_access_unit`] for a 4:2:0 stream of any bit depth.
     pub fn decode_any_depth(&mut self, unit: &[u8], pts: Duration) -> Result<Vec<AnyFrame>, Error> {
+        self.decode_any(unit, pts)?.into_iter().map(AnyFrame::new).collect()
+    }
+
+    /// [`Self::decode_access_unit`] for a stream of any format.
+    pub fn decode_any(&mut self, unit: &[u8], pts: Duration) -> Result<Vec<AnyPicture>, Error> {
         let nals: Vec<&[u8]> = annexb::nal_units(unit).collect();
         self.times.push_back(pts);
         self.decoder.start(&nals);
@@ -133,8 +162,13 @@ impl Frontend {
         eight(self.flush_any_depth()?)
     }
 
-    /// [`Self::flush`] for a stream of any bit depth.
+    /// [`Self::flush`] for a 4:2:0 stream of any bit depth.
     pub fn flush_any_depth(&mut self) -> Result<Vec<AnyFrame>, Error> {
+        self.flush_any()?.into_iter().map(AnyFrame::new).collect()
+    }
+
+    /// [`Self::flush`] for a stream of any format.
+    pub fn flush_any(&mut self) -> Result<Vec<AnyPicture>, Error> {
         while let Some(outcome) = self.decoder.wait() {
             self.put_out(outcome);
         }
@@ -154,18 +188,21 @@ impl Frontend {
         }
     }
 
-    fn shown_after(&mut self, outcome: Outcome, pts: Duration) -> Result<Vec<AnyFrame>, Error> {
-        let picture: DecodedPicture<AnyFrame> = match outcome {
-            Outcome::Picture(picture) => picture.map(|frame| AnyFrame::Eight(Frame { pts, ..frame })),
-            Outcome::DeepPicture(picture) => picture.map(|frame| AnyFrame::Deep(DeepFrame { pts, ..frame })),
+    fn shown_after(&mut self, outcome: Outcome, pts: Duration) -> Result<Vec<AnyPicture>, Error> {
+        let picture: DecodedPicture<AnyPicture> = match outcome {
+            Outcome::Picture(picture) => picture.map(|frame| AnyPicture::Eight(Frame { pts, ..frame })),
+            Outcome::DeepPicture(picture) => picture.map(|frame| AnyPicture::Deep(DeepFrame { pts, ..frame })),
+            Outcome::PlanarPicture(picture) => picture.map(|frame| AnyPicture::Whole(Planar { pts, ..frame })),
             Outcome::NoPicture | Outcome::SkippedRasl => return Ok(Vec::new()),
         };
-        let format = picture.frame.format();
+        let format = format_of(&picture.frame);
         let first = *self.format.get_or_insert(format);
         if format != first {
-            let ((width, height, bits), (new_width, new_height, new_bits)) = (first, format);
-            let change = if bits == new_bits {
+            let ((width, height, bits, _), (new_width, new_height, new_bits, _)) = (first, format);
+            let change = if (width, height) != (new_width, new_height) {
                 format!("size changes from {width}x{height} to {new_width}x{new_height}")
+            } else if bits == new_bits {
+                "chroma changes to another format".into()
             } else {
                 let [bits, new_bits] = [bits, new_bits].map(|[luma, chroma]| luma.max(chroma));
                 format!("bit depth changes from {bits}-bit to {new_bits}-bit")
@@ -184,7 +221,7 @@ impl Frontend {
 
     /// Takes the pictures that are ready up to the first error, or that error
     /// if it is next.
-    fn take_ready(&mut self) -> Result<Vec<AnyFrame>, Error> {
+    fn take_ready(&mut self) -> Result<Vec<AnyPicture>, Error> {
         let mut frames = Vec::new();
         while let Some(next) = self.ready.pop_front() {
             match next {

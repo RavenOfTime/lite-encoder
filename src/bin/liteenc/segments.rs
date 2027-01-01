@@ -96,6 +96,8 @@ impl Segments {
             stats: Some(false),
             progress: None,
             size_limit: None,
+            // They are through that already.
+            bitstream: Vec::new(),
             ..args.clone()
         };
         let lead = tracks.iter().find(|track| track.codec.is_video()).or(tracks.first());

@@ -847,13 +847,10 @@ type Refusal = (&'static [u8], &'static [&'static str], &'static str, i32, &'sta
 #[test]
 fn what_cannot_be_done_is_refused_by_name() {
     let video_only = include_bytes!("fixtures/x264-352x288-bframes.mp4");
-    let cases: [Refusal; 31] = [
+    let cases: [Refusal; 28] = [
         // Copied sound can't be changed.
-        (AV_MP4, &["-c:a", "copy", "-ar", "8000"], "out.mkv", 2, "-ar"),
-        (AV_MP4, &["-c", "copy", "-ac", "1"], "out.mkv", 2, "-ac"),
-        (MP3, &["-c:a", "copy", "-ac", "1"], "out.webm", 2, "-ac"),
+        (AV_MP4, &["-c:a", "copy", "-af", "volume=2"], "out.mkv", 2, "-af"),
         (AV_MP4, &["-vn", "-an"], "out.mkv", 2, "-an"),
-        (AV_MP4, &["-vn", "-c:v", "copy"], "out.mkv", 2, "-c:v"),
         // Pictures and sound where they have no place.
         (AV_MP4, &["-map", "0"], "out.wav", 3, "only holds sound, and `-map` chooses track 1"),
         (AV_MP4, &["-an"], "out.flac", 3, "-an"),
@@ -910,11 +907,11 @@ fn sound_that_cannot_be_decoded_is_refused_by_name() {
         muxer.finalize().unwrap();
         file
     };
-    // The object types are in the first five bits: 1 is Main, 4 LTP, 5 SBR.
+    // The object types are in the first five bits: 1 is Main, 3 SSR, 4 LTP.
     for (config, name) in [
         (&[0x09, 0x90][..], "Main"),
         (&[0x21, 0x90], "LTP"),
-        (&[0x2b, 0x11, 0x88], "HE-AAC"),
+        (&[0x19, 0x90], "SSR"),
     ] {
         let message = refused(&mkv(Codec::Aac, config, 2), &[], "out.wav", 3);
         assert!(message.contains(name), "{message}");
@@ -957,7 +954,7 @@ fn a_file_with_two_sound_tracks() {
     muxer.finalize().unwrap();
 
     // Matroska gets both, in time order.
-    let both = convert(&file, &["-c:a", "flac"], "out.mka");
+    let both = convert(&file, &["-map", "0", "-c:a", "flac"], "out.mka");
     let (tracks, packets) = read(&mut MkvDemuxer::new(&both).unwrap());
     assert!(packets.is_sorted_by_key(|packet| packet.pts));
     for (track, source) in tracks.iter().zip([FLAC, FLAC_SHORT_BLOCKS]) {
@@ -977,7 +974,7 @@ fn a_file_with_two_sound_tracks() {
     // A WAV file gets the first, and stderr says so.
     let run = run(&file, &[], "out.wav");
     assert_eq!(run.code, 0);
-    assert!(run.stderr.contains("leaving out track 2 (flac)"), "{}", run.stderr);
+    assert!(run.stderr.contains("taking stream 0:0; -map 0 takes all"), "{}", run.stderr);
     assert_eq!(wav(&run.output.unwrap()).1.len(), flac_samples(FLAC).len());
 }
 
@@ -1003,6 +1000,6 @@ fn probe_and_formats_know_the_sound_formats() {
     let line = |start: &str| formats.lines().find(|l| l.starts_with(start)).unwrap_or_default();
     assert!(line("wav        write").ends_with("pcm_f64le"), "{formats}");
     assert!(line("mp3        read").ends_with("mp3 mp2"), "{formats}");
-    assert!(line("decode:").contains("aac mp3 mp2 ac3 eac3 opus vorbis flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
-    assert!(line("encode:").contains("rawvideo aac mp3 opus vorbis ac3 flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
+    assert!(line("decode:").contains("aac mp3 mp2 ac3 eac3 dts opus vorbis flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
+    assert!(line("encode:").contains("rawvideo aac mp3 mp2 opus vorbis ac3 flac alac pcm_alaw pcm_mulaw pcm_u8"), "{formats}");
 }

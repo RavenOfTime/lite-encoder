@@ -100,7 +100,7 @@ impl Drop for Folder {
 #[test]
 fn streams_are_copied_in_the_order_given() {
     let folder = Folder::new("copied");
-    let all = folder.streams("");
+    let all = folder.streams("-map 0");
     let codecs: Vec<Codec> = all.iter().map(|(codec, _)| *codec).collect();
     assert_eq!(codecs, [Codec::H264, Codec::Aac, Codec::H265, Codec::Flac]);
     for (maps, streams) in [
@@ -111,13 +111,37 @@ fn streams_are_copied_in_the_order_given() {
         ("-map 0 -map -0:a", &[0, 2]),
         ("-map 0:a:1 -map 0:v:1", &[3, 2]),
         ("-map 0:v -map 0:s? -map 0:a:7?", &[0, 2]),
-        ("-map 0:s?", &[0, 1, 2, 3]),
+        ("-map 0:s?", &[0, 1]),
         ("-map 0 -an", &[0, 2]),
         ("-map 0:a -map 0:v -vn", &[1, 3]),
     ] {
         let expected: Vec<_> = streams.iter().map(|&n| all[n]).collect();
         assert_eq!(folder.streams(maps), expected, "{maps}");
     }
+}
+
+/// As ffmpeg does.
+#[test]
+fn without_a_map_one_stream_of_each_kind_goes_along() {
+    let folder = Folder::new("alone");
+    let codecs = |args: &str| -> Vec<Codec> {
+        folder.streams(args).into_iter().map(|(codec, _)| codec).collect()
+    };
+    // Where all are the same it is the first.
+    assert_eq!(codecs(""), [Codec::H264, Codec::Aac]);
+    let (_, message) = folder.run("-y -i in out.mkv");
+    assert!(message.contains("taking stream 0:0 and 0:1; -map 0 takes all"), "{message}");
+    assert_eq!(codecs("-an"), [Codec::H264]);
+    assert_eq!(codecs("-vn"), [Codec::Aac]);
+    // What the file marks to be played comes before that.
+    let marked = "-map 0 -c copy -disposition:v:0 0 -disposition:a:0 0 -disposition:v:1 default \
+                  -disposition:a:1 default";
+    folder.streams(marked);
+    std::fs::rename(folder.0.join("out.mkv"), folder.0.join("in")).unwrap();
+    assert_eq!(codecs(""), [Codec::H265, Codec::Flac]);
+    // The one in the first file is as good.
+    std::fs::write(folder.0.join("other"), input()).unwrap();
+    assert_eq!(codecs("-i other"), [Codec::H265, Codec::Flac]);
 }
 
 #[test]
@@ -144,9 +168,8 @@ fn a_stream_that_cannot_be_read_only_matters_when_chosen() {
     let place = file.windows(6).position(|name| name == b"A_FLAC").unwrap();
     file[place..place + 6].copy_from_slice(b"A_NONE");
     std::fs::write(folder.0.join("in"), file).unwrap();
-    let (code, message) = folder.run("-i in -c copy out.mkv");
-    assert_eq!(code, 3, "{message}");
     let codecs = |args| folder.streams(args).iter().map(|(codec, _)| *codec).collect::<Vec<_>>();
+    assert_eq!(codecs("-c copy"), [Codec::H264, Codec::Aac]);
     assert_eq!(codecs("-map 0:v:0 -map 0:a:0"), [Codec::H264, Codec::Aac]);
     assert_eq!(codecs("-map 0 -map -0:a:1"), [Codec::H264, Codec::Aac, Codec::H265]);
     for maps in ["-map 0:3", "-map 0:a", "-map 0"] {

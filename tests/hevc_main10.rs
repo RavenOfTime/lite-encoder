@@ -303,7 +303,7 @@ fn colour_labels_of_hdr_streams_are_read() {
     let labels = |stream: &[u8]| {
         let info = info::from_extra_data(stream).expect("an SPS");
         let colour = info.colour;
-        assert_eq!((info.pixel_format, info.profile.as_str()), ("yuv420p10le", "Main 10"));
+        assert_eq!((info.pixel_format.as_str(), info.profile.as_str()), ("yuv420p10le", "Main 10"));
         (colour.primaries, colour.transfer, colour.matrix)
     };
     assert_eq!(labels(HLG), (9, 18, 9));

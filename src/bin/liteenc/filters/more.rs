@@ -41,6 +41,7 @@ const LISTS: &[&[Entry]] = &[
     super::formulas::FILTERS,
     super::between::FILTERS,
     super::likeness::FILTERS,
+    super::burn::FILTERS,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static Entry> {
@@ -66,6 +67,7 @@ const JOINT_LISTS: &[&[JointEntry]] = &[
     super::sight::JOINTS,
     super::likeness::JOINTS,
     super::channels::JOINTS,
+    super::sounds::together::JOINTS,
 ];
 
 pub fn all_joints() -> impl Iterator<Item = &'static JointEntry> {
@@ -349,6 +351,13 @@ pub fn between(from: &Link, to: &Link) -> Vec<Box<dyn Stage>> {
 pub fn prepared(link: Link, wants: Want) -> (Vec<Box<dyn Stage>>, Link) {
     let wanted = Link { samples: wants.of(link.samples), ..link };
     (between(&link, &wanted), wanted)
+}
+
+/// A time in seconds as ffmpeg writes it: to a millionth, or finer near 0.
+pub fn time_text(seconds: f64) -> String {
+    let finer = if seconds == 0.0 { 0.0 } else { (-seconds.abs().log10().floor() - 1.0).max(0.0) };
+    let text = format!("{seconds:.*}", 6 + finer as usize);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// A number as `%g` writes it, with `digits` digits.

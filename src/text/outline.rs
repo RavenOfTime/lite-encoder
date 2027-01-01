@@ -53,6 +53,20 @@ impl Outline {
         self.steps.is_empty()
     }
 
+    /// The next contour starts here.
+    pub fn start(&mut self, at: Point) {
+        self.steps.push(Step::Move(at));
+    }
+
+    pub fn line_to(&mut self, to: Point) {
+        self.steps.push(Step::Line(to));
+    }
+
+    /// A curve that leaves towards `a` and comes from `b`.
+    pub fn curve_to(&mut self, a: Point, b: Point, to: Point) {
+        self.steps.push(Step::Curve(a, b, to));
+    }
+
     pub fn extend(&mut self, other: &Outline, place: &Place) {
         self.steps.extend(other.steps.iter().map(|step| match *step {
             Step::Move(to) => Step::Move(place.of(to)),
@@ -129,7 +143,7 @@ impl Outline {
     }
 
     /// The same with the points that curves only bend towards.
-    pub(super) fn bounds(&self) -> Option<[f32; 4]> {
+    pub(crate) fn bounds(&self) -> Option<[f32; 4]> {
         let mut bounds: Option<[f32; 4]> = None;
         let mut see = |(x, y): Point| {
             let [left, top, right, bottom] = bounds.unwrap_or([x, y, x, y]);

@@ -504,7 +504,7 @@ fn pictures_whose_times_do_not_grow_are_left_out() {
 fn a_part_that_is_not_there_is_refused() {
     let folder = Folder::new("refused", B_FRAMES);
     for (args, reason) in [
-        ("-i in -vn -frames:v 3 out.wav", "`-frames:v` counts pictures"),
+        ("-i in -map 0:a -frames:v 3 out.wav", "`-frames:v` counts pictures"),
         ("-ss 30 -i in -c copy out.mkv", "the input ends"),
         ("-i in -ss 0.55 -c:v h264 out.mkv", "the input ends"),
         ("-ss 2 -to 1 -i in out.mkv", "leave nothing"),

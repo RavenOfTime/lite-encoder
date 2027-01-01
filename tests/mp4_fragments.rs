@@ -656,17 +656,16 @@ fn segments_that_continue_each_other_are_one_segment() {
     let waiting: Vec<_> = expected.iter().map(|&(ms, data)| (ms + 5, data)).collect();
     assert_eq!(times(&with_edits(&[(5, -1), (20, 0), (20, 20)])), at(&waiting));
 
-    for edits in [
-        vec![(10, 0), (20, 20)],          // skips 10 ms
-        vec![(20, 0), (20, 10)],          // plays 10 ms twice
-        vec![(20, 0), (5, -1), (20, 20)], // waits in the middle
-        vec![(0, 0), (20, 20)],           // runs to the end, then goes on
+    // Others are played one after the other.
+    for (edits, expected) in [
+        // One that skips 10 ms, one that plays 10 ms twice, and one that waits in the middle.
+        (vec![(10, 0), (20, 20)], vec![(0, "a"), (10, "c"), (20, "d")]),
+        (vec![(20, 0), (20, 10)], vec![(0, "a"), (10, "b"), (20, "b"), (30, "c")]),
+        (vec![(20, 0), (5, -1), (20, 20)], vec![(0, "a"), (10, "b"), (25, "c"), (35, "d")]),
+        // Nothing of the first one is played.
+        (vec![(0, 0), (20, 20)], vec![(0, "c"), (10, "d")]),
     ] {
-        let error = refusal(&with_edits(&edits));
-        assert!(
-            error.contains("edit lists with more than one segment are not supported"),
-            "{edits:?}: {error}"
-        );
+        assert_eq!(times(&with_edits(&edits)), at(&expected), "{edits:?}");
     }
 }
 

@@ -34,6 +34,64 @@ fn wrong(what: &str) -> Error {
     Error::Decode(format!("BMP: {what}"))
 }
 
+/// A picture as it is in an icon, without the header of a file: the height that it
+/// says is twice the real one, as a row of bits for each row of pixels follows them,
+/// set where nothing is to be seen.
+pub(crate) fn decode_icon(data: &[u8]) -> Result<Picture> {
+    let doubled = word(data, 8).ok_or_else(|| wrong("an icon ends in its header"))? as i32;
+    let mut file = b"BM".to_vec();
+    file.extend([0; FILE_HEADER - 2]);
+    file.extend_from_slice(data);
+    let height = doubled / 2;
+    file[FILE_HEADER + 8..FILE_HEADER + 12].copy_from_slice(&height.to_le_bytes());
+    let header = Header::read(&file)?;
+    if header.coding != Coding::Plain {
+        return Err(wrong("an icon of runs"));
+    }
+    let pixels = FILE_HEADER + header.behind + header.colours.len() * 4;
+    file[10..14].copy_from_slice(&(pixels as u32).to_le_bytes());
+    let picture = decode(&file)?;
+    if picture.format == PixelFormat::Rgba {
+        return Ok(picture);
+    }
+    let (width, height) = (header.width, header.height);
+    let start = pixels + (width * header.bits).div_ceil(32) * 4 * height;
+    let mask = file.get(start..).unwrap_or(&[]);
+    let stride = width.div_ceil(32) * 4;
+    let mut samples = Vec::with_capacity(width * height * 4);
+    for (i, pixel) in picture.planes[0].as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (i % width, height - 1 - i / width);
+        let byte = mask.get(y * stride + x / 8).copied().unwrap_or(0);
+        samples.extend(pixel);
+        samples.push(if byte << (x % 8) & 128 == 0 { 255 } else { 0 });
+    }
+    let format = PixelFormat::Rgba;
+    Ok(Picture { format, planes: vec![samples], strides: vec![width * 4], ..picture })
+}
+
+/// The way there, from rows of RGBA.
+pub(crate) fn encode_icon(width: usize, height: usize, samples: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let sides = [INFO_HEADER, width, 2 * height].map(|field| field as u32);
+    out.extend(sides.iter().flat_map(|field| field.to_le_bytes()));
+    // One plane, 32 bits, and nothing that needs more words.
+    out.extend([1, 0, 32, 0]);
+    out.resize(INFO_HEADER, 0);
+    for row in samples.chunks_exact(width * 4).rev() {
+        let pixels = row.as_chunks::<4>().0.iter();
+        out.extend(pixels.flat_map(|&[red, green, blue, alpha]| [blue, green, red, alpha]));
+    }
+    let stride = width.div_ceil(32) * 4;
+    for row in samples.chunks_exact(width * 4).rev() {
+        let start = out.len();
+        out.resize(start + stride, 0);
+        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+            out[start + x / 8] |= u8::from(pixel[3] == 0) << (7 - x % 8);
+        }
+    }
+    out
+}
+
 /// How the pixels are stored.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Coding {
@@ -55,6 +113,8 @@ struct Header {
     colours: Vec<[u8; 3]>,
     /// Where the pixels start.
     pixels: usize,
+    /// The size of the header with its masks, which the colours come behind.
+    behind: usize,
 }
 
 impl Header {
@@ -123,7 +183,7 @@ impl Header {
         } else {
             Vec::new()
         };
-        Ok(Self { width, height, is_bottom_up, bits, coding, masks, colours, pixels })
+        Ok(Self { width, height, is_bottom_up, bits, coding, masks, colours, pixels, behind })
     }
 }
 

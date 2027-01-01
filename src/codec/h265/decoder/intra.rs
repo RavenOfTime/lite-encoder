@@ -11,6 +11,8 @@
 //! when the code is compiled, so the compiler makes vector instructions of
 //! the loops. The tests hold the clauses as they are written, and compare.
 
+mod long;
+
 use super::sample::{Depth, Sample};
 
 /// `INTRA_PLANAR`, `INTRA_DC`, and the two modes along the axes.
@@ -55,7 +57,8 @@ pub struct IntraBlock {
 /// availability (6.4.1) and constrained intra prediction.
 ///
 /// A bit stands for a run of 4 luma samples, so 4 samples of a luma plane
-/// and 2 of a 4:2:0 chroma plane. Bit 0 is the run next to the corner.
+/// and 2 of a 4:2:0 chroma plane, see [`Shape`]. Bit 0 is the run next to the
+/// corner.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Available {
     /// The column to the left, from the block's first row down to twice its
@@ -67,7 +70,21 @@ pub struct Available {
     pub corner: bool,
 }
 
-/// Predicts `block` into `plane` from the samples already around it.
+/// What the chroma format and the range extension change for a block.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    /// The samples that each bit of [`Available`] stands for, to the left and
+    /// above.
+    pub left_run: usize,
+    pub above_run: usize,
+    /// Whether the neighbouring samples are smoothed where size and mode ask
+    /// for it: not without `intra_smoothing_disabled_flag` for luma, and for
+    /// chroma in 4:4:4.
+    pub smoothed: bool,
+}
+
+/// Predicts `block` into `plane` from the samples already around it, in a 4:2:0
+/// picture.
 pub fn predict<S: Sample>(
     plane: &mut [S],
     stride: usize,
@@ -75,11 +92,27 @@ pub fn predict<S: Sample>(
     available: Available,
     depth: Depth<S>,
 ) {
+    let luma = block.component == 0;
+    let run = if luma { 4 } else { 2 };
+    let shape = Shape { left_run: run, above_run: run, smoothed: luma };
+    predict_shaped(plane, stride, block, shape, available, depth);
+}
+
+/// The same in any picture.
+#[inline(always)]
+pub fn predict_shaped<S: Sample>(
+    plane: &mut [S],
+    stride: usize,
+    block: &IntraBlock,
+    shape: Shape,
+    available: Available,
+    depth: Depth<S>,
+) {
     match block.log2_size {
-        2 => predict_size::<S, 4>(plane, stride, block, available, depth),
-        3 => predict_size::<S, 8>(plane, stride, block, available, depth),
-        4 => predict_size::<S, 16>(plane, stride, block, available, depth),
-        _ => predict_size::<S, 32>(plane, stride, block, available, depth),
+        2 => predict_size::<S, 4>(plane, stride, block, shape, available, depth),
+        3 => predict_size::<S, 8>(plane, stride, block, shape, available, depth),
+        4 => predict_size::<S, 16>(plane, stride, block, shape, available, depth),
+        _ => predict_size::<S, 32>(plane, stride, block, shape, available, depth),
     }
 }
 
@@ -94,6 +127,7 @@ fn predict_size<S: Sample, const N: usize>(
     plane: &mut [S],
     stride: usize,
     block: &IntraBlock,
+    shape: Shape,
     available: Available,
     depth: Depth<S>,
 ) {
@@ -105,9 +139,9 @@ fn predict_size<S: Sample, const N: usize>(
     }
     let at = block.y * stride + block.x;
     let luma = block.component == 0;
-    let mut line = neighbours::<S, N>(plane, stride, block, available, depth);
-    if luma && is_smoothed::<N>(block.mode) {
-        line = smooth::<S, N>(&line, block.strong_smoothing, depth);
+    let mut line = neighbours::<S, N>(plane, stride, block, shape, available, depth);
+    if shape.smoothed && is_smoothed::<N>(block.mode) {
+        line = smooth::<S, N>(&line, block.strong_smoothing && luma, depth);
     }
     let edges = luma && N < 32;
     let area = &mut plane[at..];
@@ -134,12 +168,11 @@ fn neighbours<S: Sample, const N: usize>(
     plane: &[S],
     stride: usize,
     block: &IntraBlock,
+    Shape { left_run, above_run, .. }: Shape,
     mut available: Available,
     depth: Depth<S>,
 ) -> Line<S> {
-    // Samples each bit of `available` stands for.
-    let run = if block.component == 0 { 4 } else { 2 };
-    let all = u32::MAX >> (32 - 2 * N / run);
+    let [all_left, all_above] = [left_run, above_run].map(|run| u32::MAX >> (32 - 2 * N / run));
     // Nothing outside the plane is read, whatever `available` says.
     if block.x == 0 {
         (available.left, available.corner) = (0, false);
@@ -147,12 +180,12 @@ fn neighbours<S: Sample, const N: usize>(
     if block.y == 0 {
         (available.above, available.corner) = (0, false);
     }
-    let (left, above) = (available.left & all, available.above & all);
+    let (left, above) = (available.left & all_left, available.above & all_above);
 
     let mut line: Line<S> = [S::default(); 4 * 32 + 2];
     let at = block.y * stride + block.x;
     if left != 0 {
-        let count = (32 - left.leading_zeros()) as usize * run;
+        let count = (32 - left.leading_zeros()) as usize * left_run;
         let column = plane[at - 1..].iter().step_by(stride);
         for (to, from) in line[2 * N - count..2 * N].iter_mut().rev().zip(column) {
             *to = *from;
@@ -170,7 +203,7 @@ fn neighbours<S: Sample, const N: usize>(
             line[2 * N + 1..][..count].copy_from_slice(&row[..count]);
         }
     }
-    if left == all && above == all && available.corner {
+    if left == all_left && above == all_above && available.corner {
         return line;
     }
 
@@ -178,8 +211,8 @@ fn neighbours<S: Sample, const N: usize>(
     // as they go, are what most blocks have.
     let reaches = |runs: u32| runs & runs.wrapping_add(1) == 0;
     if available.corner && reaches(left) && reaches(above) {
-        let first = 2 * N - left.trailing_ones() as usize * run;
-        let end = 2 * N + 1 + above.trailing_ones() as usize * run;
+        let first = 2 * N - left.trailing_ones() as usize * left_run;
+        let end = 2 * N + 1 + above.trailing_ones() as usize * above_run;
         let (before, after) = (line[first], line[end - 1]);
         line[..first].fill(before);
         line[end..=4 * N].fill(after);
@@ -187,11 +220,11 @@ fn neighbours<S: Sample, const N: usize>(
     }
     // The first sample there is, going along the line.
     let mut last = if left != 0 {
-        line[2 * N - (32 - left.leading_zeros()) as usize * run]
+        line[2 * N - (32 - left.leading_zeros()) as usize * left_run]
     } else if available.corner {
         line[2 * N]
     } else if above != 0 {
-        line[2 * N + 1 + above.trailing_zeros() as usize * run]
+        line[2 * N + 1 + above.trailing_zeros() as usize * above_run]
     } else {
         depth.middle()
     };
@@ -201,17 +234,17 @@ fn neighbours<S: Sample, const N: usize>(
         }
         last = samples[samples.len() - 1];
     };
-    for (i, samples) in line[..2 * N].chunks_exact_mut(run).enumerate() {
-        fill(samples, left >> (2 * N / run - 1 - i) & 1 != 0);
+    for (i, samples) in line[..2 * N].chunks_exact_mut(left_run).enumerate() {
+        fill(samples, left >> (2 * N / left_run - 1 - i) & 1 != 0);
     }
     fill(&mut line[2 * N..=2 * N], available.corner);
-    for (i, samples) in line[2 * N + 1..=4 * N].chunks_exact_mut(run).enumerate() {
+    for (i, samples) in line[2 * N + 1..=4 * N].chunks_exact_mut(above_run).enumerate() {
         fill(samples, above >> i & 1 != 0);
     }
     line
 }
 
-/// `filterFlag` (8.4.4.2.3) of a luma block.
+/// `filterFlag` (8.4.4.2.3) of a block whose neighbours are smoothed at all.
 #[inline(always)]
 fn is_smoothed<const N: usize>(mode: u8) -> bool {
     // `intraHorVerDistThres` (table 8-4).
@@ -227,6 +260,9 @@ fn is_smoothed<const N: usize>(mode: u8) -> bool {
 /// The filtering of 8.4.4.2.3. The two ends stay as they are.
 #[inline(always)]
 fn smooth<S: Sample, const N: usize>(line: &Line<S>, strong: bool, depth: Depth<S>) -> Line<S> {
+    if S::LONG {
+        return long::smooth::<S, N>(line, strong, depth);
+    }
     let mut out = *line;
     let sample = |i: usize| i32::from(line[i].to_u16());
     let (first, corner, last) = (sample(0), sample(2 * N), sample(4 * N));
@@ -259,6 +295,10 @@ fn smooth<S: Sample, const N: usize>(line: &Line<S>, strong: bool, depth: Depth<
 /// at most `2 * N * 255 + N`, or 65504 for 10 bits. What is in between may go
 /// around the end of 16 bits and comes back.
 fn planar<S: Sample, const N: usize>(area: &mut [S], stride: usize, line: &Line<S>) {
+    if S::LONG {
+        return long::planar::<S, N>(area, stride, line);
+    }
+
     /// Places in a row are counted from here, which the product then has too
     /// much. With small factors the compiler would take a shift or an addition
     /// here and there for the product, and no vector instruction for all.
@@ -293,6 +333,9 @@ fn planar<S: Sample, const N: usize>(area: &mut [S], stride: usize, line: &Line<
 /// `INTRA_DC` (8.4.4.2.5). With `edges`, the first row and column lean
 /// towards the samples next to them.
 fn dc<S: Sample, const N: usize>(area: &mut [S], stride: usize, line: &Line<S>, edges: bool) {
+    if S::LONG {
+        return long::dc::<S, N>(area, stride, line, edges);
+    }
     let above = &line[2 * N + 1..][..N];
     let left = &line[N..2 * N];
     let sum = |samples: &[S]| samples.iter().map(|&sample| u32::from(sample.to_u16())).sum::<u32>();
@@ -317,6 +360,9 @@ fn dc<S: Sample, const N: usize>(area: &mut [S], stride: usize, line: &Line<S>, 
 /// half of what the other neighbours do (8-60, 8-68).
 #[inline(always)]
 fn follow<S: Sample>(sample: S, neighbour: S, corner: S, depth: Depth<S>) -> S {
+    if S::LONG {
+        return long::follow(sample, neighbour, corner, depth);
+    }
     let step = (neighbour.to_i16() - corner.to_i16()) >> 1;
     depth.clip(sample.to_i16() + step)
 }
@@ -424,10 +470,13 @@ fn slanted_rows<'a, S: Sample, const N: usize>(
         // From `ref[iIdx + 1]` on. `iIdx` is -N to N.
         let from = &reference[(2 * N as i32 + index + 1) as usize..][..N + 1];
         let near = from.first_chunk().expect("N of N + 1 samples");
+        let far = from.last_chunk().expect("N of N + 1 samples");
         if factor == 0 {
             *row = *near;
+        } else if S::LONG {
+            long::between(near, far, factor, row);
         } else {
-            between(near, from.last_chunk().expect("N of N + 1 samples"), factor, row);
+            between(near, far, factor, row);
         }
     }
 }

@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use lite_encoder::audio::format::SampleFormat;
+use lite_encoder::audio::{NoiseColour, NoiseMaker};
 use lite_encoder::demux::{Demuxer, PacketInfo};
 use lite_encoder::filter::PixelFormat;
 use lite_encoder::media::{Codec, Packet, Track, TrackId, TrackKind};
@@ -61,6 +62,18 @@ const SOURCES: &[(&str, Known)] = &[
             &["channel_layout", "c"],
         ],
     ),
+    (
+        "anoisesrc",
+        &[
+            &["sample_rate", "r"],
+            &["amplitude", "a"],
+            &["duration", "d"],
+            &["color", "colour", "c"],
+            &["seed", "s"],
+            &["nb_samples", "n"],
+            &["density"],
+        ],
+    ),
 ];
 
 /// Something to look at or to listen to that no file holds.
@@ -93,6 +106,7 @@ enum Wave {
     Sine { frequency: f64, beep: f64 },
     /// One for every channel.
     Sums(Vec<Expression>),
+    Noise { colour: NoiseColour, amplitude: f64, density: f64, seed: u64 },
 }
 
 impl Made {
@@ -132,6 +146,7 @@ impl Made {
         let options = Options::new(name, known, options)?;
         let what = match name {
             "sine" | "anullsrc" | "aevalsrc" => Self::sound(name, &options)?,
+            "anoisesrc" => Self::noise(&options)?,
             _ => Self::pictures(name, &options)?,
         };
         let mut made = Made { what, count: None };
@@ -201,6 +216,33 @@ impl Made {
             }
         };
         Ok(What::Sound { wave, rate, channels })
+    }
+
+    fn noise(options: &Options) -> Result<What, String> {
+        let colours = [
+            ("white", NoiseColour::White),
+            ("pink", NoiseColour::Pink),
+            ("brown", NoiseColour::Brown),
+            ("blue", NoiseColour::Blue),
+            ("violet", NoiseColour::Violet),
+            ("velvet", NoiseColour::Velvet),
+        ];
+        options.number("nb_samples", f64::from(SAMPLES), 1.0, 1e9)?;
+        let seed = options.number("seed", -1.0, -1.0, f64::from(u32::MAX))?;
+        let wave = Wave::Noise {
+            colour: options.choice("color", NoiseColour::White, &colours)?,
+            amplitude: options.number("amplitude", 1.0, 0.0, 1.0)?,
+            density: options.number("density", 0.05, 0.0, 1.0)?,
+            // Without one it is something else each time.
+            seed: if seed < 0.0 {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                now.map_or(0, |time| time.as_nanos() as u64)
+            } else {
+                seed as u64
+            },
+        };
+        let rate = options.number("sample_rate", 48_000.0, 15.0, 768_000.0)? as u32;
+        Ok(What::Sound { wave, rate, channels: 1 })
     }
 
     pub fn is_sound(&self) -> bool {
@@ -277,6 +319,12 @@ impl Made {
             made: self.clone(),
             place: 0,
             still: None,
+            noise: match self.what {
+                What::Sound { wave: Wave::Noise { colour, amplitude, density, seed }, .. } => {
+                    Some(NoiseMaker::new(colour, amplitude, density, seed))
+                }
+                _ => None,
+            },
         })
     }
 }
@@ -288,6 +336,7 @@ struct MadeDemuxer {
     place: u64,
     /// A picture that doesn't change.
     still: Option<bytes::Bytes>,
+    noise: Option<NoiseMaker>,
 }
 
 impl MadeDemuxer {
@@ -340,9 +389,12 @@ impl Demuxer for MadeDemuxer {
             false => Default::default(),
             true => match &self.made.what {
                 What::Pictures { .. } => self.picture(first),
-                What::Sound { wave, rate, channels } => {
-                    wave.samples(*rate, *channels, first..first + count).into()
-                }
+                What::Sound { wave, rate, channels } => match &mut self.noise {
+                    Some(noise) => {
+                        (0..count).flat_map(|_| noise.sample().to_le_bytes()).collect::<Vec<_>>().into()
+                    }
+                    None => wave.samples(*rate, *channels, first..first + count).into(),
+                },
             },
         };
         self.place += count;
@@ -581,12 +633,14 @@ impl Wave {
         match self {
             Wave::Silence | Wave::Sine { .. } => SampleFormat::S16,
             Wave::Sums(_) => SampleFormat::F64,
+            Wave::Noise { .. } => SampleFormat::F32,
         }
     }
 
     fn samples(&self, rate: u32, channels: u8, range: std::ops::Range<u64>) -> Vec<u8> {
         match self {
-            Wave::Silence => {
+            // The demuxer makes noise, which goes by what came before.
+            Wave::Silence | Wave::Noise { .. } => {
                 vec![0; (range.end - range.start) as usize * usize::from(channels) * 2]
             }
             Wave::Sine { frequency, beep } => range

@@ -51,6 +51,7 @@ pub mod id {
 
     pub const AUDIO: u32 = 0xE1;
     pub const SAMPLING_FREQUENCY: u32 = 0xB5;
+    pub const OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5;
     pub const CHANNELS: u32 = 0x9F;
     /// Bits in an uncompressed sample. A child of `Audio`.
     pub const BIT_DEPTH: u32 = 0x6264;

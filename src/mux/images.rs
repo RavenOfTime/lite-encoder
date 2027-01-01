@@ -11,6 +11,7 @@ use crate::codec::jpeg::{
     self, ChromaPlace, JpegInfo, JpegOptions, JpegPicture, Quality, Sampling, YuvKind,
 };
 use crate::codec::png::{self, PngInfo, PngPicture};
+use crate::codec::still::{self, TiffPacking};
 use crate::codec::webp;
 use crate::demux::images::{ImageFormat, NamePattern};
 use crate::filter::{Kernel, Picture, PixelFormat, Range, ScaleJob, Scaler};
@@ -26,6 +27,7 @@ pub struct ImageOptions {
     /// the other formats.
     pub webp_quality: Option<f32>,
     pub effort: Effort,
+    pub tiff: TiffPacking,
     pub pixel_aspect: Option<PixelAspect>,
 }
 
@@ -35,6 +37,7 @@ impl Default for ImageOptions {
             quality: Quality::Scale(2),
             webp_quality: None,
             effort: Effort::Normal,
+            tiff: TiffPacking::default(),
             pixel_aspect: None,
         }
     }
@@ -45,7 +48,8 @@ impl Default for ImageOptions {
 ///
 /// JPEG files have the chroma of the picture, and that of 4:2:0 for an RGB
 /// one. PNG files are grey, RGB or RGBA, BMP and WebP files RGB or RGBA. GIF
-/// files get the 256 colours that suit the picture best.
+/// files get the 256 colours that suit the picture best, and those of
+/// [`codec::still`](crate::codec::still) what they can hold.
 pub fn encode_image(
     picture: &Picture,
     kind: YuvKind,
@@ -79,6 +83,15 @@ pub fn encode_image(
             writer.finish(Duration::ZERO)
         }
         ImageFormat::Bmp => bmp::encode(&full_range(picture, kind)?),
+        ImageFormat::Still(still) => {
+            let picture = match picture.format {
+                PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => picture.clone(),
+                // Luma is all that these need, and closer than what goes over RGB.
+                _ if still.is_grey() => in_grey(picture, kind)?,
+                _ => full_range(picture, kind)?,
+            };
+            still::encode(still, &picture, options.tiff, options.pixel_aspect)
+        }
         ImageFormat::Webp => match options.webp_quality {
             None => webp::encode_lossless(&full_range(picture, kind)?, options.effort),
             Some(quality) if webp::can_take(picture.format, kind) => {
@@ -116,6 +129,20 @@ pub fn full_range(picture: &Picture, kind: YuvKind) -> Result<Picture> {
     Scaler::new(picture.width, picture.height, picture.format, &job)?.run(picture)
 }
 
+/// The luma of a YUV or grey picture in the full range.
+fn in_grey(picture: &Picture, kind: YuvKind) -> Result<Picture> {
+    let job = ScaleJob {
+        out_width: picture.width,
+        out_height: picture.height,
+        out_format: PixelFormat::Gray,
+        kernel: Kernel::Bilinear,
+        matrix: kind.matrix,
+        in_range: kind.range,
+        out_range: Range::Full,
+    };
+    Scaler::new(picture.width, picture.height, picture.format, &job)?.run(picture)
+}
+
 /// Writes the pictures of a video as files.
 #[derive(Debug, Clone)]
 pub struct ImageWriter {
@@ -124,6 +151,8 @@ pub struct ImageWriter {
     options: ImageOptions,
     next: u32,
     has_written: bool,
+    /// Whether one name does for all pictures, of which the last one stays.
+    overwrites: bool,
 }
 
 impl ImageWriter {
@@ -134,12 +163,18 @@ impl ImageWriter {
             Error::Mux(format!("the ending of {name} is not that of a picture file"))
         })?;
         let names = NamePattern::new(name)?;
-        Ok(ImageWriter { names, format, options, next: start, has_written: false })
+        Ok(ImageWriter { names, format, options, next: start, has_written: false, overwrites: false })
     }
 
     /// Whether there can be more than one file.
     pub fn is_numbered(&self) -> bool {
         self.names.is_numbered()
+    }
+
+    /// Whether each picture may take the place of the one before when there is only
+    /// one name.
+    pub fn overwrites(&mut self, overwrites: bool) {
+        self.overwrites = overwrites;
     }
 
     /// The name of the next file.
@@ -156,7 +191,7 @@ impl ImageWriter {
 
     /// The same for a picture that is already encoded.
     pub fn write_file(&mut self, data: &[u8]) -> Result<u64> {
-        if self.has_written && !self.is_numbered() {
+        if self.has_written && !self.overwrites && !self.is_numbered() {
             let path = self.next_path();
             return Err(Error::Mux(format!(
                 "{} can hold one picture; name the files like {}%04d.{}",

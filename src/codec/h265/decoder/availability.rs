@@ -167,12 +167,19 @@ impl Reconstructed {
     /// counted from the coding tree block's corner.
     #[inline]
     pub fn around(&self, x: usize, y: usize, size: usize) -> Available {
+        self.beside(x, y, size, size)
+    }
+
+    /// The same for a block that covers more or fewer columns of the luma
+    /// plane than rows, as one of 4:2:2 chroma does.
+    #[inline]
+    pub fn beside(&self, x: usize, y: usize, width: usize, height: usize) -> Available {
         let (x, y) = (x / 4, y / 4);
         // Twice the size, in 4x4 blocks: at most 16 for a 32x32 block.
-        let run = (1u32 << (size / 2)) - 1;
+        let run = |size: usize| (1u32 << (size / 2)) - 1;
         Available {
-            left: self.columns[x] >> (y + 1) & run,
-            above: (self.rows[y] >> (x + 1)) as u32 & run,
+            left: self.columns[x] >> (y + 1) & run(height),
+            above: (self.rows[y] >> (x + 1)) as u32 & run(width),
             corner: self.rows[y] >> x & 1 != 0,
         }
     }

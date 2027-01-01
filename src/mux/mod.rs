@@ -3,6 +3,7 @@ pub mod aiff;
 pub mod avi;
 pub mod checksum;
 pub mod ebml;
+pub mod dash;
 pub mod flac;
 pub mod flv;
 pub mod frames;
@@ -14,6 +15,7 @@ pub mod mkv;
 pub mod mp3;
 pub mod mp4;
 pub mod ogg;
+pub mod ps;
 pub mod ts;
 pub mod wav;
 pub mod webm;
@@ -23,6 +25,7 @@ pub use adts::AdtsMuxer;
 pub use aiff::AiffMuxer;
 pub use avi::AviMuxer;
 pub use checksum::{Checksum, ChecksumMuxer};
+pub use dash::DashMuxer;
 pub use flac::FlacMuxer;
 pub use frames::FramesMuxer;
 pub use hls::HlsMuxer;
@@ -31,6 +34,7 @@ pub use mkv::MkvMuxer;
 pub use mp3::Mp3Muxer;
 pub use flv::FlvMuxer;
 pub use ogg::OggMuxer;
+pub use ps::{PsKind, PsMuxer, PsOptions};
 pub use ts::TsMuxer;
 pub use mp4::{FragmentOptions, FragmentedMp4Muxer, Mp4Muxer};
 pub use wav::WavMuxer;
@@ -102,6 +106,11 @@ pub trait Muxer {
     fn takes_cover(&self, _cover: &Cover) -> bool {
         false
     }
+
+    /// Whether the format has a place for other files.
+    fn takes_attachments(&self) -> bool {
+        false
+    }
 }
 
 impl<W: std::io::Write> Muxer for WebmMuxer<W> {
@@ -161,6 +170,10 @@ impl<W: std::io::Write> Muxer for MkvMuxer<W> {
 
     fn takes_cover(&self, cover: &Cover) -> bool {
         MkvMuxer::takes_cover(self, cover)
+    }
+
+    fn takes_attachments(&self) -> bool {
+        true
     }
 }
 

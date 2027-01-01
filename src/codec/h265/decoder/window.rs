@@ -30,7 +30,8 @@
 //!   four luma lines and two chroma lines above `b`.
 //!
 //! That is [`ABOVE`], and it does not depend on the size of the coding tree
-//! blocks. It always applies, whether a picture uses these tools or not: the
+//! blocks. In 4:2:2 and 4:4:4 the chroma planes are as high as the luma plane.
+//! Two of their lines would do there too, but four go with the same rows. It always applies, whether a picture uses these tools or not: the
 //! samples would be there a few lines earlier, for a second set of rules.
 //!
 //! - **Intra prediction reads samples from before the filters** (8.4.4.2.2):
@@ -52,16 +53,14 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use super::reference::{Band, BandLayout, Format};
+use super::reference::{Band, BandLayout, Chroma, Format};
 use super::sample::{Depth, Sample};
 use crate::media::{DeepFrame, Frame};
 
-/// How often luma sizes are halved for each plane, in 4:2:0.
-pub const SHIFT: [u32; 3] = [0, 1, 1];
-
-/// The last lines of a row that are not final before the row below is
-/// filtered, and that filtering it reads.
-pub const ABOVE: [usize; 3] = [4, 2, 2];
+/// The last luma lines of a row that are not final before the row below is
+/// filtered, and that filtering it reads. In a plane of half the height they
+/// are half as many, see [`Chroma::above`].
+pub const ABOVE: usize = 4;
 
 /// Some rows of coding tree blocks of a picture in the making.
 #[derive(Default)]
@@ -70,6 +69,7 @@ pub struct Window<S> {
     band: Band<S>,
     pub strides: [usize; 3],
     pub depths: [Depth<S>; 3],
+    pub chroma: Chroma,
     /// The luma lines held.
     start: usize,
     end: usize,
@@ -86,7 +86,8 @@ impl<S: Sample> Window<S> {
     /// Whatever samples that has stay: a picture is only output when every
     /// coding tree block of it has been decoded.
     pub fn begin_picture(&mut self, layout: &BandLayout, spare: Option<Band<S>>) {
-        self.strides = layout.strides();
+        self.strides = layout.strides::<S>();
+        self.chroma = layout.format.chroma;
         self.depths = std::array::from_fn(|component| layout.format.depth(component));
         (self.start, self.end) = (0, layout.bands[0].end);
         self.band = spare.unwrap_or_default();
@@ -111,7 +112,7 @@ impl<S: Sample> Window<S> {
     /// The line of the window that holds line `y` of the picture.
     #[inline(always)]
     pub fn line(&self, plane: usize, y: usize) -> usize {
-        y + ABOVE[plane] - (self.start >> SHIFT[plane])
+        y + self.chroma.above::<S>(plane) - (self.start >> self.chroma.shifts::<S>(plane).1)
     }
 
     #[inline(always)]
@@ -119,10 +120,11 @@ impl<S: Sample> Window<S> {
         &mut self.band.planes[plane]
     }
 
-    /// Each plane from the start of a line on.
+    /// Each plane from the start of luma line `y` on, or of the chroma line that
+    /// goes with it.
     #[inline(always)]
-    pub fn starting_at(&mut self, first: [usize; 3]) -> [&mut [S]; 3] {
-        let at: [usize; 3] = std::array::from_fn(|plane| self.at(plane, 0, first[plane]));
+    pub fn starting_at(&mut self, y: usize) -> [&mut [S]; 3] {
+        let at: [usize; 3] = std::array::from_fn(|plane| self.at(plane, 0, y >> self.chroma.shifts::<S>(plane).1));
         let [y, cb, cr] = &mut self.band.planes;
         [&mut y[at[0]..], &mut cb[at[1]..], &mut cr[at[2]..]]
     }
@@ -140,8 +142,8 @@ impl<S: Sample> Window<S> {
     /// Keeps the unfiltered last line, which the rows below predict from. Call
     /// before the lines held are filtered.
     pub fn keep_unfiltered(&mut self) {
-        for (plane, shift) in SHIFT.into_iter().enumerate() {
-            let at = self.at(plane, 0, (self.end >> shift) - 1);
+        for plane in 0..self.chroma.count::<S>() {
+            let at = self.at(plane, 0, (self.end >> self.chroma.shifts::<S>(plane).1) - 1);
             let stride = self.strides[plane];
             self.unfiltered[plane].copy_from_slice(&self.band.planes[plane][at..][..stride]);
         }
@@ -150,8 +152,8 @@ impl<S: Sample> Window<S> {
     /// Puts the filtered line above the first one in place. Call before the
     /// lines held are filtered.
     pub fn restore_filtered(&mut self) {
-        for (plane, above) in ABOVE.into_iter().enumerate() {
-            let stride = self.strides[plane];
+        for plane in 0..self.chroma.count::<S>() {
+            let (above, stride) = (self.chroma.above::<S>(plane), self.strides[plane]);
             let at = (above - 1) * stride;
             self.band.planes[plane][at..][..stride].copy_from_slice(&self.filtered[plane]);
         }
@@ -165,9 +167,9 @@ impl<S: Sample> Window<S> {
     pub fn slide(&mut self, layout: &BandLayout, index: usize, spare: Option<Band<S>>) -> Band<S> {
         let mut next = spare.unwrap_or_default();
         layout.size(&mut next, index);
-        for (plane, above) in ABOVE.into_iter().enumerate() {
-            let stride = self.strides[plane];
-            let end = self.end >> SHIFT[plane];
+        for plane in 0..self.chroma.count::<S>() {
+            let (above, stride) = (self.chroma.above::<S>(plane), self.strides[plane]);
+            let end = self.end >> self.chroma.shifts::<S>(plane).1;
             let to = &mut next.planes[plane][..above * stride];
             to.copy_from_slice(self.lines(plane, end - above..end));
             let line = &mut to[(above - 1) * stride..];
@@ -184,8 +186,8 @@ impl<S: Sample> Window<S> {
     }
 }
 
-/// The part of the picture that is shown, in luma samples (7.4.3.2.1). All of
-/// it is even.
+/// The part of the picture that is shown, in luma samples (7.4.3.2.1). It is
+/// made of whole chroma samples: in 4:2:0 all of it is even.
 #[derive(Clone, Copy, Debug)]
 pub struct Crop {
     pub left: usize,
@@ -198,22 +200,29 @@ pub struct Crop {
 /// the lines.
 pub struct FrameWriter<S> {
     crop: Crop,
+    chroma: Chroma,
+    /// An empty one where there is no chroma.
     planes: [Vec<S>; 3],
 }
 
 impl<S: Sample> FrameWriter<S> {
-    pub fn new(crop: Crop) -> FrameWriter<S> {
-        let planes = SHIFT.map(|shift| Vec::with_capacity((crop.width >> shift) * (crop.height >> shift)));
-        FrameWriter { crop, planes }
+    pub fn new(crop: Crop, chroma: Chroma) -> FrameWriter<S> {
+        let mut planes = [const { Vec::new() }; 3];
+        for (plane, samples) in planes.iter_mut().enumerate().take(chroma.count::<S>()) {
+            let (across, down) = chroma.shifts::<S>(plane);
+            samples.reserve_exact((crop.width >> across) * (crop.height >> down));
+        }
+        FrameWriter { crop, chroma, planes }
     }
 
     /// Copies what is shown of the lines `luma`, and of the chroma lines that
     /// go with them.
     pub fn copy(&mut self, window: &Window<S>, luma: Range<usize>) {
-        for (plane, shift) in SHIFT.into_iter().enumerate() {
-            let [left, top, width, height] =
-                [self.crop.left, self.crop.top, self.crop.width, self.crop.height].map(|size| size >> shift);
-            let (start, end) = (luma.start >> shift, luma.end >> shift);
+        for plane in 0..self.chroma.count::<S>() {
+            let (across, down) = self.chroma.shifts::<S>(plane);
+            let [left, width] = [self.crop.left, self.crop.width].map(|size| size >> across);
+            let [top, height] = [self.crop.top, self.crop.height].map(|size| size >> down);
+            let (start, end) = (luma.start >> down, luma.end >> down);
             let shown = window.lines(plane, top.clamp(start, end)..(top + height).clamp(start, end));
             let stride = window.strides[plane];
             if width == stride {
@@ -226,30 +235,37 @@ impl<S: Sample> FrameWriter<S> {
         }
     }
 
-}
+    /// The planes, those without padding, with the picture's width and height.
+    pub fn into_planes(self) -> ((usize, usize), [Vec<S>; 3]) {
+        ((self.crop.width, self.crop.height), self.planes)
+    }
 
-impl FrameWriter<u8> {
-    pub fn into_frame(self) -> Frame {
+    /// How far apart the lines of a 4:2:0 picture are.
+    fn strides(&self) -> [usize; 3] {
+        [self.crop.width, self.crop.width / 2, self.crop.width / 2]
+    }
+
+    /// A 4:2:0 picture of 8 bits. `u8` has its samples as they are wanted.
+    pub fn into_frame(self, planes: impl FnOnce([Vec<S>; 3]) -> [Vec<u8>; 3]) -> Frame {
         Frame {
             pts: Duration::ZERO,
             width: self.crop.width as u32,
             height: self.crop.height as u32,
-            planes: self.planes,
-            strides: SHIFT.map(|shift| self.crop.width >> shift),
+            strides: self.strides(),
+            planes: planes(self.planes),
             concealed_macroblocks: 0,
         }
     }
-}
 
-impl FrameWriter<u16> {
-    pub fn into_frame(self, format: &Format) -> DeepFrame {
+    /// A 4:2:0 picture of more bits, the same way.
+    pub fn into_deep_frame(self, format: &Format, planes: impl FnOnce([Vec<S>; 3]) -> [Vec<u16>; 3]) -> DeepFrame {
         DeepFrame {
             pts: Duration::ZERO,
             width: self.crop.width as u32,
             height: self.crop.height as u32,
             bit_depths: format.bit_depths.map(|bits| bits as u8),
-            planes: self.planes,
-            strides: SHIFT.map(|shift| self.crop.width >> shift),
+            strides: self.strides(),
+            planes: planes(self.planes),
         }
     }
 }
@@ -258,6 +274,7 @@ impl FrameWriter<u16> {
 mod tests {
     use super::super::crop_of;
     use super::super::reference::tests::eight;
+    use super::super::sample::Wide;
     use super::*;
     use crate::codec::h265::params::Sps;
 
@@ -275,17 +292,48 @@ mod tests {
             conf_win_bottom_offset: 5,
             ..Sps::default()
         };
-        let layout = BandLayout::new(eight(32, 24), 4, &[1, 2]);
-        let mut window = Window::<u8>::default();
+        let writer = shown::<u8>(&sps);
+        let frame = writer.into_frame(|planes| planes);
+        assert_eq!((frame.width, frame.height, frame.strides), (24, 10, [24, 12, 12]));
+        assert_eq!(frame.planes, [part(6, 4, 24, 10), part(3, 2, 12, 5), part(3, 2, 12, 5)]);
+
+        // In 4:2:2 a step is two columns but one line, in 4:4:4 one of each.
+        let sps = |chroma_format_idc| Sps { chroma_format_idc, ..sps.clone() };
+        let (size, planes) = shown::<Wide>(&sps(2)).into_planes();
+        assert_eq!(size, (24, 17));
+        assert_eq!(planes.map(narrow), [part(6, 2, 24, 17), part(3, 2, 12, 17), part(3, 2, 12, 17)]);
+        let (size, planes) = shown::<Wide>(&sps(3)).into_planes();
+        assert_eq!(size, (28, 17));
+        assert_eq!(planes.map(narrow), [0; 3].map(|_| part(3, 2, 28, 17)));
+        let (size, planes) = shown::<Wide>(&sps(0)).into_planes();
+        assert_eq!(size, (28, 17));
+        assert_eq!(planes.map(narrow), [part(3, 2, 28, 17), Vec::new(), Vec::new()]);
+    }
+
+    fn narrow(samples: Vec<Wide>) -> Vec<u8> {
+        samples.into_iter().map(|sample| sample.to_u16() as u8).collect()
+    }
+
+    /// The samples of a part of a plane whose samples say where they are.
+    fn part(left: usize, top: usize, width: usize, height: usize) -> Vec<u8> {
+        let at = |i: usize| (i / width + top) * 8 + i % width + left;
+        (0..width * height).map(|i| at(i) as u8).collect()
+    }
+
+    /// What is shown of a picture of 32 by 24 whose samples say where they are.
+    fn shown<S: Sample>(sps: &Sps) -> FrameWriter<S> {
+        let chroma = Chroma::of_type(sps.chroma_format_idc);
+        let layout = BandLayout::new(Format { chroma, ..eight(32, 24) }, 4, &[1, 2]);
+        let mut window = Window::<S>::default();
         window.begin_picture(&layout, None);
-        let mut writer = FrameWriter::new(crop_of(&sps));
+        let mut writer = FrameWriter::new(crop_of(sps), chroma);
         for (start, end) in [(0, 16), (16, 24)] {
-            // Each sample says where it is.
-            for (plane, shift) in SHIFT.into_iter().enumerate() {
-                for y in start >> shift..end >> shift {
-                    for x in 0..32 >> shift {
+            for plane in 0..chroma.count::<S>() {
+                let (across, down) = chroma.shifts::<S>(plane);
+                for y in start >> down..end >> down {
+                    for x in 0..32 >> across {
                         let at = window.at(plane, x, y);
-                        window.plane(plane)[at] = (y * 8 + x) as u8;
+                        window.plane(plane)[at] = S::from_u16((y * 8 + x) as u16 & 255);
                     }
                 }
             }
@@ -298,12 +346,6 @@ mod tests {
                 writer.copy(&window, 12..24);
             }
         }
-        let frame = writer.into_frame();
-        assert_eq!((frame.width, frame.height, frame.strides), (24, 10, [24, 12, 12]));
-        let part = |left: usize, top: usize, width: usize, height: usize| -> Vec<u8> {
-            let at = |i: usize| (i / width + top) * 8 + i % width + left;
-            (0..width * height).map(|i| at(i) as u8).collect()
-        };
-        assert_eq!(frame.planes, [part(6, 4, 24, 10), part(3, 2, 12, 5), part(3, 2, 12, 5)]);
+        writer
     }
 }

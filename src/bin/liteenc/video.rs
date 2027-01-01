@@ -20,7 +20,8 @@ use lite_encoder::codec::h265::nal::NalHeader;
 use lite_encoder::codec::h265::{hvcc, info as hevc_info};
 use lite_encoder::codec::jpeg::{MjpegDecoder, YuvKind};
 use lite_encoder::codec::mpeg2::{self, header::Sequence};
-use lite_encoder::codec::{ffv1, mpeg4, prores, vp8, vp9};
+use lite_encoder::codec::still::StillKind;
+use lite_encoder::codec::{ffv1, mpeg4, prores, theora, vp8, vp9};
 use lite_encoder::demux::images::{StillImage, FRAME_COLOUR};
 use lite_encoder::filter::{self, Picture, PixelFormat, ScaleJob, Scaler};
 use lite_encoder::media::{
@@ -39,7 +40,8 @@ use crate::run::Failure;
 pub enum VideoDecoder {
     H264(Box<decoder::Frontend>, SourceFraming),
     H265(Box<frontend::Frontend>, SourceFraming),
-    Vp8(Box<Vp8>),
+    /// VP8 and Theora.
+    Lenient(Box<Lenient>),
     Vp9(Box<vp9::frontend::Frontend>),
     Mpeg4(Box<mpeg4::decoder::Frontend>),
     /// MPEG-1 too.
@@ -54,25 +56,45 @@ pub enum VideoDecoder {
     Still(Option<Box<MjpegDecoder>>, Repeated),
 }
 
-/// VP8 without the frames that cannot be decoded. Recorded calls often lack some
-/// or have damaged ones; the decoder then goes on from the last good one, as
-/// players do.
-pub struct Vp8 {
-    frontend: vp8::frontend::Frontend,
+/// A decoder without the frames that cannot be decoded. Recorded calls and
+/// broadcasts often lack some or have damaged ones; the decoder then goes on from
+/// the last good one, as players do.
+pub struct Lenient {
+    frontend: Frontend,
     has_pictures: bool,
     /// How many frames were left out, and what was wrong with the first.
     lost: u64,
     reason: Option<Error>,
 }
 
-impl Vp8 {
-    fn new(threads: usize) -> Self {
-        let frontend = vp8::frontend::Frontend::with_threads(threads);
-        Vp8 { frontend, has_pictures: false, lost: 0, reason: None }
+enum Frontend {
+    Vp8(vp8::frontend::Frontend),
+    Theora(theora::Frontend),
+}
+
+impl Frontend {
+    fn decode(&mut self, pkt: &Packet) -> Result<Vec<Frame>, Error> {
+        match self {
+            Frontend::Vp8(frontend) => frontend.decode_packet(&pkt.data, pkt.pts),
+            Frontend::Theora(frontend) => Decoder::decode(frontend, pkt),
+        }
+    }
+
+    fn flush(&mut self) -> Result<Vec<Frame>, Error> {
+        match self {
+            Frontend::Vp8(frontend) => frontend.flush(),
+            Frontend::Theora(frontend) => Decoder::flush(frontend),
+        }
+    }
+}
+
+impl Lenient {
+    fn new(frontend: Frontend) -> Self {
+        Lenient { frontend, has_pictures: false, lost: 0, reason: None }
     }
 
     fn decode(&mut self, pkt: &Packet) -> Vec<Frame> {
-        let result = self.frontend.decode_packet(&pkt.data, pkt.pts);
+        let result = self.frontend.decode(pkt);
         self.good(result).unwrap_or_default()
     }
 
@@ -155,6 +177,7 @@ impl VideoDecoder {
         Codec::Mpeg2Video,
         Codec::Mpeg4,
         Codec::Av1,
+        Codec::THEORA,
         Codec::FFV1,
         Codec::ProRes,
         Codec::Mjpeg,
@@ -162,6 +185,20 @@ impl VideoDecoder {
         Codec::Gif,
         Codec::Bmp,
         Codec::Webp,
+        Codec::Still(StillKind::Ppm),
+        Codec::Still(StillKind::Pgm),
+        Codec::Still(StillKind::Pbm),
+        Codec::Still(StillKind::Pam),
+        Codec::Still(StillKind::Pfm),
+        Codec::Still(StillKind::Tga),
+        Codec::Still(StillKind::Tiff),
+        Codec::Still(StillKind::Qoi),
+        Codec::Still(StillKind::Icon),
+        Codec::Still(StillKind::Pcx),
+        Codec::Still(StillKind::Sgi),
+        Codec::Still(StillKind::Sun),
+        Codec::Still(StillKind::Psd),
+        Codec::Still(StillKind::Heif),
     ];
 
     /// Refuse a track that cannot be decoded, going by its codec and its
@@ -175,6 +212,10 @@ impl VideoDecoder {
             Codec::FFV1 => match ffv1::Config::from_record(&track.extra_data) {
                 Ok(_) => Ok(()),
                 Err(error) => Err(Failure::unsupported(format!("cannot decode ffv1: {error}"))),
+            },
+            Codec::THEORA => match theora::Headers::from_setup_data(&track.extra_data) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(Failure::unsupported(format!("cannot decode theora: {error}"))),
             },
             Codec::Mpeg4 => match mpeg4::stream::unsupported(&track.extra_data) {
                 Some(what) => Err(Failure::unsupported(format!("cannot decode mpeg4 with {what}"))),
@@ -203,7 +244,7 @@ impl VideoDecoder {
             }),
             other => Err(Failure::unsupported(format!(
                 "cannot decode {}; this build decodes h264, h265, vp8, vp9, av1, mpeg1video, \
-                 mpeg2video, mpeg4, mjpeg, ffv1 and prores",
+                 mpeg2video, mpeg4, theora, mjpeg, ffv1 and prores",
                 other.name()
             ))),
         }
@@ -215,11 +256,23 @@ impl VideoDecoder {
         Self::check(track)?;
         let extra_data = &track.extra_data;
         Ok(match track.codec {
-            Codec::H265 => VideoDecoder::H265(
-                Box::new(frontend::Frontend::with_threads(threads)),
-                SourceFraming::h265(extra_data)?,
-            ),
-            Codec::Vp8 => VideoDecoder::Vp8(Box::new(Vp8::new(threads))),
+            Codec::H265 => {
+                let TrackKind::Video { height, .. } = track.kind else {
+                    unreachable!("only video tracks have pictures")
+                };
+                let mut decoder = frontend::Frontend::with_threads(threads);
+                decoder.set_form(ffv1::Form::Eight, YuvKind::of_video(Self::colour(track), height));
+                VideoDecoder::H265(Box::new(decoder), SourceFraming::h265(extra_data)?)
+            }
+            Codec::Vp8 => {
+                let decoder = Frontend::Vp8(vp8::frontend::Frontend::with_threads(threads));
+                VideoDecoder::Lenient(Box::new(Lenient::new(decoder)))
+            }
+            Codec::THEORA => {
+                let mut decoder = theora::Frontend::with_threads(threads);
+                decoder.configure(extra_data)?;
+                VideoDecoder::Lenient(Box::new(Lenient::new(Frontend::Theora(decoder))))
+            }
             Codec::Vp9 => {
                 VideoDecoder::Vp9(Box::new(vp9::frontend::Frontend::with_threads(threads)))
             }
@@ -293,7 +346,7 @@ impl VideoDecoder {
                 let frames = frontend.decode_any_depth(&framing.annexb(pkt)?, pkt.pts)?;
                 frames.into_iter().map(hevc_eight_bits).collect()
             }
-            VideoDecoder::Vp8(decoder) => decoder.decode(pkt),
+            VideoDecoder::Lenient(decoder) => decoder.decode(pkt),
             VideoDecoder::Vp9(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
             VideoDecoder::Mpeg2(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
             VideoDecoder::Mpeg4(frontend) => frontend.decode_packet(&pkt.data, pkt.pts)?,
@@ -343,7 +396,7 @@ impl VideoDecoder {
             VideoDecoder::H265(frontend, _) => {
                 frontend.flush_any_depth()?.into_iter().map(hevc_eight_bits).collect()
             }
-            VideoDecoder::Vp8(decoder) => decoder.flush()?,
+            VideoDecoder::Lenient(decoder) => decoder.flush()?,
             VideoDecoder::Vp9(frontend) => frontend.flush()?,
             VideoDecoder::Mpeg2(frontend) => frontend.flush()?,
             VideoDecoder::Mpeg4(frontend) => frontend.flush()?,
@@ -366,6 +419,7 @@ fn is_rgb(track: &Track, colour: Colour) -> bool {
         // does as well: 0 is the matrix of RGB.
         Codec::FFV1 => colour.matrix == 0 || is_rgb(&track.extra_data),
         Codec::H264 => h264_info::from_extra_data(&track.extra_data).is_some_and(|info| info.format.rgb),
+        Codec::H265 => hevc_info::from_extra_data(&track.extra_data).is_some_and(|info| info.rgb),
         _ => false,
     }
 }
@@ -553,7 +607,7 @@ impl Pictures {
     /// What to say about pictures that were left out, once at the end.
     pub fn warning(&self) -> Option<String> {
         let lost = match &self.decoder {
-            VideoDecoder::Vp8(decoder) => decoder.warning(),
+            VideoDecoder::Lenient(decoder) => decoder.warning(),
             _ => None,
         };
         let late = match self.late {

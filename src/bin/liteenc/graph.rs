@@ -20,7 +20,7 @@ use lite_encoder::audio::format::SampleFormat;
 use lite_encoder::codec::jpeg::YuvKind;
 use lite_encoder::demux::images::ImageFormat;
 use lite_encoder::demux::{Audible, Demuxer, PacketInfo, SkippedTrack};
-use lite_encoder::filter::{pack, to_yuv, PixelFormat};
+use lite_encoder::filter::{pack, to_yuv, PixelFormat, Titles};
 use lite_encoder::media::{
     Codec, Display, Metadata, Packet, PixelAspect, Rotation, Track, TrackId, TrackKind,
 };
@@ -33,7 +33,7 @@ use crate::complex::{Complex, Origin, Piece};
 use crate::cut::{CutDemuxer, Limits, Use, Wanted, Window};
 use crate::filters::crew::Hands;
 use crate::filters::flow::{Flow, Node, Worker};
-use crate::filters::inlet::{sound_packet, Inlet, PictureInlet, SoundInlet};
+use crate::filters::inlet::{sound_packet, Inlet, PictureInlet, SoundInlet, TitleInlet};
 use crate::filters::joints::Joint;
 use crate::filters::more::{self, Want};
 use crate::filters::sounds::{converter, SoundFilter};
@@ -96,6 +96,8 @@ enum What {
     Joint(Box<Joint>),
     /// Pictures or sound from nowhere.
     MadeUp(Box<MadeUp>, AnyLink),
+    /// Subtitles that are pictures, and what goes on top of their times.
+    Titles(Rc<Titles>, i64),
 }
 
 /// What comes out of a graph.
@@ -272,7 +274,11 @@ impl Graph {
                         continue;
                     }
                     Origin::Stream(map) => {
-                        let (file, number) = map.first(&inputs.kinds())?;
+                        let (file, number) = map.first(&inputs.kinds(), &|file, n| inputs.stream_info(file, n))?;
+                        if let Some(edge) = graph.titles(inputs, file, number)? {
+                            edges.push(edge);
+                            continue;
+                        }
                         Some(inputs.number(file, number))
                     }
                     Origin::Unused(kind) => {
@@ -379,6 +385,29 @@ impl Graph {
         outputs
     }
 
+    /// The edge for a stream of subtitles that are pictures. `None` if it is
+    /// something else.
+    fn titles(&mut self, inputs: &Inputs, file: usize, number: usize) -> Result<Option<usize>, Failure> {
+        let place = number.checked_sub(inputs.tracks_of(file));
+        let Some(track) = place.and_then(|place| inputs.subtitles(file).get(place)) else {
+            return Ok(None);
+        };
+        let name = inputs.args_of(file).path.display().to_string();
+        if !Titles::can_read(&track.format) {
+            return Err(Failure::unsupported(format!(
+                "`-filter_complex`: stream {file}:{number} has subtitles in the format {}, and those are no pictures \
+                 here; the filter `subtitles={name}` draws text",
+                track.format.name()
+            )));
+        }
+        let track = inputs.open_alone(file)?.read_subtitles(track.id)?;
+        let shift = nanos(inputs.shift(file)).saturating_sub(nanos(self.zero));
+        let end = inputs.joined().map_or(Duration::MAX, |joined| joined.parts[file].end);
+        let titles = Titles::new(track, end.saturating_sub(inputs.shift(file)))?;
+        let titles = What::Titles(Rc::new(titles), shift);
+        Ok(Some(self.part(titles, Vec::new(), 1, &name, 0)[0]))
+    }
+
     /// The edge for a stream, counted among those of all inputs.
     fn source(&mut self, inputs: &Inputs, place: usize) -> Result<usize, Failure> {
         let (file, number) = inputs.place_of(place);
@@ -434,17 +463,14 @@ impl Graph {
             None => first_rate(track, &mut *open()?)?,
         };
         // Files of raw pictures and single ones count pictures.
-        let counts = matches!(
-            track.codec,
-            Codec::RawVideo(_) | Codec::Png | Codec::Bmp | Codec::Mjpeg | Codec::Gif | Codec::Webp
-        );
+        let counts = matches!(track.codec, Codec::RawVideo(_)) || track.codec.is_picture();
         let tick = if counts { f64::from(rate.1) / f64::from(rate.0) } else { 1e-6 };
         Ok(AnyLink::Pictures(Link {
             shape,
             colour,
             kind: YuvKind::of_video(colour, shape.size.1),
             samples: Samples::Yuv,
-            has_alpha: matches!(track.codec, Codec::Png | Codec::Bmp | Codec::Gif | Codec::Webp),
+            has_alpha: track.codec.is_picture() && track.codec != Codec::Mjpeg,
             rate: Some(rate),
             unit: 1e-6,
             tick,
@@ -518,7 +544,7 @@ impl Graph {
                     let (AnyLink::Sound(link), is_endless) = given[0] else {
                         return Err(wrong("this is for sound, and it gets pictures".into()));
                     };
-                    let (stage, link) = filter.stage(link, is_real).map_err(wrong)?;
+                    let (stage, link) = filter.stage(link, &spot).map_err(wrong)?;
                     let is_endless = filter.is_endless(is_endless).map_err(wrong)?;
                     let line: Line<Sound> = Line::new(vec![stage]);
                     (Box::new(line), vec![(AnyLink::Sound(link), is_endless)])
@@ -529,6 +555,10 @@ impl Graph {
                     let inlet = Inlet { demuxer, track, shift: 0, from: Duration::ZERO };
                     let worker = self.worker(inlet, link, &Window::default(), is_real)?;
                     (worker, vec![(*link, made.is_endless())])
+                }
+                What::Titles(titles, shift) => {
+                    let link = AnyLink::Pictures(TitleInlet::link(titles));
+                    (Box::new(TitleInlet::new(titles.clone(), *shift, is_real)), vec![(link, false)])
                 }
                 What::Joint(joint) => {
                     let kind = |link: &AnyLink| match link {

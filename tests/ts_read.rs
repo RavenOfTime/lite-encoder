@@ -417,7 +417,7 @@ fn other_programs_and_streams_are_left_alone() {
         .collect();
     let expected = [
         (1, SkippedKind::Video, "mpeg2video"),
-        (2, SkippedKind::Audio, "dts"),
+        (2, SkippedKind::Audio, "dts without any frames"),
         (4, SkippedKind::Other, "scte-35"),
     ];
     assert_eq!(skipped, expected);

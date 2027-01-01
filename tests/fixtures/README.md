@@ -1939,6 +1939,34 @@ No encoder at hand writes separate colour planes. `h264-planes.h264` is made of 
 streams from libx264, one for each plane of the source: their slices follow one another, with
 `colour_plane_id` put into each header, below one sequence parameter set that says 4:4:4.
 
+## H.265 beyond 4:2:0 with 8 or 10 bits (`x265-rext-*`)
+
+Annex B streams from libx265, 66x50 pixels, for `tests/hevc_wide.rs` and `tests/liteenc_wide.rs`.
+The first has the checksums that `ffmpeg -i FILE -f framehash -hash crc32 -` gives for them.
+The rarer tools of the range extensions are in random streams that the unit tests of
+`codec::h265::decoder` write themselves.
+
+| File | Contents | Frames | Size |
+|---|---|---|---|
+| `x265-rext-420-12.hevc` | 12-bit 4:2:0 | 4 | 1 477 bytes |
+| `x265-rext-422-10.hevc` | 10-bit 4:2:2, chroma quantiser offsets, weighted prediction | 4 | 1 880 bytes |
+| `x265-rext-444.hevc` | 8-bit 4:4:4, blocks without a transform | 4 | 1 247 bytes |
+| `x265-rext-grey12.hevc` | 12-bit without colour | 4 | 1 313 bytes |
+| `x265-rext-rgb.hevc` | 8-bit RGB, coded as 4:4:4 | 3 | 1 621 bytes |
+
+The source is `testsrc2=s=66x50:r=25,noise=alls=6:allf=t:all_seed=5`, or
+`mandelbrot=s=66x50:r=25,scroll=h=0.03:v=0.02` for the last. The second one:
+
+```
+ffmpeg -f lavfi -i "testsrc2=s=66x50:r=25,noise=alls=6:allf=t:all_seed=5" -frames:v 4 \
+  -pix_fmt yuv422p10le -c:v libx265 -threads 1 -crf 21 \
+  -x265-params "pools=none:frame-threads=1:info=0:bframes=1:ctu=32:cbqpoffs=3:crqpoffs=-2:weightp=1" \
+  -bsf:v filter_units=remove_types=39-40 -flags:v +bitexact x265-rext-422-10.hevc
+```
+
+The others have `-crf 22` (4:4:4, with `tskip=1`, and RGB) or `-crf 21`, and `x265-rext-grey12`
+has `bframes=0:ctu=16`.
+
 ## MPEG-2 and MPEG-1 video
 
 Bare streams for `tests/mpeg2_decode.rs`. Nobody's pictures: the first is ffmpeg's
@@ -1969,3 +1997,108 @@ Containers for `tests/ps_read.rs` and `tests/mpeg2_ts.rs`, all by ffmpeg with
 | `mpeg2-ps.vob` | 64x48, 48000, `-t 0.4 -map 0 -map 1 -map 1 -c:v mpeg2video -bf 2 -g 6 -q:v 14 -c:a:0 mp2 -b:a:0 64k -c:a:1 ac3 -b:a:1 64k -ac 1 -f vob` | 12 288 bytes |
 | `mpeg1-ps.mpg` | 48x32, 44100, `-t 0.32 -c:v mpeg1video -bf 1 -g 4 -q:v 14 -c:a mp2 -b:a 48k -ac 1 -f mpeg` | 4 096 bytes |
 | `mpeg2-ts.ts` | 48x32, no sound, `-t 0.32 -c:v mpeg2video -bf 2 -g 4 -q:v 14 -f mpegts` | 3 948 bytes |
+
+## DTS (`dts-*`)
+
+Streams for `tests/dts.rs` and the tests in `src/codec/dts/`. The first two are from ffmpeg's
+encoder. No encoder at hand writes the extensions, so the other two are noise from the test code
+in `src/codec/dts/extended.rs` and `made.rs`, and tests check that it still writes the same bytes.
+
+| File | What is in it | Size |
+|---|---|---|
+| `dts-5.1.dts` | 5.1 at 48 kHz, 7 frames of 512 samples, 768 kbit/s | 7 168 bytes |
+| `dts-stereo-44k.dts` | stereo at 44.1 kHz with prediction, 8 frames, 256 kbit/s | 2 976 bytes |
+| `dts-made-7.1-96k.dts` | 7.1 at 96 kHz, 2 frames of 2048 samples: a core, and XBR, XXCh and X96 in a substream | 15 854 bytes |
+| `dts-made-lossless.dts` | lossless 7.1 at 48 kHz and 24 bits, 3 frames of 1024 samples: a core, and three sets of channels in a substream | 21 944 bytes |
+| `dts-made-7.1-96k.f32-every61` | what ffmpeg makes of it, one in 61 samples | 2 152 bytes |
+| `dts-made-x96.f32-every61` | the same of `stream(3, Kind::HighRate, 3)`, a core with X96 in it | 2 420 bytes |
+
+```
+ffmpeg -f lavfi -i "aevalsrc=0.3*sin(440*2*PI*t)|0.3*sin(660*2*PI*t*(1+t))|0.2*sin(880*2*PI*t)+0.05*(random(1)-0.5)|0.4*sin(50*2*PI*t)|0.2*(random(2)-0.5)*gt(sin(90*t)\,0)|0.3*sin(3000*2*PI*t):s=48000:d=0.07:c=5.1(side)" \
+  -c:a dca -strict -2 -b:a 768k -flags +bitexact -f dts dts-5.1.dts
+ffmpeg -f lavfi -i "aevalsrc=0.3*sin(441*2*PI*t)+0.05*(random(1)-0.5)|0.3*sin(2205*2*PI*t):s=44100:d=0.09:c=stereo" \
+  -c:a dca -strict -2 -dca_adpcm 1 -b:a 256k -flags +bitexact -f dts dts-stereo-44k.dts
+ffmpeg -cpuflags 0 -f dts -i dts-made-7.1-96k.dts -f f32le all.f32    # then every 61st number
+```
+
+`-cpuflags 0` is there because the vector code of ffmpeg 8.1 for low frequencies gives other
+samples than its plain code.
+
+## Theora
+
+Ogg files for `tests/theora_decode.rs`. Nobody's pictures: the first is ffmpeg's own
+test picture with noise, scrolling, and a sine beside it. The others are random: random
+setup headers (quantisers, code tables, loop filter limits), then pictures with random
+modes, vectors, levels for each block and coefficients, which use what no common encoder
+writes. The checksums in the test are of the pictures that ffmpeg 8.1 decodes, with
+`-threads 1`: with more threads, version 8.1 gives some streams wrong pictures.
+
+| File | What is in it | Size |
+|---|---|---|
+| `theora-sound.ogv` | 82×66 of 96×80, 20 pictures, a key frame every 8, Vorbis at 16 kHz, a title | 28 406 bytes |
+| `theora-random-420.ogv` | 66×50 from (7, 9) of 80×64, 4:2:0, 14 pictures and packets without a byte | 5 588 bytes |
+| `theora-random-422.ogv` | 51×63 from (3, 4) of 64×80, 4:2:2, 10 pictures and packets without a byte | 5 047 bytes |
+| `theora-random-444.ogv` | 45×41 from (2, 5) of 48×48, 4:4:4, 9 pictures, range sizes as encoders wrote them before the format was fixed | 4 566 bytes |
+
+```
+ffmpeg -f lavfi -i "testsrc2=s=82x66:r=25,noise=alls=6:allf=t:all_seed=5,scroll=v=0.02:h=0.03" \
+  -f lavfi -i "sine=f=440:r=16000" -t 0.8 -c:v libtheora -q:v 4 -g 8 -c:a libvorbis -q:a 0 \
+  -metadata title="A test" -fflags +bitexact -flags:v +bitexact -flags:a +bitexact theora-sound.ogv
+```
+
+## Filters: subtitles in the picture
+
+For `tests/liteenc_burn.rs`, all made for it.
+
+| File | What is in it | Size |
+|---|---|---|
+| `boxes.ttf` | the font of boxes of `tests/text_tools`, with the numbers that `tests/burn_tools/font.py` adds | 1 192 bytes |
+| `burn.txt` | how ffmpeg 8.1 draws the lines of `tests/burn_tools/cases.txt` with that font | 24 KB |
+| `burn-pgs.mkv` | Blu-ray subtitles: one white box, then two | 0.8 KB |
+| `burn-dvd.mkv` | the same as DVD subtitles | 0.8 KB |
+
+```
+python3 tests/burn_tools/expect.py ffmpeg tests/fixtures
+python3 tests/burn_tools/pictures.py boxes.sup
+ffmpeg -i boxes.sup -c:s copy -bitexact burn-pgs.mkv
+ffmpeg -i boxes.sup -c:s dvdsub -bitexact burn-dvd.mkv
+```
+
+## Filters for sound (`sounds3*`)
+
+What ffmpeg 8.1 makes of one short sound, for `tests/liteenc_sounds3.rs`. The sound is made in the
+test and again in `tests/sounds3_tools/expect.py`: 12 000 samples in stereo at 16 kHz, with
+triangles, noise, a louder and a quieter part, and a gap.
+
+| File | What is in it | Size |
+|---|---|---|
+| `sounds3.txt` | for each filter in `sounds3_tools/filters.txt` the filter, how many numbers come out of it, and some of them as `f32` | 23 KB |
+| `sounds3-said.txt` | for each filter in `sounds3_tools/said.txt` the filter and what it says about the sound | 37 KB |
+
+```
+python3 tests/sounds3_tools/expect.py FFMPEG
+```
+
+## HE-AAC
+
+Streams for `tests/aac_replication.rs` that use what encoders seldom write. All were made
+for the tests: the core is noise and tones out of ffmpeg's encoder, and each frame has a
+payload with random parameters: frame classes and borders, resolutions, patches, filters,
+noise, sines, coupling, new headers, and for parametric stereo numbers of bands, level
+differences, coherences and phases. The `.marks` files are what
+ffmpeg 8.1 plays (`-f f32le`): for every 512 samples of each channel one 32-bit float, their
+sum with random signs, as `marks` in the test works it out.
+
+| File | What is in it | Size |
+|---|---|---|
+| `he-aac-mono-24k.aac` | mono, 48 kHz over a core at 24 kHz, 16 frames, payloads with a CRC | 1 327 bytes |
+| `he-aac-stereo-22k.aac` | stereo, 44.1 kHz over 22.05 kHz, 16 frames | 2 107 bytes |
+| `he-aac-51-24k.aac` | 5.1, 48 kHz over 24 kHz, 16 frames | 6 273 bytes |
+| `he-aac-v2-24k.aac` | parametric stereo with phases, 10 and 20 bands, 48 kHz over 24 kHz, 16 frames | 2 658 bytes |
+| `he-aac-v2-12k.aac` | parametric stereo with 10, 20 and 34 bands, 24 kHz over 12 kHz, 16 frames | 2 859 bytes |
+| `*.marks` | ffmpeg's sound of each | 256 to 1 536 bytes |
+| `he-aac-stereo-22k-half.marks` | the same stream with a setup record that asks for 22.05 kHz: `2b 93 88 00` | 256 bytes |
+
+```
+ffmpeg -i he-aac-mono-24k.aac -f f32le all.f32      # and so on; then the sums
+```

@@ -1,0 +1,752 @@
+> astats
+[astats_0] Channel: 1
+[astats_0] DC offset: 0.000026
+[astats_0] Min level: -13892.000000
+[astats_0] Max level: 13743.000000
+[astats_0] Min difference: 0.000000
+[astats_0] Max difference: 10887.000000
+[astats_0] Mean difference: 1569.875323
+[astats_0] RMS difference: 2174.163313
+[astats_0] Peak level dB: -7.453438
+[astats_0] RMS level dB: -17.943981
+[astats_0] RMS peak dB: -15.765676
+[astats_0] RMS through dB: -26.626379
+[astats_0] Crest factor: 3.346009
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2
+[astats_0] Abs Peak count: 1
+[astats_0] Noise floor dB: -20.877033
+[astats_0] Noise floor count: 59
+[astats_0] Entropy: 0.810272
+[astats_0] Bit depth: 14/16/16/16
+[astats_0] Dynamic range: 88.875895
+[astats_0] Zero crossings: 1629
+[astats_0] Zero crossings rate: 0.135750
+[astats_0] Channel: 2
+[astats_0] DC offset: 0.000092
+[astats_0] Min level: -9619.000000
+[astats_0] Max level: 9605.000000
+[astats_0] Min difference: 0.000000
+[astats_0] Max difference: 4014.000000
+[astats_0] Mean difference: 1151.719727
+[astats_0] RMS difference: 1493.016563
+[astats_0] Peak level dB: -10.646135
+[astats_0] RMS level dB: -20.101617
+[astats_0] RMS peak dB: -17.919165
+[astats_0] RMS through dB: -28.743957
+[astats_0] Crest factor: 2.970121
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2
+[astats_0] Abs Peak count: 1
+[astats_0] Noise floor dB: -23.319298
+[astats_0] Noise floor count: 141
+[astats_0] Entropy: 0.787876
+[astats_0] Bit depth: 14/16/16/16
+[astats_0] Dynamic range: 85.683198
+[astats_0] Zero crossings: 1535
+[astats_0] Zero crossings rate: 0.127917
+[astats_0] Overall
+[astats_0] DC offset: 0.000092
+[astats_0] Min level: -13892.000000
+[astats_0] Max level: 13743.000000
+[astats_0] Min difference: 0.000000
+[astats_0] Max difference: 10887.000000
+[astats_0] Mean difference: 1360.797525
+[astats_0] RMS difference: 1864.951014
+[astats_0] Peak level dB: -7.453438
+[astats_0] RMS level dB: -18.890162
+[astats_0] RMS peak dB: -15.765676
+[astats_0] RMS through dB: -28.743957
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2.000000
+[astats_0] Abs Peak count: 1.000000
+[astats_0] Noise floor dB: -20.877033
+[astats_0] Noise floor count: 100.000000
+[astats_0] Entropy: 0.799074
+[astats_0] Bit depth: 14/16/16/16
+[astats_0] Number of samples: 12000
+> astats=length=0.1:metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_peak
+[ametadata_1] frame:0    pts:0       pts_time:0
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-15.819251
+[ametadata_1] frame:1    pts:1024    pts_time:0.064
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-15.727592
+[ametadata_1] frame:2    pts:2048    pts_time:0.128
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-15.755345
+[ametadata_1] frame:3    pts:3072    pts_time:0.192
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-19.271560
+[ametadata_1] frame:4    pts:4096    pts_time:0.256
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-28.451814
+[ametadata_1] frame:5    pts:5120    pts_time:0.32
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-23.543945
+[ametadata_1] frame:6    pts:6144    pts_time:0.384
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-15.825001
+[ametadata_1] frame:7    pts:7168    pts_time:0.448
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-15.713652
+[ametadata_1] frame:8    pts:8192    pts_time:0.512
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-15.777891
+[ametadata_1] frame:9    pts:9216    pts_time:0.576
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-20.577323
+[ametadata_1] frame:10   pts:10240   pts_time:0.64
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-27.943757
+[ametadata_1] frame:11   pts:11264   pts_time:0.704
+[ametadata_1] lavfi.astats.Overall.RMS_peak=-27.852507
+[astats_0] Channel: 1
+[astats_0] DC offset: -0.000554
+[astats_0] Min level: -3115.000000
+[astats_0] Max level: 3011.000000
+[astats_0] Min difference: 0.000000
+[astats_0] Max difference: 1750.000000
+[astats_0] Mean difference: 576.213605
+[astats_0] RMS difference: 692.107505
+[astats_0] Peak level dB: -20.439573
+[astats_0] RMS level dB: -27.852507
+[astats_0] RMS peak dB: -27.852507
+[astats_0] RMS through dB: -27.852507
+[astats_0] Crest factor: 2.347722
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2
+[astats_0] Abs Peak count: 1
+[astats_0] Noise floor dB: nan
+[astats_0] Noise floor count: 0
+[astats_0] Entropy: 0.661945
+[astats_0] Bit depth: 12/16/16/16
+[astats_0] Dynamic range: 66.347336
+[astats_0] Zero crossings: 102
+[astats_0] Zero crossings rate: 0.138587
+[astats_0] Channel: 2
+[astats_0] DC offset: -0.000422
+[astats_0] Min level: -2294.000000
+[astats_0] Max level: 2332.000000
+[astats_0] Min difference: 2.000000
+[astats_0] Max difference: 967.000000
+[astats_0] Mean difference: 425.617687
+[astats_0] RMS difference: 480.883236
+[astats_0] Peak level dB: -22.954163
+[astats_0] RMS level dB: -29.989256
+[astats_0] RMS peak dB: -29.989256
+[astats_0] RMS through dB: -29.989256
+[astats_0] Crest factor: 2.247784
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2
+[astats_0] Abs Peak count: 1
+[astats_0] Noise floor dB: nan
+[astats_0] Noise floor count: 0
+[astats_0] Entropy: 0.648647
+[astats_0] Bit depth: 12/16/16/16
+[astats_0] Dynamic range: 67.354571
+[astats_0] Zero crossings: 98
+[astats_0] Zero crossings rate: 0.133152
+[astats_0] Overall
+[astats_0] DC offset: -0.000554
+[astats_0] Min level: -3115.000000
+[astats_0] Max level: 3011.000000
+[astats_0] Min difference: 0.000000
+[astats_0] Max difference: 1750.000000
+[astats_0] Mean difference: 500.915646
+[astats_0] RMS difference: 595.928471
+[astats_0] Peak level dB: -20.439573
+[astats_0] RMS level dB: -28.790775
+[astats_0] RMS peak dB: -27.852507
+[astats_0] RMS through dB: -29.989256
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2.000000
+[astats_0] Abs Peak count: 1.000000
+[astats_0] Noise floor dB: nan
+[astats_0] Noise floor count: 0.000000
+[astats_0] Entropy: 0.655296
+[astats_0] Bit depth: 12/16/16/16
+[astats_0] Number of samples: 736
+> astats=length=0.05:metadata=1:reset=1,ametadata=print:key=lavfi.astats.1.Zero_crossings
+[ametadata_1] frame:0    pts:0       pts_time:0
+[ametadata_1] lavfi.astats.1.Zero_crossings=159.000000
+[ametadata_1] frame:1    pts:1024    pts_time:0.064
+[ametadata_1] lavfi.astats.1.Zero_crossings=148.000000
+[ametadata_1] frame:2    pts:2048    pts_time:0.128
+[ametadata_1] lavfi.astats.1.Zero_crossings=142.000000
+[ametadata_1] frame:3    pts:3072    pts_time:0.192
+[ametadata_1] lavfi.astats.1.Zero_crossings=149.000000
+[ametadata_1] frame:4    pts:4096    pts_time:0.256
+[ametadata_1] lavfi.astats.1.Zero_crossings=122.000000
+[ametadata_1] frame:5    pts:5120    pts_time:0.32
+[ametadata_1] lavfi.astats.1.Zero_crossings=76.000000
+[ametadata_1] frame:6    pts:6144    pts_time:0.384
+[ametadata_1] lavfi.astats.1.Zero_crossings=146.000000
+[ametadata_1] frame:7    pts:7168    pts_time:0.448
+[ametadata_1] lavfi.astats.1.Zero_crossings=152.000000
+[ametadata_1] frame:8    pts:8192    pts_time:0.512
+[ametadata_1] lavfi.astats.1.Zero_crossings=144.000000
+[ametadata_1] frame:9    pts:9216    pts_time:0.576
+[ametadata_1] lavfi.astats.1.Zero_crossings=134.000000
+[ametadata_1] frame:10   pts:10240   pts_time:0.64
+[ametadata_1] lavfi.astats.1.Zero_crossings=155.000000
+[ametadata_1] frame:11   pts:11264   pts_time:0.704
+[ametadata_1] lavfi.astats.1.Zero_crossings=102.000000
+[astats_0] Channel: 1
+[astats_0] DC offset: -0.000554
+[astats_0] Min level: -3115.000000
+[astats_0] Max level: 3011.000000
+[astats_0] Min difference: 0.000000
+[astats_0] Max difference: 1750.000000
+[astats_0] Mean difference: 576.213605
+[astats_0] RMS difference: 692.107505
+[astats_0] Peak level dB: -20.439573
+[astats_0] RMS level dB: -27.852507
+[astats_0] RMS peak dB: -27.852507
+[astats_0] RMS through dB: -27.852507
+[astats_0] Crest factor: 2.347722
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2
+[astats_0] Abs Peak count: 1
+[astats_0] Noise floor dB: nan
+[astats_0] Noise floor count: 0
+[astats_0] Entropy: 0.661945
+[astats_0] Bit depth: 12/16/16/16
+[astats_0] Dynamic range: 66.347336
+[astats_0] Zero crossings: 102
+[astats_0] Zero crossings rate: 0.138587
+[astats_0] Channel: 2
+[astats_0] DC offset: -0.000422
+[astats_0] Min level: -2294.000000
+[astats_0] Max level: 2332.000000
+[astats_0] Min difference: 2.000000
+[astats_0] Max difference: 967.000000
+[astats_0] Mean difference: 425.617687
+[astats_0] RMS difference: 480.883236
+[astats_0] Peak level dB: -22.954163
+[astats_0] RMS level dB: -29.989256
+[astats_0] RMS peak dB: -29.989256
+[astats_0] RMS through dB: -29.989256
+[astats_0] Crest factor: 2.247784
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2
+[astats_0] Abs Peak count: 1
+[astats_0] Noise floor dB: nan
+[astats_0] Noise floor count: 0
+[astats_0] Entropy: 0.648647
+[astats_0] Bit depth: 12/16/16/16
+[astats_0] Dynamic range: 67.354571
+[astats_0] Zero crossings: 98
+[astats_0] Zero crossings rate: 0.133152
+[astats_0] Overall
+[astats_0] DC offset: -0.000554
+[astats_0] Min level: -3115.000000
+[astats_0] Max level: 3011.000000
+[astats_0] Min difference: 0.000000
+[astats_0] Max difference: 1750.000000
+[astats_0] Mean difference: 500.915646
+[astats_0] RMS difference: 595.928471
+[astats_0] Peak level dB: -20.439573
+[astats_0] RMS level dB: -28.790775
+[astats_0] RMS peak dB: -27.852507
+[astats_0] RMS through dB: -29.989256
+[astats_0] Flat factor: 0.000000
+[astats_0] Peak count: 2.000000
+[astats_0] Abs Peak count: 1.000000
+[astats_0] Noise floor dB: nan
+[astats_0] Noise floor count: 0.000000
+[astats_0] Entropy: 0.655296
+[astats_0] Bit depth: 12/16/16/16
+[astats_0] Number of samples: 736
+> atrim=0:0.1,astats=metadata=1,ametadata=print
+[ametadata_2] frame:0    pts:0       pts_time:0
+[ametadata_2] lavfi.astats.1.DC_offset=0.000430
+[ametadata_2] lavfi.astats.1.Min_level=-13892.000000
+[ametadata_2] lavfi.astats.1.Max_level=12511.000000
+[ametadata_2] lavfi.astats.1.Min_difference=8.000000
+[ametadata_2] lavfi.astats.1.Max_difference=7043.000000
+[ametadata_2] lavfi.astats.1.Mean_difference=2358.842620
+[ametadata_2] lavfi.astats.1.RMS_difference=2823.797682
+[ametadata_2] lavfi.astats.1.Peak_level=-7.453438
+[ametadata_2] lavfi.astats.1.RMS_level=-15.819251
+[ametadata_2] lavfi.astats.1.RMS_peak=-17.211221
+[ametadata_2] lavfi.astats.1.RMS_trough=-17.798847
+[ametadata_2] lavfi.astats.1.Crest_factor=85847.439444
+[ametadata_2] lavfi.astats.1.Flat_factor=0.000000
+[ametadata_2] lavfi.astats.1.Peak_count=1.000000
+[ametadata_2] lavfi.astats.1.Noise_floor=-7.453438
+[ametadata_2] lavfi.astats.1.Noise_floor_count=225.000000
+[ametadata_2] lavfi.astats.1.Entropy=0.739758
+[ametadata_2] lavfi.astats.1.Bit_depth=14.000000
+[ametadata_2] lavfi.astats.1.Bit_depth2=16.000000
+[ametadata_2] lavfi.astats.1.Bit_depth3=16.000000
+[ametadata_2] lavfi.astats.1.Bit_depth4=16.000000
+[ametadata_2] lavfi.astats.1.Dynamic_range=88.875895
+[ametadata_2] lavfi.astats.1.Zero_crossings=159.000000
+[ametadata_2] lavfi.astats.1.Zero_crossings_rate=0.155273
+[ametadata_2] lavfi.astats.2.DC_offset=-0.000340
+[ametadata_2] lavfi.astats.2.Min_level=-9286.000000
+[ametadata_2] lavfi.astats.2.Max_level=9242.000000
+[ametadata_2] lavfi.astats.2.Min_difference=3.000000
+[ametadata_2] lavfi.astats.2.Max_difference=3892.000000
+[ametadata_2] lavfi.astats.2.Mean_difference=1688.455523
+[ametadata_2] lavfi.astats.2.RMS_difference=1898.274535
+[ametadata_2] lavfi.astats.2.Peak_level=-10.952160
+[ametadata_2] lavfi.astats.2.RMS_level=-17.998567
+[ametadata_2] lavfi.astats.2.RMS_peak=-19.388516
+[ametadata_2] lavfi.astats.2.RMS_trough=-19.977037
+[ametadata_2] lavfi.astats.2.Crest_factor=73749.149328
+[ametadata_2] lavfi.astats.2.Flat_factor=0.000000
+[ametadata_2] lavfi.astats.2.Peak_count=1.000000
+[ametadata_2] lavfi.astats.2.Noise_floor=-10.952160
+[ametadata_2] lavfi.astats.2.Noise_floor_count=225.000000
+[ametadata_2] lavfi.astats.2.Entropy=0.731238
+[ametadata_2] lavfi.astats.2.Bit_depth=14.000000
+[ametadata_2] lavfi.astats.2.Bit_depth2=16.000000
+[ametadata_2] lavfi.astats.2.Bit_depth3=16.000000
+[ametadata_2] lavfi.astats.2.Bit_depth4=16.000000
+[ametadata_2] lavfi.astats.2.Dynamic_range=62.454613
+[ametadata_2] lavfi.astats.2.Zero_crossings=145.000000
+[ametadata_2] lavfi.astats.2.Zero_crossings_rate=0.141602
+[ametadata_2] lavfi.astats.Overall.DC_offset=0.000430
+[ametadata_2] lavfi.astats.Overall.Min_level=-13892.000000
+[ametadata_2] lavfi.astats.Overall.Max_level=12511.000000
+[ametadata_2] lavfi.astats.Overall.Min_difference=3.000000
+[ametadata_2] lavfi.astats.Overall.Max_difference=7043.000000
+[ametadata_2] lavfi.astats.Overall.Mean_difference=2023.649071
+[ametadata_2] lavfi.astats.Overall.RMS_difference=2405.959223
+[ametadata_2] lavfi.astats.Overall.Peak_level=-7.453438
+[ametadata_2] lavfi.astats.Overall.RMS_level=-16.773621
+[ametadata_2] lavfi.astats.Overall.RMS_peak=-17.211221
+[ametadata_2] lavfi.astats.Overall.RMS_trough=-19.977037
+[ametadata_2] lavfi.astats.Overall.Flat_factor=0.000000
+[ametadata_2] lavfi.astats.Overall.Peak_count=2.000000
+[ametadata_2] lavfi.astats.Overall.Abs_Peak_count=1.000000
+[ametadata_2] lavfi.astats.Overall.Noise_floor=-7.453438
+[ametadata_2] lavfi.astats.Overall.Noise_floor_count=225.000000
+[ametadata_2] lavfi.astats.Overall.Entropy=0.735498
+[ametadata_2] lavfi.astats.Overall.Bit_depth=14.000000
+[ametadata_2] lavfi.astats.Overall.Bit_depth2=16.000000
+[ametadata_2] lavfi.astats.Overall.Bit_depth3=16.000000
+[ametadata_2] lavfi.astats.Overall.Bit_depth4=16.000000
+[ametadata_2] lavfi.astats.Overall.Number_of_samples=1024.000000
+[ametadata_2] frame:1    pts:1024    pts_time:0.064
+[ametadata_2] lavfi.astats.1.DC_offset=0.001031
+[ametadata_2] lavfi.astats.1.Min_level=-13892.000000
+[ametadata_2] lavfi.astats.1.Max_level=13620.000000
+[ametadata_2] lavfi.astats.1.Min_difference=3.000000
+[ametadata_2] lavfi.astats.1.Max_difference=7043.000000
+[ametadata_2] lavfi.astats.1.Mean_difference=2356.568480
+[ametadata_2] lavfi.astats.1.RMS_difference=2825.902323
+[ametadata_2] lavfi.astats.1.Peak_level=-7.453438
+[ametadata_2] lavfi.astats.1.RMS_level=-15.763682
+[ametadata_2] lavfi.astats.1.RMS_peak=-16.361933
+[ametadata_2] lavfi.astats.1.RMS_trough=-17.798847
+[ametadata_2] lavfi.astats.1.Crest_factor=85299.971618
+[ametadata_2] lavfi.astats.1.Flat_factor=0.000000
+[ametadata_2] lavfi.astats.1.Peak_count=1.000000
+[ametadata_2] lavfi.astats.1.Noise_floor=-7.625191
+[ametadata_2] lavfi.astats.1.Noise_floor_count=200.000000
+[ametadata_2] lavfi.astats.1.Entropy=0.774003
+[ametadata_2] lavfi.astats.1.Bit_depth=14.000000
+[ametadata_2] lavfi.astats.1.Bit_depth2=16.000000
+[ametadata_2] lavfi.astats.1.Bit_depth3=16.000000
+[ametadata_2] lavfi.astats.1.Bit_depth4=16.000000
+[ametadata_2] lavfi.astats.1.Dynamic_range=88.875895
+[ametadata_2] lavfi.astats.1.Zero_crossings=243.000000
+[ametadata_2] lavfi.astats.1.Zero_crossings_rate=0.151875
+[ametadata_2] lavfi.astats.2.DC_offset=0.000395
+[ametadata_2] lavfi.astats.2.Min_level=-9286.000000
+[ametadata_2] lavfi.astats.2.Max_level=9399.000000
+[ametadata_2] lavfi.astats.2.Min_difference=3.000000
+[ametadata_2] lavfi.astats.2.Max_difference=3892.000000
+[ametadata_2] lavfi.astats.2.Mean_difference=1688.218887
+[ametadata_2] lavfi.astats.2.RMS_difference=1898.801817
+[ametadata_2] lavfi.astats.2.Peak_level=-10.847101
+[ametadata_2] lavfi.astats.2.RMS_level=-17.956283
+[ametadata_2] lavfi.astats.2.RMS_peak=-18.565168
+[ametadata_2] lavfi.astats.2.RMS_trough=-19.977037
+[ametadata_2] lavfi.astats.2.Crest_factor=74284.090680
+[ametadata_2] lavfi.astats.2.Flat_factor=0.000000
+[ametadata_2] lavfi.astats.2.Peak_count=1.000000
+[ametadata_2] lavfi.astats.2.Noise_floor=-10.952160
+[ametadata_2] lavfi.astats.2.Noise_floor_count=286.000000
+[ametadata_2] lavfi.astats.2.Entropy=0.764708
+[ametadata_2] lavfi.astats.2.Bit_depth=14.000000
+[ametadata_2] lavfi.astats.2.Bit_depth2=16.000000
+[ametadata_2] lavfi.astats.2.Bit_depth3=16.000000
+[ametadata_2] lavfi.astats.2.Bit_depth4=16.000000
+[ametadata_2] lavfi.astats.2.Dynamic_range=62.559672
+[ametadata_2] lavfi.astats.2.Zero_crossings=229.000000
+[ametadata_2] lavfi.astats.2.Zero_crossings_rate=0.143125
+[ametadata_2] lavfi.astats.Overall.DC_offset=0.001031
+[ametadata_2] lavfi.astats.Overall.Min_level=-13892.000000
+[ametadata_2] lavfi.astats.Overall.Max_level=13620.000000
+[ametadata_2] lavfi.astats.Overall.Min_difference=3.000000
+[ametadata_2] lavfi.astats.Overall.Max_difference=7043.000000
+[ametadata_2] lavfi.astats.Overall.Mean_difference=2022.393684
+[ametadata_2] lavfi.astats.Overall.RMS_difference=2407.402363
+[ametadata_2] lavfi.astats.Overall.Peak_level=-7.453438
+[ametadata_2] lavfi.astats.Overall.RMS_level=-16.723057
+[ametadata_2] lavfi.astats.Overall.RMS_peak=-16.361933
+[ametadata_2] lavfi.astats.Overall.RMS_trough=-19.977037
+[ametadata_2] lavfi.astats.Overall.Flat_factor=0.000000
+[ametadata_2] lavfi.astats.Overall.Peak_count=2.000000
+[ametadata_2] lavfi.astats.Overall.Abs_Peak_count=1.000000
+[ametadata_2] lavfi.astats.Overall.Noise_floor=-7.625191
+[ametadata_2] lavfi.astats.Overall.Noise_floor_count=243.000000
+[ametadata_2] lavfi.astats.Overall.Entropy=0.769355
+[ametadata_2] lavfi.astats.Overall.Bit_depth=14.000000
+[ametadata_2] lavfi.astats.Overall.Bit_depth2=16.000000
+[ametadata_2] lavfi.astats.Overall.Bit_depth3=16.000000
+[ametadata_2] lavfi.astats.Overall.Bit_depth4=16.000000
+[ametadata_2] lavfi.astats.Overall.Number_of_samples=1600.000000
+[astats_1] Channel: 1
+[astats_1] DC offset: 0.001031
+[astats_1] Min level: -13892.000000
+[astats_1] Max level: 13620.000000
+[astats_1] Min difference: 3.000000
+[astats_1] Max difference: 7043.000000
+[astats_1] Mean difference: 2356.568480
+[astats_1] RMS difference: 2825.902323
+[astats_1] Peak level dB: -7.453438
+[astats_1] RMS level dB: -15.763682
+[astats_1] RMS peak dB: -16.361933
+[astats_1] RMS through dB: -17.798847
+[astats_1] Crest factor: 2.603228
+[astats_1] Flat factor: 0.000000
+[astats_1] Peak count: 2
+[astats_1] Abs Peak count: 1
+[astats_1] Noise floor dB: -7.625191
+[astats_1] Noise floor count: 200
+[astats_1] Entropy: 0.774003
+[astats_1] Bit depth: 14/16/16/16
+[astats_1] Dynamic range: 88.875895
+[astats_1] Zero crossings: 243
+[astats_1] Zero crossings rate: 0.151875
+[astats_1] Channel: 2
+[astats_1] DC offset: 0.000395
+[astats_1] Min level: -9286.000000
+[astats_1] Max level: 9399.000000
+[astats_1] Min difference: 3.000000
+[astats_1] Max difference: 3892.000000
+[astats_1] Mean difference: 1688.218887
+[astats_1] RMS difference: 1898.801817
+[astats_1] Peak level dB: -10.847101
+[astats_1] RMS level dB: -17.956283
+[astats_1] RMS peak dB: -18.565168
+[astats_1] RMS through dB: -19.977037
+[astats_1] Crest factor: 2.267040
+[astats_1] Flat factor: 0.000000
+[astats_1] Peak count: 2
+[astats_1] Abs Peak count: 1
+[astats_1] Noise floor dB: -10.952160
+[astats_1] Noise floor count: 286
+[astats_1] Entropy: 0.764708
+[astats_1] Bit depth: 14/16/16/16
+[astats_1] Dynamic range: 62.559672
+[astats_1] Zero crossings: 229
+[astats_1] Zero crossings rate: 0.143125
+[astats_1] Overall
+[astats_1] DC offset: 0.001031
+[astats_1] Min level: -13892.000000
+[astats_1] Max level: 13620.000000
+[astats_1] Min difference: 3.000000
+[astats_1] Max difference: 7043.000000
+[astats_1] Mean difference: 2022.393684
+[astats_1] RMS difference: 2407.402363
+[astats_1] Peak level dB: -7.453438
+[astats_1] RMS level dB: -16.723057
+[astats_1] RMS peak dB: -16.361933
+[astats_1] RMS through dB: -19.977037
+[astats_1] Flat factor: 0.000000
+[astats_1] Peak count: 2.000000
+[astats_1] Abs Peak count: 1.000000
+[astats_1] Noise floor dB: -7.625191
+[astats_1] Noise floor count: 243.000000
+[astats_1] Entropy: 0.769355
+[astats_1] Bit depth: 14/16/16/16
+[astats_1] Number of samples: 1600
+> ashowinfo
+[ashowinfo_0] n:0 pts:0 pts_time:0 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:D54AE55C plane_checksums: [ D54AE55C ]
+[ashowinfo_0] n:1 pts:1024 pts_time:0.064 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:17C6EC18 plane_checksums: [ 17C6EC18 ]
+[ashowinfo_0] n:2 pts:2048 pts_time:0.128 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:9F6AF2F4 plane_checksums: [ 9F6AF2F4 ]
+[ashowinfo_0] n:3 pts:3072 pts_time:0.192 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:C400E562 plane_checksums: [ C400E562 ]
+[ashowinfo_0] n:4 pts:4096 pts_time:0.256 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:43EBF59C plane_checksums: [ 43EBF59C ]
+[ashowinfo_0] n:5 pts:5120 pts_time:0.32 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:83033B3E plane_checksums: [ 83033B3E ]
+[ashowinfo_0] n:6 pts:6144 pts_time:0.384 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:9CE6FD10 plane_checksums: [ 9CE6FD10 ]
+[ashowinfo_0] n:7 pts:7168 pts_time:0.448 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:F30803AE plane_checksums: [ F30803AE ]
+[ashowinfo_0] n:8 pts:8192 pts_time:0.512 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:14C2027C plane_checksums: [ 14C2027C ]
+[ashowinfo_0] n:9 pts:9216 pts_time:0.576 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:EC6FD405 plane_checksums: [ EC6FD405 ]
+[ashowinfo_0] n:10 pts:10240 pts_time:0.64 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:9774FDD8 plane_checksums: [ 9774FDD8 ]
+[ashowinfo_0] n:11 pts:11264 pts_time:0.704 fmt:s16 channels:2 chlayout:stereo rate:16000 nb_samples:736 checksum:DA65B812 plane_checksums: [ DA65B812 ]
+> aeval=val(0)/3|val(1)/3:c=same,aformat=fltp,ashowinfo
+[ashowinfo_2] n:0 pts:0 pts_time:0 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:8FC2D42F plane_checksums: [ 3835F230 7471E1F0 ]
+[ashowinfo_2] n:1 pts:1024 pts_time:0.064 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:4829D86B plane_checksums: [ CB8B0019 EC71D852 ]
+[ashowinfo_2] n:2 pts:2048 pts_time:0.128 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:CF63E439 plane_checksums: [ 7E9D0B5C 861CD8DD ]
+[ashowinfo_2] n:3 pts:3072 pts_time:0.192 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:5083910C plane_checksums: [ ED09E47A ED24AC83 ]
+[ashowinfo_2] n:4 pts:4096 pts_time:0.256 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:8087BB28 plane_checksums: [ B038EE7E 10A8CC9B ]
+[ashowinfo_2] n:5 pts:5120 pts_time:0.32 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:24EB44EE plane_checksums: [ 497AB176 D4FA9369 ]
+[ashowinfo_2] n:6 pts:6144 pts_time:0.384 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:2860F4DD plane_checksums: [ B55322FC 922ED1E1 ]
+[ashowinfo_2] n:7 pts:7168 pts_time:0.448 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:3481BFF3 plane_checksums: [ 37571B90 E344A463 ]
+[ashowinfo_2] n:8 pts:8192 pts_time:0.512 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:FC84D525 plane_checksums: [ 3D5DF4DB 2995E03B ]
+[ashowinfo_2] n:9 pts:9216 pts_time:0.576 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:72FF830D plane_checksums: [ 7EF8D947 B83DA9B7 ]
+[ashowinfo_2] n:10 pts:10240 pts_time:0.64 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:1024 checksum:D2AB6B21 plane_checksums: [ 21DAD9AD 14BC9165 ]
+[ashowinfo_2] n:11 pts:11264 pts_time:0.704 fmt:fltp channels:2 chlayout:stereo rate:16000 nb_samples:736 checksum:66F59C11 plane_checksums: [ E3EAD549 2BC1C6B9 ]
+> atrim=0:0.3,aspectralstats=win_size=2048,ametadata=print
+[ametadata_2] frame:0    pts:0       pts_time:0
+[ametadata_2] lavfi.aspectralstats.1.mean=0.000564084
+[ametadata_2] lavfi.aspectralstats.1.variance=2.08818e-06
+[ametadata_2] lavfi.aspectralstats.1.centroid=2754.53
+[ametadata_2] lavfi.aspectralstats.1.spread=2390.84
+[ametadata_2] lavfi.aspectralstats.1.skewness=0.652453
+[ametadata_2] lavfi.aspectralstats.1.kurtosis=2.18564
+[ametadata_2] lavfi.aspectralstats.1.entropy=0.558349
+[ametadata_2] lavfi.aspectralstats.1.flatness=0.609922
+[ametadata_2] lavfi.aspectralstats.1.crest=43.6919
+[ametadata_2] lavfi.aspectralstats.1.flux=0.0496399
+[ametadata_2] lavfi.aspectralstats.1.slope=-0.000525261
+[ametadata_2] lavfi.aspectralstats.1.decrease=0.00502658
+[ametadata_2] lavfi.aspectralstats.1.rolloff=5875
+[ametadata_2] lavfi.aspectralstats.2.mean=0.000346213
+[ametadata_2] lavfi.aspectralstats.2.variance=1.3378e-06
+[ametadata_2] lavfi.aspectralstats.2.centroid=2169.14
+[ametadata_2] lavfi.aspectralstats.2.spread=2181.06
+[ametadata_2] lavfi.aspectralstats.2.skewness=1.1197
+[ametadata_2] lavfi.aspectralstats.2.kurtosis=3.2123
+[ametadata_2] lavfi.aspectralstats.2.entropy=0.348978
+[ametadata_2] lavfi.aspectralstats.2.flatness=0.48366
+[ametadata_2] lavfi.aspectralstats.2.crest=56.6141
+[ametadata_2] lavfi.aspectralstats.2.flux=0.0386348
+[ametadata_2] lavfi.aspectralstats.2.slope=-0.000474388
+[ametadata_2] lavfi.aspectralstats.2.decrease=0.00965993
+[ametadata_2] lavfi.aspectralstats.2.rolloff=4867.19
+[ametadata_2] frame:1    pts:1024    pts_time:0.064
+[ametadata_2] lavfi.aspectralstats.1.mean=0.00060354
+[ametadata_2] lavfi.aspectralstats.1.variance=4.51818e-06
+[ametadata_2] lavfi.aspectralstats.1.centroid=3190.6
+[ametadata_2] lavfi.aspectralstats.1.spread=2469.05
+[ametadata_2] lavfi.aspectralstats.1.skewness=0.42283
+[ametadata_2] lavfi.aspectralstats.1.kurtosis=1.87643
+[ametadata_2] lavfi.aspectralstats.1.entropy=0.583366
+[ametadata_2] lavfi.aspectralstats.1.flatness=0.633792
+[ametadata_2] lavfi.aspectralstats.1.crest=81.1115
+[ametadata_2] lavfi.aspectralstats.1.flux=0.0363233
+[ametadata_2] lavfi.aspectralstats.1.slope=-0.000364612
+[ametadata_2] lavfi.aspectralstats.1.decrease=0.00752331
+[ametadata_2] lavfi.aspectralstats.1.rolloff=6515.62
+[ametadata_2] lavfi.aspectralstats.2.mean=0.000310086
+[ametadata_2] lavfi.aspectralstats.2.variance=2.8405e-06
+[ametadata_2] lavfi.aspectralstats.2.centroid=2757.02
+[ametadata_2] lavfi.aspectralstats.2.spread=2424.47
+[ametadata_2] lavfi.aspectralstats.2.skewness=0.683709
+[ametadata_2] lavfi.aspectralstats.2.kurtosis=2.19509
+[ametadata_2] lavfi.aspectralstats.2.entropy=0.302568
+[ametadata_2] lavfi.aspectralstats.2.flatness=0.505472
+[ametadata_2] lavfi.aspectralstats.2.crest=125.331
+[ametadata_2] lavfi.aspectralstats.2.flux=0.0284595
+[ametadata_2] lavfi.aspectralstats.2.slope=-0.000288166
+[ametadata_2] lavfi.aspectralstats.2.decrease=0.00998427
+[ametadata_2] lavfi.aspectralstats.2.rolloff=6093.75
+[ametadata_2] frame:2    pts:2048    pts_time:0.128
+[ametadata_2] lavfi.aspectralstats.1.mean=0.000589785
+[ametadata_2] lavfi.aspectralstats.1.variance=4.5021e-06
+[ametadata_2] lavfi.aspectralstats.1.centroid=3254.74
+[ametadata_2] lavfi.aspectralstats.1.spread=2462.7
+[ametadata_2] lavfi.aspectralstats.1.skewness=0.335268
+[ametadata_2] lavfi.aspectralstats.1.kurtosis=1.8143
+[ametadata_2] lavfi.aspectralstats.1.entropy=0.571108
+[ametadata_2] lavfi.aspectralstats.1.flatness=0.635539
+[ametadata_2] lavfi.aspectralstats.1.crest=83.3634
+[ametadata_2] lavfi.aspectralstats.1.flux=0.0103329
+[ametadata_2] lavfi.aspectralstats.1.slope=-0.000327932
+[ametadata_2] lavfi.aspectralstats.1.decrease=0.00262649
+[ametadata_2] lavfi.aspectralstats.1.rolloff=6445.31
+[ametadata_2] lavfi.aspectralstats.2.mean=0.000306123
+[ametadata_2] lavfi.aspectralstats.2.variance=2.85242e-06
+[ametadata_2] lavfi.aspectralstats.2.centroid=2797.74
+[ametadata_2] lavfi.aspectralstats.2.spread=2426.33
+[ametadata_2] lavfi.aspectralstats.2.skewness=0.620701
+[ametadata_2] lavfi.aspectralstats.2.kurtosis=2.10765
+[ametadata_2] lavfi.aspectralstats.2.entropy=0.298228
+[ametadata_2] lavfi.aspectralstats.2.flatness=0.503983
+[ametadata_2] lavfi.aspectralstats.2.crest=127.234
+[ametadata_2] lavfi.aspectralstats.2.flux=0.00419484
+[ametadata_2] lavfi.aspectralstats.2.slope=-0.000275135
+[ametadata_2] lavfi.aspectralstats.2.decrease=0.0058208
+[ametadata_2] lavfi.aspectralstats.2.rolloff=6062.5
+[ametadata_2] frame:3    pts:3072    pts_time:0.192
+[ametadata_2] lavfi.aspectralstats.1.mean=0.000609208
+[ametadata_2] lavfi.aspectralstats.1.variance=4.07012e-06
+[ametadata_2] lavfi.aspectralstats.1.centroid=3006.9
+[ametadata_2] lavfi.aspectralstats.1.spread=2434.98
+[ametadata_2] lavfi.aspectralstats.1.skewness=0.490916
+[ametadata_2] lavfi.aspectralstats.1.kurtosis=1.96382
+[ametadata_2] lavfi.aspectralstats.1.entropy=0.58903
+[ametadata_2] lavfi.aspectralstats.1.flatness=0.619756
+[ametadata_2] lavfi.aspectralstats.1.crest=72.226
+[ametadata_2] lavfi.aspectralstats.1.flux=0.014397
+[ametadata_2] lavfi.aspectralstats.1.slope=-0.00045197
+[ametadata_2] lavfi.aspectralstats.1.decrease=0.00840452
+[ametadata_2] lavfi.aspectralstats.1.rolloff=6234.38
+[ametadata_2] lavfi.aspectralstats.2.mean=0.000340134
+[ametadata_2] lavfi.aspectralstats.2.variance=2.64108e-06
+[ametadata_2] lavfi.aspectralstats.2.centroid=2512.87
+[ametadata_2] lavfi.aspectralstats.2.spread=2347.48
+[ametadata_2] lavfi.aspectralstats.2.skewness=0.819083
+[ametadata_2] lavfi.aspectralstats.2.kurtosis=2.469
+[ametadata_2] lavfi.aspectralstats.2.entropy=0.331686
+[ametadata_2] lavfi.aspectralstats.2.flatness=0.48941
+[ametadata_2] lavfi.aspectralstats.2.crest=102.767
+[ametadata_2] lavfi.aspectralstats.2.flux=0.0091421
+[ametadata_2] lavfi.aspectralstats.2.slope=-0.000378373
+[ametadata_2] lavfi.aspectralstats.2.decrease=0.0138215
+[ametadata_2] lavfi.aspectralstats.2.rolloff=5640.62
+[ametadata_2] frame:4    pts:4096    pts_time:0.256
+[ametadata_2] lavfi.aspectralstats.1.mean=0.000194333
+[ametadata_2] lavfi.aspectralstats.1.variance=3.31599e-07
+[ametadata_2] lavfi.aspectralstats.1.centroid=2893.69
+[ametadata_2] lavfi.aspectralstats.1.spread=2438.78
+[ametadata_2] lavfi.aspectralstats.1.skewness=0.560021
+[ametadata_2] lavfi.aspectralstats.1.kurtosis=2.0093
+[ametadata_2] lavfi.aspectralstats.1.entropy=0.223272
+[ametadata_2] lavfi.aspectralstats.1.flatness=0.640215
+[ametadata_2] lavfi.aspectralstats.1.crest=71.0583
+[ametadata_2] lavfi.aspectralstats.1.flux=0.0489833
+[ametadata_2] lavfi.aspectralstats.1.slope=-0.000160674
+[ametadata_2] lavfi.aspectralstats.1.decrease=0.00966116
+[ametadata_2] lavfi.aspectralstats.1.rolloff=6195.31
+[ametadata_2] lavfi.aspectralstats.2.mean=0.000112873
+[ametadata_2] lavfi.aspectralstats.2.variance=2.15798e-07
+[ametadata_2] lavfi.aspectralstats.2.centroid=2365.24
+[ametadata_2] lavfi.aspectralstats.2.spread=2307.52
+[ametadata_2] lavfi.aspectralstats.2.skewness=0.913863
+[ametadata_2] lavfi.aspectralstats.2.kurtosis=2.65917
+[ametadata_2] lavfi.aspectralstats.2.entropy=0.131357
+[ametadata_2] lavfi.aspectralstats.2.flatness=0.503366
+[ametadata_2] lavfi.aspectralstats.2.crest=97.6175
+[ametadata_2] lavfi.aspectralstats.2.flux=0.0384769
+[ametadata_2] lavfi.aspectralstats.2.slope=-0.00013806
+[ametadata_2] lavfi.aspectralstats.2.decrease=0.00848532
+[ametadata_2] lavfi.aspectralstats.2.rolloff=5476.56
+> aphasemeter=video=0,ametadata=print
+[ametadata_1] frame:0    pts:0       pts_time:0
+[ametadata_1] lavfi.aphasemeter.phase=0.362346
+[ametadata_1] frame:1    pts:1024    pts_time:0.064
+[ametadata_1] lavfi.aphasemeter.phase=0.375674
+[ametadata_1] frame:2    pts:2048    pts_time:0.128
+[ametadata_1] lavfi.aphasemeter.phase=0.370890
+[ametadata_1] frame:3    pts:3072    pts_time:0.192
+[ametadata_1] lavfi.aphasemeter.phase=0.372265
+[ametadata_1] frame:4    pts:4096    pts_time:0.256
+[ametadata_1] lavfi.aphasemeter.phase=0.446216
+[ametadata_1] frame:5    pts:5120    pts_time:0.32
+[ametadata_1] lavfi.aphasemeter.phase=0.669369
+[ametadata_1] frame:6    pts:6144    pts_time:0.384
+[ametadata_1] lavfi.aphasemeter.phase=0.374694
+[ametadata_1] frame:7    pts:7168    pts_time:0.448
+[ametadata_1] lavfi.aphasemeter.phase=0.378181
+[ametadata_1] frame:8    pts:8192    pts_time:0.512
+[ametadata_1] lavfi.aphasemeter.phase=0.381729
+[ametadata_1] frame:9    pts:9216    pts_time:0.576
+[ametadata_1] lavfi.aphasemeter.phase=0.377763
+[ametadata_1] frame:10   pts:10240   pts_time:0.64
+[ametadata_1] lavfi.aphasemeter.phase=0.373066
+[ametadata_1] frame:11   pts:11264   pts_time:0.704
+[ametadata_1] lavfi.aphasemeter.phase=0.362283
+> pan=stereo|c0=c0|c1=c0,aphasemeter=video=0:phasing=1:duration=0.05
+[aphasemeter_1] mono_start: 0
+[aphasemeter_1] mono_end: 0.75 | mono_duration: 0.75
+> aloop=1:12000,asetrate=48000,ebur128=metadata=1:peak=sample,ametadata=print
+[ametadata_3] frame:0    pts:0       pts_time:0
+[ametadata_3] lavfi.r128.M=-120.691
+[ametadata_3] lavfi.r128.S=-120.691
+[ametadata_3] lavfi.r128.I=-70.000
+[ametadata_3] lavfi.r128.LRA=0.000
+[ametadata_3] lavfi.r128.LRA.low=0.000
+[ametadata_3] lavfi.r128.LRA.high=0.000
+[ametadata_3] lavfi.r128.sample_peaks_ch0=0.424
+[ametadata_3] lavfi.r128.sample_peaks_ch1=0.294
+[ametadata_3] lavfi.r128.sample_peak=0.424
+[ametadata_3] frame:1    pts:4800    pts_time:0.1
+[ametadata_3] lavfi.r128.M=-120.691
+[ametadata_3] lavfi.r128.S=-120.691
+[ametadata_3] lavfi.r128.I=-70.000
+[ametadata_3] lavfi.r128.LRA=0.000
+[ametadata_3] lavfi.r128.LRA.low=0.000
+[ametadata_3] lavfi.r128.LRA.high=0.000
+[ametadata_3] lavfi.r128.sample_peaks_ch0=0.424
+[ametadata_3] lavfi.r128.sample_peaks_ch1=0.294
+[ametadata_3] lavfi.r128.sample_peak=0.424
+[ametadata_3] frame:2    pts:9600    pts_time:0.2
+[ametadata_3] lavfi.r128.M=-120.691
+[ametadata_3] lavfi.r128.S=-120.691
+[ametadata_3] lavfi.r128.I=-70.000
+[ametadata_3] lavfi.r128.LRA=0.000
+[ametadata_3] lavfi.r128.LRA.low=0.000
+[ametadata_3] lavfi.r128.LRA.high=0.000
+[ametadata_3] lavfi.r128.sample_peaks_ch0=0.424
+[ametadata_3] lavfi.r128.sample_peaks_ch1=0.294
+[ametadata_3] lavfi.r128.sample_peak=0.424
+[ametadata_3] frame:3    pts:14400   pts_time:0.3
+[ametadata_3] lavfi.r128.M=-14.852
+[ametadata_3] lavfi.r128.S=-120.691
+[ametadata_3] lavfi.r128.I=-14.860
+[ametadata_3] lavfi.r128.LRA=0.000
+[ametadata_3] lavfi.r128.LRA.low=0.000
+[ametadata_3] lavfi.r128.LRA.high=0.000
+[ametadata_3] lavfi.r128.sample_peaks_ch0=0.424
+[ametadata_3] lavfi.r128.sample_peaks_ch1=0.294
+[ametadata_3] lavfi.r128.sample_peak=0.424
+[ametadata_3] frame:4    pts:19200   pts_time:0.4
+[ametadata_3] lavfi.r128.M=-15.273
+[ametadata_3] lavfi.r128.S=-120.691
+[ametadata_3] lavfi.r128.I=-15.065
+[ametadata_3] lavfi.r128.LRA=0.000
+[ametadata_3] lavfi.r128.LRA.low=0.000
+[ametadata_3] lavfi.r128.LRA.high=0.000
+[ametadata_3] lavfi.r128.sample_peaks_ch0=0.424
+[ametadata_3] lavfi.r128.sample_peaks_ch1=0.294
+[ametadata_3] lavfi.r128.sample_peak=0.424
+[ebur128_2] Summary:
+> aloop=1:12000,asetrate=48000,ebur128=peak=true+sample
+[ebur128_2] t: 0.0999792  TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS       LRA:   0.0 LU  SPK:  -7.5 -10.6 dBFS  FTPK:  -7.4 -10.4 dBFS  TPK:  -7.4 -10.4 dBFS
+[ebur128_2] t: 0.199979   TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS       LRA:   0.0 LU  SPK:  -7.5 -10.6 dBFS  FTPK:  -7.4 -10.5 dBFS  TPK:  -7.4 -10.4 dBFS
+[ebur128_2] t: 0.299979   TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS       LRA:   0.0 LU  SPK:  -7.5 -10.6 dBFS  FTPK:  -7.4 -10.6 dBFS  TPK:  -7.4 -10.4 dBFS
+[ebur128_2] t: 0.399979   TARGET:-23 LUFS    M: -14.9 S:-120.7     I: -14.9 LUFS       LRA:   0.0 LU  SPK:  -7.5 -10.6 dBFS  FTPK:  -7.4 -10.4 dBFS  TPK:  -7.4 -10.4 dBFS
+[ebur128_2] t: 0.499979   TARGET:-23 LUFS    M: -15.3 S:-120.7     I: -15.1 LUFS       LRA:   0.0 LU  SPK:  -7.5 -10.6 dBFS  FTPK:  -7.4 -10.5 dBFS  TPK:  -7.4 -10.4 dBFS
+[ebur128_2] Summary:
+> aloop=1:12000,asetrate=48000,ebur128=dualmono=1:framelog=quiet:target=-16
+[ebur128_2] Summary:
+> silencedetect=n=-30dB:d=0.02:mono=1,ametadata=print
+[silencedetect_0] channel: 1 | silence_start: 0.312437
+[silencedetect_0] channel: 0 | silence_start: 0.3125
+[silencedetect_0] channel: 0 | silence_end: 0.35 | silence_duration: 0.0375
+[silencedetect_0] channel: 1 | silence_end: 0.350062 | silence_duration: 0.037625
+[ametadata_1] frame:5    pts:5120    pts_time:0.32
+[ametadata_1] lavfi.silence_start.2=0.312437
+[ametadata_1] lavfi.silence_start.1=0.3125
+[ametadata_1] lavfi.silence_end.1=0.35
+[ametadata_1] lavfi.silence_duration.1=0.0375
+[ametadata_1] lavfi.silence_end.2=0.350062
+[ametadata_1] lavfi.silence_duration.2=0.037625
+> ametadata=add:key=a:value=b,ametadata=modify:key=a:value=c,ametadata=print
+[ametadata_2] frame:0    pts:0       pts_time:0
+[ametadata_2] a=c
+[ametadata_2] frame:1    pts:1024    pts_time:0.064
+[ametadata_2] a=c
+[ametadata_2] frame:2    pts:2048    pts_time:0.128
+[ametadata_2] a=c
+[ametadata_2] frame:3    pts:3072    pts_time:0.192
+[ametadata_2] a=c
+[ametadata_2] frame:4    pts:4096    pts_time:0.256
+[ametadata_2] a=c
+[ametadata_2] frame:5    pts:5120    pts_time:0.32
+[ametadata_2] a=c
+[ametadata_2] frame:6    pts:6144    pts_time:0.384
+[ametadata_2] a=c
+[ametadata_2] frame:7    pts:7168    pts_time:0.448
+[ametadata_2] a=c
+[ametadata_2] frame:8    pts:8192    pts_time:0.512
+[ametadata_2] a=c
+[ametadata_2] frame:9    pts:9216    pts_time:0.576
+[ametadata_2] a=c
+[ametadata_2] frame:10   pts:10240   pts_time:0.64
+[ametadata_2] a=c
+[ametadata_2] frame:11   pts:11264   pts_time:0.704
+[ametadata_2] a=c
+> [0:a]asplit[a][b];[b]volume=0.9[c];[a][c]asdr
+[asdr_2] SDR ch0: 20 dB
+[asdr_2] SDR ch1: 20 dB
+> [0:a]asplit[a][b];[b]lowpass=1000[c];[a][c]asisdr
+[asisdr_2] SI-SDR ch0: 1.54032 dB
+[asisdr_2] SI-SDR ch1: 1.91423 dB

@@ -154,7 +154,7 @@ pub(crate) fn pes_header(stream_id: u8, pts: i64, dts: i64, length: usize) -> Ve
 }
 
 /// A PTS or DTS: 33 bits in five bytes, with a 1 bit behind each part.
-fn time_stamp(prefix: u8, time: i64) -> [u8; 5] {
+pub(crate) fn time_stamp(prefix: u8, time: i64) -> [u8; 5] {
     [
         prefix << 4 | (time >> 29) as u8 & 0x0e | 1,
         (time >> 22) as u8,

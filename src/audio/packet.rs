@@ -1,7 +1,8 @@
 //! How much sound a compressed packet holds, without decoding it.
 
-use crate::codec::aac::AudioSpecificConfig;
+use crate::codec::aac::{self, AudioSpecificConfig};
 use crate::codec::ac3::PacketInfo;
+use crate::codec::dts;
 use crate::codec::flac::frame;
 use crate::codec::mp3::FrameHeader;
 use crate::codec::opus::OpusHead;
@@ -20,9 +21,12 @@ use super::SampleClock;
 /// [`PacketCounter`] knows it exactly.
 pub fn packet_frames(track: &Track, packet: &[u8]) -> Option<u32> {
     match track.codec {
-        Codec::Aac => AudioSpecificConfig::parse(&track.extra_data)
-            .ok()
-            .map(|config| config.samples_per_packet),
+        Codec::Aac => {
+            let config = AudioSpecificConfig::parse(&track.extra_data).ok()?;
+            // HE-AAC is decoded to twice the rate that its setup data starts with.
+            let is_double = decoded_rate(track) == config.sample_rate.saturating_mul(2);
+            Some(config.samples_per_packet << u32::from(is_double))
+        }
         _ if is_setup(track.codec, packet) => Some(0),
         Codec::Opus => opus::packet_duration(packet),
         Codec::Vorbis => vorbis_blocks(&track.extra_data)?.size(packet).map(|size| size / 2),
@@ -41,6 +45,16 @@ pub fn packet_frames(track: &Track, packet: &[u8]) -> Option<u32> {
     }
 }
 
+/// Gives an AAC track the rate and the channels that it has once it is decoded. For
+/// HE-AAC, setup data and containers often have those of its core only.
+pub(crate) fn hear_aac(track: &mut Track, first_packet: &[u8]) {
+    if track.codec == Codec::Aac {
+        if let Some((sample_rate, channels)) = aac::output_format(&track.extra_data, first_packet) {
+            track.kind = TrackKind::Audio { sample_rate, channels };
+        }
+    }
+}
+
 /// What all packets have but those that say another number themselves, which is
 /// the last.
 fn alac_frames(track: &Track, packet: &[u8]) -> Option<u32> {
@@ -53,11 +67,20 @@ fn alac_frames(track: &Track, packet: &[u8]) -> Option<u32> {
 /// The same for codecs that are only copied.
 fn carried_frames(codec: Carried, track: &Track, packet: &[u8]) -> Option<u32> {
     match codec {
-        // ETSI TS 102 114, 5.3.1: blocks of 32 samples, less one.
-        Carried::Dts if packet.starts_with(&[0x7f, 0xfe, 0x80, 0x01]) => {
-            let (first, second) = (*packet.get(4)?, *packet.get(5)?);
-            Some(((u32::from(first) & 1) << 6 | u32::from(second) >> 2) * 32 + 32)
-        }
+        Carried::Dts => match dts::PacketInfo::read(packet) {
+            // Some files have the rate of the core, and not that of all of it.
+            Some(info) => {
+                let samples = u64::from(info.samples) * u64::from(decoded_rate(track));
+                Some((samples / u64::from(info.sample_rate)) as u32)
+            }
+            // Cut short, but this much is still there. ETSI TS 102 114, 5.3.1:
+            // blocks of 32 samples, less one.
+            None if packet.starts_with(&[0x7f, 0xfe, 0x80, 0x01]) => {
+                let (first, second) = (*packet.get(4)?, *packet.get(5)?);
+                Some(((u32::from(first) & 1) << 6 | u32::from(second) >> 2) * 32 + 32)
+            }
+            None => None,
+        },
         // An access unit takes 1/1200 s at 48 kHz, and at twice and four times
         // that. At 44.1 kHz it has as many samples.
         Carried::TrueHd => Some(match decoded_rate(track) {

@@ -183,6 +183,43 @@ impl Font {
         })
     }
 
+    /// How far its lines go up and down in programs for Windows, both positive.
+    /// Subtitles are as large as the sum of the two says.
+    pub fn cell(&self) -> [f32; 2] {
+        let style = self.table(b"OS/2");
+        let own = [74, 76].map(|at| f32::from(style.and_then(|style| style.u16(at)).unwrap_or(0)));
+        if own[0] + own[1] > 0.0 { own } else { [self.ascender, -self.descender] }
+    }
+
+    /// Whether its letters are bold, and whether they lean to one side.
+    pub fn style(&self) -> [bool; 2] {
+        let Some(style) = self.table(b"OS/2") else {
+            return [false; 2];
+        };
+        let bits = style.u16(62).unwrap_or(0);
+        [style.u16(4).is_some_and(|weight| weight >= 600) || bits & 0x20 != 0, bits & 0x201 != 0]
+    }
+
+    /// Lines below letters and through them: where the middle of each is above
+    /// what the letters stand on, and how thick it is, in units.
+    pub fn strokes(&self) -> [(f32, f32); 2] {
+        let read = |name, places: [usize; 2]| {
+            let [place, wide] = places.map(|at| self.table(name).and_then(|table| table.i16(at)));
+            place.map(f32::from).zip(wide.map(f32::from)).filter(|(_, wide)| *wide > 0.0)
+        };
+        let below = read(b"post", [8, 10]).unwrap_or((-0.1 * self.units, 0.05 * self.units));
+        // This one is where its upper edge is.
+        let through = read(b"OS/2", [28, 26]).map(|(top, wide)| (top - wide / 2.0, wide));
+        [below, through.unwrap_or((0.25 * self.units, below.1))]
+    }
+
+    /// What its family is called, and the font itself.
+    pub fn names(&self) -> Vec<String> {
+        let (mut families, whole) = self.table(b"name").map(names).unwrap_or_default();
+        families.extend(whole);
+        families
+    }
+
     fn table(&self, name: &[u8; 4]) -> Option<Table<'_>> {
         let (_, range) = self.tables.iter().find(|(known, _)| known == name)?;
         self.data.get(range.clone()).map(Table)

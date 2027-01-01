@@ -55,31 +55,33 @@ pub const fn number(code: &str) -> usize {
     value
 }
 
-/// One entry of [`CoefficientCodes`]: how far to move on in the block, the
-/// size of the level, and the length of the code without its sign.
+/// One entry of [`CoefficientCodes`]: how far to move on in the block, the level
+/// there, and the length of the code with its sign.
 #[derive(Clone, Copy)]
 pub struct Step(u32);
 
 impl Step {
     /// Moves out of any block, as [`Self::ESCAPE_ADVANCE`] and
     /// [`Self::INVALID_ADVANCE`] do. So one comparison finds all three.
-    pub const END_ADVANCE: usize = 64;
-    pub const ESCAPE_ADVANCE: usize = 128;
-    pub const INVALID_ADVANCE: usize = 192;
+    pub const END_ADVANCE: u32 = 64;
+    pub const ESCAPE_ADVANCE: u32 = 128;
+    pub const INVALID_ADVANCE: u32 = 192;
+    const INVALID: Self = Self::new(Self::INVALID_ADVANCE, 0, 1);
 
-    const fn new(advance: usize, level: u8, length: usize) -> Self {
-        Self((advance as u32) << 16 | (level as u32) << 8 | length as u32)
+    const fn new(advance: u32, doubled_level: i32, length: usize) -> Self {
+        Self((doubled_level as u32) << 16 | advance << 8 | length as u32)
     }
 
     /// One more than the number of zeros before the level.
     #[inline(always)]
-    pub fn advance(self) -> usize {
-        (self.0 >> 16) as usize
+    pub fn advance(self) -> u32 {
+        self.0 >> 8 & 0xff
     }
 
+    /// Twice the level, for a table of [`Rounding::Up`] one more away from zero.
     #[inline(always)]
-    pub fn level(self) -> i32 {
-        (self.0 >> 8 & 0xff) as i32
+    pub fn doubled_level(self) -> i32 {
+        self.0 as i32 >> 16
     }
 
     #[inline(always)]
@@ -88,42 +90,64 @@ impl Step {
     }
 }
 
-/// The codes with 16 bits or fewer for a run of zeros and the level after it.
-///
-/// Every code of more than ten bits begins with seven zeros. So the first 1024
-/// entries go by the first ten bits, and the 512 after them by all sixteen of
-/// a code that begins with seven zeros.
+/// What a level stands for, 7.4.2.3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rounding {
+    /// The level itself, in intra blocks.
+    None,
+    /// The middle between it and the next one, in all others.
+    Up,
+}
+
+/// The codes with 16 bits or fewer for a run of zeros and the level after it,
+/// each with the sign that follows it.
 pub struct CoefficientCodes {
-    steps: [Step; 1024 + 512],
+    /// By the first eight bits, for the codes that have no more. Those are
+    /// nearly all in a stream, and the table takes little of the cache. 0 if the
+    /// code is longer.
+    short: [u32; 256],
+    /// Every code with more than ten bits, or eleven with the sign, begins with
+    /// seven zeros. So the first 2048 entries go by the first eleven bits, and
+    /// the 1024 after them by all 17 of a code that begins with seven zeros.
+    long: [Step; 2048 + 1024],
 }
 
 impl CoefficientCodes {
-    const fn new(end: &str, codes: &[(&str, u8, u8)]) -> Self {
-        let mut table = Self { steps: [Step::new(Step::INVALID_ADVANCE, 0, 1); 1536] };
-        table.put(end, Step::new(Step::END_ADVANCE, 0, end.len()));
-        table.put("000001", Step::new(Step::ESCAPE_ADVANCE, 0, 6));
+    const fn new(end: &str, codes: &[(&str, u8, u8)], rounding: Rounding) -> Self {
+        let mut table = Self { short: [0; 256], long: [Step::INVALID; 3072] };
+        table.put(number(end), end.len(), Step::new(Step::END_ADVANCE, 0, end.len()));
+        table.put(number("000001"), 6, Step::new(Step::ESCAPE_ADVANCE, 0, 6));
         let mut i = 0;
         while i < codes.len() {
             let (code, run, level) = codes[i];
-            table.put(code, Step::new(run as usize + 1, level, code.len()));
+            let doubled = 2 * level as i32 + matches!(rounding, Rounding::Up) as i32;
+            let (value, length) = (2 * number(code), code.len() + 1);
+            table.put(value, length, Step::new(run as u32 + 1, doubled, length));
+            table.put(value + 1, length, Step::new(run as u32 + 1, -doubled, length));
             i += 1;
         }
         table
     }
 
-    const fn put(&mut self, code: &str, step: Step) {
-        let value = number(code);
-        let (first, count) = if code.len() <= 10 {
-            (value << (10 - code.len()), 1 << (10 - code.len()))
+    const fn put(&mut self, value: usize, length: usize, step: Step) {
+        if length <= 8 {
+            let mut i = value << (8 - length);
+            while i < (value + 1) << (8 - length) {
+                self.short[i] = step.0;
+                i += 1;
+            }
+        }
+        let (first, count) = if length <= 11 {
+            (value << (11 - length), 1 << (11 - length))
         } else {
-            let first = value << (16 - code.len());
-            assert!(first < 512);
-            (1024 + first, 1 << (16 - code.len()))
+            let first = value << (17 - length);
+            assert!(first < 1024);
+            (2048 + first, 1 << (17 - length))
         };
         let mut i = 0;
         while i < count {
-            assert!(self.steps[first + i].0 >> 16 == Step::INVALID_ADVANCE as u32);
-            self.steps[first + i] = step;
+            assert!(self.long[first + i].0 == Step::INVALID.0, "two codes begin alike");
+            self.long[first + i] = step;
             i += 1;
         }
     }
@@ -131,15 +155,28 @@ impl CoefficientCodes {
     /// The step for the code at the front of `bits`, whose top bit comes first.
     #[inline(always)]
     pub fn find(&self, bits: u64) -> Step {
-        let front = (bits >> 48) as usize;
-        self.steps[if front >= 512 { front >> 6 } else { 1024 + front }]
+        match self.short[(bits >> 56) as usize] {
+            0 => self.find_long(bits),
+            step => Step(step),
+        }
+    }
+
+    #[inline(always)]
+    fn find_long(&self, bits: u64) -> Step {
+        let front = (bits >> 47) as usize;
+        self.long[if front >= 1024 { front >> 6 } else { 2048 + front }]
     }
 }
 
 /// Table B-14, for all but the first coefficient of a block that is not intra.
-pub static ZERO: CoefficientCodes = CoefficientCodes::new("10", &COEFFICIENTS_ZERO);
+pub static ZERO: CoefficientCodes =
+    CoefficientCodes::new("10", &COEFFICIENTS_ZERO, Rounding::Up);
+/// Table B-14 for intra blocks.
+pub static ZERO_INTRA: CoefficientCodes =
+    CoefficientCodes::new("10", &COEFFICIENTS_ZERO, Rounding::None);
 /// Table B-15, for intra blocks where `intra_vlc_format` is set.
-pub static ONE: CoefficientCodes = CoefficientCodes::new("0110", &COEFFICIENTS_ONE);
+pub static ONE_INTRA: CoefficientCodes =
+    CoefficientCodes::new("0110", &COEFFICIENTS_ONE, Rounding::None);
 
 /// Table B-1. Longer steps begin with [`ESCAPE`]s.
 pub static ADDRESS_INCREMENT: Codes<2048> = Codes::new(&[
@@ -361,23 +398,29 @@ mod tests {
 
     #[test]
     fn every_coefficient_code_is_found_whatever_follows_it() {
-        let tables = [(&ZERO, &COEFFICIENTS_ZERO), (&ONE, &COEFFICIENTS_ONE)];
-        for (table, codes) in tables {
+        let tables = [
+            (&ZERO, &COEFFICIENTS_ZERO, 1),
+            (&ZERO_INTRA, &COEFFICIENTS_ZERO, 0),
+            (&ONE_INTRA, &COEFFICIENTS_ONE, 0),
+        ];
+        for (table, codes, more) in tables {
             for &(code, run, level) in codes {
-                for rest in [0, u64::MAX] {
-                    let bits = (number(code) as u64) << (64 - code.len()) | rest >> code.len();
-                    let step = table.find(bits);
-                    assert_eq!(step.advance(), usize::from(run) + 1, "{code}");
-                    assert_eq!((step.level(), step.length()), (level.into(), code.len() as u32));
+                for (sign, rest) in [(0, 0), (0, u64::MAX), (1, 0), (1, u64::MAX)] {
+                    let length = code.len() + 1;
+                    let number = 2 * number(code) as u64 + sign;
+                    let step = table.find(number << (64 - length) | rest >> length);
+                    let doubled = (2 * i32::from(level) + more) * if sign == 0 { 1 } else { -1 };
+                    assert_eq!(step.advance(), u32::from(run) + 1, "{code}");
+                    assert_eq!((step.doubled_level(), step.length()), (doubled, length as u32));
                 }
             }
-        }
-        assert_eq!(ZERO.find(0b10 << 62).advance(), Step::END_ADVANCE);
-        assert_eq!(ONE.find(0b0110 << 60).advance(), Step::END_ADVANCE);
-        for table in [&ZERO, &ONE] {
             assert_eq!(table.find(1 << 58).advance(), Step::ESCAPE_ADVANCE);
             assert_eq!(table.find(0).advance(), Step::INVALID_ADVANCE);
         }
+        for table in [&ZERO, &ZERO_INTRA] {
+            assert_eq!(table.find(0b10 << 62).advance(), Step::END_ADVANCE);
+        }
+        assert_eq!(ONE_INTRA.find(0b0110 << 60).advance(), Step::END_ADVANCE);
     }
 
     #[test]
